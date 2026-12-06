@@ -22,9 +22,29 @@ the work also deletes it here.
 - **Glue invariants in the types.** Replace
   `unreachable!("states of one plan have the same shape")` and
   `expect("inserted above")` with constructions that cannot fail.
-- **Durability state machines** (agent running): sans-I/O commit and
-  recovery machines, so that `durability.rs` and `commit.rs` become thin
-  drivers. Then fix the doc-list indentation warnings in `durability.rs`.
+- **Durability state machines** (agent running): sans-I/O log writer,
+  checkpointer and recovery machines, so that `durability.rs` and the
+  `clank-log` thread become thin drivers. Then fix the doc-list indentation
+  warnings in `durability.rs`.
+- **Committer machine** (after the durability merge). `Committer` in
+  `commit.rs` still mixes its decisions with channel I/O: where a batch
+  ends, sealing pending jobs before a rotation or shutdown, poison checks,
+  the epoch record, the head state and history pruning. Make it a sans-I/O
+  machine with a proven rule: a rotation seals every earlier commit into the
+  old generation.
+- **Engine composition.** No single machine owns the rule "checkpoint `g`
+  holds the state at the rotation boundary, and logs `>= g` hold everything
+  after it". Today `Core::checkpoint` holds a mutex across a rotation round
+  trip to the committer. The `log_bytes` threshold and the nudge channel in
+  `lib.rs` decide when to checkpoint. Compose committer, writer and
+  checkpointer into one machine that owns this sequence and the trigger
+  policy. Then each thread only pumps events, and a deterministic simulator
+  can run the whole engine from one seed on one thread, crash points
+  included.
+- **Time as an input.** `EpochSignal::wait_published` (Condvar and
+  `Instant` deadline) is the only clock in the engine. Only liveness uses it
+  (a retry after a conflict waits until it can see the winning write). Give
+  it to the driver as a timer event.
 - **Join and DISTINCT kernels** (agent running): verify
   `clank-exec::join`, `distinct_rows` and `pred_total`.
 
