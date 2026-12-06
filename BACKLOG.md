@@ -16,16 +16,6 @@ unverified; this file lists what to do about it.
 
 ## Now
 
-- **Paged tree.** The COW B+tree with nodes in pages, behind the
-  `Storage` interface: a page codec and a sans-I/O buffer pool, verified
-  (stays within capacity, never evicts a pinned frame, a read returns the
-  last write), and a driver that does the page I/O on the `Vfs`. The page
-  file is a cache: durability stays with the log and the checkpoint image.
-  Start with a page-number map; swizzle only if profiles show the lookup.
-  Owner: storage agent.
-  Done when: the crash and differential tests pass on the paged tree with
-  a buffer pool smaller than the data, and with a pool that holds all data
-  no benchmark row is more than 10% slower than the memory backend.
 - **End-to-end durability theorem (P6).** Over `DiskM`: in every crash
   image of every trace of `engine::Engine`, recovery returns a prefix of
   the commit history that holds every acknowledged epoch. The step is
@@ -44,8 +34,8 @@ unverified; this file lists what to do about it.
 - **Shadow-paging checkpoints.** A checkpoint writes the paged tree's
   dirty pages, then a superblock that names the root. Open reads the root
   and does not load or replay the data. A page is reused only after a newer
-  checkpoint is durable and no open snapshot reads it.
-  After: Paged tree.
+  checkpoint is durable and no open snapshot reads it. Inner nodes move
+  into pages too; the page file stops being only a cache.
   Done when: reopen time does not grow with the data (a test), and the
   crash tests pass with a buffer pool smaller than the data.
 - **Machine size bounds.** The engine machine buffers at most a configured
@@ -123,6 +113,10 @@ unverified; this file lists what to do about it.
 - **I/O errors without a crash in the simulator.** Inject single failed
   writes, syncs and creates on a live database (not only power cuts), and
   check that the database stops cleanly and recovers.
+- **Pool budget in bytes.** The buffer pool counts leaves
+  (`Options::pool_pages`), not bytes, and its frames and decoded leaves
+  come from the global allocator. Size the pool in bytes and charge its
+  frames to the database budget.
 - **Engine bookkeeping in the proof.** Move the pending epoch states and
   replies, and which checkpoint run serves an explicit request, into
   `engine::Engine` with ensures, so `commit.rs` keeps no protocol state.

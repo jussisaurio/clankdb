@@ -439,7 +439,9 @@ fn agrees_with_sqlite() {
     let (mut join_queries, mut join_rows) = (0u64, 0u64);
     for seed in 0..seeds {
         let mut g = G { rng: SimRng::new(seed * 7919 + 17), cols: T };
-        let db = Database::open_with(Arc::new(SimVfs::new()) as Arc<dyn Vfs>, Options::default()).unwrap();
+        // A buffer pool smaller than the data: leaves go through the page file.
+        let opts = Options { pool_pages: (seed % 3) as usize, ..Options::default() };
+        let db = Database::open_with(Arc::new(SimVfs::new()) as Arc<dyn Vfs>, opts).unwrap();
         let mut c = db.connect();
         let lite = rusqlite::Connection::open_in_memory().unwrap();
         for ddl in [
@@ -504,7 +506,9 @@ fn agrees_with_sqlite() {
 fn large_joins_agree_with_sqlite() {
     const N: u64 = 60_000;
     let mut rng = SimRng::new(4242);
-    let db = Database::open_with(Arc::new(SimVfs::new()) as Arc<dyn Vfs>, Options::default()).unwrap();
+    // A buffer pool of a few leaves of the hundreds in the tables.
+    let opts = Options { pool_pages: 16, ..Options::default() };
+    let db = Database::open_with(Arc::new(SimVfs::new()) as Arc<dyn Vfs>, opts).unwrap();
     let mut c = db.connect();
     let lite = rusqlite::Connection::open_in_memory().unwrap();
     for ddl in [

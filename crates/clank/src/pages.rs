@@ -1,0 +1,245 @@
+//! The page cache: the driver that keeps the paged tree's leaves.
+//!
+//! [`PageCache`] implements `clank_store::Pages`. Each stored leaf gets a
+//! new page number and is never changed. A page lives in a frame of the
+//! verified buffer pool (`clank_store::Pool`), in the page file, or in both.
+//! A dirty frame is written to the file when the pool evicts it. When every
+//! frame is pinned, a new page is written through and a loaded page is
+//! returned without a frame.
+//!
+//! The page file is a cache for one process only. `open` truncates it,
+//! nothing syncs it, and recovery rebuilds every table from the checkpoint
+//! and the log. So a page carries no checksum, and the file has no header.
+//!
+//! The pool is split into shards by page number, so that threads that read
+//! different leaves seldom wait for the same lock. Each shard is one `Pool`;
+//! the shard lock is held for the file I/O of a miss or an eviction.
+//!
+//! What this driver must do for the pool's proofs to mean something (the
+//! DESIGN.md trust ledger): `load` returns the leaf that `store` was given
+//! for the page; it fills a frame only with a leaf decoded from the bytes it
+//! wrote for that page; it marks a frame clean only after its bytes are in
+//! the file.
+#![expect(clippy::disallowed_methods, reason = "driver: listed in checks/effects.txt")]
+use crate::vfs::{VFile, Vfs};
+use clank_store::{Leaf, LeafRef, Pages, Pool, StorageError};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+
+/// The page file in the database directory.
+pub const PAGE_FILE: &str = "pages";
+
+/// The most shards a cache has.
+const SHARDS: usize = 256;
+
+/// How many times a thread tries a held shard lock before it blocks.
+const SPINS: u32 = 64;
+
+/// The smallest extent of the page file, in bytes. Extents are powers of
+/// two, so that a freed extent fits the next page of its size class.
+const MIN_EXTENT: usize = 512;
+
+/// Where one written page is in the file.
+#[derive(Clone, Copy)]
+struct Extent {
+    off: u64,
+    /// The encoded length.
+    len: usize,
+    /// The allocated size (a power of two).
+    size: u64,
+}
+
+struct Shard {
+    pool: Pool,
+    /// The written pages of this shard.
+    at: HashMap<u64, Extent>,
+}
+
+/// File space: the end of the file and the freed extents by size.
+#[derive(Default)]
+struct Space {
+    end: u64,
+    free: HashMap<u64, Vec<u64>>,
+}
+
+impl Space {
+    fn alloc(&mut self, len: usize) -> Result<Extent, StorageError> {
+        let size = len.max(MIN_EXTENT).checked_next_power_of_two().ok_or(StorageError::OutOfMemory)?;
+        let size = u64::try_from(size).map_err(|_| StorageError::OutOfMemory)?;
+        if let Some(off) = self.free.get_mut(&size).and_then(Vec::pop) {
+            return Ok(Extent { off, len, size });
+        }
+        let off = self.end;
+        self.end = off.checked_add(size).ok_or(StorageError::OutOfMemory)?;
+        Ok(Extent { off, len, size })
+    }
+
+    fn free(&mut self, e: Extent) {
+        self.free.entry(e.size).or_default().push(e.off);
+    }
+}
+
+struct Shared {
+    file: Arc<dyn VFile>,
+    shards: Vec<Mutex<Shard>>,
+    space: Mutex<Space>,
+    next: AtomicU64,
+}
+
+/// A leaf is pinned while anyone besides the pool holds it.
+fn pinned(l: &Arc<Leaf>) -> bool {
+    Arc::strong_count(l) > 1
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Lock a shard. A hit holds the lock only for a hash lookup, so a thread
+/// that finds it held spins a little before it blocks in the kernel.
+fn lock_shard(m: &Mutex<Shard>) -> MutexGuard<'_, Shard> {
+    for _ in 0..SPINS {
+        match m.try_lock() {
+            Ok(g) => return g,
+            Err(TryLockError::Poisoned(p)) => return p.into_inner(),
+            Err(TryLockError::WouldBlock) => std::hint::spin_loop(),
+        }
+    }
+    lock(m)
+}
+
+impl Shared {
+    fn shard(&self, pno: u64) -> Result<MutexGuard<'_, Shard>, StorageError> {
+        let n = u64::try_from(self.shards.len()).map_err(|_| StorageError::Corrupt)?;
+        let i = pno.checked_rem(n).and_then(|i| usize::try_from(i).ok());
+        i.and_then(|i| self.shards.get(i)).map(lock_shard).ok_or(StorageError::Corrupt)
+    }
+
+    /// Write `leaf` as page bytes to a new extent.
+    fn write(&self, leaf: &Leaf) -> Result<Extent, StorageError> {
+        let mut buf = Vec::new();
+        leaf.encode(&mut buf);
+        let e = lock(&self.space).alloc(buf.len())?;
+        if self.file.write_at(e.off, &buf).is_err() {
+            lock(&self.space).free(e);
+            return Err(StorageError::Io);
+        }
+        Ok(e)
+    }
+
+    fn read(&self, e: Extent) -> Result<Vec<u8>, StorageError> {
+        let mut buf = vec![0u8; e.len];
+        let mut done = 0usize;
+        while done < e.len {
+            let rest = buf.get_mut(done..).ok_or(StorageError::Corrupt)?;
+            let off = u64::try_from(done).ok().and_then(|d| e.off.checked_add(d)).ok_or(StorageError::Corrupt)?;
+            let k = self.file.read_at(off, rest).map_err(|_| StorageError::Io)?;
+            if k == 0 {
+                return Err(StorageError::Corrupt);
+            }
+            done = done.checked_add(k).ok_or(StorageError::Corrupt)?;
+        }
+        Ok(buf)
+    }
+
+    fn record(&self, s: &mut Shard, pno: u64, e: Extent) {
+        if let Some(old) = s.at.insert(pno, e) {
+            lock(&self.space).free(old);
+        }
+    }
+
+    /// Free one frame of a full shard, writing it back first if it is dirty.
+    /// Does nothing when every frame is pinned.
+    fn make_room(&self, s: &mut Shard) -> Result<(), StorageError> {
+        if !s.pool.is_full() {
+            return Ok(());
+        }
+        let Some(i) = s.pool.victim(&pinned) else {
+            return Ok(());
+        };
+        if let Some((pno, leaf)) = s.pool.dirty(i) {
+            let e = self.write(leaf)?;
+            self.record(s, pno, e);
+            s.pool.cleaned(i);
+        }
+        drop(s.pool.evict(i, &pinned));
+        Ok(())
+    }
+}
+
+/// The engine's page store: a sharded buffer pool over the page file.
+pub struct PageCache(Arc<Shared>);
+
+/// A tree's handle on one page. Dropping the last handle deletes the page.
+pub struct Page {
+    pno: u64,
+    cache: Arc<Shared>,
+}
+
+impl PageCache {
+    /// Create (or truncate) the page file in `vfs` and a cache of at most
+    /// `frames` leaves in memory.
+    pub fn open(vfs: &Arc<dyn Vfs>, frames: usize) -> std::io::Result<PageCache> {
+        let file = vfs.create(PAGE_FILE)?;
+        let n = frames.clamp(1, SHARDS);
+        let (each, extra) = (frames.checked_div(n).unwrap_or(0), frames.checked_rem(n).unwrap_or(0));
+        let shards = (0..n)
+            .map(|i| {
+                let cap = if i < extra { each.saturating_add(1) } else { each };
+                Mutex::new(Shard { pool: Pool::new(cap), at: HashMap::new() })
+            })
+            .collect();
+        Ok(PageCache(Arc::new(Shared { file, shards, space: Mutex::new(Space::default()), next: AtomicU64::new(0) })))
+    }
+}
+
+impl Pages for PageCache {
+    type Page = Page;
+
+    fn store(&self, leaf: Arc<Leaf>) -> Result<Arc<Page>, StorageError> {
+        let c = &self.0;
+        let pno = c.next.fetch_add(1, Ordering::Relaxed);
+        let mut s = c.shard(pno)?;
+        c.make_room(&mut s)?;
+        if let Err(leaf) = s.pool.put(pno, leaf) {
+            let e = c.write(&leaf)?;
+            c.record(&mut s, pno, e);
+            s.pool.wrote(pno, &leaf);
+        }
+        Ok(Arc::new(Page { pno, cache: c.clone() }))
+    }
+
+    fn load(&self, r: &LeafRef<Page>) -> Result<Arc<Leaf>, StorageError> {
+        let c = &self.0;
+        let pno = r.page().pno;
+        let mut s = c.shard(pno)?;
+        if let Some(l) = s.pool.get(pno) {
+            return Ok(l);
+        }
+        let e = *s.at.get(&pno).ok_or(StorageError::Corrupt)?;
+        let leaf = Arc::new(Leaf::decode(&c.read(e)?)?);
+        // A failed write-back leaves the victim dirty in its frame; the
+        // leaf is then returned without a frame, so a read never fails
+        // for want of room.
+        if c.make_room(&mut s).is_ok() {
+            s.pool.fill(pno, leaf.clone());
+        }
+        Ok(leaf)
+    }
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        let Ok(mut s) = self.cache.shard(self.pno) else {
+            return;
+        };
+        let leaf = s.pool.remove(self.pno);
+        let e = s.at.remove(&self.pno);
+        drop(s);
+        if let Some(e) = e {
+            lock(&self.cache.space).free(e);
+        }
+        drop(leaf);
+    }
+}

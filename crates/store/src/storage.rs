@@ -15,11 +15,12 @@
 //! the old version's `entries()` unchanged, and `snapshot` returns another
 //! handle on the same version (O(1) for every backend).
 //!
-//! `new`, `get`, `max_key`, `apply` and `scan` can fail with a
-//! [`StorageError`] on a backend that allocates under a memory budget or
-//! reads pages from a file. Their contracts hold when they return `Ok`. A
-//! backend proves in its impl which errors it can return (the memory
-//! backend, `Tree`, fails only with `OutOfMemory`, and only in `scan`).
+//! `new` takes the backend's context (`Ctx`), such as the page store that
+//! keeps its leaves. `new`, `get`, `max_key`, `apply` and `scan` can fail
+//! with a [`StorageError`] on a backend that allocates under a memory budget
+//! or reads pages from a file. Their contracts hold when they return `Ok`. A
+//! backend proves in its impl which errors it can return (`Tree` never fails
+//! in `new` or `max_key`).
 //!
 //! The scan morsel is [`LeafSlice`], a range of rows of a shared
 //! `Arc<Leaf>`. The verified exec kernels consume it directly. A paged
@@ -52,6 +53,9 @@ pub enum StorageError {
 
 /// One version of a table. See the module documentation.
 pub trait Storage: Sized {
+    /// What `new` needs besides the schema.
+    type Ctx;
+
     /// The rows, strictly key-sorted (`lemma_wf`).
     spec fn entries(&self) -> Seq<Entry>;
 
@@ -65,7 +69,7 @@ pub trait Storage: Sized {
     ;
 
     /// An empty table.
-    fn new(schema: Vec<ColType>) -> (r: Result<Self, StorageError>)
+    fn new(ctx: &Self::Ctx, schema: Vec<ColType>) -> (r: Result<Self, StorageError>)
         ensures
             r matches Ok(t) ==> {
                 &&& t.entries() == Seq::<Entry>::empty()

@@ -23,6 +23,7 @@ pub mod durability;
 pub mod epoch;
 pub mod error;
 pub mod mem;
+pub mod pages;
 pub mod sql;
 pub mod state;
 pub mod txn;
@@ -65,6 +66,9 @@ pub struct Options {
     /// would wait steps the engine itself, in an order drawn from this
     /// seed. Use one thread per database.
     pub sim: Option<u64>,
+    /// Leaves the buffer pool keeps in memory. Others live in the page
+    /// file (a cache of this process only) until they are read again.
+    pub pool_pages: usize,
 }
 
 impl Default for Options {
@@ -77,6 +81,7 @@ impl Default for Options {
             autocommit_retries: 64,
             memory: MemLimits::default(),
             sim: None,
+            pool_pages: 65_536,
         }
     }
 }
@@ -124,7 +129,8 @@ impl Database {
     }
 
     pub fn open_info(vfs: Arc<dyn Vfs>, opts: Options) -> Result<(Database, OpenInfo)> {
-        let rec = durability::open_and_recover(&vfs)?;
+        let pages = pages::PageCache::open(&vfs, opts.pool_pages)?;
+        let rec = durability::open_and_recover(&vfs, DbState::new(Arc::new(pages)))?;
         let info = OpenInfo { replayed_records: rec.replayed_records, epoch: rec.state.epoch };
         let tun = Tunables {
             max_batch: opts.max_batch,

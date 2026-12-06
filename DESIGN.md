@@ -79,9 +79,10 @@ drive them. The status is in brackets; BACKLOG.md has the work.
             │ Txn: snapshot reads, buffered writes, read-range recording               │
             │ commit lanes (commit, log, checkpoint) pump the engine machine, publish  │
             │ durability: MANIFEST, log.<g>, ckpt.<i>, recovery, checkpoints, Vfs      │
+            │ page cache: buffer pool shards over the page file (a cache only)         │
             └──────────────────────────────────────────────────────────────────────────┘
   verified:   clank-exec     eval, select, split_key_range, aggregation, join, DISTINCT
-              clank-store    Storage interface, PAX leaves, COW B+tree (memory backend)
+              clank-store    Storage interface, PAX leaves, leaf codec, COW B+tree, buffer pool
               clank-txn      validate_batch, coalesce, theorem_serializable
               clank-durable  log writer, checkpointer, recovery, committer, engine (sans-I/O)
               clank-wal      record codec, block framing, recover, superblock
@@ -113,14 +114,14 @@ state.
 
 `new`, `get`, `max_key`, `apply` and `scan` return
 `Result<_, StorageError>` (`OutOfMemory`, `Io`, `Corrupt`), with the
-contract on `Ok`. This is for a backend under a memory budget or with pages
-on disk. A backend proves what it can: the memory backend fails only with
-`OutOfMemory`, and only in `get` and `scan`, which allocate their results;
-`new`, `max_key` and `apply` prove `r is Ok`. The engine
-converts `StorageError` into its own `Error` (`OutOfMemory`, `Io`,
-`Corrupt`).
+contract on `Ok`. A backend proves what it can. The paged tree proves
+`r is Ok` for `new` and `max_key`, which read no leaf. `get`, `apply` and
+`scan` load or store leaves, so they can fail with any of the three errors.
+The engine converts `StorageError` into its own `Error` (`OutOfMemory`,
+`Io`, `Corrupt`).
 
-The engine names the backend in one place, the type alias `state::Table`.
+The engine names the backend in one place, the type alias `state::Table`
+(`Tree<PageCache>`).
 It does not go generic over `S: Storage`: the alias is a one-line change
 per backend, and the type system already keeps the engine on the
 interface, because the backend type has no public operations except the
@@ -128,33 +129,82 @@ interface, because the backend type has no public operations except the
 time, `Table` becomes an enum of backends that implements `Storage`.
 
 The scan morsel is `LeafSlice`, a row range of a shared `Arc<Leaf>`. The
-verified exec kernels consume it directly. A paged backend keeps decoded
-leaves in its buffer pool; a held `Arc` pins the leaf, so a scan result
-stays valid while the pool evicts other frames.
+verified exec kernels consume it directly. The buffer pool keeps decoded
+leaves as `Arc<Leaf>`. A held `Arc` pins the leaf: the pool does not evict
+a frame whose leaf is held anywhere else, so a scan result stays valid
+while the pool evicts other frames.
 
-**Memory backend.** `Tree`, a persistent copy-on-write B+tree keyed by
-`i64`. Leaves are immutable PAX blocks (one vector per column, up to 1024
-rows) shared between versions with `Arc`. It implements `Storage` and
-proves that it fails only with `OutOfMemory`, in `get` and `scan`. A
-checkpoint writes a full image, which the engine builds from one `scan`
-per table.
+**Backend: the paged tree** (`tree.rs`). `Tree<P: Pages>`, a persistent
+copy-on-write B+tree keyed by `i64`. Inner nodes are in memory and are
+shared between versions with `Arc`. Leaves are immutable PAX blocks (one
+vector per column, up to 1024 rows) in a page store `P`. For each leaf the
+tree holds a `LeafRef`: the store's handle, the first and last key, the row
+count, and ghost copies of the rows and schema. The tree reads a leaf only
+through `Pages::load` and makes a leaf only through `Pages::store`.
+`apply` stores only the leaves that it changes and shares all other leaf
+pages with the old version. When no tree version refers to a page, the
+store deletes it. A checkpoint writes a full image, which the engine
+builds from one `scan` per table.
 
-**Paged backend** (planned, in two steps: BACKLOG.md "Paged tree", with
-the page file as a cache and durability from the log and image, then
-"Shadow-paging checkpoints"). The same COW B+tree with nodes in
-variable-size pages on the `Vfs`, behind the same interface. A node
-reference is either a node in memory or a page reference that the buffer
-pool resolves (swizzling). A checkpoint is shadow paging: write the changed
-nodes bottom-up, then switch the root in the manifest. Open reads the root
-and replays the log tail through `apply_log_ops`; it does not load the
-data. A page is reused only after the next checkpoint is durable and no
-snapshot can reach the page. Checkpointing is not part of `Storage` today;
-the paged backend adds it.
+`Pages::load` has one contract (`pages.rs`): the leaf it returns has the
+rows and schema that the `LeafRef` records. The tree's proofs use this
+contract. The implementation is driver code outside Verus (trust ledger).
 
-The buffer pool (planned) is a verified sans-I/O machine, with these
-proofs: it stays within its capacity, it never evicts a pinned frame, and a
-read returns the last write (refinement to an abstract map from page to
-bytes).
+**Leaf codec** (`leaf/codec.rs`). `Leaf::encode` appends `Leaf::bytes()`,
+the byte encoding of the leaf. `Leaf::decode` accepts exactly the
+encodings of leaves: for the encoding of a leaf it returns a leaf with the
+same rows and schema, and for any other bytes it returns `Corrupt`.
+
+**Buffer pool** (`pool.rs`). `Pool` is a sans-I/O cache of decoded leaves
+by page number, with clock eviction. Its abstract state, `view()`, is a
+map from page number to page bytes: a ghost copy of the page file,
+updated by the frames in the pool. Proven:
+* the pool holds at most `capacity()` frames;
+* `evict` removes only a clean frame whose leaf is not pinned (the caller's
+  `pinned` predicate is false for it);
+* each operation refines the map: `put` and `wrote` insert the page,
+  `remove` removes it, and `get`, `fill`, `victim`, `dirty`, `cleaned`
+  and `evict` do not change the map. So `get(p)` returns a leaf whose bytes
+  are `view()[p]`, the last write of `p`.
+
+**Page cache** (driver `crates/clank/src/pages.rs`). `PageCache`
+implements `Pages` with the pool and the page file `pages` on the `Vfs`.
+Each stored leaf gets a new page number. The pool is split by page number
+into at most 256 shards, each a `Pool` under a mutex. A thread that finds
+a shard locked spins briefly before it blocks. The pool writes a dirty
+frame to the file when it evicts the frame. When every frame of a shard is
+pinned, `store` writes the page through to the file and `load` returns
+the leaf without a frame. File space is in power-of-two extents, and the
+extent of a deleted page is used again. `Options::pool_pages` sets the
+number of frames (default 65 536 leaves).
+
+The tree refers to a leaf by page number, and each load is a hash lookup
+in one shard. The tree keeps no pointer to a loaded leaf (no swizzling).
+In a profile of 8-thread point lookups, the first version blocked in the
+kernel on shard locks. More shards and the brief spin removed that cost,
+and the lookup did not show in the profile after that.
+
+The page file is a cache for one process only. `open` truncates it,
+nothing syncs it, and its pages have no checksum. Durability stays with
+the log and the checkpoint: the checkpoint is built from `Storage::scan`,
+and recovery rebuilds every table through `Storage::apply`. A crash loses
+only the cache.
+
+**Why there is one backend.** The paged tree replaces the memory backend
+(the same tree with leaves held only by `Arc`). With a pool that holds all
+data, the paged tree does no file I/O: a stored leaf stays in its frame,
+and each load is a pool hit. Under that condition, no clank-bench row was
+more than 10% slower than the memory backend (3 interleaved A/B pairs). Two
+backends would need two sets of proofs and tests. The `Storage` interface
+is the same, so the engine changed only the `state::Table` alias.
+
+**Next: shadow-paging checkpoints** (BACKLOG.md). A checkpoint writes the
+changed pages bottom-up, then switches the root in the manifest. Open
+reads the root and replays the log tail through `apply_log_ops`; it does
+not load the data. A page is used again only after the next checkpoint is
+durable and no snapshot can reach the page. This needs inner nodes in
+pages and a checkpoint operation in the backend; `Storage` has neither
+today.
 
 ### Transactions (`clank-txn`)
 
@@ -281,9 +331,9 @@ it charged; the connection, its transaction and the database stay usable
   (`concat_row`, `pad_row`, `eval_list_exec`, `Leaf::row`) reserve their
   exact size first. Each kernel's contract allows exactly one extra
   outcome: `or_oom(r, s)` says the result equals the spec result `s` or is
-  `Err(OutOfMemory)`; the store's `scan` and `get` fail only with
-  `StorageError::OutOfMemory`. A refused allocation is therefore an `Err`,
-  never an abort, whatever allocator is passed.
+  `Err(OutOfMemory)`; the store's `scan` and `get` can also fail with
+  `Io` or `Corrupt` from a page load. A refused allocation is therefore an
+  `Err`, never an abort, whatever allocator is passed.
 * **Metered allocator.** `clank_spec::Metered` implements `Allocator`: it
   charges each block's size to a `Meter`, takes the block from `Global`,
   and refunds the meter on free. It is the only unverified code on the path
@@ -329,7 +379,9 @@ Not under a budget yet (BACKLOG.md, Later):
   LIMIT (no top-k), so `ORDER BY x LIMIT 3` over a large table can exceed a
   small statement limit;
 * text concatenation (`concat_bytes`) and `Column::get` still allocate
-  infallibly.
+  infallibly;
+* the buffer pool: it counts leaves (`Options::pool_pages`), not bytes,
+  and its frames and the leaves it decodes come from the global allocator.
 
 ### Query execution
 
@@ -400,12 +452,12 @@ evaluating it as a residual on all pairs.
 | crate         | verified items | what is proven                                                     |
 |---------------|---------------:|--------------------------------------------------------------------|
 | `clank-spec`  |  35 | value model, `apply_ops`, catalog and key lemmas, fallible growth (`try_push`, `try_filled`) |
-| `clank-store` | 128 | `Storage` interface; PAX leaf and COW B+tree (memory backend) refine `entries`/`apply_ops`/`entries_in_range` |
+| `clank-store` | 201 | `Storage` interface; PAX leaf and COW B+tree over a page store refine `entries`/`apply_ops`/`entries_in_range`; leaf codec (`decode` accepts exactly the encodings); buffer pool (capacity, no pinned or dirty eviction, refines a map from page to bytes) |
 | `clank-txn`   |  73 | `validate_batch`, `coalesce`, `theorem_serializable`                          |
 | `clank-wal`   | 125 | codec round-trip, block framing, `recover` under `crash_ok`, superblock codec |
 | `clank-durable` | 183 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model; committer (P7, `lemma_seals`); engine machine (P8, `Engine::lemma_safe`, `cut_ok`); writer/checkpointer IO disjointness (`lemma_ckpt_keeps_writer`, `lemma_writer_keeps_ckpt`) |
 | `clank-exec`  | 326 | `eval`, `select`, `pred_exec`, `split_key_range`, `lemma_split_restrict`, aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound` |
-| **total**     | **870** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
+| **total**     | **943** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
 
 Run `cargo verus verify` in a crate directory (Verus at
 `~/.local/verus/verus-arm64-macos`, vstd pinned in the workspace manifest).
@@ -578,6 +630,14 @@ operation has no effect).
   generation above the writer's); garbage collection of old logs, which
   relies on checkpoint plus recovery; crash images of the merged disk; and
   that the frames the writer writes carry the payloads the committer sent;
+* the page cache (`pages.rs`): that `load` returns a leaf with the rows
+  and schema of the leaf `store` was given for that page (the `Pages::load`
+  contract the tree's proofs use), that it fills a frame only with the
+  leaf decoded from the bytes written for that page (`fill`'s
+  precondition), and that it marks a frame clean only after the frame's
+  bytes are in the file (`cleaned`). The page file has no checksum: a
+  wrong read that still decodes is not detected, so this relies on `Vfs`
+  reads returning what this process wrote;
 * `Vfs` implementations.
 
 **Verified kernels with open obligations:**

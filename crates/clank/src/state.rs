@@ -8,6 +8,7 @@
 //! verified `ops_valid` check, which establishes its precondition.
 use crate::catalog::Catalog;
 use crate::error::{Error, Result};
+use crate::pages::PageCache;
 use clank_spec::{ops_valid, KeyOp, TableDef};
 use clank_store::Storage;
 use clank_wal::LogOp;
@@ -17,22 +18,34 @@ use std::sync::Arc;
 /// The storage backend. This is the one place the engine names it; every
 /// table operation goes through the verified `Storage` trait, and the
 /// backend has no other public operations.
-pub type Table = clank_store::Tree;
+pub type Table = clank_store::Tree<PageCache>;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct DbState {
     /// Last epoch reflected in this state.
     pub epoch: u64,
     pub catalog: Arc<Catalog>,
     pub trees: HashMap<u32, Arc<Table>>,
+    /// Where every table keeps its leaves.
+    pub pages: Arc<PageCache>,
 }
 
 impl DbState {
+    /// The empty database, with tables in `pages`.
+    pub fn new(pages: Arc<PageCache>) -> DbState {
+        DbState { epoch: 0, catalog: Arc::default(), trees: HashMap::new(), pages }
+    }
+
     /// A copy that shares the trees but owns its catalog, so that reference
     /// counts touched per statement live in memory private to one
     /// connection.
     pub fn private_copy(&self) -> DbState {
-        DbState { epoch: self.epoch, catalog: Arc::new(self.catalog.deep_clone()), trees: self.trees.clone() }
+        DbState {
+            epoch: self.epoch,
+            catalog: Arc::new(self.catalog.deep_clone()),
+            trees: self.trees.clone(),
+            pages: self.pages.clone(),
+        }
     }
 
     pub fn tree(&self, id: u32) -> Option<&Arc<Table>> {
@@ -71,7 +84,7 @@ pub fn apply_log_ops(state: &mut DbState, ops: Vec<LogOp>) -> Result<()> {
             LogOp::CreateTable(def) => {
                 flush(state, run_table, &mut run)?;
                 let id = def.id;
-                let empty = Table::new(def.schema())?;
+                let empty = Table::new(&state.pages, def.schema())?;
                 Arc::make_mut(&mut state.catalog).create(def).map_err(|e| Error::Corrupt(e.to_string()))?;
                 state.trees.insert(id, Arc::new(empty));
             },

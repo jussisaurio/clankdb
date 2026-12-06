@@ -197,11 +197,10 @@ fn recovery_error(why: RFail, files: &mut Files) -> Error {
 }
 
 /// Run recovery (`clank_durable::recovery`) on `vfs` and replay what it
-/// hands out.
-pub fn open_and_recover(vfs: &Arc<dyn Vfs>) -> Result<Recovered> {
+/// hands out onto the empty database `state`.
+pub fn open_and_recover(vfs: &Arc<dyn Vfs>, mut state: DbState) -> Result<Recovered> {
     let mut files = Files::new(vfs.clone());
     let mut m = Recovery::start();
-    let mut state = DbState::default();
     let mut replayed = 0;
     let mut c = m.step();
     let gen = loop {

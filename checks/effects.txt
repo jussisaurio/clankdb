@@ -10,6 +10,7 @@ crates/clank/src/vfs.rs
 crates/clank/src/durability.rs
 crates/clank/src/commit.rs
 crates/clank/src/txn.rs
+crates/clank/src/pages.rs
 crates/clank/src/main.rs
 crates/clank/src/bin/bench.rs
 crates/clank/tests/

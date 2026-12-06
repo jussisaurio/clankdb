@@ -3,6 +3,9 @@ use clank_spec::*;
 use std::sync::Arc;
 use vstd::prelude::*;
 
+mod codec;
+pub use codec::*;
+
 verus! {
 
 /// Maximum rows per leaf; leaves produced by `Tree::apply` never exceed it.

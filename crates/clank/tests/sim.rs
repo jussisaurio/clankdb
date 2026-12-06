@@ -89,6 +89,8 @@ fn scenario(seed: u64, st: &mut Stats) -> u64 {
         max_batch: 1 + rng.below(4) as usize,
         history_epochs: 2 + rng.below(64) as usize,
         sim: Some(rng.next()),
+        // A buffer pool smaller than the data: leaves go through the page file.
+        pool_pages: (seed % 4) as usize,
         ..Options::default()
     };
     let mut tr = Trace(0xcbf2_9ce4_8422_2325);
@@ -157,6 +159,8 @@ fn scenario(seed: u64, st: &mut Stats) -> u64 {
                                 tr.note(n);
                             },
                             Err(Error::Constraint(_)) => assert!(!ok, "seed {seed}: {op:?} failed"),
+                            // A page write failed: nothing committed.
+                            Err(e) if io(seed, &e) => break 'work,
                             other => panic!("seed {seed}: {op:?} -> {other:?}"),
                         }
                         t.ops.push((op, ok));

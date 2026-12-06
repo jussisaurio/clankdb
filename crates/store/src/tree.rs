@@ -1,17 +1,20 @@
-//! Persistent copy-on-write B+tree of columnar leaves.
+//! Persistent copy-on-write B+tree of columnar leaves, with the leaves in a
+//! page store.
 //!
-//! Layout: a tree of `Node`s.  A `Node` is either a shared leaf
-//! (`Arc<Leaf>`, at most `LEAF_MAX` rows, never empty) or a shared inner node
-//! (`Arc<Inner>`) holding its children and, for each child, the child's
-//! smallest key (`mins`, used as separator keys for binary search).  All
-//! leaves are at the same depth.  Each inner node carries ghost copies of its
-//! contents, schema and height so that specs never have to recurse through
-//! the tree.
+//! Layout: a tree of `Node`s.  A `Node` is either a leaf reference
+//! (`LeafRef`: a page of the store, at most `LEAF_MAX` rows, never empty) or
+//! a shared inner node (`Arc<Inner>`) holding its children and, for each
+//! child, the child's smallest key (`mins`, used as separator keys for binary
+//! search).  All leaves are at the same depth.  Each inner node carries ghost
+//! copies of its contents, schema and height so that specs never have to
+//! recurse through the tree.  Inner nodes stay in memory; leaf contents are
+//! read through `Pages::load` and written through `Pages::store`.
 //!
 //! `apply` rebuilds only the root-to-leaf paths touched by the batch and shares
-//! every other subtree with the old version via `Arc::clone`.
+//! every other subtree (and every untouched leaf page) with the old version.
 use crate::leaf::*;
 use crate::lemmas::*;
+use crate::pages::*;
 use crate::storage::*;
 use clank_spec::*;
 use std::alloc::Allocator;
@@ -36,17 +39,17 @@ const NODE_MIN: usize = 8;
 // ---------------------------------------------------------------------------
 // Nodes
 // ---------------------------------------------------------------------------
-enum Node {
-    Leaf(Arc<Leaf>),
-    Inner(Arc<Inner>),
+enum Node<R> {
+    Leaf(LeafRef<R>),
+    Inner(Arc<Inner<R>>),
 }
 
 // The ghost fields are erased (never read) in plain rustc builds.
 #[allow(dead_code)]
-struct Inner {
+struct Inner<R> {
     /// `mins[i]` is the smallest key of `kids[i]`.
     mins: Vec<i64>,
-    kids: Vec<Node>,
+    kids: Vec<Node<R>>,
     /// Ghost: the rows of this subtree (the concatenation of the children).
     ents: Ghost<Seq<Entry>>,
     /// Ghost: the schema of every row in this subtree.
@@ -55,37 +58,37 @@ struct Inner {
     ht: Ghost<nat>,
 }
 
-spec fn node_ents(n: Node) -> Seq<Entry> {
+spec fn node_ents<R>(n: Node<R>) -> Seq<Entry> {
     match n {
         Node::Leaf(l) => l.entries(),
         Node::Inner(x) => x.ents@,
     }
 }
 
-spec fn node_schema(n: Node) -> Seq<ColType> {
+spec fn node_schema<R>(n: Node<R>) -> Seq<ColType> {
     match n {
         Node::Leaf(l) => l.schema(),
         Node::Inner(x) => x.sch@,
     }
 }
 
-spec fn node_height(n: Node) -> nat {
+spec fn node_height<R>(n: Node<R>) -> nat {
     match n {
         Node::Leaf(_) => 0,
         Node::Inner(x) => x.ht@,
     }
 }
 
-spec fn node_first(n: Node) -> i64 {
+spec fn node_first<R>(n: Node<R>) -> i64 {
     node_ents(n)[0].0
 }
 
-spec fn node_last(n: Node) -> i64 {
+spec fn node_last<R>(n: Node<R>) -> i64 {
     node_ents(n).last().0
 }
 
 /// A non-empty, sorted, schema-conforming subtree of height `h`.
-spec fn node_good(n: Node, sch: Seq<ColType>, h: nat) -> bool {
+spec fn node_good<R>(n: Node<R>, sch: Seq<ColType>, h: nat) -> bool {
     &&& node_ents(n).len() > 0
     &&& keys_sorted(node_ents(n))
     &&& entries_fit(node_ents(n), sch)
@@ -95,23 +98,23 @@ spec fn node_good(n: Node, sch: Seq<ColType>, h: nat) -> bool {
 }
 
 /// A key-ordered run of good sibling subtrees of height `h`.
-spec fn kids_ok(s: Seq<Node>, sch: Seq<ColType>, h: nat) -> bool {
+spec fn kids_ok<R>(s: Seq<Node<R>>, sch: Seq<ColType>, h: nat) -> bool {
     &&& forall|i: int| 0 <= i < s.len() ==> node_good(#[trigger] s[i], sch, h)
     &&& forall|i: int|
         #![trigger node_last(s[i])]
         0 <= i < s.len() - 1 ==> node_last(s[i]) < node_first(s[i + 1])
 }
 
-spec fn node_fn() -> spec_fn(Node) -> Seq<Entry> {
-    |n: Node| node_ents(n)
+spec fn node_fn<R>() -> spec_fn(Node<R>) -> Seq<Entry> {
+    |n: Node<R>| node_ents(n)
 }
 
 /// The rows of a run of subtrees.
-spec fn nodes_cat(s: Seq<Node>) -> Seq<Entry> {
-    cat(s, node_fn())
+spec fn nodes_cat<R>(s: Seq<Node<R>>) -> Seq<Entry> {
+    cat(s, node_fn::<R>())
 }
 
-impl Inner {
+impl<R> Inner<R> {
     spec fn inv(&self) -> bool {
         &&& self.kids@.len() >= 1
         &&& self.mins@.len() == self.kids@.len()
@@ -131,7 +134,7 @@ impl Inner {
 // ---------------------------------------------------------------------------
 // Node lemmas
 // ---------------------------------------------------------------------------
-proof fn lemma_node(n: Node, sch: Seq<ColType>, h: nat)
+proof fn lemma_node<R>(n: Node<R>, sch: Seq<ColType>, h: nat)
     requires
         node_good(n, sch, h),
     ensures
@@ -141,7 +144,7 @@ proof fn lemma_node(n: Node, sch: Seq<ColType>, h: nat)
     lemma_sorted_keys_in(node_ents(n));
 }
 
-proof fn lemma_kids_sub(s: Seq<Node>, sch: Seq<ColType>, h: nat, a: int, b: int)
+proof fn lemma_kids_sub<R>(s: Seq<Node<R>>, sch: Seq<ColType>, h: nat, a: int, b: int)
     requires
         kids_ok(s, sch, h),
         0 <= a <= b <= s.len(),
@@ -162,7 +165,7 @@ proof fn lemma_kids_sub(s: Seq<Node>, sch: Seq<ColType>, h: nat, a: int, b: int)
 }
 
 /// Basic facts about the rows of a run of subtrees.
-proof fn lemma_kids(s: Seq<Node>, sch: Seq<ColType>, h: nat)
+proof fn lemma_kids<R>(s: Seq<Node<R>>, sch: Seq<ColType>, h: nat)
     requires
         kids_ok(s, sch, h),
     ensures
@@ -228,12 +231,12 @@ proof fn lemma_kids(s: Seq<Node>, sch: Seq<ColType>, h: nat)
             assert(a + b =~= b);
         }
     } else {
-        lemma_cat_empty(node_fn());
+        lemma_cat_empty(node_fn::<R>());
     }
 }
 
 /// Siblings are ordered: every key of `s[i]` is below every key of `s[j]`.
-proof fn lemma_kids_order(s: Seq<Node>, sch: Seq<ColType>, h: nat, i: int, j: int)
+proof fn lemma_kids_order<R>(s: Seq<Node<R>>, sch: Seq<ColType>, h: nat, i: int, j: int)
     requires
         kids_ok(s, sch, h),
         0 <= i < j < s.len(),
@@ -249,7 +252,7 @@ proof fn lemma_kids_order(s: Seq<Node>, sch: Seq<ColType>, h: nat, i: int, j: in
 }
 
 /// Concatenating two ordered runs.
-proof fn lemma_kids_append(a: Seq<Node>, b: Seq<Node>, sch: Seq<ColType>, h: nat)
+proof fn lemma_kids_append<R>(a: Seq<Node<R>>, b: Seq<Node<R>>, sch: Seq<ColType>, h: nat)
     requires
         kids_ok(a, sch, h),
         kids_ok(b, sch, h),
@@ -282,12 +285,12 @@ proof fn lemma_kids_append(a: Seq<Node>, b: Seq<Node>, sch: Seq<ColType>, h: nat
             assert(node_last(b[i - a.len()]) < node_first(b[i - a.len() + 1]));
         }
     }
-    lemma_cat_add(a, b, node_fn());
+    lemma_cat_add(a, b, node_fn::<R>());
 }
 
 /// The rows of `s[a..b]` lie in `[lo, hi)` when its end subtrees do.
-proof fn lemma_kids_range_in(
-    s: Seq<Node>,
+proof fn lemma_kids_range_in<R>(
+    s: Seq<Node<R>>,
     sch: Seq<ColType>,
     h: nat,
     a: int,
@@ -314,18 +317,18 @@ proof fn lemma_kids_range_in(
 }
 
 /// A one-element run.
-proof fn lemma_kids_one(n: Node, sch: Seq<ColType>, h: nat)
+proof fn lemma_kids_one<R>(n: Node<R>, sch: Seq<ColType>, h: nat)
     requires
         node_good(n, sch, h),
     ensures
         kids_ok(seq![n], sch, h),
         nodes_cat(seq![n]) == node_ents(n),
 {
-    lemma_cat_one(n, node_fn());
+    lemma_cat_one(n, node_fn::<R>());
 }
 
 /// Splitting the rows of an inner node around child `c`.
-proof fn lemma_kids_around(s: Seq<Node>, sch: Seq<ColType>, h: nat, c: int)
+proof fn lemma_kids_around<R>(s: Seq<Node<R>>, sch: Seq<ColType>, h: nat, c: int)
     requires
         kids_ok(s, sch, h),
         0 <= c < s.len(),
@@ -336,9 +339,9 @@ proof fn lemma_kids_around(s: Seq<Node>, sch: Seq<ColType>, h: nat, c: int)
         keys_in(nodes_cat(s.subrange(0, c)), kmin(), node_first(s[c]) as int),
         keys_in(nodes_cat(s.subrange(c + 1, s.len() as int)), node_last(s[c]) + 1, kmax()),
 {
-    lemma_cat_split3(s, c, c + 1, node_fn());
+    lemma_cat_split3(s, c, c + 1, node_fn::<R>());
     assert(s.subrange(c, c + 1) =~= seq![s[c]]);
-    lemma_cat_one(s[c], node_fn());
+    lemma_cat_one(s[c], node_fn::<R>());
     if c > 0 {
         lemma_kids_order(s, sch, h, c - 1, c);
     }
@@ -353,25 +356,25 @@ proof fn lemma_kids_around(s: Seq<Node>, sch: Seq<ColType>, h: nat, c: int)
 // ---------------------------------------------------------------------------
 // Small node helpers
 // ---------------------------------------------------------------------------
-fn clone_node(n: &Node) -> (r: Node)
+fn clone_node<R>(n: &Node<R>) -> (r: Node<R>)
     ensures
         r == *n,
 {
     match n {
-        Node::Leaf(l) => Node::Leaf(l.clone()),
+        Node::Leaf(l) => Node::Leaf(l.share()),
         Node::Inner(x) => Node::Inner(x.clone()),
     }
 }
 
 /// O(1): the smallest key of a subtree.
-fn first_key(n: &Node, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<nat>) -> (k: i64)
+fn first_key<R>(n: &Node<R>, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<nat>) -> (k: i64)
     requires
         node_good(*n, sch, h),
     ensures
         k == node_first(*n),
 {
     match n {
-        Node::Leaf(l) => l.key(0),
+        Node::Leaf(l) => l.first(),
         Node::Inner(x) => {
             proof {
                 use_type_invariant(&**x);
@@ -383,7 +386,7 @@ fn first_key(n: &Node, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<nat>) ->
 }
 
 /// O(height): the largest key of a subtree.
-fn last_key(n: &Node, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<nat>) -> (k: i64)
+fn last_key<R>(n: &Node<R>, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<nat>) -> (k: i64)
     requires
         node_good(*n, sch, h),
     ensures
@@ -391,7 +394,7 @@ fn last_key(n: &Node, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<nat>) -> 
     decreases h,
 {
     match n {
-        Node::Leaf(l) => l.key(l.len() - 1),
+        Node::Leaf(l) => l.last(),
         Node::Inner(x) => {
             proof {
                 use_type_invariant(&**x);
@@ -404,7 +407,7 @@ fn last_key(n: &Node, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<nat>) -> 
 }
 
 /// Is this subtree small enough that it should be merged with a neighbour?
-fn is_small(n: &Node) -> bool {
+fn is_small<R>(n: &Node<R>) -> bool {
     match n {
         Node::Leaf(l) => l.len() < LEAF_MIN,
         Node::Inner(x) => x.kids.len() < NODE_MIN,
@@ -414,19 +417,22 @@ fn is_small(n: &Node) -> bool {
 // ---------------------------------------------------------------------------
 // Point lookup and range scan
 // ---------------------------------------------------------------------------
-fn node_get(n: &Node, key: i64, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<nat>) -> (r: Result<
-    Option<Vec<Value>>,
-    StorageError,
->)
+fn node_get<R, P: Pages<Page = R>>(
+    pages: &P,
+    n: &Node<R>,
+    key: i64,
+    Ghost(sch): Ghost<Seq<ColType>>,
+    Ghost(h): Ghost<nat>,
+) -> (r: Result<Option<Vec<Value>>, StorageError>)
     requires
         node_good(*n, sch, h),
     ensures
         r matches Ok(v) ==> opt_row_view(v) == lookup(node_ents(*n), key),
-        r is Err ==> r matches Err(StorageError::OutOfMemory),
     decreases h,
 {
     match n {
-        Node::Leaf(l) => {
+        Node::Leaf(lr) => {
+            let l = pages.load(lr)?;
             let ks = l.keys();
             proof {
                 l.lemma_wf();
@@ -512,8 +518,8 @@ fn node_get(n: &Node, key: i64, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost
                     lemma_node(kids[kids.len() - 1], sch, hk);
                     assert(mins@[c + 1] > key);
                 } else {
-                    assert(kids.subrange(c + 1, kids.len() as int) =~= Seq::<Node>::empty());
-                    lemma_cat_empty(node_fn());
+                    assert(kids.subrange(c + 1, kids.len() as int) =~= Seq::<Node<R>>::empty());
+                    lemma_cat_empty(node_fn::<R>());
                 }
                 lemma_lookup_mid(
                     nodes_cat(kids.subrange(0, c as int)),
@@ -522,15 +528,15 @@ fn node_get(n: &Node, key: i64, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost
                     key,
                 );
             }
-            node_get(&x.kids[c], key, Ghost(sch), Ghost(hk))
+            node_get(pages, &x.kids[c], key, Ghost(sch), Ghost(hk))
         },
     }
 }
 
-/// Append to `out` the slices of `n` that hold keys in `[lo, hi]`. Fails
-/// only when `out` cannot grow.
-fn scan_node<A: Allocator>(
-    n: &Node,
+/// Append to `out` the slices of `n` that hold keys in `[lo, hi]`.
+fn scan_node<R, P: Pages<Page = R>, A: Allocator>(
+    pages: &P,
+    n: &Node<R>,
     lo: i64,
     hi: i64,
     out: &mut Vec<LeafSlice, A>,
@@ -543,7 +549,6 @@ fn scan_node<A: Allocator>(
         forall|i: int| 0 <= i < old(out)@.len() ==> (#[trigger] old(out)@[i]).wf(),
         forall|i: int| 0 <= i < old(out)@.len() ==> (#[trigger] old(out)@[i]).leaf.schema() == sch,
     ensures
-        r is Err ==> r == Err::<(), StorageError>(StorageError::OutOfMemory),
         r is Ok ==> {
             &&& forall|i: int| 0 <= i < final(out)@.len() ==> (#[trigger] final(out)@[i]).wf()
             &&& forall|i: int|
@@ -557,7 +562,8 @@ fn scan_node<A: Allocator>(
     decreases h,
 {
     match n {
-        Node::Leaf(l) => {
+        Node::Leaf(lr) => {
+            let l = pages.load(lr)?;
             let ks = l.keys();
             proof {
                 l.lemma_wf();
@@ -583,7 +589,7 @@ fn scan_node<A: Allocator>(
             }
             if s < t {
                 let ghost old_out = out@;
-                if try_push(out, LeafSlice { leaf: l.clone(), start: s, end: t }).is_err() {
+                if try_push(out, LeafSlice { leaf: l, start: s, end: t }).is_err() {
                     return Err(StorageError::OutOfMemory);
                 }
                 proof {
@@ -618,7 +624,7 @@ fn scan_node<A: Allocator>(
             };
             let c1 = upper_bound(mins, c0, m, hi);
             proof {
-                lemma_cat_split3(kids, c0 as int, c1 as int, node_fn());
+                lemma_cat_split3(kids, c0 as int, c1 as int, node_fn::<R>());
                 if c0 > 0 {
                     lemma_kids_order(kids, sch, hk, c0 - 1, c0 as int);
                     assert(x.mins@[c0 as int] == node_first(kids[c0 as int]));
@@ -640,8 +646,8 @@ fn scan_node<A: Allocator>(
                     lo,
                     hi,
                 );
-                assert(kids.subrange(c0 as int, c0 as int) =~= Seq::<Node>::empty());
-                lemma_cat_empty(node_fn());
+                assert(kids.subrange(c0 as int, c0 as int) =~= Seq::<Node<R>>::empty());
+                lemma_cat_empty(node_fn::<R>());
                 lemma_range_none(Seq::<Entry>::empty(), lo, hi);
                 assert(slices_entries(old_out) + Seq::<Entry>::empty() =~= slices_entries(old_out));
             }
@@ -664,11 +670,12 @@ fn scan_node<A: Allocator>(
                 decreases c1 - c,
             {
                 let ghost before = out@;
-                if scan_node(&x.kids[c], lo, hi, out, Ghost(sch), Ghost(hk)).is_err() {
-                    return Err(StorageError::OutOfMemory);
+                match scan_node(pages, &x.kids[c], lo, hi, out, Ghost(sch), Ghost(hk)) {
+                    Ok(()) => {},
+                    Err(e) => return Err(e),
                 }
                 proof {
-                    lemma_cat_range_step(kids, c0 as int, c as int, node_fn());
+                    lemma_cat_range_step(kids, c0 as int, c as int, node_fn::<R>());
                     lemma_range_add(
                         nodes_cat(kids.subrange(c0 as int, c as int)),
                         node_ents(kids[c as int]),
@@ -744,21 +751,22 @@ fn chunk_target(rem: usize) -> (t: usize)
     }
 }
 
-/// Turn the pending pieces `cur` into one leaf appended to `out`.
-fn flush<'a>(
-    out: &mut Vec<Node>,
+/// Turn the pending pieces `cur` into one leaf page appended to `out`.
+fn flush<'a, R, P: Pages<Page = R>>(
+    pages: &P,
+    out: &mut Vec<Node<R>>,
     sch: &[ColType],
     cur: &Vec<Piece<'a>>,
     Ghost(rest): Ghost<Seq<Entry>>,
-)
+) -> (r: Result<(), StorageError>)
     requires
         kids_ok(old(out)@, sch@, 0),
         forall|t: int| 0 <= t < cur@.len() ==> piece_ok(#[trigger] cur@[t], sch@),
         plan_ents(cur@).len() > 0,
         keys_sorted(nodes_cat(old(out)@) + plan_ents(cur@) + rest),
     ensures
-        kids_ok(final(out)@, sch@, 0),
-        nodes_cat(final(out)@) == nodes_cat(old(out)@) + plan_ents(cur@),
+        r is Ok ==> kids_ok(final(out)@, sch@, 0),
+        r is Ok ==> nodes_cat(final(out)@) == nodes_cat(old(out)@) + plan_ents(cur@),
 {
     let ghost cc = plan_ents(cur@);
     let ghost dd = nodes_cat(out@);
@@ -768,7 +776,12 @@ fn flush<'a>(
         lemma_plan_fit(cur@, sch@);
     }
     let leaf = Leaf::from_pieces(sch, cur.as_slice());
-    let node = Node::Leaf(Arc::new(leaf));
+    let n = leaf.len();
+    let first = leaf.key(0);
+    let last = leaf.key(n - 1);
+    let ghost le = leaf.entries();
+    let page = pages.store(Arc::new(leaf))?;
+    let node = Node::Leaf(LeafRef::new(page, first, last, n, Ghost(le), Ghost(sch@)));
     proof {
         lemma_kids(out@, sch@, 0);
         lemma_kids_one(node, sch@, 0);
@@ -779,17 +792,21 @@ fn flush<'a>(
         assert(out@.push(node) =~= out@ + seq![node]);
     }
     out.push(node);
+    Ok(())
 }
 
 /// Cut a plan into non-empty leaves of at most `LEAF_MAX` rows (about
 /// `LEAF_TARGET` rows each when the plan is larger than `LEAF_MAX`).
-fn build_leaves<'a>(sch: &[ColType], ps: &[Piece<'a>]) -> (r: Vec<Node>)
+fn build_leaves<'a, R, P: Pages<Page = R>>(pages: &P, sch: &[ColType], ps: &[Piece<'a>]) -> (r: Result<
+    Vec<Node<R>>,
+    StorageError,
+>)
     requires
         forall|i: int| 0 <= i < ps@.len() ==> piece_ok(#[trigger] ps@[i], sch@),
         keys_sorted(plan_ents(ps@)),
     ensures
-        kids_ok(r@, sch@, 0),
-        nodes_cat(r@) == plan_ents(ps@),
+        r matches Ok(r) ==> kids_ok(r@, sch@, 0),
+        r matches Ok(r) ==> nodes_cat(r@) == plan_ents(ps@),
 {
     let ghost pe = plan_ents(ps@);
     let np = ps.len();
@@ -813,7 +830,7 @@ fn build_leaves<'a>(sch: &[ColType], ps: &[Piece<'a>]) -> (r: Vec<Node>)
         total = total.saturating_add(len);
         q += 1;
     }
-    let mut out: Vec<Node> = Vec::new();
+    let mut out: Vec<Node<R>> = Vec::new();
     let mut cur: Vec<Piece<'a>> = Vec::new();
     let mut cur_n: usize = 0;
     let mut rem: usize = total;
@@ -822,7 +839,7 @@ fn build_leaves<'a>(sch: &[ColType], ps: &[Piece<'a>]) -> (r: Vec<Node>)
     let mut off: usize = 0;
     let ghost mut rest: Seq<Entry> = pe;
     proof {
-        lemma_cat_empty(node_fn());
+        lemma_cat_empty(node_fn::<R>());
         lemma_cat_empty(piece_fn::<'a>());
         assert(ps@.subrange(0, np as int) =~= ps@);
         lemma_plan_unfold(ps@, 0);
@@ -915,7 +932,10 @@ fn build_leaves<'a>(sch: &[ColType], ps: &[Piece<'a>]) -> (r: Vec<Node>)
             },
         }
         if cur_n == target {
-            flush(&mut out, sch, &cur, Ghost(rest));
+            match flush(pages, &mut out, sch, &cur, Ghost(rest)) {
+                Ok(()) => {},
+                Err(e) => return Err(e),
+            }
             cur.clear();
             cur_n = 0;
             rem = rem.saturating_sub(target);
@@ -927,13 +947,16 @@ fn build_leaves<'a>(sch: &[ColType], ps: &[Piece<'a>]) -> (r: Vec<Node>)
         }
     }
     if cur_n > 0 {
-        flush(&mut out, sch, &cur, Ghost(rest));
+        match flush(pages, &mut out, sch, &cur, Ghost(rest)) {
+            Ok(()) => {},
+            Err(e) => return Err(e),
+        }
         assert(nodes_cat(out@) =~= pe);
     } else {
         assert(plan_ents(cur@) =~= Seq::<Entry>::empty());
         assert(nodes_cat(out@) =~= pe);
     }
-    out
+    Ok(out)
 }
 
 /// The plan that merges `ops[a..b]` into the rows of leaf `l`.
@@ -1091,13 +1114,13 @@ fn merge_plan<'a>(l: &'a Leaf, ops: &'a [KeyOp], a: usize, b: usize) -> (ps: Vec
 // Grouping and rebalancing
 // ---------------------------------------------------------------------------
 /// A new inner node over clones of `kids[a..b]`.
-fn make_inner(
-    kids: &Vec<Node>,
+fn make_inner<R>(
+    kids: &Vec<Node<R>>,
     a: usize,
     b: usize,
     Ghost(sch): Ghost<Seq<ColType>>,
     Ghost(h): Ghost<nat>,
-) -> (r: Node)
+) -> (r: Node<R>)
     requires
         kids_ok(kids@, sch, h),
         a < b <= kids@.len(),
@@ -1106,7 +1129,7 @@ fn make_inner(
         node_ents(r) == nodes_cat(kids@.subrange(a as int, b as int)),
 {
     let mut mins: Vec<i64> = Vec::new();
-    let mut ks: Vec<Node> = Vec::new();
+    let mut ks: Vec<Node<R>> = Vec::new();
     let mut i = a;
     while i < b
         invariant
@@ -1138,7 +1161,7 @@ fn make_inner(
 
 /// Group a run of height-`h` subtrees into inner nodes of height `h + 1`
 /// with at most `NODE_MAX` children each.
-fn group(kids: &Vec<Node>, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<nat>) -> (r: Vec<Node>)
+fn group<R>(kids: &Vec<Node<R>>, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<nat>) -> (r: Vec<Node<R>>)
     requires
         kids_ok(kids@, sch, h),
     ensures
@@ -1148,11 +1171,11 @@ fn group(kids: &Vec<Node>, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<nat>
         kids@.len() >= 1 ==> r@.len() >= 1,
 {
     let m = kids.len();
-    let mut out: Vec<Node> = Vec::new();
+    let mut out: Vec<Node<R>> = Vec::new();
     let mut i: usize = 0;
     proof {
-        lemma_cat_empty(node_fn());
-        assert(kids@.subrange(0, 0) =~= Seq::<Node>::empty());
+        lemma_cat_empty(node_fn::<R>());
+        assert(kids@.subrange(0, 0) =~= Seq::<Node<R>>::empty());
     }
     while i < m
         invariant
@@ -1186,7 +1209,7 @@ fn group(kids: &Vec<Node>, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<nat>
             lemma_kids_one(node, sch, h + 1);
             lemma_kids_append(out@, seq![node], sch, h + 1);
             assert(out@.push(node) =~= out@ + seq![node]);
-            lemma_cat_range_split(kids@, 0, i as int, i + take, node_fn());
+            lemma_cat_range_split(kids@, 0, i as int, i + take, node_fn::<R>());
         }
         out.push(node);
         i += take;
@@ -1197,7 +1220,7 @@ fn group(kids: &Vec<Node>, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<nat>
     out
 }
 
-fn extend_nodes(dst: &mut Vec<Node>, src: &Vec<Node>)
+fn extend_nodes<R>(dst: &mut Vec<Node<R>>, src: &Vec<Node<R>>)
     ensures
         final(dst)@ == old(dst)@ + src@,
 {
@@ -1221,15 +1244,21 @@ fn extend_nodes(dst: &mut Vec<Node>, src: &Vec<Node>)
 }
 
 /// Merge two adjacent subtrees of the same height into a new run.
-fn combine(sch: &[ColType], p: &Node, q: &Node, Ghost(h): Ghost<nat>) -> (r: Vec<Node>)
+fn combine<R, P: Pages<Page = R>>(
+    pages: &P,
+    sch: &[ColType],
+    p: &Node<R>,
+    q: &Node<R>,
+    Ghost(h): Ghost<nat>,
+) -> (r: Result<Vec<Node<R>>, StorageError>)
     requires
         node_good(*p, sch@, h),
         node_good(*q, sch@, h),
         node_last(*p) < node_first(*q),
     ensures
-        kids_ok(r@, sch@, h),
-        nodes_cat(r@) == node_ents(*p) + node_ents(*q),
-        r@.len() >= 1,
+        r matches Ok(r) ==> kids_ok(r@, sch@, h),
+        r matches Ok(r) ==> nodes_cat(r@) == node_ents(*p) + node_ents(*q),
+        r matches Ok(r) ==> r@.len() >= 1,
     decreases h, 1int,
 {
     let ghost ep = node_ents(*p);
@@ -1242,11 +1271,13 @@ fn combine(sch: &[ColType], p: &Node, q: &Node, Ghost(h): Ghost<nat>) -> (r: Vec
         lemma_sorted_add(ep, eq, node_first(*q) as int);
     }
     match p {
-        Node::Leaf(lp) => match q {
-            Node::Leaf(lq) => {
+        Node::Leaf(rp) => match q {
+            Node::Leaf(rq) => {
+                let lp = pages.load(rp)?;
+                let lq = pages.load(rq)?;
                 let mut ps: Vec<Piece> = Vec::new();
-                let p1 = Piece::Run(&**lp, 0, lp.len());
-                let p2 = Piece::Run(&**lq, 0, lq.len());
+                let p1 = Piece::Run(&*lp, 0, lp.len());
+                let p2 = Piece::Run(&*lq, 0, lq.len());
                 ps.push(p1);
                 ps.push(p2);
                 proof {
@@ -1259,17 +1290,17 @@ fn combine(sch: &[ColType], p: &Node, q: &Node, Ghost(h): Ghost<nat>) -> (r: Vec
                     assert(lq.entries().subrange(0, lq.entries().len() as int) =~= eq);
                     assert(plan_ents(ps@) =~= ep + eq);
                 }
-                let r = build_leaves(sch, ps.as_slice());
+                let r = build_leaves(pages, sch, ps.as_slice())?;
                 proof {
                     lemma_kids(r@, sch@, h);
                 }
-                r
+                Ok(r)
             },
             Node::Inner(_) => {
                 proof {
                     assert(false);
                 }
-                Vec::new()
+                Ok(Vec::new())
             },
         },
         Node::Inner(xp) => match q {
@@ -1279,7 +1310,7 @@ fn combine(sch: &[ColType], p: &Node, q: &Node, Ghost(h): Ghost<nat>) -> (r: Vec
                     use_type_invariant(&**xq);
                 }
                 let ghost hk = (h - 1) as nat;
-                let mut ks: Vec<Node> = Vec::new();
+                let mut ks: Vec<Node<R>> = Vec::new();
                 extend_nodes(&mut ks, &xp.kids);
                 proof {
                     assert(ks@ =~= xp.kids@);
@@ -1289,18 +1320,21 @@ fn combine(sch: &[ColType], p: &Node, q: &Node, Ghost(h): Ghost<nat>) -> (r: Vec
                 }
                 // Merging (rather than concatenating) the kid runs also fixes
                 // a small kid at the seam, one level down.
-                append_nodes(&mut ks, sch, &xq.kids, Ghost(hk));
+                match append_nodes(pages, &mut ks, sch, &xq.kids, Ghost(hk)) {
+                    Ok(()) => {},
+                    Err(e) => return Err(e),
+                }
                 proof {
                     lemma_kids(ks@, sch@, hk);
                     assert(nodes_cat(ks@).len() > 0);
                 }
-                group(&ks, Ghost(sch@), Ghost(hk))
+                Ok(group(&ks, Ghost(sch@), Ghost(hk)))
             },
             Node::Leaf(_) => {
                 proof {
                     assert(false);
                 }
-                Vec::new()
+                Ok(Vec::new())
             },
         },
     }
@@ -1308,16 +1342,22 @@ fn combine(sch: &[ColType], p: &Node, q: &Node, Ghost(h): Ghost<nat>) -> (r: Vec
 
 /// Append `n` to a run, merging it with the last element when either is
 /// small (so runs never accumulate tiny leaves or nodes).
-fn push_combine(kids: &mut Vec<Node>, sch: &[ColType], n: Node, Ghost(h): Ghost<nat>)
+fn push_combine<R, P: Pages<Page = R>>(
+    pages: &P,
+    kids: &mut Vec<Node<R>>,
+    sch: &[ColType],
+    n: Node<R>,
+    Ghost(h): Ghost<nat>,
+) -> (r: Result<(), StorageError>)
     requires
         kids_ok(old(kids)@, sch@, h),
         node_good(n, sch@, h),
         old(kids)@.len() > 0 ==> node_last(old(kids)@.last()) < node_first(n),
     ensures
-        kids_ok(final(kids)@, sch@, h),
-        nodes_cat(final(kids)@) == nodes_cat(old(kids)@) + node_ents(n),
-        final(kids)@.len() > 0,
-        node_last(final(kids)@.last()) == node_last(n),
+        r is Ok ==> kids_ok(final(kids)@, sch@, h),
+        r is Ok ==> nodes_cat(final(kids)@) == nodes_cat(old(kids)@) + node_ents(n),
+        r is Ok ==> final(kids)@.len() > 0,
+        r is Ok ==> node_last(final(kids)@.last()) == node_last(n),
     decreases h, 2int,
 {
     let ghost k0 = kids@;
@@ -1329,7 +1369,7 @@ fn push_combine(kids: &mut Vec<Node>, sch: &[ColType], n: Node, Ghost(h): Ghost<
                 proof {
                     assert(false);
                 }
-                return;
+                return Ok(());
             },
         };
         let ghost k1 = kids@;
@@ -1340,7 +1380,7 @@ fn push_combine(kids: &mut Vec<Node>, sch: &[ColType], n: Node, Ghost(h): Ghost<
             lemma_kids_sub(k0, sch@, h, 0, len - 1);
             assert(k0.drop_last() =~= k1);
         }
-        let mut r = combine(sch, &p, &n, Ghost(h));
+        let mut r = combine(pages, sch, &p, &n, Ghost(h))?;
         let ghost r0 = r@;
         proof {
             lemma_kids(r0, sch@, h);
@@ -1367,24 +1407,31 @@ fn push_combine(kids: &mut Vec<Node>, sch: &[ColType], n: Node, Ghost(h): Ghost<
         }
         kids.push(n);
     }
+    Ok(())
 }
 
 /// Append the run `r` to the run `kids` (via `push_combine`).
-fn append_nodes(kids: &mut Vec<Node>, sch: &[ColType], r: &Vec<Node>, Ghost(h): Ghost<nat>)
+fn append_nodes<R, P: Pages<Page = R>>(
+    pages: &P,
+    kids: &mut Vec<Node<R>>,
+    sch: &[ColType],
+    r: &Vec<Node<R>>,
+    Ghost(h): Ghost<nat>,
+) -> (res: Result<(), StorageError>)
     requires
         kids_ok(old(kids)@, sch@, h),
         kids_ok(r@, sch@, h),
         old(kids)@.len() > 0 && r@.len() > 0 ==> node_last(old(kids)@.last()) < node_first(r@[0]),
     ensures
-        kids_ok(final(kids)@, sch@, h),
-        nodes_cat(final(kids)@) == nodes_cat(old(kids)@) + nodes_cat(r@),
+        res is Ok ==> kids_ok(final(kids)@, sch@, h),
+        res is Ok ==> nodes_cat(final(kids)@) == nodes_cat(old(kids)@) + nodes_cat(r@),
     decreases h, 3int,
 {
     let ghost k0 = kids@;
     let mut i: usize = 0;
     proof {
-        lemma_cat_empty(node_fn());
-        assert(r@.subrange(0, 0) =~= Seq::<Node>::empty());
+        lemma_cat_empty(node_fn::<R>());
+        assert(r@.subrange(0, 0) =~= Seq::<Node<R>>::empty());
         assert(nodes_cat(k0) + Seq::<Entry>::empty() =~= nodes_cat(k0));
     }
     while i < r.len()
@@ -1400,9 +1447,12 @@ fn append_nodes(kids: &mut Vec<Node>, sch: &[ColType], r: &Vec<Node>, Ghost(h): 
         proof {
             assert(node_good(r@[i as int], sch@, h));
         }
-        push_combine(kids, sch, clone_node(&r[i]), Ghost(h));
+        match push_combine(pages, kids, sch, clone_node(&r[i]), Ghost(h)) {
+            Ok(()) => {},
+            Err(e) => return Err(e),
+        }
         proof {
-            lemma_cat_prefix_step(r@, i as int, node_fn());
+            lemma_cat_prefix_step(r@, i as int, node_fn::<R>());
             if i + 1 < r@.len() {
                 assert(node_last(r@[i as int]) < node_first(r@[i + 1]));
             }
@@ -1413,6 +1463,7 @@ fn append_nodes(kids: &mut Vec<Node>, sch: &[ColType], r: &Vec<Node>, Ghost(h): 
     proof {
         assert(r@.subrange(0, r@.len() as int) =~= r@);
     }
+    Ok(())
 }
 
 /// First index in `[j, b)` whose op key is `>= bound`.
@@ -1464,7 +1515,7 @@ fn ops_lower_bound(ops: &[KeyOp], j: usize, b: usize, bound: i64) -> (r: usize)
     lo
 }
 
-spec fn lower_of(kids: Seq<Node>, c: int) -> int {
+spec fn lower_of<R>(kids: Seq<Node<R>>, c: int) -> int {
     if c == 0 {
         kmin()
     } else {
@@ -1472,7 +1523,7 @@ spec fn lower_of(kids: Seq<Node>, c: int) -> int {
     }
 }
 
-spec fn upper_of(kids: Seq<Node>, c: int) -> int {
+spec fn upper_of<R>(kids: Seq<Node<R>>, c: int) -> int {
     if c + 1 < kids.len() {
         node_first(kids[c + 1]) as int
     } else {
@@ -1482,8 +1533,8 @@ spec fn upper_of(kids: Seq<Node>, c: int) -> int {
 
 /// One step of the child loop in `apply_node`: the result for children
 /// `[0, c]` is the result for `[0, c)` followed by the result for child `c`.
-proof fn lemma_inner_step(
-    kids: Seq<Node>,
+proof fn lemma_inner_step<R>(
+    kids: Seq<Node<R>>,
     sch: Seq<ColType>,
     hk: nat,
     c: int,
@@ -1538,8 +1589,8 @@ proof fn lemma_inner_step(
         lemma_kids_order(kids, sch, hk, c, c + 1);
     }
     if c == 0 {
-        lemma_cat_empty(node_fn());
-        assert(kids.subrange(0, 0) =~= Seq::<Node>::empty());
+        lemma_cat_empty(node_fn::<R>());
+        assert(kids.subrange(0, 0) =~= Seq::<Node<R>>::empty());
     }
     assert(t <= node_first(child));
     assert(keys_in(base, kmin(), t));
@@ -1551,7 +1602,7 @@ proof fn lemma_inner_step(
     }
     assert(ops_keys_in(oc, t, kmax()));
     lemma_apply_split(base, ec, pa, oc, t);
-    lemma_cat_prefix_step(kids, c, node_fn());
+    lemma_cat_prefix_step(kids, c, node_fn::<R>());
     assert(pa + oc =~= o.subrange(a, j2));
     lemma_apply_keys_in(ec, oc, t, u);
     if c + 1 < kids.len() {
@@ -1579,34 +1630,39 @@ proof fn lemma_inner_step(
 
 /// Apply `ops[a..b]` to subtree `n`, producing a run of subtrees of the same
 /// height.  Only children that receive ops are rebuilt; the others are shared.
-fn apply_node<'a>(
-    n: &'a Node,
+fn apply_node<R, P: Pages<Page = R>>(
+    pages: &P,
+    n: &Node<R>,
     sch: &[ColType],
-    ops: &'a [KeyOp],
+    ops: &[KeyOp],
     a: usize,
     b: usize,
     Ghost(h): Ghost<nat>,
-) -> (r: Vec<Node>)
+) -> (r: Result<Vec<Node<R>>, StorageError>)
     requires
         node_good(*n, sch@, h),
         a < b <= ops@.len(),
         ops_sorted(ops_view(ops@)),
         ops_fit(ops_view(ops@), sch@),
     ensures
-        kids_ok(r@, sch@, h),
-        nodes_cat(r@) == apply_ops(node_ents(*n), ops_view(ops@).subrange(a as int, b as int)),
+        r matches Ok(r) ==> kids_ok(r@, sch@, h),
+        r matches Ok(r) ==> nodes_cat(r@) == apply_ops(
+            node_ents(*n),
+            ops_view(ops@).subrange(a as int, b as int),
+        ),
     decreases h,
 {
     let ghost o = ops_view(ops@);
     match n {
-        Node::Leaf(l) => {
-            let ps = merge_plan(&**l, ops, a, b);
+        Node::Leaf(lr) => {
+            let l = pages.load(lr)?;
+            let ps = merge_plan(&*l, ops, a, b);
             proof {
                 lemma_ops_sorted_sub(o, a as int, b as int);
                 l.lemma_wf();
                 lemma_apply_sorted(l.entries(), o.subrange(a as int, b as int));
             }
-            build_leaves(sch, ps.as_slice())
+            build_leaves(pages, sch, ps.as_slice())
         },
         Node::Inner(x) => {
             proof {
@@ -1615,12 +1671,12 @@ fn apply_node<'a>(
             let ghost kids = x.kids@;
             let ghost hk = (h - 1) as nat;
             let m = x.kids.len();
-            let mut out: Vec<Node> = Vec::new();
+            let mut out: Vec<Node<R>> = Vec::new();
             let mut c: usize = 0;
             let mut j: usize = a;
             proof {
-                lemma_cat_empty(node_fn());
-                assert(kids.subrange(0, 0) =~= Seq::<Node>::empty());
+                lemma_cat_empty(node_fn::<R>());
+                assert(kids.subrange(0, 0) =~= Seq::<Node<R>>::empty());
                 assert(o.subrange(a as int, a as int) =~= Seq::<OpV>::empty());
                 assert forall|t: int| 0 <= t < o.subrange(a as int, b as int).len() implies kmin()
                     <= (#[trigger] o.subrange(a as int, b as int)[t]).0 < kmax() by {
@@ -1697,19 +1753,25 @@ fn apply_node<'a>(
                     proof {
                         assert(o.subrange(j as int, j2 as int) =~= Seq::<OpV>::empty());
                     }
-                    push_combine(&mut out, sch, clone_node(&x.kids[c]), Ghost(hk));
+                    match push_combine(pages, &mut out, sch, clone_node(&x.kids[c]), Ghost(hk)) {
+                        Ok(()) => {},
+                        Err(e) => return Err(e),
+                    }
                 } else {
                     proof {
                         lemma_ops_sorted_sub(o, j as int, j2 as int);
                     }
-                    let r = apply_node(&x.kids[c], sch, ops, j, j2, Ghost(hk));
+                    let r = apply_node(pages, &x.kids[c], sch, ops, j, j2, Ghost(hk))?;
                     proof {
                         lemma_kids(r@, sch@, hk);
                         if r@.len() > 0 {
                             assert(res[0].0 >= lower_of(kids, c as int));
                         }
                     }
-                    append_nodes(&mut out, sch, &r, Ghost(hk));
+                    match append_nodes(pages, &mut out, sch, &r, Ghost(hk)) {
+                        Ok(()) => {},
+                        Err(e) => return Err(e),
+                    }
                 }
                 proof {
                     assert(nodes_cat(out@) == prev + res);
@@ -1720,13 +1782,13 @@ fn apply_node<'a>(
             proof {
                 assert(kids.subrange(0, m as int) =~= kids);
             }
-            group(&out, Ghost(sch@), Ghost(hk))
+            Ok(group(&out, Ghost(sch@), Ghost(hk)))
         },
     }
 }
 
 /// Strip single-child inner nodes off the top of a root.
-fn collapse(n: Node, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<nat>) -> (r: Node)
+fn collapse<R>(n: Node<R>, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<nat>) -> (r: Node<R>)
     requires
         node_good(n, sch, h),
     ensures
@@ -1743,7 +1805,7 @@ fn collapse(n: Node, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<nat>) -> (
                 let c = clone_node(&x.kids[0]);
                 proof {
                     assert(x.kids@ =~= seq![c]);
-                    lemma_cat_one(c, node_fn());
+                    lemma_cat_one(c, node_fn::<R>());
                     assert(node_good(x.kids@[0], sch, (h - 1) as nat));
                 }
                 return collapse(c, Ghost(sch), Ghost((h - 1) as nat));
@@ -1755,7 +1817,12 @@ fn collapse(n: Node, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<nat>) -> (
 }
 
 /// Build a tree from a run of subtrees, adding levels until one root remains.
-fn make_root(schema: Arc<Vec<ColType>>, level: Vec<Node>, Ghost(h): Ghost<nat>) -> (t: Tree)
+fn make_root<P: Pages>(
+    schema: Arc<Vec<ColType>>,
+    pages: Arc<P>,
+    level: Vec<Node<P::Page>>,
+    Ghost(h): Ghost<nat>,
+) -> (t: Tree<P>)
     requires
         kids_ok(level@, schema@, h),
     ensures
@@ -1783,34 +1850,35 @@ fn make_root(schema: Arc<Vec<ColType>>, level: Vec<Node>, Ghost(h): Ghost<nat>) 
     }
     let ghost lv0 = lv@;
     match lv.pop() {
-        None => Tree { schema, root: None },
+        None => Tree { schema, pages, root: None },
         Some(n) => {
             proof {
                 assert(lv0 =~= seq![n]);
-                lemma_cat_one(n, node_fn());
+                lemma_cat_one(n, node_fn::<P::Page>());
                 assert(node_good(lv0[0], sch, hh));
             }
             let r = collapse(n, Ghost(sch), Ghost(hh));
-            Tree { schema, root: Some(r) }
+            Tree { schema, pages, root: Some(r) }
         },
     }
 }
 // ---------------------------------------------------------------------------
 // Tree
 // ---------------------------------------------------------------------------
-/// The memory backend: a persistent (immutable, structurally shared) ordered
-/// table.
+/// A persistent (immutable, structurally shared) ordered table whose leaves
+/// live in the page store `P`.
 ///
 /// Every operation that "modifies" a tree returns a new tree and leaves the
-/// old one intact; unchanged subtrees are shared via `Arc`. Snapshots are
-/// therefore just tree values. Its only exec interface is [`Storage`].
-pub struct Tree {
+/// old one intact; unchanged subtrees and leaf pages are shared. Snapshots
+/// are therefore just tree values. Its only exec interface is [`Storage`].
+pub struct Tree<P: Pages> {
     schema: Arc<Vec<ColType>>,
+    pages: Arc<P>,
     /// `None` for the empty table.
-    root: Option<Node>,
+    root: Option<Node<P::Page>>,
 }
 
-impl Tree {
+impl<P: Pages> Tree<P> {
     spec fn raw(&self) -> Seq<Entry> {
         match self.root {
             Some(n) => node_ents(n),
@@ -1831,7 +1899,10 @@ impl Tree {
     }
 }
 
-impl Storage for Tree {
+impl<P: Pages> Storage for Tree<P> {
+    /// The page store that holds the leaves.
+    type Ctx = Arc<P>;
+
     /// The table contents, strictly key-sorted.
     ///
     /// (Guarded so that `lemma_wf` holds without the type invariant; under
@@ -1851,15 +1922,15 @@ impl Storage for Tree {
     proof fn lemma_wf(&self) {
     }
 
-    fn new(schema: Vec<ColType>) -> (r: Result<Tree, StorageError>)
+    fn new(ctx: &Arc<P>, schema: Vec<ColType>) -> (r: Result<Tree<P>, StorageError>)
         ensures
             r is Ok,
     {
-        Ok(Tree { schema: Arc::new(schema), root: None })
+        Ok(Tree { schema: Arc::new(schema), pages: ctx.clone(), root: None })
     }
 
     /// O(1) (structural sharing).
-    fn snapshot(&self) -> (t: Tree) {
+    fn snapshot(&self) -> (t: Tree<P>) {
         proof {
             use_type_invariant(self);
         }
@@ -1867,7 +1938,7 @@ impl Storage for Tree {
             Some(n) => Some(clone_node(n)),
             None => None,
         };
-        Tree { schema: self.schema.clone(), root }
+        Tree { schema: self.schema.clone(), pages: self.pages.clone(), root }
     }
 
     fn schema_exec(&self) -> (r: &[ColType]) {
@@ -1875,15 +1946,12 @@ impl Storage for Tree {
     }
 
     /// Point lookup.
-    fn get(&self, key: i64) -> (r: Result<Option<Vec<Value>>, StorageError>)
-        ensures
-            r is Err ==> r matches Err(StorageError::OutOfMemory),
-    {
+    fn get(&self, key: i64) -> (r: Result<Option<Vec<Value>>, StorageError>) {
         proof {
             use_type_invariant(self);
         }
         match &self.root {
-            Some(n) => node_get(n, key, Ghost(self.schema@), Ghost(node_height(*n))),
+            Some(n) => node_get(&*self.pages, n, key, Ghost(self.schema@), Ghost(node_height(*n))),
             None => Ok(None),
         }
     }
@@ -1906,10 +1974,7 @@ impl Storage for Tree {
     ///
     /// Copy-on-write: only the root-to-leaf paths that receive ops are
     /// rebuilt; all other subtrees are shared with `self`.
-    fn apply(&self, ops: &[KeyOp]) -> (r: Result<Tree, StorageError>)
-        ensures
-            r is Ok,
-    {
+    fn apply(&self, ops: &[KeyOp]) -> (r: Result<Tree<P>, StorageError>) {
         proof {
             use_type_invariant(self);
         }
@@ -1933,25 +1998,22 @@ impl Storage for Tree {
                 proof {
                     lemma_apply_sorted(Seq::<Entry>::empty(), o);
                 }
-                let lv = build_leaves(sch, ps.as_slice());
-                Ok(make_root(self.schema.clone(), lv, Ghost(0)))
+                let lv = build_leaves(&*self.pages, sch, ps.as_slice())?;
+                Ok(make_root(self.schema.clone(), self.pages.clone(), lv, Ghost(0)))
             },
             Some(n) => {
-                let lv = apply_node(n, sch, ops, 0, ops.len(), Ghost(node_height(*n)));
-                Ok(make_root(self.schema.clone(), lv, Ghost(node_height(*n))))
+                let ghost h = node_height(*n);
+                let lv = apply_node(&*self.pages, n, sch, ops, 0, ops.len(), Ghost(h))?;
+                Ok(make_root(self.schema.clone(), self.pages.clone(), lv, Ghost(h)))
             },
         }
     }
 
-    /// Range scan over the inclusive key range `[lo, hi]`. Fails only when
-    /// the morsel vector cannot grow.
+    /// Range scan over the inclusive key range `[lo, hi]`.
     fn scan<A: Allocator>(&self, lo: i64, hi: i64, alloc: A) -> (r: Result<
         Vec<LeafSlice, A>,
         StorageError,
-    >)
-        ensures
-            r is Err ==> r matches Err(StorageError::OutOfMemory),
-    {
+    >) {
         proof {
             use_type_invariant(self);
         }
@@ -1969,8 +2031,10 @@ impl Storage for Tree {
                     assert(Seq::<Entry>::empty() + entries_in_range(node_ents(*n), lo, hi)
                         =~= entries_in_range(node_ents(*n), lo, hi));
                 }
-                if scan_node(n, lo, hi, &mut out, Ghost(self.schema@), Ghost(node_height(*n))).is_err() {
-                    return Err(StorageError::OutOfMemory);
+                let ghost h = node_height(*n);
+                match scan_node(&*self.pages, n, lo, hi, &mut out, Ghost(self.schema@), Ghost(h)) {
+                    Ok(()) => {},
+                    Err(e) => return Err(e),
                 }
             },
             None => {
@@ -1989,9 +2053,31 @@ impl Storage for Tree {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     type Model = BTreeMap<i64, Vec<Value>>;
     type Batch = BTreeMap<i64, Option<Vec<Value>>>;
+
+    /// Keeps each leaf in memory: the page is the leaf itself.
+    struct MemPages;
+
+    impl Pages for MemPages {
+        type Page = Leaf;
+
+        fn store(&self, leaf: Arc<Leaf>) -> Result<Arc<Leaf>, StorageError> {
+            Ok(leaf)
+        }
+
+        fn load(&self, r: &LeafRef<Leaf>) -> Result<Arc<Leaf>, StorageError> {
+            Ok(r.page().clone())
+        }
+    }
+
+    type MemTree = Tree<MemPages>;
+
+    fn new_tree() -> MemTree {
+        MemTree::new(&Arc::new(MemPages), schema()).unwrap()
+    }
 
     struct Rng(u64);
 
@@ -2010,14 +2096,14 @@ mod tests {
         }
     }
 
-    fn count_leaves(n: &Node) -> usize {
+    fn count_leaves(n: &Node<Leaf>) -> usize {
         match n {
             Node::Leaf(_) => 1,
             Node::Inner(x) => x.kids.iter().map(count_leaves).sum(),
         }
     }
 
-    fn leaf_count(t: &Tree) -> usize {
+    fn leaf_count(t: &MemTree) -> usize {
         t.root.as_ref().map_or(0, count_leaves)
     }
 
@@ -2062,14 +2148,14 @@ mod tests {
         }
     }
 
-    fn apply_both(t: &Tree, m: &mut Model, b: &Batch) -> Tree {
+    fn apply_both(t: &MemTree, m: &mut Model, b: &Batch) -> MemTree {
         apply_model(m, b);
         t.apply(&to_ops(b)).unwrap()
     }
 
     /// Structural walk: returns (first key, last key) of the subtree.
     fn walk(
-        n: &Node,
+        n: &Node<Leaf>,
         depth: usize,
         root: bool,
         leaf_depth: &mut Option<usize>,
@@ -2088,7 +2174,7 @@ mod tests {
                     Some(d) => assert_eq!(*d, depth, "leaves at different depths"),
                     None => *leaf_depth = Some(depth),
                 }
-                let ks = l.keys();
+                let ks = l.page().keys();
                 for k in ks {
                     if let Some(p) = prev {
                         assert!(*p < *k, "keys out of order");
@@ -2124,7 +2210,7 @@ mod tests {
     }
 
     /// Returns (height, leaves).
-    fn check_shape(t: &Tree, m: &Model) -> (usize, usize) {
+    fn check_shape(t: &MemTree, m: &Model) -> (usize, usize) {
         match &t.root {
             None => {
                 assert!(m.is_empty());
@@ -2152,7 +2238,7 @@ mod tests {
         }
     }
 
-    fn scan_rows(t: &Tree, lo: i64, hi: i64) -> Vec<(i64, Vec<Value>)> {
+    fn scan_rows(t: &MemTree, lo: i64, hi: i64) -> Vec<(i64, Vec<Value>)> {
         let mut out = Vec::new();
         for s in t.scan(lo, hi, std::alloc::Global).unwrap() {
             assert!(s.start < s.end && s.end <= s.leaf.len(), "empty or bad slice");
@@ -2163,7 +2249,7 @@ mod tests {
         out
     }
 
-    fn check(t: &Tree, m: &Model) {
+    fn check(t: &MemTree, m: &Model) {
         check_shape(t, m);
         let all = scan_rows(t, i64::MIN, i64::MAX);
         let want: Vec<(i64, Vec<Value>)> = m.iter().map(|(k, v)| (*k, v.clone())).collect();
@@ -2172,7 +2258,7 @@ mod tests {
         assert_eq!(t.schema_exec(), schema().as_slice());
     }
 
-    fn check_gets(t: &Tree, m: &Model, rng: &mut Rng, lo: i64, span: u64, n: usize) {
+    fn check_gets(t: &MemTree, m: &Model, rng: &mut Rng, lo: i64, span: u64, n: usize) {
         for _ in 0..n {
             let k = lo + rng.below(span) as i64;
             assert_eq!(t.get(k).unwrap(), m.get(&k).cloned(), "get({})", k);
@@ -2183,9 +2269,9 @@ mod tests {
     fn random_batches_match_model() {
         for seed in [1u64, 7, 42, 2024] {
             let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed);
-            let mut t = Tree::new(schema()).unwrap();
+            let mut t = new_tree();
             let mut m = Model::new();
-            let mut snaps: Vec<(Tree, Model)> = Vec::new();
+            let mut snaps: Vec<(MemTree, Model)> = Vec::new();
             let span = 6000;
             for round in 0..120 {
                 let n = match rng.below(10) {
@@ -2211,7 +2297,7 @@ mod tests {
 
     #[test]
     fn bulk_insert_splits_and_point_ops() {
-        let mut t = Tree::new(schema()).unwrap();
+        let mut t = new_tree();
         let mut m = Model::new();
         let mut b = Batch::new();
         for k in 0..100_000i64 {
@@ -2242,7 +2328,7 @@ mod tests {
     #[test]
     fn delete_to_empty_and_refill() {
         let mut rng = Rng(5);
-        let mut t = Tree::new(schema()).unwrap();
+        let mut t = new_tree();
         let mut m = Model::new();
         for c in 0..20i64 {
             let mut b = Batch::new();
@@ -2295,9 +2381,9 @@ mod tests {
         assert_eq!(t4.get(7).unwrap(), Some(row_for(7, 1)));
     }
 
-    fn leaf_ptrs(n: &Node, out: &mut Vec<*const Leaf>) {
+    fn leaf_ptrs(n: &Node<Leaf>, out: &mut Vec<*const Leaf>) {
         match n {
-            Node::Leaf(l) => out.push(Arc::as_ptr(l)),
+            Node::Leaf(l) => out.push(Arc::as_ptr(l.page())),
             Node::Inner(x) => {
                 for c in x.kids.iter() {
                     leaf_ptrs(c, out);
@@ -2308,7 +2394,7 @@ mod tests {
 
     #[test]
     fn copy_on_write_shares_untouched_leaves() {
-        let mut t = Tree::new(schema()).unwrap();
+        let mut t = new_tree();
         let mut m = Model::new();
         let mut b = Batch::new();
         for k in 0..200_000i64 {
@@ -2342,7 +2428,7 @@ mod tests {
     #[test]
     fn scans_match_model() {
         let mut rng = Rng(31337);
-        let mut t = Tree::new(schema()).unwrap();
+        let mut t = new_tree();
         let mut m = Model::new();
         for _ in 0..10 {
             let b = random_batch(&mut rng, 4000, -50_000, 100_000, 10);
@@ -2383,7 +2469,7 @@ mod tests {
     #[test]
     fn sequential_appends_keep_leaves_full() {
         let mut rng = Rng(8);
-        let mut t = Tree::new(schema()).unwrap();
+        let mut t = new_tree();
         let mut m = Model::new();
         let mut next = 0i64;
         for _ in 0..400 {
@@ -2397,5 +2483,72 @@ mod tests {
         check(&t, &m);
         let (_, leaves) = check_shape(&t, &m);
         assert!(leaves <= m.len() / LEAF_TARGET + 1, "{} leaves for {} rows", leaves, m.len());
+    }
+
+    /// A page store that fails once a budget of stores or loads runs out.
+    struct FlakyPages {
+        stores: AtomicUsize,
+        loads: AtomicUsize,
+    }
+
+    fn take(n: &AtomicUsize) -> bool {
+        let v = n.load(Ordering::SeqCst);
+        if v > 0 {
+            n.store(v - 1, Ordering::SeqCst);
+        }
+        v > 0
+    }
+
+    impl Pages for FlakyPages {
+        type Page = Leaf;
+
+        fn store(&self, leaf: Arc<Leaf>) -> Result<Arc<Leaf>, StorageError> {
+            if take(&self.stores) {
+                Ok(leaf)
+            } else {
+                Err(StorageError::Io)
+            }
+        }
+
+        fn load(&self, r: &LeafRef<Leaf>) -> Result<Arc<Leaf>, StorageError> {
+            if take(&self.loads) {
+                Ok(r.page().clone())
+            } else {
+                Err(StorageError::Corrupt)
+            }
+        }
+    }
+
+    #[test]
+    fn page_errors_propagate() {
+        let pages = Arc::new(FlakyPages { stores: AtomicUsize::new(usize::MAX), loads: AtomicUsize::new(usize::MAX) });
+        let t = Tree::new(&pages, schema()).unwrap();
+        let mut b = Batch::new();
+        for k in 0..50_000i64 {
+            b.insert(k, Some(row_for(k, k as u64)));
+        }
+        let ops = to_ops(&b);
+        let t = t.apply(&ops).unwrap();
+        let mut rng = Rng(3);
+        for budget in [0usize, 1, 5] {
+            pages.stores.store(budget, Ordering::SeqCst);
+            let mut b = Batch::new();
+            for _ in 0..2000 {
+                let k = rng.below(60_000) as i64;
+                b.insert(k, Some(row_for(k, 1)));
+            }
+            assert_eq!(t.apply(&to_ops(&b)).err(), Some(StorageError::Io));
+            pages.loads.store(budget, Ordering::SeqCst);
+            pages.stores.store(usize::MAX, Ordering::SeqCst);
+            assert_eq!(t.apply(&to_ops(&b)).err(), Some(StorageError::Corrupt));
+            assert_eq!(t.scan(i64::MIN, i64::MAX, std::alloc::Global).err(), Some(StorageError::Corrupt));
+            pages.loads.store(0, Ordering::SeqCst);
+            assert_eq!(t.get(17).err(), Some(StorageError::Corrupt));
+            pages.loads.store(usize::MAX, Ordering::SeqCst);
+        }
+        // The tree is unchanged by the failed calls.
+        assert_eq!(t.get(17).unwrap(), Some(row_for(17, 17)));
+        let all = t.scan(i64::MIN, i64::MAX, std::alloc::Global).unwrap();
+        assert_eq!(all.iter().map(|s| s.end - s.start).sum::<usize>(), 50_000);
     }
 }

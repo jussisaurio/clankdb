@@ -115,7 +115,7 @@ impl Txn {
 
     pub fn create_table(&mut self, mut def: TableDef) -> Result<()> {
         def.id = self.catalog.next_id;
-        let empty = Table::new(def.schema())?;
+        let empty = Table::new(&self.snap.pages, def.schema())?;
         Arc::make_mut(&mut self.catalog).create(def.clone())?;
         self.tables.insert(def.id, TxnTable { cur: Arc::new(empty), ops: Ops::new() });
         self.ddl.push(Ddl::Create(def));

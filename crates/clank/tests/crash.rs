@@ -30,6 +30,8 @@ fn scenario(seed: u64, st: &mut Stats) {
     let mut rng = SimRng::new(seed);
     let opts = Options {
         checkpoint_bytes: if rng.below(2) == 0 { u64::MAX } else { 2048 + rng.below(16384) },
+        // A buffer pool smaller than the data: leaves go through the page file.
+        pool_pages: (seed % 4) as usize,
         ..Options::default()
     };
     let mut vfs = SimVfs::new();
@@ -81,6 +83,8 @@ fn scenario(seed: u64, st: &mut Stats) {
                         match c.execute_with(&sql, &params) {
                             Ok(Output::Affected(_)) => assert!(ok, "seed {seed}: {op:?} should fail"),
                             Err(Error::Constraint(_)) => assert!(!ok, "seed {seed}: {op:?} failed"),
+                            // A page read or write failed: nothing committed.
+                            Err(e) if is_io(&e) => break 'work,
                             other => panic!("seed {seed}: {op:?} -> {other:?}"),
                         }
                     }
