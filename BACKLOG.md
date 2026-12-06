@@ -27,15 +27,16 @@ unverified; this file lists what to do about it.
   Owner: join agent.
   Done when: `checks/trust.txt` has no `join.rs` entries, and the
   differential tests pass with `CLANK_DIFF_SEEDS=2000`.
-
-## Next
-
 - **Storage interface.** One verified `Storage` interface whose spec is the
   current contract (`entries`, `get`, `max_key`, `apply` means `apply_ops`,
   scan morsels concatenate to `entries_in_range`). Today's COW B+tree is the
   memory backend.
+  Owner: storage agent.
   Done when: the engine reaches tables only through the interface, and the
   memory backend verifies against it.
+
+## Next
+
 - **Memory limits.** A budget allocator (`std::alloc::Allocator` is stable)
   counts bytes against nested limits (query, transaction, database) and
   fails an allocation instead of exceeding a limit. Verified collections
