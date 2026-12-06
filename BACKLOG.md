@@ -30,6 +30,12 @@ unverified; this file lists what to do about it.
   Owner: storage agent.
   Done when: the engine reaches tables only through the interface, and the
   memory backend verifies against it.
+- **One verified grouped aggregation driver.** Generalize the verified
+  `scalar` driver to GROUP BY (no GROUP BY is one group) and to DISTINCT
+  aggregates. One entry lookup per row replaces `contains_key`/`insert`/
+  `get_mut`.
+  Owner: aggregation agent.
+  Done when: all aggregation runs through the verified driver.
 
 ## Next
 
@@ -60,11 +66,6 @@ unverified; this file lists what to do about it.
   After: Storage interface.
   Done when: the crash and differential tests pass on the paged backend
   with a buffer pool smaller than the data.
-- **One verified grouped aggregation driver.** Generalize the verified
-  `scalar` driver to GROUP BY (no GROUP BY is one group) and to DISTINCT
-  aggregates. One entry lookup per row replaces `contains_key`/`insert`/
-  `get_mut`.
-  Done when: all aggregation runs through the verified driver.
 - **One value order.** Derive the ORDER BY and group-output comparator from
   `val_lt_exec`, with a proven `Ordering`, in place of `total_cmp` and
   `rows_cmp`.
