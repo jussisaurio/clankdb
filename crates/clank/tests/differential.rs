@@ -12,6 +12,7 @@
 //!   ORDER BY ends in columns that identify an output row;
 //! * key changes in UPDATE (SQLite checks uniqueness row by row, ClankDB on
 //!   the final state) and auto row ids after deletes.
+#![expect(clippy::disallowed_methods, reason = "test driver")]
 use clank::vfs::{SimRng, SimVfs, Vfs};
 use clank::{Database, Options, Value};
 use rusqlite::types::ValueRef;
@@ -32,16 +33,11 @@ struct Cols {
     stars: &'static [&'static str],
 }
 
-const T: Cols = Cols {
-    from: "t",
-    ints: &["id", "a", "b", "a", "b"],
-    texts: &["s"],
-    keys: &["id"],
-    unique: &["id"],
-    stars: &["*"],
-};
+const T: Cols =
+    Cols { from: "t", ints: &["id", "a", "b", "a", "b"], texts: &["s"], keys: &["id"], unique: &["id"], stars: &["*"] };
 
-const U: Cols = Cols { from: "u", ints: &["id", "tid", "c", "c"], texts: &["s"], keys: &["id"], unique: &["id"], stars: &["*"] };
+const U: Cols =
+    Cols { from: "u", ints: &["id", "tid", "c", "c"], texts: &["s"], keys: &["id"], unique: &["id"], stars: &["*"] };
 
 const TU_INTS: &[&str] = &["t.id", "t.a", "t.b", "u.tid", "u.c", "t.a", "u.c"];
 const TU_TEXTS: &[&str] = &["t.s", "u.s"];

@@ -1,12 +1,12 @@
 //! On-disk layout, recovery and checkpoints.
 //!
 //! Files (all in one directory):
-//! * `MANIFEST`  two 4 KiB superblock slots; the valid one with the higher
-//!               sequence number is current (`pick_superblock`, verified).
-//! * `log.<g>`   redo log generation `g`: framed epoch records, blocks
-//!               numbered from 0 (`frame_record` / `recover`, verified).
-//! * `ckpt.<i>`  checkpoint: the full state at `ckpt_epoch`, framed exactly
-//!               like a log with generation `i`.
+//! * `MANIFEST`: two 4 KiB superblock slots; the valid one with the higher
+//!   sequence number is current (`pick_superblock`, verified).
+//! * `log.<g>`: redo log generation `g`: framed epoch records, blocks
+//!   numbered from 0 (`frame_record` / `recover`, verified).
+//! * `ckpt.<i>`: checkpoint: the full state at `ckpt_epoch`, framed exactly
+//!   like a log with generation `i`.
 //!
 //! Invariants that make recovery a pure function of the directory:
 //! 1. A log generation is never appended to after a crash: recovery always
@@ -20,13 +20,14 @@
 //!    a gap or repeat is reported as corruption, never skipped.
 //! 4. A checkpoint file is fully synced before the manifest names it; files
 //!    no manifest names are garbage and are removed on open.
+#![expect(clippy::disallowed_methods, reason = "driver: listed in checks/effects.txt")]
 use crate::error::{Error, Result};
 use crate::state::{apply_log_ops, DbState};
 use crate::vfs::{VFile, Vfs};
 use clank_spec::{TableDef, Value};
 use clank_wal::{
-    decode_superblock, encode_record, encode_superblock, frame_record, pick_superblock, recover, EpochRecord,
-    LogOp, Superblock, BLOCK_SIZE, SB_SLOT,
+    decode_superblock, encode_record, encode_superblock, frame_record, pick_superblock, recover, EpochRecord, LogOp,
+    Superblock, BLOCK_SIZE, SB_SLOT,
 };
 use std::sync::Arc;
 
@@ -120,7 +121,10 @@ pub fn open_and_recover(vfs: &dyn Vfs) -> Result<Recovered> {
         let bytes = f.read_all()?;
         let (recs, blocks) = recover(sb.ckpt_id, &bytes);
         if blocks != sb.ckpt_blocks {
-            return Err(Error::Corrupt(format!("checkpoint has {blocks} valid blocks, manifest says {}", sb.ckpt_blocks)));
+            return Err(Error::Corrupt(format!(
+                "checkpoint has {blocks} valid blocks, manifest says {}",
+                sb.ckpt_blocks
+            )));
         }
         for rec in recs {
             if rec.epoch != sb.ckpt_epoch {
@@ -224,8 +228,8 @@ pub fn write_checkpoint(
     write_manifest(vfs, manifest, &sb)?;
     // The new manifest is durable: everything it does not name is garbage.
     for n in vfs.list()? {
-        let dead = parse_name(&n, "log.").is_some_and(|g| g < log_gen)
-            || parse_name(&n, "ckpt.").is_some_and(|i| i != id);
+        let dead =
+            parse_name(&n, "log.").is_some_and(|g| g < log_gen) || parse_name(&n, "ckpt.").is_some_and(|i| i != id);
         if dead {
             vfs.remove(&n)?;
         }

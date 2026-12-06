@@ -2041,11 +2041,7 @@ mod tests {
 
     fn row_for(k: i64, salt: u64) -> Vec<Value> {
         let a = if salt % 5 == 0 { Value::Null } else { Value::Int(k.wrapping_mul(3) ^ salt as i64) };
-        let b = if salt % 7 == 0 {
-            Value::Null
-        } else {
-            Value::Text(format!("v{}-{}", k, salt % 1000).into_bytes())
-        };
+        let b = if salt % 7 == 0 { Value::Null } else { Value::Text(format!("v{}-{}", k, salt % 1000).into_bytes()) };
         vec![a, b]
     }
 
@@ -2392,11 +2388,8 @@ mod tests {
         }
         for (lo, hi) in cases {
             let got = scan_rows(&t, lo, hi);
-            let want: Vec<(i64, Vec<Value>)> = if lo <= hi {
-                m.range(lo..=hi).map(|(k, v)| (*k, v.clone())).collect()
-            } else {
-                Vec::new()
-            };
+            let want: Vec<(i64, Vec<Value>)> =
+                if lo <= hi { m.range(lo..=hi).map(|(k, v)| (*k, v.clone())).collect() } else { Vec::new() };
             assert_eq!(got, want, "scan({}, {})", lo, hi);
         }
     }

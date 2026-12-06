@@ -1,0 +1,4 @@
+#!/bin/sh
+# Lint, verify every verified crate, and run the tests before a push.
+# Enable once per clone: git config core.hooksPath .githooks
+exec cargo xtask all

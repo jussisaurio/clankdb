@@ -11,6 +11,7 @@
 //! commit order is a pure function of the order in which requests arrive.
 //! Snapshots are published only after their epoch is durable, so no reader
 //! ever observes state that could be lost in a crash.
+#![expect(clippy::disallowed_methods, clippy::disallowed_types, reason = "driver: listed in checks/effects.txt")]
 use crate::error::{Error, Result};
 use crate::state::{apply_log_ops, DbState};
 use crate::vfs::{VFile, Vfs};

@@ -7,6 +7,7 @@ members = [
     "crates/wal",
     "crates/exec",
     "crates/clank",
+    "crates/xtask",
 ]
 
 [workspace.package]
@@ -24,6 +25,12 @@ clank-exec = { path = "crates/exec" }
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)', 'cfg(verus_keep_ghost)', 'cfg(verus_keep_ghost_body)'] }
+
+# Never in committed code.
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
 
 [profile.release]
 debug = 1

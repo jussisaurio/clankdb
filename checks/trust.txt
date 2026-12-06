@@ -1,0 +1,63 @@
+# Everything in a verified crate that Verus trusts instead of checks.
+# `cargo xtask lint` fails unless this list matches the code exactly, in
+# both directions; `cargo xtask scan` prints what the code has.
+#
+# kinds: verifier::<attr> (external_body, external, ...), assume(),
+# admit(), assume_new, assume_specification, unsafe, unverified_fn (a fn
+# outside `verus!`; verified code cannot call it), no_ensures (a public
+# exec fn that returns a value or takes `&mut` but states no `ensures`).
+#
+# file | kind | item | reason
+
+# Trusted kernels (DESIGN.md, trust ledger).
+crates/exec/src/par.rs | verifier::external_body | par_map | rayon is outside Verus; contract is purely functional (one output per input, element i satisfies the closure's ensures for input i); tested by scalar_agg_morsels_agree
+crates/wal/src/crc.rs  | verifier::external_body | crc32c  | hardware CRC32C; uninterpreted spec spec_crc32c, no proof depends on CRC values
+
+# CRC32C implementations behind the external_body above.
+crates/wal/src/crc.rs | unverified_fn | make_table  | CRC table for the software fallback
+crates/wal/src/crc.rs | unverified_fn | crc32c_sw   | software fallback, tested against known vectors
+crates/wal/src/crc.rs | unverified_fn | crc32c      | aarch64 dispatch
+crates/wal/src/crc.rs | unverified_fn | crc32c      | x86_64 dispatch
+crates/wal/src/crc.rs | unverified_fn | crc32c      | portable dispatch
+crates/wal/src/crc.rs | unverified_fn | crc32c_arm  | ARMv8 CRC instructions
+crates/wal/src/crc.rs | unverified_fn | crc32c_x86  | SSE4.2 CRC instructions
+crates/wal/src/crc.rs | unsafe        | crc32c      | aarch64: calls crc32c_arm after runtime feature detection
+crates/wal/src/crc.rs | unsafe        | crc32c      | x86_64: calls crc32c_x86 after runtime feature detection
+crates/wal/src/crc.rs | unsafe        | crc32c_arm  | target_feature fn: callers must check for the crc feature
+crates/wal/src/crc.rs | unsafe        | crc32c_x86  | target_feature fn: callers must check for sse4.2
+
+# Join kernel: verification in progress (BACKLOG Now: join agent).
+crates/exec/src/join.rs | unverified_fn | mix           | hash mixing, join kernel not yet verified
+crates/exec/src/join.rs | unverified_fn | hash_value    | join kernel not yet verified
+crates/exec/src/join.rs | unverified_fn | hash_cols     | join kernel not yet verified
+crates/exec/src/join.rs | unverified_fn | hash_row      | join kernel not yet verified
+crates/exec/src/join.rs | unverified_fn | build         | join kernel not yet verified
+crates/exec/src/join.rs | unverified_fn | probe         | join kernel not yet verified
+crates/exec/src/join.rs | unverified_fn | hash_join     | join kernel not yet verified
+crates/exec/src/join.rs | unverified_fn | distinct_rows | join kernel not yet verified
+crates/exec/src/join.rs | unverified_fn | sty           | join kernel not yet verified
+crates/exec/src/join.rs | unverified_fn | pred_total    | join kernel not yet verified
+
+# Trait impls and conveniences for the engine glue. Verified code cannot
+# call them, so no proof depends on them.
+crates/spec/src/value.rs    | unverified_fn | clone      | Clone for Value (glue only)
+crates/spec/src/value.rs    | unverified_fn | fmt        | Display for Value
+crates/spec/src/value.rs    | unverified_fn | from       | From<i64> for Value
+crates/spec/src/value.rs    | unverified_fn | from       | From<bool> for Value
+crates/spec/src/value.rs    | unverified_fn | from       | From<&str> for Value
+crates/spec/src/value.rs    | unverified_fn | from       | From<String> for Value
+crates/spec/src/value.rs    | unverified_fn | from       | From<Option<T>> for Value
+crates/spec/src/catalog.rs  | unverified_fn | clone      | Clone for ColDef (glue only)
+crates/spec/src/catalog.rs  | unverified_fn | clone      | Clone for TableDef (glue only)
+crates/spec/src/catalog.rs  | unverified_fn | schema     | column types of a table, for the glue
+crates/spec/src/catalog.rs  | unverified_fn | name_str   | table name for error messages
+crates/spec/src/entries.rs  | unverified_fn | clone      | Clone for KeyOp (glue only)
+crates/spec/src/entries.rs  | unverified_fn | fmt        | Debug for KeyOp
+crates/store/src/leaf.rs    | unverified_fn | clone      | Clone for LeafSlice (glue only)
+crates/store/src/tree.rs    | unverified_fn | clone      | Clone for Tree: calls the verified clone_tree
+crates/store/src/tree.rs    | unverified_fn | count_leaves | diagnostics only
+crates/store/src/tree.rs    | unverified_fn | leaf_count   | diagnostics only
+crates/exec/src/expr.rs     | unverified_fn | clone      | Clone for Expr (glue only)
+crates/exec/src/expr.rs     | unverified_fn | fmt        | Debug for Expr
+crates/exec/src/expr.rs     | unverified_fn | fmt        | Display for EvalError
+crates/exec/src/expr.rs     | unverified_fn | fmt        | Debug for ValRef

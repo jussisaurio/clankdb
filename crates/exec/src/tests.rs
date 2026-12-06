@@ -155,10 +155,7 @@ fn short_circuit() {
     assert_eq!(ev(&bin(And, null(), boom())), Err(EvalError::DivByZero));
     assert_eq!(ev(&bin(Or, null(), boom())), Err(EvalError::DivByZero));
     // first error wins (left to right)
-    assert_eq!(
-        ev(&bin(Add, bin(Add, int(i64::MAX), int(1)), boom())),
-        Err(EvalError::Overflow)
-    );
+    assert_eq!(ev(&bin(Add, bin(Add, int(i64::MAX), int(1)), boom())), Err(EvalError::Overflow));
     assert_eq!(ev(&bin(Lt, boom(), text("x"))), Err(EvalError::DivByZero));
 }
 
@@ -226,13 +223,7 @@ const SCHEMA: [ColType; 3] = [ColType::Int, ColType::Text, ColType::Int];
 /// Rows (k, "r<k>", c) with c = k % 4 except NULL when k % 5 == 0.
 fn sample_rows(keys: &[i64]) -> Vec<Vec<Value>> {
     keys.iter()
-        .map(|&k| {
-            vec![
-                Value::Int(k),
-                tv(&format!("r{k}")),
-                if k % 5 == 0 { Value::Null } else { Value::Int(k % 4) },
-            ]
-        })
+        .map(|&k| vec![Value::Int(k), tv(&format!("r{k}")), if k % 5 == 0 { Value::Null } else { Value::Int(k % 4) }])
         .collect()
 }
 
@@ -319,13 +310,7 @@ fn select_filter_project_limit() {
     let p = plan(Some(bin(Le, col(0), int(5))), vec![bin(Mul, col(0), col(2))], None);
     assert_eq!(
         select(&slices, &p).unwrap(),
-        vec![
-            vec![Value::Int(1)],
-            vec![Value::Int(4)],
-            vec![Value::Int(9)],
-            vec![Value::Int(0)],
-            vec![Value::Null]
-        ]
+        vec![vec![Value::Int(1)], vec![Value::Int(4)], vec![Value::Int(9)], vec![Value::Int(0)], vec![Value::Null]]
     );
 }
 
@@ -339,10 +324,7 @@ fn select_errors() {
     assert_eq!(select(&slices, &p), Err(EvalError::DivByZero));
     // ... unless the limit is reached first (rows 1, 2, 3 pass)
     let p2 = plan(p.pred.clone(), vec![col(0)], Some(3));
-    assert_eq!(
-        select(&slices, &p2),
-        Ok(vec![vec![Value::Int(1)], vec![Value::Int(2)], vec![Value::Int(3)]])
-    );
+    assert_eq!(select(&slices, &p2), Ok(vec![vec![Value::Int(1)], vec![Value::Int(2)], vec![Value::Int(3)]]));
     let p3 = plan(p.pred.clone(), vec![col(0)], Some(4));
     assert_eq!(select(&slices, &p3), Err(EvalError::DivByZero));
     // non-boolean predicate
@@ -357,11 +339,7 @@ fn select_errors() {
     let p = plan(Some(bin(Eq, col(0), int(4))), vec![bin(Div, int(1), col(2))], None);
     assert_eq!(select(&slices, &p), Err(EvalError::DivByZero));
     // projection list: first error (left to right) wins
-    let p = plan(
-        Some(bin(Eq, col(0), int(4))),
-        vec![col(0), bin(Add, col(1), int(1)), bin(Div, int(1), col(2))],
-        None,
-    );
+    let p = plan(Some(bin(Eq, col(0), int(4))), vec![col(0), bin(Add, col(1), int(1)), bin(Div, int(1), col(2))], None);
     assert_eq!(select(&slices, &p), Err(EvalError::TypeMismatch));
 }
 
@@ -531,7 +509,8 @@ fn scalar_agg_morsels_agree() {
     ];
     let rows: Vec<Vec<Value>> = slices.iter().flat_map(|s| (s.start..s.end).map(|i| s.leaf.row(i))).collect();
     let calls = |fs: &[(AggFn, Option<usize>)]| fs.iter().map(|&(f, arg)| AggCall { f, arg }).collect::<Vec<_>>();
-    let all = calls(&[(CountStar, None), (Count, Some(2)), (Sum, Some(0)), (Min, Some(1)), (Max, Some(2)), (Sum, Some(2))]);
+    let all =
+        calls(&[(CountStar, None), (Count, Some(2)), (Sum, Some(0)), (Min, Some(1)), (Max, Some(2)), (Sum, Some(2))]);
     let cases: Vec<(Option<Expr>, Vec<Expr>, Vec<AggCall>)> = vec![
         (None, vec![col(0), col(1), col(2)], all.clone()),
         (Some(bin(Ne, col(2), int(2))), vec![col(0), col(1), col(2)], all.clone()),
@@ -548,7 +527,8 @@ fn scalar_agg_morsels_agree() {
         // Every value fits, the exact sum does not: Overflow at finish.
         (None, vec![bin(Mul, col(0), int(i64::MAX / 200))], calls(&[(Sum, Some(0)), (CountStar, None)])),
     ];
-    let expect_err = [None, None, None, Some(EvalError::TypeMismatch), Some(EvalError::Overflow), Some(EvalError::Overflow)];
+    let expect_err =
+        [None, None, None, Some(EvalError::TypeMismatch), Some(EvalError::Overflow), Some(EvalError::Overflow)];
     for ((pred, args, calls), err) in cases.into_iter().zip(expect_err) {
         let q = ScalarAgg { pred, args, calls };
         let want = scalar_agg_leaves(&slices, &q, slices.len());

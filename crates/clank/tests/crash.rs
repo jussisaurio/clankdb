@@ -31,9 +31,10 @@ impl Op {
             Op::Insert(k, a, b) => {
                 ("INSERT INTO t (id, a, b) VALUES (?, ?, ?)".into(), vec![(*k).into(), (*a).into(), b.clone().into()])
             },
-            Op::Update { lo, hi, d } => {
-                ("UPDATE t SET a = a + ? WHERE id BETWEEN ? AND ?".into(), vec![(*d).into(), (*lo).into(), (*hi).into()])
-            },
+            Op::Update { lo, hi, d } => (
+                "UPDATE t SET a = a + ? WHERE id BETWEEN ? AND ?".into(),
+                vec![(*d).into(), (*lo).into(), (*hi).into()],
+            ),
             Op::Delete { lo, hi } => {
                 ("DELETE FROM t WHERE id >= ? AND id <= ?".into(), vec![(*lo).into(), (*hi).into()])
             },

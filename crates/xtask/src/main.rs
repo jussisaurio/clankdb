@@ -1,0 +1,552 @@
+//! `cargo xtask <command>`: the project's deterministic checks.
+//!
+//! * `lint [--bless]`: formatting; clippy with warnings as errors; the glue
+//!   lint ratchet; the trust allowlist; lint suppressions; effects; direct
+//!   dependencies; verified-item counts in DESIGN.md; BACKLOG.md structure.
+//!   `--bless` writes lower ratchet counts back to `checks/ratchet.txt`.
+//! * `verify`: `cargo verus verify` in each verified crate; the counts must
+//!   equal `checks/verified.txt`.
+//! * `test`: `cargo test --release --workspace`.
+//! * `all`: lint, then verify, then test; stops at the first failing stage.
+//! * `scan`: print every trust marker and lint suppression the source scan
+//!   finds, in the format of `checks/trust.txt` and `checks/allows.txt`.
+//!
+//! Every rule reads its data from `checks/`. A rule fails when the code and
+//! its list differ in either direction, so the lists are always exact.
+#![expect(clippy::disallowed_methods, reason = "build tool: runs commands and reads files")]
+
+mod scan;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+
+/// Restriction lints counted (not denied) in the unverified engine glue.
+/// The count of each may only go down.
+const RATCHET: &[&str] = &[
+    "clippy::unwrap_used",
+    "clippy::expect_used",
+    "clippy::panic",
+    "clippy::unreachable",
+    "clippy::print_stdout",
+    "clippy::print_stderr",
+    "clippy::indexing_slicing",
+    "clippy::arithmetic_side_effects",
+    "clippy::as_conversions",
+    "clippy::cast_possible_truncation",
+    "clippy::cast_sign_loss",
+    "clippy::cast_possible_wrap",
+    "clippy::string_slice",
+    "clippy::exit",
+    "clippy::mem_forget",
+];
+/// The crate whose library the ratchet covers.
+const GLUE: &str = "clank";
+const GLUE_SRC: &str = "crates/clank/src/";
+const EFFECT_LINTS: &[&str] = &["clippy::disallowed_methods", "clippy::disallowed_types"];
+
+struct Cx {
+    root: PathBuf,
+    errors: Vec<String>,
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().expect("workspace root");
+    let mut cx = Cx { root, errors: Vec::new() };
+    let bless = args.iter().any(|a| a == "--bless");
+    match args.first().map(String::as_str) {
+        Some("lint") => cx.lint(bless),
+        Some("verify") => cx.verify(),
+        Some("test") => cx.test(),
+        Some("scan") => {
+            let s = cx.collect();
+            for ((f, k, i), lines) in &s.markers {
+                for l in lines {
+                    println!("trust: {f} | {k} | {i} |  (line {l})");
+                }
+            }
+            for ((f, l), lines) in &s.allows {
+                println!("allow: {f} | {l} |  (lines {lines:?})");
+            }
+            for (f, inner, l) in &s.effects {
+                println!("effect: {f}:{l}{}", if *inner { " (crate/module-wide)" } else { "" });
+            }
+        },
+        Some("all") => {
+            cx.lint(false);
+            if cx.errors.is_empty() {
+                cx.verify();
+            }
+            if cx.errors.is_empty() {
+                cx.test();
+            }
+        },
+        _ => {
+            eprintln!("usage: cargo xtask <lint [--bless] | verify | test | all | scan>");
+            return ExitCode::from(2);
+        },
+    }
+    if cx.errors.is_empty() {
+        eprintln!("xtask: ok");
+        ExitCode::SUCCESS
+    } else {
+        eprintln!("\nxtask: {} problem(s):", cx.errors.len());
+        for e in &cx.errors {
+            eprintln!("  {e}");
+        }
+        ExitCode::FAILURE
+    }
+}
+
+/// Non-comment, non-blank lines of `checks/<name>`, split on `|`.
+fn read_list(root: &Path, name: &str) -> Vec<(usize, Vec<String>)> {
+    let path = root.join("checks").join(name);
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    text.lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+        .map(|(n, l)| (n + 1, l.split('|').map(|f| f.trim().to_string()).collect()))
+        .collect()
+}
+
+fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    entries.sort();
+    for p in entries {
+        if p.is_dir() {
+            if p.file_name().is_some_and(|n| n != "target") {
+                rs_files(&p, out);
+            }
+        } else if p.extension().is_some_and(|e| e == "rs") {
+            out.push(p);
+        }
+    }
+}
+
+/// What the source scan found, keyed for comparison with the lists.
+#[derive(Default)]
+struct Found {
+    /// (file, kind, item) -> lines
+    markers: BTreeMap<(String, String, String), Vec<usize>>,
+    /// (file, lints) -> lines
+    allows: BTreeMap<(String, String), Vec<usize>>,
+    /// (file, inner, line) of each effect permission
+    effects: Vec<(String, bool, usize)>,
+}
+
+struct Verified {
+    dir: String,
+    name: String,
+    count: u64,
+}
+
+impl Cx {
+    fn fail(&mut self, msg: String) {
+        self.errors.push(msg);
+    }
+
+    fn cargo(&self) -> Command {
+        let mut c = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+        c.current_dir(&self.root);
+        c
+    }
+
+    /// Run a command with inherited output; record a failure.
+    fn run(&mut self, what: &str, mut cmd: Command) {
+        eprintln!("xtask: {what}");
+        match cmd.status() {
+            Ok(s) if s.success() => {},
+            Ok(_) => self.fail(format!("{what}: failed (see output above)")),
+            Err(e) => self.fail(format!("{what}: could not run: {e}")),
+        }
+    }
+
+    fn verified(&self) -> Vec<Verified> {
+        read_list(&self.root, "verified.txt")
+            .into_iter()
+            .map(|(n, f)| match f.as_slice() {
+                [dir, name, count] => Verified {
+                    dir: dir.clone(),
+                    name: name.clone(),
+                    count: count.parse().unwrap_or_else(|_| panic!("checks/verified.txt:{n}: bad count")),
+                },
+                _ => panic!("checks/verified.txt:{n}: expected `dir | crate | count`"),
+            })
+            .collect()
+    }
+
+    fn lint(&mut self, bless: bool) {
+        self.sources();
+        self.deps();
+        self.design_counts();
+        self.backlog();
+        let mut fmt = self.cargo();
+        fmt.args(["fmt", "--all", "--check"]);
+        self.run("cargo fmt --all --check", fmt);
+        let mut clippy = self.cargo();
+        clippy.args(["clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"]);
+        self.run("cargo clippy (warnings are errors)", clippy);
+        self.ratchet(bless);
+    }
+
+    fn collect(&mut self) -> Found {
+        let verified = self.verified();
+        let mut files = Vec::new();
+        rs_files(&self.root.join("crates"), &mut files);
+        let mut found = Found::default();
+        for path in &files {
+            let rel = path.strip_prefix(&self.root).unwrap_or(path).to_string_lossy().replace('\\', "/");
+            let src = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{rel}: {e}"));
+            let in_verified = verified.iter().any(|v| rel.starts_with(&format!("{}/", v.dir)));
+            let test_file = rel.ends_with("/tests.rs") || rel.contains("/tests/");
+            let scanned = match scan::scan(&src, in_verified, test_file) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.fail(format!("{rel}: {e}"));
+                    continue;
+                },
+            };
+            for m in scanned.markers {
+                found.markers.entry((rel.clone(), m.kind, m.item)).or_default().push(m.line);
+            }
+            for a in scanned.allows {
+                let (eff, rest): (Vec<String>, Vec<String>) =
+                    a.lints.into_iter().partition(|l| EFFECT_LINTS.contains(&l.as_str()));
+                if !eff.is_empty() {
+                    found.effects.push((rel.clone(), a.inner, a.line));
+                }
+                if !rest.is_empty() {
+                    found.allows.entry((rel.clone(), rest.join(", "))).or_default().push(a.line);
+                }
+            }
+        }
+        found
+    }
+
+    /// Trust markers, lint suppressions and effect permissions.
+    fn sources(&mut self) {
+        let Found { markers, allows, effects } = self.collect();
+
+        // Trust allowlist: exact multiset match.
+        let mut listed: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+        for (n, f) in read_list(&self.root, "trust.txt") {
+            match f.as_slice() {
+                [file, kind, item, reason] if !reason.is_empty() => {
+                    *listed.entry((file.clone(), kind.clone(), item.clone())).or_default() += 1;
+                },
+                _ => self.fail(format!("checks/trust.txt:{n}: expected `file | kind | item | reason`")),
+            }
+        }
+        self.compare_multiset("trust", "checks/trust.txt", &markers, &listed, |(f, k, i)| format!("{f} | {k} | {i}"));
+
+        // Lint suppressions: exact multiset match.
+        let mut listed: BTreeMap<(String, String), usize> = BTreeMap::new();
+        for (n, f) in read_list(&self.root, "allows.txt") {
+            match f.as_slice() {
+                [file, lints, reason] if !reason.is_empty() => {
+                    *listed.entry((file.clone(), lints.clone())).or_default() += 1;
+                },
+                _ => self.fail(format!("checks/allows.txt:{n}: expected `file | lints | reason`")),
+            }
+        }
+        self.compare_multiset("allow", "checks/allows.txt", &allows, &listed, |(f, l)| format!("{f} | {l}"));
+
+        // Effects: permissions only in listed driver files, never crate-wide
+        // in a library root.
+        let drivers: Vec<String> =
+            read_list(&self.root, "effects.txt").into_iter().map(|(_, f)| f[0].clone()).collect();
+        let mut used: BTreeSet<&str> = BTreeSet::new();
+        for (file, inner, line) in &effects {
+            match drivers.iter().find(|d| if d.ends_with('/') { file.starts_with(d.as_str()) } else { file == *d }) {
+                Some(d) => {
+                    used.insert(d);
+                },
+                None => self.fail(format!(
+                    "effects: {file}:{line}: permission for I/O, threads, clocks or blocking outside a driver file; \
+                     keep this code sans-I/O, or list the file in checks/effects.txt"
+                )),
+            }
+            if *inner && file.ends_with("src/lib.rs") {
+                self.fail(format!(
+                    "effects: {file}:{line}: crate-wide effect permission in a library root; put #[expect] on the items"
+                ));
+            }
+        }
+        for d in &drivers {
+            if !used.contains(d.as_str()) {
+                self.fail(format!("effects: checks/effects.txt lists {d}, which has no effect permission (remove it)"));
+            }
+        }
+    }
+
+    fn compare_multiset<K: Ord + Clone>(
+        &mut self,
+        rule: &str,
+        list: &str,
+        found: &BTreeMap<K, Vec<usize>>,
+        listed: &BTreeMap<K, usize>,
+        show: impl Fn(&K) -> String,
+    ) {
+        for (k, lines) in found {
+            let n = listed.get(k).copied().unwrap_or(0);
+            if lines.len() > n {
+                let at: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+                self.fail(format!(
+                    "{rule}: `{}` occurs {} time(s) (lines {}), {list} allows {n}; remove it, or add it with a reason",
+                    show(k),
+                    lines.len(),
+                    at.join(", ")
+                ));
+            }
+        }
+        for (k, n) in listed {
+            let have = found.get(k).map_or(0, Vec::len);
+            if have < *n {
+                self.fail(format!(
+                    "{rule}: {list} allows `{}` {n} time(s), the code has {have}; update the list",
+                    show(k)
+                ));
+            }
+        }
+    }
+
+    /// Direct dependencies of every workspace package, exactly.
+    fn deps(&mut self) {
+        let out = self.cargo().args(["metadata", "--format-version", "1", "--no-deps", "--locked"]).output();
+        let out = match out {
+            Ok(o) if o.status.success() => o,
+            _ => return self.fail("deps: cargo metadata failed".into()),
+        };
+        let meta: serde_json::Value = serde_json::from_slice(&out.stdout).expect("cargo metadata json");
+        let mut have = BTreeSet::new();
+        for p in meta["packages"].as_array().into_iter().flatten() {
+            let pkg = p["name"].as_str().unwrap_or("?");
+            for d in p["dependencies"].as_array().into_iter().flatten() {
+                let kind = d["kind"].as_str().unwrap_or("normal");
+                have.insert(format!("{pkg} | {kind} | {}", d["name"].as_str().unwrap_or("?")));
+            }
+        }
+        let want: BTreeSet<String> =
+            read_list(&self.root, "deps.txt").into_iter().map(|(_, f)| f.join(" | ")).collect();
+        for d in have.difference(&want) {
+            self.fail(format!("deps: `{d}` is not in checks/deps.txt; a new dependency needs a reviewed entry there"));
+        }
+        for d in want.difference(&have) {
+            self.fail(format!("deps: checks/deps.txt lists `{d}`, which is not a dependency (remove it)"));
+        }
+    }
+
+    /// The verification table in DESIGN.md states the counts in verified.txt.
+    fn design_counts(&mut self) {
+        let design = std::fs::read_to_string(self.root.join("DESIGN.md")).expect("DESIGN.md");
+        let mut table: BTreeMap<String, u64> = BTreeMap::new();
+        let mut total = None;
+        for l in design.lines() {
+            let cells: Vec<&str> = l.split('|').map(str::trim).collect();
+            if cells.len() < 3 {
+                continue;
+            }
+            let num = cells[2].trim_matches('*').parse::<u64>().ok();
+            if let (Some(name), Some(n)) = (cells[1].strip_prefix('`').and_then(|c| c.strip_suffix('`')), num) {
+                table.insert(name.to_string(), n);
+            } else if cells[1] == "**total**" {
+                total = num;
+            }
+        }
+        let verified = self.verified();
+        let mut sum = 0;
+        for v in &verified {
+            sum += v.count;
+            if table.get(&v.name) != Some(&v.count) {
+                self.fail(format!(
+                    "design: DESIGN.md's verification table must say `{}` has {} verified items (checks/verified.txt)",
+                    v.name, v.count
+                ));
+            }
+        }
+        for name in table.keys() {
+            if !verified.iter().any(|v| &v.name == name) {
+                self.fail(format!(
+                    "design: DESIGN.md's verification table lists `{name}`, which checks/verified.txt does not"
+                ));
+            }
+        }
+        if total != Some(sum) {
+            self.fail(format!("design: DESIGN.md's verification table total must be {sum}"));
+        }
+    }
+
+    /// BACKLOG.md: `## Now` (at most 3 items, each with an owner and a done
+    /// condition), `## Next` (at most 7, ranked, each with a done condition),
+    /// `## Later` (at most 20). Items are `- **Title.**` bullets.
+    fn backlog(&mut self) {
+        let text = std::fs::read_to_string(self.root.join("BACKLOG.md")).expect("BACKLOG.md");
+        let mut sections: Vec<(String, Vec<String>)> = Vec::new();
+        for l in text.lines() {
+            if let Some(h) = l.strip_prefix("## ") {
+                sections.push((h.trim().to_string(), Vec::new()));
+            } else if let Some((_, items)) = sections.last_mut() {
+                if l.starts_with("- ") {
+                    items.push(l.to_string());
+                } else if let Some(last) = items.last_mut() {
+                    last.push('\n');
+                    last.push_str(l);
+                }
+            }
+        }
+        let names: Vec<&str> = sections.iter().map(|(h, _)| h.as_str()).collect();
+        if names != ["Now", "Next", "Later"] {
+            return self.fail(format!("backlog: sections must be exactly Now, Next, Later (found {names:?})"));
+        }
+        let rules: [(usize, &[&str]); 3] = [(3, &["Owner:", "Done when:"]), (7, &["Done when:"]), (20, &[])];
+        let mut titles = BTreeSet::new();
+        for ((name, items), (max, needs)) in sections.iter().zip(rules) {
+            if items.len() > max {
+                self.fail(format!(
+                    "backlog: {name} has {} items, at most {max} allowed; finish, demote or merge items",
+                    items.len()
+                ));
+            }
+            for item in items {
+                let Some(title) = item.strip_prefix("- **").and_then(|t| t.split("**").next()) else {
+                    self.fail(format!("backlog: {name}: an item must start with `- **Title.**`: {}", first_line(item)));
+                    continue;
+                };
+                if !titles.insert(title.to_string()) {
+                    self.fail(format!("backlog: duplicate item `{title}`"));
+                }
+                for n in needs {
+                    if !item.contains(n) {
+                        self.fail(format!("backlog: {name}: `{title}` needs `{n}`"));
+                    }
+                }
+            }
+        }
+    }
+
+    fn ratchet(&mut self, bless: bool) {
+        eprintln!("xtask: glue lint ratchet");
+        let mut cmd = self.cargo();
+        cmd.args(["clippy", "-p", GLUE, "--lib", "--locked", "--message-format=json", "--"]);
+        for l in RATCHET {
+            cmd.args(["-W", l]);
+        }
+        let out = match cmd.stderr(Stdio::null()).output() {
+            Ok(o) if o.status.success() => o,
+            _ => return self.fail("ratchet: clippy failed".into()),
+        };
+        let mut have: BTreeMap<String, u64> = RATCHET.iter().map(|l| (l.to_string(), 0)).collect();
+        for line in out.stdout.split(|b| *b == b'\n') {
+            let Ok(m) = serde_json::from_slice::<serde_json::Value>(line) else { continue };
+            if m["reason"] != "compiler-message" {
+                continue;
+            }
+            // Path dependencies are linted too; count only the glue's own files.
+            let primary = m["message"]["spans"].as_array().into_iter().flatten().find(|s| s["is_primary"] == true);
+            let in_glue = primary.and_then(|s| s["file_name"].as_str()).is_some_and(|f| f.starts_with(GLUE_SRC));
+            if let Some(n) = m["message"]["code"]["code"].as_str().and_then(|c| have.get_mut(c)).filter(|_| in_glue) {
+                *n += 1;
+            }
+        }
+        let want: BTreeMap<String, u64> = read_list(&self.root, "ratchet.txt")
+            .into_iter()
+            .map(|(n, f)| match f.as_slice() {
+                [lint, count] => {
+                    (lint.clone(), count.parse().unwrap_or_else(|_| panic!("checks/ratchet.txt:{n}: bad count")))
+                },
+                _ => panic!("checks/ratchet.txt:{n}: expected `lint | count`"),
+            })
+            .collect();
+        let mut up = false;
+        let mut down = false;
+        for (lint, n) in &have {
+            let w = want.get(lint).copied().unwrap_or(0);
+            if *n > w {
+                up = true;
+                self.fail(format!(
+                    "ratchet: {lint} went up in {GLUE} from {w} to {n}; see `cargo clippy -p {GLUE} --lib -- -W {lint}`"
+                ));
+            } else if *n < w {
+                down = true;
+            }
+        }
+        if want.keys().any(|k| !have.contains_key(k)) {
+            self.fail("ratchet: checks/ratchet.txt lists a lint the xtask does not count".into());
+        }
+        if down && !up {
+            if bless {
+                let mut text = String::from(
+                    "# Restriction-lint counts in the unverified glue (`clank` library).\n\
+                     # Each may only go down. `cargo xtask lint --bless` writes lower counts.\n",
+                );
+                for (lint, n) in &have {
+                    text.push_str(&format!("{lint} | {n}\n"));
+                }
+                std::fs::write(self.root.join("checks/ratchet.txt"), text).expect("write ratchet.txt");
+                eprintln!("xtask: ratchet lowered");
+            } else {
+                self.fail("ratchet: counts went down; run `cargo xtask lint --bless` to lock that in".into());
+            }
+        }
+    }
+
+    fn verify(&mut self) {
+        let mut path = std::env::var_os("PATH").unwrap_or_default();
+        let home = std::env::var_os("VERUS_HOME").map(PathBuf::from).or_else(|| {
+            let base = PathBuf::from(std::env::var_os("HOME")?).join(".local/verus");
+            let mut dirs: Vec<PathBuf> =
+                std::fs::read_dir(base).ok()?.filter_map(|e| e.ok().map(|e| e.path())).collect();
+            dirs.sort();
+            dirs.into_iter().find(|d| d.join("cargo-verus").exists())
+        });
+        if let Some(h) = home {
+            let mut p = std::env::split_paths(&path).collect::<Vec<_>>();
+            p.insert(0, h);
+            path = std::env::join_paths(p).expect("PATH");
+        }
+        for v in self.verified() {
+            eprintln!("xtask: verify {} ...", v.name);
+            let out =
+                self.cargo().current_dir(self.root.join(&v.dir)).env("PATH", &path).args(["verus", "verify"]).output();
+            let out = match out {
+                Ok(o) => o,
+                Err(e) => return self.fail(format!("verify: could not run cargo verus: {e}")),
+            };
+            // Verus prints one results line on stdout per crate it verifies,
+            // in dependency order (vstd first), so the crate itself is last.
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let text = format!("{stdout}{}", String::from_utf8_lossy(&out.stderr));
+            let result =
+                stdout.lines().filter_map(|l| l.trim_start().strip_prefix("verification results:: ")).next_back().map(
+                    |rest| {
+                        let nums: Vec<u64> =
+                            rest.split(|c: char| !c.is_ascii_digit()).filter_map(|s| s.parse().ok()).collect();
+                        (nums.first().copied(), nums.get(1).copied())
+                    },
+                );
+            match result {
+                Some((Some(n), Some(0))) if out.status.success() && n == v.count => eprintln!("xtask:   {n} verified"),
+                Some((Some(n), Some(0))) if out.status.success() => self.fail(format!(
+                    "verify: {} has {n} verified items, checks/verified.txt says {}; update it and DESIGN.md",
+                    v.name, v.count
+                )),
+                _ => {
+                    eprintln!("{text}");
+                    self.fail(format!("verify: {} failed (output above)", v.name));
+                },
+            }
+        }
+    }
+
+    fn test(&mut self) {
+        let mut cmd = self.cargo();
+        cmd.args(["test", "--release", "--workspace", "--locked"]);
+        self.run("cargo test --release --workspace", cmd);
+    }
+}
+
+fn first_line(s: &str) -> &str {
+    s.lines().next().unwrap_or("")
+}

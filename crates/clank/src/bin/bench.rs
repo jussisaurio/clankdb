@@ -4,6 +4,8 @@
 //! full durability: ClankDB syncs every group commit with F_FULLFSYNC on
 //! macOS (fdatasync elsewhere); SQLite runs in WAL mode with
 //! `synchronous=FULL` and `fullfsync=ON`.
+#![forbid(unsafe_code)]
+#![expect(clippy::disallowed_methods, reason = "benchmark driver")]
 use clank::{Database, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
@@ -32,7 +34,14 @@ struct Args {
 }
 
 fn args() -> Args {
-    let mut a = Args { rows: 1_000_000, threads: 8, commits: 2000, lookups: 200_000, ranges: 20_000, sqlite: cfg!(feature = "sqlite-bench") };
+    let mut a = Args {
+        rows: 1_000_000,
+        threads: 8,
+        commits: 2000,
+        lookups: 200_000,
+        ranges: 20_000,
+        sqlite: cfg!(feature = "sqlite-bench"),
+    };
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < v.len() {
@@ -124,7 +133,8 @@ fn insert_sql(n: i64) -> String {
 fn bench_clank(a: &Args, dir: &Path) -> ClankRes {
     let db = Database::open(dir).unwrap();
     let mut c = db.connect();
-    c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, grp INTEGER NOT NULL, val INTEGER NOT NULL, name TEXT)").unwrap();
+    c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, grp INTEGER NOT NULL, val INTEGER NOT NULL, name TEXT)")
+        .unwrap();
 
     // 1. Bulk load: one transaction, multi-row INSERTs.
     let ins = insert_sql(BATCH);
@@ -233,8 +243,10 @@ fn bench_sqlite(a: &Args, dir: &Path) -> ClankRes {
     let path = dir.join("bench.sqlite");
     let open = || {
         let c = Connection::open(&path).unwrap();
-        c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA cache_size=-1000000;")
-            .unwrap();
+        c.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA cache_size=-1000000;",
+        )
+        .unwrap();
         c.busy_timeout(Duration::from_secs(60)).unwrap();
         c
     };
@@ -370,7 +382,12 @@ fn main() {
     let s = |f: fn(&ClankRes) -> Duration| sr.as_ref().map(f);
     let n = a.rows as usize;
     rep.add("bulk load (1 txn, 1000-row INSERTs)", "rows/s", per_sec(n, cr.load), s(|r| r.load).map(|d| per_sec(n, d)));
-    rep.add("point lookup, 1 thread", "queries/s", per_sec(a.lookups, cr.lookups), s(|r| r.lookups).map(|d| per_sec(a.lookups, d)));
+    rep.add(
+        "point lookup, 1 thread",
+        "queries/s",
+        per_sec(a.lookups, cr.lookups),
+        s(|r| r.lookups).map(|d| per_sec(a.lookups, d)),
+    );
     let pl = a.lookups / a.threads * a.threads;
     rep.add(
         &format!("point lookup, {} threads", a.threads),
@@ -378,7 +395,12 @@ fn main() {
         per_sec(pl, cr.lookups_par),
         s(|r| r.lookups_par).map(|d| per_sec(pl, d)),
     );
-    rep.add("range sum, 100 rows by pk", "queries/s", per_sec(a.ranges, cr.range), s(|r| r.range).map(|d| per_sec(a.ranges, d)));
+    rep.add(
+        "range sum, 100 rows by pk",
+        "queries/s",
+        per_sec(a.ranges, cr.range),
+        s(|r| r.range).map(|d| per_sec(a.ranges, d)),
+    );
     rep.add("scan + filter + agg (full table)", "rows/s", per_sec(n, cr.scan), s(|r| r.scan).map(|d| per_sec(n, d)));
     rep.add("GROUP BY 1000 groups (full table)", "rows/s", per_sec(n, cr.agg), s(|r| r.agg).map(|d| per_sec(n, d)));
     let nc = a.commits / a.threads * a.threads;

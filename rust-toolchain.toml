@@ -2,3 +2,4 @@
 # Pinned to the toolchain Verus verifies against, so the verified code and the
 # shipped binary are produced by the same compiler.
 channel = "1.100.0"
+components = ["rustfmt", "clippy"]

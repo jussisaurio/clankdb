@@ -163,12 +163,7 @@ impl Txn {
             writes.extend(t.ops.keys().map(|&key| GKey { table, key }));
             ops.push((table, t.ops.into_iter().map(|(key, row)| KeyOp { key, row }).collect()));
         }
-        Some(CommitJob {
-            req: CommitRequest { snapshot: self.snap.epoch, reads, writes },
-            ddl: self.ddl,
-            ops,
-            reply,
-        })
+        Some(CommitJob { req: CommitRequest { snapshot: self.snap.epoch, reads, writes }, ddl: self.ddl, ops, reply })
     }
 }
 
@@ -189,6 +184,7 @@ pub fn merge_ranges(mut v: Vec<KeyRange>) -> Vec<KeyRange> {
 }
 
 /// Commit a transaction through the pipeline; blocks until durable.
+#[expect(clippy::disallowed_methods, reason = "driver: listed in checks/effects.txt")]
 pub fn commit(txn: Txn, tx: &Sender<CMsg>) -> Result<u64> {
     let epoch = txn.snap.epoch;
     if txn.is_read_only() {

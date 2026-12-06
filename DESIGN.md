@@ -39,6 +39,27 @@ stated argument) that they preserve results.
    predicate `crash_ok`; recovery is proven correct for every disk image that
    satisfies it.
 
+## Top-level theorems
+
+The end state is four theorems about the whole engine. Each one composes
+kernel theorems that exist today with proofs of the state machines that
+drive them. The status is in brackets; BACKLOG.md has the work.
+
+1. **Durability.** After any crash that `crash_ok` allows, recovery yields
+   a prefix of the commit history that contains every acknowledged commit.
+   [Proven for the kernels: `recover`, the superblock pick, the codec. The
+   writer, checkpointer and recovery machines are in progress.]
+2. **Serializability.** The committed history equals `decisions` over the
+   arrival order, and `theorem_serializable` holds for it. [Proven for the
+   kernel. The read-set hypothesis is established by the glue.]
+3. **Query results.** A result equals the spec evaluation of its plan over
+   the snapshot that the query reads. [Proven for scans, filters,
+   projection and aggregation without GROUP BY. Binding and planning are
+   glue.]
+4. **Resources.** The engine stays within its memory limit and never aborts
+   on allocation failure: an over-budget query fails with an error.
+   [Planned.]
+
 ## Architecture
 
 ```text
@@ -64,6 +85,23 @@ key-sorted; `Tree::apply(ops)` means `apply_ops`; `Tree::scan(lo, hi)` returns
 leaf slices whose concatenation is exactly `entries_in_range`. A snapshot is
 an immutable value (catalog plus one tree per table), so readers never block
 and never see partial state.
+
+**Pluggable storage** (planned). The contract above becomes one verified
+`Storage` interface, and the engine reaches tables only through it. Two
+backends implement it:
+
+* **Memory**: the tree above. A checkpoint writes a full image.
+* **Paged**: the same COW B+tree with nodes in variable-size pages on the
+  `Vfs`. A node reference is either a node in memory or a page reference
+  that the buffer pool resolves (swizzling). A checkpoint is shadow paging:
+  write the changed nodes bottom-up, then switch the root in the manifest.
+  Open reads the root and replays the log tail through `apply_log_ops`; it
+  does not load the data. A page is reused only after the next checkpoint
+  is durable and no snapshot can reach the page.
+
+The buffer pool is a verified sans-I/O machine. Proven: it stays within its
+capacity, it never evicts a pinned frame, and a read returns the last write
+(refinement to an abstract map from page to bytes).
 
 ### Transactions (`clank-txn`)
 
@@ -106,6 +144,26 @@ interleaves I/O with logic. They are being moved into sans-I/O state machines
 (`step(event) -> commands`) whose properties (ack ⇒ durable, append-only,
 fail-stop, checkpoint/manifest ordering, recovery contiguity) are proven in
 Verus, with thin drivers executing the commands against the `Vfs`.
+
+### Memory limits (planned)
+
+`std::alloc::Allocator`, `Vec::new_in` and `Box::new_in` are stable in Rust
+1.100. `Rc::new_in`, `Arc::new_in` and `Vec::try_with_capacity_in` are not
+(`allocator_ext`).
+
+* A budget allocator counts the bytes it hands out and fails an allocation
+  that would exceed its limit. Budgets nest: query and transaction budgets
+  draw from the database budget. The buffer pool owns a fixed share.
+* Over budget, a query fails with an error and the database stays usable.
+  Spilling to storage comes later.
+* Verified code reserves with `try_reserve` before it pushes. The vstd
+  specs do not model capacity, so a stronger trusted `Vec` spec bridges the
+  gap (after a successful `try_reserve`, `push` within capacity does not
+  reallocate). It is listed in `checks/trust.txt`.
+* The state machines carry proven size bounds (pending writes, history,
+  buffer frames).
+* The library never sets `#[global_allocator]`; an application may.
+* Gap: `Arc` control blocks stay on the global allocator.
 
 ### Query execution
 
@@ -195,6 +253,33 @@ Run `cargo verus verify` in a crate directory (Verus at
   them joins). A second test runs joins, filters and DISTINCT on 60K-row
   tables to exercise the parallel paths.
 
+## Deterministic checks
+
+`cargo xtask lint | verify | test | all` (commands in CLAUDE.md). The rules
+are data in `checks/`. A rule fails when the code and its list differ in
+either direction, so each list is exact and every addition is a reviewed
+line:
+
+* `trust.txt`: everything Verus trusts in a verified crate (trusted
+  verifier attributes, `assume`, `admit`, `unsafe`, functions outside
+  `verus!`, public exec functions without `ensures`). A token-level scanner
+  finds them inside `verus!` bodies, which syn, tree-sitter and ast-grep
+  see only as opaque token trees.
+* `allows.txt`: every lint suppression.
+* `effects.txt` with `clippy.toml`: file system, `Vfs` I/O, threads,
+  clocks and blocking channels only in driver files; everything else is
+  sans-I/O.
+* `ratchet.txt`: counts of restriction lints (`unwrap`, indexing,
+  unchecked arithmetic, `as` casts, ...) in the unverified glue. They only
+  go down.
+* `deps.txt`: the direct dependencies of every crate.
+* `verified.txt`: the Verus item counts, which must also equal the table
+  under Verification status.
+* The shape of BACKLOG.md (Now, Next, Later, with limits).
+
+Also: rustfmt, and clippy with warnings as errors. CI
+(`.github/workflows/ci.yml`) and the git hooks in `.githooks` run them.
+
 ## Benchmarks
 
 `cargo run --release --bin clank-bench -- --rows 1000000 --threads 8`
@@ -220,7 +305,9 @@ Everything ClankDB's correctness relies on that is not machine-checked.
 and std (including `sort_by`/`par_sort_by` stability); rayon; sqlparser
 (a misparse yields a different query, never a crash in a kernel).
 
-**Trusted code inside verified crates.** Two `external_body` items:
+**Trusted code inside verified crates.** `checks/trust.txt` is the
+complete list, with reasons; `cargo xtask lint` checks it against the code.
+Two `external_body` items:
 * `clank_wal::crc32c`, with the uninterpreted spec `spec_crc32c`. No proof
   depends on CRC values.
 * `clank_exec::par_map`, the only scheduling code the proofs rely on. Its

@@ -31,8 +31,8 @@
 // Imports used only by ghost code look unused to plain rustc.
 #![allow(unused_imports)]
 pub mod leaf;
-pub mod tree;
 mod lemmas;
+pub mod tree;
 
 pub use leaf::*;
 pub use tree::*;

@@ -17,8 +17,8 @@ use super::join::{filter_rows, parse_from, run_joins};
 use crate::error::{Error, Result};
 use crate::txn::Txn;
 use clank_exec::{
-    distinct_rows, eval_in, eval_list_exec, eval_row, pred_exec, scalar_agg_leaves, scalar_agg_rows, split_key_range, select,
-    to_value, Acc, AggCall, EvalError, Expr, LeafRow, RowView, ScalarAgg, SelectPlan, ValuesRow,
+    distinct_rows, eval_in, eval_list_exec, eval_row, pred_exec, scalar_agg_leaves, scalar_agg_rows, select,
+    split_key_range, to_value, Acc, AggCall, EvalError, Expr, LeafRow, RowView, ScalarAgg, SelectPlan, ValuesRow,
 };
 use clank_spec::{TableDef, Value};
 use clank_store::LeafSlice;
@@ -149,13 +149,15 @@ impl AggPlan {
     fn init(&self) -> Vec<AggState> {
         self.funcs
             .iter()
-            .map(|&(f, _, distinct)| {
-                if distinct {
-                    AggState::Distinct(HashSet::new(), Acc::new(f))
-                } else {
-                    AggState::Plain(Acc::new(f))
-                }
-            })
+            .map(
+                |&(f, _, distinct)| {
+                    if distinct {
+                        AggState::Distinct(HashSet::new(), Acc::new(f))
+                    } else {
+                        AggState::Plain(Acc::new(f))
+                    }
+                },
+            )
             .collect()
     }
 }
@@ -687,7 +689,9 @@ fn run_select(txn: &mut Txn, s: &ast::Select, q: &ast::Query, params: &[Value]) 
                 }
                 i as usize - 1
             },
-            ast::Expr::Identifier(id) if alias_pos(&items, &id.value).is_some() => alias_pos(&items, &id.value).unwrap(),
+            ast::Expr::Identifier(id) if alias_pos(&items, &id.value).is_some() => {
+                alias_pos(&items, &id.value).unwrap()
+            },
             e => {
                 let b = bind_out(e, &mut ctx)?;
                 match proj.iter().position(|p| expr_eq(p, &b)) {
@@ -761,11 +765,8 @@ fn run_select(txn: &mut Txn, s: &ast::Select, q: &ast::Query, params: &[Value]) 
     }
     let start = (offset as usize).min(rows.len());
     let end = limit.map_or(rows.len(), |l| start.saturating_add(l as usize).min(rows.len()));
-    let mut rows: Vec<Vec<Value>> = if start == 0 && end == rows.len() {
-        rows
-    } else {
-        rows.drain(start..end).collect()
-    };
+    let mut rows: Vec<Vec<Value>> =
+        if start == 0 && end == rows.len() { rows } else { rows.drain(start..end).collect() };
     if nproj > nout {
         for r in &mut rows {
             r.truncate(nout);

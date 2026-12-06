@@ -164,13 +164,7 @@ mod tests {
     use super::*;
 
     fn sample() -> Superblock {
-        Superblock {
-            seq: 42,
-            ckpt_epoch: 0x1122_3344_5566_7788,
-            ckpt_id: 3,
-            ckpt_blocks: u64::MAX,
-            log_gen: 9,
-        }
+        Superblock { seq: 42, ckpt_epoch: 0x1122_3344_5566_7788, ckpt_id: 3, ckpt_blocks: u64::MAX, log_gen: 9 }
     }
 
     #[test]

@@ -208,10 +208,8 @@ impl<'a> Binder<'a> {
             V::Boolean(b) => Value::Bool(*b),
             V::Null => Value::Null,
             V::Placeholder(p) => {
-                let n: usize = p
-                    .trim_start_matches(['?', '$'])
-                    .parse()
-                    .map_err(|_| Error::Bind(format!("bad parameter {p}")))?;
+                let n: usize =
+                    p.trim_start_matches(['?', '$']).parse().map_err(|_| Error::Bind(format!("bad parameter {p}")))?;
                 self.params
                     .get(n.wrapping_sub(1))
                     .cloned()
@@ -375,7 +373,12 @@ pub fn col_type(dt: &ast::DataType) -> Result<ColType> {
         D::Int(_) | D::Integer(_) | D::BigInt(_) | D::SmallInt(_) | D::TinyInt(_) | D::Int8(_) | D::Int64 => {
             ColType::Int
         },
-        D::Text | D::Varchar(_) | D::Char(_) | D::Character(_) | D::CharacterVarying(_) | D::String(_)
+        D::Text
+        | D::Varchar(_)
+        | D::Char(_)
+        | D::Character(_)
+        | D::CharacterVarying(_)
+        | D::String(_)
         | D::Nvarchar(_) => ColType::Text,
         other => return Err(Error::Unsupported(format!("column type {other} (supported: INTEGER, TEXT)"))),
     })

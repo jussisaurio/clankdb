@@ -1078,10 +1078,10 @@ mod tests {
     fn sample() -> Vec<EpochRecord> {
         vec![
             rec(1, 10),
-            rec(2, 5000),                    // 2 blocks
-            rec(3, PAYLOAD_MAX - 46),        // exactly one full block
-            rec(4, PAYLOAD_MAX - 45),        // one byte into a second block
-            rec(5, 3 * PAYLOAD_MAX),         // 4 blocks
+            rec(2, 5000),             // 2 blocks
+            rec(3, PAYLOAD_MAX - 46), // exactly one full block
+            rec(4, PAYLOAD_MAX - 45), // one byte into a second block
+            rec(5, 3 * PAYLOAD_MAX),  // 4 blocks
             rec(6, 0),
         ]
     }

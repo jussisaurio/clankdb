@@ -32,7 +32,11 @@ impl Catalog {
     }
 
     pub fn lookup(&self, name: &str) -> Option<&Arc<TableDef>> {
-        let id = if name.bytes().any(|b| b.is_ascii_uppercase()) { self.names.get(&norm(name)) } else { self.names.get(name) };
+        let id = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            self.names.get(&norm(name))
+        } else {
+            self.names.get(name)
+        };
         id.and_then(|id| self.tables.get(id))
     }
 

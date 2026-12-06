@@ -22,8 +22,7 @@ use sqlparser::tokenizer::{Token, Tokenizer};
 /// explicit `?N`/`$N` seen so far in that statement.
 pub fn parse(sql: &str) -> Result<Vec<Statement>> {
     let dialect = GenericDialect {};
-    let mut tokens =
-        Tokenizer::new(&dialect, sql).tokenize_with_location().map_err(|e| Error::Parse(e.to_string()))?;
+    let mut tokens = Tokenizer::new(&dialect, sql).tokenize_with_location().map_err(|e| Error::Parse(e.to_string()))?;
     let mut next = 1usize;
     for t in &mut tokens {
         match &mut t.token {
@@ -40,10 +39,7 @@ pub fn parse(sql: &str) -> Result<Vec<Statement>> {
             _ => {},
         }
     }
-    Parser::new(&dialect)
-        .with_tokens_with_locations(tokens)
-        .parse_statements()
-        .map_err(|e| Error::Parse(e.to_string()))
+    Parser::new(&dialect).with_tokens_with_locations(tokens).parse_statements().map_err(|e| Error::Parse(e.to_string()))
 }
 
 /// What a statement produced.

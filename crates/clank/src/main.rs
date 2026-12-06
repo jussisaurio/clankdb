@@ -1,4 +1,6 @@
 //! `clank [DIR]`: an interactive SQL shell.
+#![forbid(unsafe_code)]
+#![expect(clippy::disallowed_methods, reason = "shell driver")]
 use clank::{Database, Output, QueryResult, Value};
 use std::io::{BufRead, Write};
 use std::time::Instant;

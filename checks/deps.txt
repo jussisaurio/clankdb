@@ -1,0 +1,29 @@
+# Direct dependencies of every workspace package. A new dependency is a
+# reviewed decision: add it here in the same commit.
+#
+# package | kind | dependency
+clank | dev | rand
+clank | dev | rusqlite
+clank | dev | tempfile
+clank | normal | arc-swap
+clank | normal | clank-exec
+clank | normal | clank-spec
+clank | normal | clank-store
+clank | normal | clank-txn
+clank | normal | clank-wal
+clank | normal | rayon
+clank | normal | rusqlite
+clank | normal | sqlparser
+clank-exec | normal | clank-spec
+clank-exec | normal | clank-store
+clank-exec | normal | rayon
+clank-exec | normal | vstd
+clank-spec | normal | vstd
+clank-store | normal | clank-spec
+clank-store | normal | vstd
+clank-txn | normal | clank-spec
+clank-txn | normal | vstd
+clank-wal | normal | clank-spec
+clank-wal | normal | vstd
+xtask | normal | proc-macro2
+xtask | normal | serde_json

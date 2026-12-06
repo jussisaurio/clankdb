@@ -1,4 +1,5 @@
 //! Concurrency: invariants that hold only under serializable isolation.
+#![expect(clippy::disallowed_methods, reason = "test driver")]
 use clank::vfs::{SimVfs, StdVfs, Vfs};
 use clank::{Database, Error, Options, Value};
 use std::sync::atomic::{AtomicU64, Ordering};

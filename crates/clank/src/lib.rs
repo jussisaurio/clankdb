@@ -15,6 +15,7 @@
 //! snapshots; one committer thread validates them in deterministic epoch
 //! batches (proved serializable), a log thread makes each epoch durable with
 //! one fsync, and only then is the new snapshot published.
+#![forbid(unsafe_code)]
 pub mod catalog;
 pub mod commit;
 pub mod durability;
@@ -87,6 +88,7 @@ struct Core {
 }
 
 impl Core {
+    #[expect(clippy::disallowed_methods, reason = "driver: listed in checks/effects.txt")]
     fn checkpoint(&self) -> Result<()> {
         let mut ck = self.ckpt.lock().unwrap();
         self.poison.check()?;
@@ -158,6 +160,7 @@ impl Database {
         Self::open_info(vfs, opts).map(|(db, _)| db)
     }
 
+    #[expect(clippy::disallowed_methods, reason = "driver: listed in checks/effects.txt")]
     pub fn open_info(vfs: Arc<dyn Vfs>, opts: Options) -> Result<(Database, OpenInfo)> {
         let rec = durability::open_and_recover(&*vfs)?;
         let info = OpenInfo { replayed_records: rec.replayed_records, epoch: rec.state.epoch };

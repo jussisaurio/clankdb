@@ -7,6 +7,7 @@
 //! * `Vfs::sync_dir` makes previous creations and removals durable.
 //! * Anything not yet synced may, at a crash, be lost, applied, or torn at
 //!   sector (512 B) granularity, independently per write.
+#![expect(clippy::disallowed_methods, clippy::disallowed_types, reason = "driver: listed in checks/effects.txt")]
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -92,12 +93,8 @@ impl Vfs for StdVfs {
     }
 
     fn create(&self, name: &str) -> io::Result<Arc<dyn VFile>> {
-        let f = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(self.dir.join(name))?;
+        let f =
+            std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(self.dir.join(name))?;
         Ok(Arc::new(StdFile(f)))
     }
 

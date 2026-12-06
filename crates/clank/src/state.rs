@@ -44,10 +44,7 @@ fn flush(state: &mut DbState, table: u32, run: &mut Vec<KeyOp>) -> Result<()> {
     if run.is_empty() {
         return Ok(());
     }
-    let tree = state
-        .trees
-        .get(&table)
-        .ok_or_else(|| Error::Corrupt(format!("write to unknown table {table}")))?;
+    let tree = state.trees.get(&table).ok_or_else(|| Error::Corrupt(format!("write to unknown table {table}")))?;
     // Certifying check: establishes `ops_sorted` and `ops_fit` for the
     // verified `apply`.
     if !ops_valid(run, tree.schema_exec()) {

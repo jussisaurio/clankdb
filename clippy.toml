@@ -1,0 +1,42 @@
+# Effects (file system, IO through the Vfs, threads, clocks, blocking
+# channels) are allowed only in driver files. `checks/effects.txt` lists
+# them, and `cargo xtask lint` rejects `allow(clippy::disallowed_*)`
+# anywhere else. Everything else stays sans-I/O.
+disallowed-methods = [
+    { path = "std::fs::read", reason = "effects belong in driver files (checks/effects.txt)" },
+    { path = "std::fs::write", reason = "effects belong in driver files (checks/effects.txt)" },
+    { path = "std::fs::read_dir", reason = "effects belong in driver files (checks/effects.txt)" },
+    { path = "std::fs::create_dir_all", reason = "effects belong in driver files (checks/effects.txt)" },
+    { path = "std::fs::remove_file", reason = "effects belong in driver files (checks/effects.txt)" },
+    { path = "std::fs::remove_dir_all", reason = "effects belong in driver files (checks/effects.txt)" },
+    { path = "std::fs::rename", reason = "effects belong in driver files (checks/effects.txt)" },
+    { path = "std::fs::metadata", reason = "effects belong in driver files (checks/effects.txt)" },
+    { path = "std::fs::read_to_string", reason = "effects belong in driver files (checks/effects.txt)" },
+    { path = "std::fs::copy", reason = "effects belong in driver files (checks/effects.txt)" },
+    { path = "std::fs::create_dir", reason = "effects belong in driver files (checks/effects.txt)" },
+    { path = "std::process::Command::new", reason = "effects belong in driver files (checks/effects.txt)" },
+    { path = "std::thread::spawn", reason = "effects belong in driver files (checks/effects.txt)" },
+    { path = "std::thread::scope", reason = "effects belong in driver files (checks/effects.txt)" },
+    { path = "std::thread::sleep", reason = "effects belong in driver files (checks/effects.txt)" },
+    { path = "std::thread::Builder::spawn", reason = "effects belong in driver files (checks/effects.txt)" },
+    { path = "std::time::Instant::now", reason = "time is an input: effects belong in driver files (checks/effects.txt)" },
+    { path = "std::time::SystemTime::now", reason = "time is an input: effects belong in driver files (checks/effects.txt)" },
+    { path = "std::sync::mpsc::channel", reason = "effects belong in driver files (checks/effects.txt)" },
+    { path = "std::sync::mpsc::sync_channel", reason = "effects belong in driver files (checks/effects.txt)" },
+    { path = "clank::vfs::Vfs::open", reason = "IO: only drivers execute Vfs commands (checks/effects.txt)" },
+    { path = "clank::vfs::Vfs::create", reason = "IO: only drivers execute Vfs commands (checks/effects.txt)" },
+    { path = "clank::vfs::Vfs::exists", reason = "IO: only drivers execute Vfs commands (checks/effects.txt)" },
+    { path = "clank::vfs::Vfs::remove", reason = "IO: only drivers execute Vfs commands (checks/effects.txt)" },
+    { path = "clank::vfs::Vfs::list", reason = "IO: only drivers execute Vfs commands (checks/effects.txt)" },
+    { path = "clank::vfs::Vfs::sync_dir", reason = "IO: only drivers execute Vfs commands (checks/effects.txt)" },
+    { path = "clank::vfs::VFile::read_at", reason = "IO: only drivers execute Vfs commands (checks/effects.txt)" },
+    { path = "clank::vfs::VFile::write_at", reason = "IO: only drivers execute Vfs commands (checks/effects.txt)" },
+    { path = "clank::vfs::VFile::sync", reason = "IO: only drivers execute Vfs commands (checks/effects.txt)" },
+    { path = "clank::vfs::VFile::len", reason = "IO: only drivers execute Vfs commands (checks/effects.txt)" },
+    { path = "clank::vfs::VFile::read_all", reason = "IO: only drivers execute Vfs commands (checks/effects.txt)" },
+]
+disallowed-types = [
+    { path = "std::fs::File", reason = "effects belong in driver files (checks/effects.txt)" },
+    { path = "std::fs::OpenOptions", reason = "effects belong in driver files (checks/effects.txt)" },
+    { path = "std::sync::Condvar", reason = "blocking: effects belong in driver files (checks/effects.txt)" },
+]

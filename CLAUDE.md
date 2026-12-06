@@ -1,0 +1,47 @@
+# ClankDB
+
+A proof-first in-process SQL database. Read `DESIGN.md` (architecture,
+top-level theorems, trust ledger) and `BACKLOG.md` (what to work on).
+
+## Commands
+
+* `cargo xtask lint`: formatting, clippy with warnings as errors, and every
+  rule in `checks/`. Run it before each commit (the pre-commit hook does).
+* `cargo xtask verify`: Verus on each verified crate. The counts must equal
+  `checks/verified.txt`.
+* `cargo xtask test`: the release test suite. Deep runs:
+  `CLANK_CRASH_SEEDS=2000 CLANK_DIFF_SEEDS=2000 cargo xtask test`.
+* `cargo xtask all`: lint, verify, test (the pre-push hook and CI).
+* `cargo xtask scan`: print the trust markers and lint suppressions in the
+  code, in the format of the lists in `checks/`.
+* Enable the hooks once per clone: `git config core.hooksPath .githooks`.
+
+Verus is found through `$VERUS_HOME`, or else `~/.local/verus/verus-*`.
+The Rust toolchain is pinned to the one Verus uses (`rust-toolchain.toml`).
+
+## Rules
+
+`cargo xtask lint` enforces all of these. Each list in `checks/` must match
+the code exactly, so an addition is always a visible, reviewed line.
+
+* **Trust** (`checks/trust.txt`): every `external_body` and other trusted
+  verifier attribute, `assume`, `admit`, `unsafe`, function outside
+  `verus!`, and public exec function without `ensures` in a verified crate,
+  with a reason. Shrink this list; do not grow it to make a proof pass.
+* **Suppressions** (`checks/allows.txt`): every `allow`/`expect` attribute.
+  Fix the code instead of adding one.
+* **Effects** (`checks/effects.txt`, `clippy.toml`): file system, `Vfs`
+  I/O, threads, clocks and blocking channels only in driver files. Logic is
+  a sans-I/O state machine that a driver runs.
+* **Glue ratchet** (`checks/ratchet.txt`): counts of `unwrap`, indexing,
+  unchecked arithmetic, `as` casts and other restriction lints in the
+  unverified `clank` library. They never go up; `cargo xtask lint --bless`
+  records decreases.
+* **Dependencies** (`checks/deps.txt`): the exact direct dependencies.
+* **Verified counts** (`checks/verified.txt`): equal to the Verus output and
+  to the table in `DESIGN.md`.
+* **Backlog** (`BACKLOG.md`): Now (at most 3, with `Owner:` and
+  `Done when:`), Next (at most 7, ranked, with `Done when:`), Later (at most
+  20).
+* No `dbg!`, `todo!` or `unimplemented!` anywhere, and no `unsafe` in the
+  glue.

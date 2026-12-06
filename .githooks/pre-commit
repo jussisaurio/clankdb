@@ -1,0 +1,4 @@
+#!/bin/sh
+# Deterministic checks before every commit (formatting, clippy, checks/*).
+# Enable once per clone: git config core.hooksPath .githooks
+exec cargo xtask lint

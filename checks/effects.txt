@@ -1,0 +1,17 @@
+# Driver files: the only places allowed to perform effects (file system,
+# Vfs I/O, threads, clocks, blocking channels; see clippy.toml). Each needs
+# an `expect(clippy::disallowed_methods/types)` attribute, and
+# `cargo xtask lint` rejects such attributes anywhere else. A library root
+# (src/lib.rs) may only permit effects on single items, not crate-wide.
+# Logic belongs in sans-I/O code that these files drive.
+#
+# file, or directory prefix ending in /
+crates/clank/src/vfs.rs
+crates/clank/src/durability.rs
+crates/clank/src/commit.rs
+crates/clank/src/lib.rs
+crates/clank/src/txn.rs
+crates/clank/src/main.rs
+crates/clank/src/bin/bench.rs
+crates/clank/tests/
+crates/xtask/src/main.rs
