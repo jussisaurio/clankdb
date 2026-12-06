@@ -5,6 +5,17 @@
 //! pure function of the bytes on disk, and is proven to return a prefix of
 //! the logged records that contains every record that was durable, under the
 //! crash model stated in `frame::crash_ok`.
+// Verus-friendly idioms that clippy flags: an explicit `match` instead of
+// `matches!`/`Option::map`, `x = x + 1`, `&Vec` parameters (their view is
+// what the specs talk about).
+#![allow(
+    clippy::match_like_matches_macro,
+    clippy::manual_map,
+    clippy::assign_op_pattern,
+    clippy::ptr_arg,
+    clippy::collapsible_match,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub mod codec;
 pub mod crc;
 pub mod frame;

@@ -25,7 +25,8 @@ stated argument) that they preserve results.
 4. **Determinism.** Commit order is a pure function of arrival order
    (epoch-batched OCC). Parallel scans and aggregations combine morsel results
    in scan order, and aggregates are order-independent (exact SUM that errors
-   only if the final value is out of range), so results — including which
+   only if the final value is out of range; merging per-morsel accumulators
+   is proven equal to the sequential fold), so results — including which
    error is reported — do not depend on scheduling.
 5. **Optimizations carry theorems.** Restricting a scan to the extracted key
    range is proven not to change a successful result
@@ -47,7 +48,7 @@ stated argument) that they preserve results.
             │ commit pipeline: committer thread ─▶ log thread (group commit) ─▶ publish │
             │ durability: MANIFEST, log.<g>, ckpt.<i>, recovery, checkpoints, Vfs      │
             └──────────────────────────────────────────────────────────────────────────┘
-  verified:   clank-exec   eval, select, extract_key_range, (join: in progress)
+  verified:   clank-exec   eval, select, split_key_range, aggregates, (join: in progress)
               clank-store  PAX leaves, persistent COW B+tree
               clank-txn    validate_batch, coalesce, theorem_serializable
               clank-wal    record codec, block framing, recover, superblock
@@ -120,6 +121,13 @@ Verus, with thin drivers executing the commands against the `Vfs`.
   ≥ 32K rows; results are concatenated or merged in scan order.
 * **Aggregation**: COUNT/SUM/MIN/MAX (± DISTINCT), GROUP BY, HAVING (a
   predicate over the aggregation output row). Groups are emitted in key order.
+  Each aggregate is a verified accumulator (`clank_exec::Acc`): `update`
+  refines one step of a left fold over the argument values, `finish` refines
+  the SQL result, and `merge` refines the combination of two folds.
+  `lemma_fold_merge` proves that merging the folds of `a` and `b` equals the
+  fold of `a ++ b`. MIN/MAX use a total order on values that is proven to be
+  strict and total (bytewise text order included). DISTINCT keeps a hash set
+  of the values seen and passes each new value to the accumulator once.
 * **DISTINCT**: first occurrences in order, NULLs equal; applied before
   ORDER BY, which must use output columns only.
 * **Joins**: left-deep chains of inner, LEFT and comma/CROSS joins. Each step
@@ -153,8 +161,8 @@ evaluating it as a residual on all pairs.
 | `clank-store` | 126 | PAX leaf and COW B+tree refine `entries`/`apply_ops`/`entries_in_range`       |
 | `clank-txn`   |  73 | `validate_batch`, `coalesce`, `theorem_serializable`                          |
 | `clank-wal`   | 126 | codec round-trip, block framing, `recover` under `crash_ok`, superblock pick  |
-| `clank-exec`  |  79 | `eval`, `select`, `pred_exec`, `split_key_range`, `lemma_split_restrict`      |
-| **total**     | **434** | 0 errors; one `external_body` (`crc32c`)                                  |
+| `clank-exec`  | 120 | `eval`, `select`, `pred_exec`, `split_key_range`, `lemma_split_restrict`, aggregate accumulators, `lemma_fold_merge` |
+| **total**     | **475** | 0 errors; one `external_body` (`crc32c`)                                  |
 
 Run `cargo verus verify` in a crate directory (Verus at
 `~/.local/verus/verus-arm64-macos`, vstd pinned in the workspace manifest).
@@ -218,10 +226,15 @@ Also: the OS honours `F_FULLFSYNC`/`fdatasync` and directory fsync.
 **Unverified engine glue** (`crates/clank`):
 * SQL binding and planning, including the join planning rule above (a prose
   proof, tested differentially) and `pred_total`'s use for pushdown;
-* aggregation state machines (`update`/`merge`/`finish` in `query.rs`), sort
-  comparators, LIMIT/OFFSET, DISTINCT placement;
-* morsel-parallel equivalence: combining per-morsel results in scan order is
-  argued, not proven, to equal the sequential evaluation;
+* grouping (the hash map from group key to accumulators), the DISTINCT
+  value sets, sort comparators, LIMIT/OFFSET, DISTINCT placement;
+* morsel-parallel equivalence at the query level. The accumulator algebra
+  is proven (`lemma_fold_merge`; `lemma_step_err`: within the capacity bound
+  of 2^63 − 1 inputs, whether a step fails does not depend on the state, so
+  each morsel's first error is the sequential error at that row;
+  `lemma_merge_comm`). The argument that the per-row loop (predicate,
+  argument evaluation, then each aggregate in order) composes these into the
+  sequential result is prose;
 * read-set recording in `Txn` — the well-formedness hypothesis of
   `theorem_serializable` (every key a transaction's writes depend on lies in
   a recorded read range);

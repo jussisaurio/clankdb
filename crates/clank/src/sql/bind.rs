@@ -52,14 +52,8 @@ impl Scope {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AggFunc {
-    CountStar,
-    Count,
-    Sum,
-    Min,
-    Max,
-}
+/// Aggregate functions: the verified kernel's `AggFn`.
+pub use clank_exec::AggFn as AggFunc;
 
 #[derive(Clone, Debug)]
 pub struct AggSpec {

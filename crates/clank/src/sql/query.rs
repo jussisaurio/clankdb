@@ -17,8 +17,8 @@ use super::join::{filter_rows, parse_from, run_joins};
 use crate::error::{Error, Result};
 use crate::txn::Txn;
 use clank_exec::{
-    distinct_rows, eval_in, eval_list_exec, eval_row, pred_exec, split_key_range, select, to_value, EvalError, Expr, LeafRow, RowView,
-    SelectPlan, ValuesRow,
+    distinct_rows, eval_in, eval_list_exec, eval_row, pred_exec, split_key_range, select, to_value, Acc, EvalError, Expr, LeafRow,
+    RowView, SelectPlan, ValuesRow,
 };
 use clank_spec::{TableDef, Value};
 use clank_store::LeafSlice;
@@ -115,13 +115,13 @@ pub fn project(src: Source, proj: Vec<Expr>, limit: Option<u64>) -> Result<Vec<V
 
 // ---------------------------------------------------------------- aggregation
 
-#[derive(Clone, Debug)]
+/// State of one aggregate (in one group). A plain aggregate is the verified
+/// accumulator (`clank_exec::agg`). DISTINCT also keeps the values seen and
+/// passes only new ones to the accumulator; the order in which they arrive
+/// does not change the result (`lemma_merge_comm`).
 enum AggState {
-    Count(i64),
-    Sum { acc: i128, any: bool },
-    Min(Option<Value>),
-    Max(Option<Value>),
-    Distinct(HashSet<Value>),
+    Plain(Acc),
+    Distinct(HashSet<Value>, Acc),
 }
 
 struct AggPlan {
@@ -149,111 +149,57 @@ impl AggPlan {
     fn init(&self) -> Vec<AggState> {
         self.funcs
             .iter()
-            .map(|&(f, _, distinct)| match (f, distinct) {
-                (_, true) => AggState::Distinct(HashSet::new()),
-                (AggFunc::CountStar | AggFunc::Count, _) => AggState::Count(0),
-                (AggFunc::Sum, _) => AggState::Sum { acc: 0, any: false },
-                (AggFunc::Min, _) => AggState::Min(None),
-                (AggFunc::Max, _) => AggState::Max(None),
+            .map(|&(f, _, distinct)| {
+                if distinct {
+                    AggState::Distinct(HashSet::new(), Acc::new(f))
+                } else {
+                    AggState::Plain(Acc::new(f))
+                }
             })
             .collect()
     }
 }
 
-fn update(st: &mut AggState, f: AggFunc, v: Option<&Value>) -> std::result::Result<(), EvalError> {
-    let v = match v {
-        None => {
-            if let AggState::Count(n) = st {
-                *n += 1;
-            }
-            return Ok(());
-        },
-        Some(Value::Null) => return Ok(()),
-        Some(v) => v,
-    };
+/// Argument of COUNT(*), which ignores its value.
+static NO_ARG: Value = Value::Null;
+
+fn update(st: &mut AggState, v: Option<&Value>) -> std::result::Result<(), EvalError> {
+    let v = v.unwrap_or(&NO_ARG);
     match st {
-        AggState::Count(n) => *n += 1,
-        AggState::Sum { acc, any } => match v {
-            Value::Int(x) => {
-                *acc = acc.checked_add(*x as i128).ok_or(EvalError::Overflow)?;
-                *any = true;
-            },
-            _ => return Err(EvalError::TypeMismatch),
-        },
-        AggState::Min(m) => {
-            if m.as_ref().is_none_or(|c| total_cmp(v, c) == Ordering::Less) {
-                *m = Some(v.clone());
+        AggState::Plain(a) => a.update(v),
+        AggState::Distinct(seen, a) => {
+            // A value already seen was accepted then, and acceptance does
+            // not depend on the state (`lemma_step_err`): skipping it is
+            // exact.
+            if !matches!(v, Value::Null) && !seen.contains(v) {
+                a.update(v)?;
+                seen.insert(v.clone());
             }
-        },
-        AggState::Max(m) => {
-            if m.as_ref().is_none_or(|c| total_cmp(v, c) == Ordering::Greater) {
-                *m = Some(v.clone());
-            }
-        },
-        AggState::Distinct(s) => {
-            if f == AggFunc::Sum && !matches!(v, Value::Int(_)) {
-                return Err(EvalError::TypeMismatch);
-            }
-            if !s.contains(v) {
-                s.insert(v.clone());
-            }
+            Ok(())
         },
     }
-    Ok(())
 }
 
 fn merge(a: &mut AggState, b: AggState) -> std::result::Result<(), EvalError> {
     match (a, b) {
-        (AggState::Count(x), AggState::Count(y)) => *x += y,
-        (AggState::Sum { acc, any }, AggState::Sum { acc: a2, any: n2 }) => {
-            *acc = acc.checked_add(a2).ok_or(EvalError::Overflow)?;
-            *any |= n2;
-        },
-        (AggState::Min(x), AggState::Min(Some(y))) => {
-            if x.as_ref().is_none_or(|c| total_cmp(&y, c) == Ordering::Less) {
-                *x = Some(y);
+        (AggState::Plain(x), AggState::Plain(y)) => x.merge(y),
+        (AggState::Distinct(seen, x), AggState::Distinct(other, _)) => {
+            for v in other {
+                if !seen.contains(&v) {
+                    x.update(&v)?;
+                    seen.insert(v);
+                }
             }
+            Ok(())
         },
-        (AggState::Max(x), AggState::Max(Some(y))) => {
-            if x.as_ref().is_none_or(|c| total_cmp(&y, c) == Ordering::Greater) {
-                *x = Some(y);
-            }
-        },
-        (AggState::Distinct(x), AggState::Distinct(y)) => x.extend(y),
-        _ => {},
+        _ => unreachable!("states of one plan have the same shape"),
     }
-    Ok(())
 }
 
-fn finish(st: AggState, f: AggFunc) -> std::result::Result<Value, EvalError> {
-    Ok(match st {
-        AggState::Count(n) => Value::Int(n),
-        AggState::Sum { acc, any } => {
-            if !any {
-                Value::Null
-            } else {
-                Value::Int(i64::try_from(acc).map_err(|_| EvalError::Overflow)?)
-            }
-        },
-        AggState::Min(m) | AggState::Max(m) => m.unwrap_or(Value::Null),
-        AggState::Distinct(s) => match f {
-            AggFunc::Count | AggFunc::CountStar => Value::Int(s.len() as i64),
-            AggFunc::Sum => {
-                if s.is_empty() {
-                    Value::Null
-                } else {
-                    let mut acc: i128 = 0;
-                    for v in &s {
-                        let Value::Int(x) = v else { return Err(EvalError::TypeMismatch) };
-                        acc += *x as i128;
-                    }
-                    Value::Int(i64::try_from(acc).map_err(|_| EvalError::Overflow)?)
-                }
-            },
-            AggFunc::Min => s.into_iter().min_by(total_cmp).unwrap_or(Value::Null),
-            AggFunc::Max => s.into_iter().max_by(total_cmp).unwrap_or(Value::Null),
-        },
-    })
+fn finish(st: AggState) -> std::result::Result<Value, EvalError> {
+    match st {
+        AggState::Plain(a) | AggState::Distinct(_, a) => a.finish(),
+    }
 }
 
 /// Partial aggregation result of one morsel.
@@ -290,8 +236,8 @@ fn agg_rows<R: RowView>(
             }
             groups.get_mut(key).expect("inserted above")
         };
-        for (s, &(f, idx, _)) in st.iter_mut().zip(&plan.funcs) {
-            update(s, f, idx.map(|i| &vals[i]))?;
+        for (s, &(_, idx, _)) in st.iter_mut().zip(&plan.funcs) {
+            update(s, idx.map(|i| &vals[i]))?;
         }
     }
     Ok(if plan.ngroups == 0 { Partial::Single(single) } else { Partial::Groups(groups) })
@@ -350,8 +296,8 @@ fn aggregate(src: &Source, ctx: &AggCtx) -> Result<Vec<Vec<Value>>> {
     }
     let fin = |key: Vec<Value>, st: Vec<AggState>| -> Result<Vec<Value>> {
         let mut row = key;
-        for (s, &(f, _, _)) in st.into_iter().zip(&plan.funcs) {
-            row.push(finish(s, f)?);
+        for s in st {
+            row.push(finish(s)?);
         }
         Ok(row)
     };
