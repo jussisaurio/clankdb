@@ -12,19 +12,12 @@
 //! every other subtree with the old version via `Arc::clone`.
 use crate::leaf::*;
 use crate::lemmas::*;
+use crate::storage::*;
 use clank_spec::*;
 use std::sync::Arc;
 use vstd::prelude::*;
 
 verus! {
-
-/// Spec view of an optional exec row.
-pub open spec fn opt_row_view(o: Option<Vec<Value>>) -> Option<Seq<Val>> {
-    match o {
-        Some(r) => Some(r.deep_view()),
-        None => None,
-    }
-}
 
 /// A touched leaf with fewer rows than this is merged with a neighbour.
 const LEAF_MIN: usize = 128;
@@ -1786,15 +1779,15 @@ fn make_root(schema: Arc<Vec<ColType>>, level: Vec<Node>, Ghost(h): Ghost<nat>) 
         },
     }
 }
-
 // ---------------------------------------------------------------------------
 // Tree
 // ---------------------------------------------------------------------------
-/// A persistent (immutable, structurally shared) ordered table.
+/// The memory backend: a persistent (immutable, structurally shared) ordered
+/// table.
 ///
 /// Every operation that "modifies" a tree returns a new tree and leaves the
 /// old one intact; unchanged subtrees are shared via `Arc`. Snapshots are
-/// therefore just tree values.
+/// therefore just tree values. Its only exec interface is [`Storage`].
 pub struct Tree {
     schema: Arc<Vec<ColType>>,
     /// `None` for the empty table.
@@ -1820,12 +1813,14 @@ impl Tree {
     spec fn type_inv(&self) -> bool {
         self.inv()
     }
+}
 
+impl Storage for Tree {
     /// The table contents, strictly key-sorted.
     ///
     /// (Guarded so that `lemma_wf` holds without the type invariant; under
     /// the invariant the guard is always true.)
-    pub closed spec fn entries(&self) -> Seq<Entry> {
+    closed spec fn entries(&self) -> Seq<Entry> {
         if keys_sorted(self.raw()) && entries_fit(self.raw(), self.schema@) {
             self.raw()
         } else {
@@ -1833,31 +1828,22 @@ impl Tree {
         }
     }
 
-    pub closed spec fn schema(&self) -> Seq<ColType> {
+    closed spec fn schema(&self) -> Seq<ColType> {
         self.schema@
     }
 
-    pub proof fn lemma_wf(&self)
-        ensures
-            keys_sorted(self.entries()),
-            entries_fit(self.entries(), self.schema()),
-    {
+    proof fn lemma_wf(&self) {
     }
 
-    pub fn new(schema: Vec<ColType>) -> (t: Tree)
+    fn new(schema: Vec<ColType>) -> (r: Result<Tree, StorageError>)
         ensures
-            t.entries() == Seq::<Entry>::empty(),
-            t.schema() == schema@,
+            r is Ok,
     {
-        Tree { schema: Arc::new(schema), root: None }
+        Ok(Tree { schema: Arc::new(schema), root: None })
     }
 
     /// O(1) (structural sharing).
-    pub fn clone_tree(&self) -> (t: Tree)
-        ensures
-            t.entries() == self.entries(),
-            t.schema() == self.schema(),
-    {
+    fn snapshot(&self) -> (t: Tree) {
         proof {
             use_type_invariant(self);
         }
@@ -1868,42 +1854,35 @@ impl Tree {
         Tree { schema: self.schema.clone(), root }
     }
 
-    pub fn schema_exec(&self) -> (r: &[ColType])
-        ensures
-            r@ == self.schema(),
-    {
+    fn schema_exec(&self) -> (r: &[ColType]) {
         (*self.schema).as_slice()
     }
 
     /// Point lookup.
-    pub fn get(&self, key: i64) -> (r: Option<Vec<Value>>)
+    fn get(&self, key: i64) -> (r: Result<Option<Vec<Value>>, StorageError>)
         ensures
-            opt_row_view(r) == lookup(self.entries(), key),
+            r is Ok,
     {
         proof {
             use_type_invariant(self);
         }
         match &self.root {
-            Some(n) => node_get(n, key, Ghost(self.schema@), Ghost(node_height(*n))),
-            None => None,
+            Some(n) => Ok(node_get(n, key, Ghost(self.schema@), Ghost(node_height(*n)))),
+            None => Ok(None),
         }
     }
 
     /// Largest key, if any.
-    pub fn max_key(&self) -> (r: Option<i64>)
+    fn max_key(&self) -> (r: Result<Option<i64>, StorageError>)
         ensures
-            r == (if self.entries().len() == 0 {
-                None::<i64>
-            } else {
-                Some(self.entries().last().0)
-            }),
+            r is Ok,
     {
         proof {
             use_type_invariant(self);
         }
         match &self.root {
-            Some(n) => Some(last_key(n, Ghost(self.schema@), Ghost(node_height(*n)))),
-            None => None,
+            Some(n) => Ok(Some(last_key(n, Ghost(self.schema@), Ghost(node_height(*n))))),
+            None => Ok(None),
         }
     }
 
@@ -1911,20 +1890,16 @@ impl Tree {
     ///
     /// Copy-on-write: only the root-to-leaf paths that receive ops are
     /// rebuilt; all other subtrees are shared with `self`.
-    pub fn apply(&self, ops: &[KeyOp]) -> (t: Tree)
-        requires
-            ops_sorted(ops_view(ops@)),
-            ops_fit(ops_view(ops@), self.schema()),
+    fn apply(&self, ops: &[KeyOp]) -> (r: Result<Tree, StorageError>)
         ensures
-            t.entries() == apply_ops(self.entries(), ops_view(ops@)),
-            t.schema() == self.schema(),
+            r is Ok,
     {
         proof {
             use_type_invariant(self);
         }
         let ghost o = ops_view(ops@);
         if ops.len() == 0 {
-            return self.clone_tree();
+            return Ok(self.snapshot());
         }
         let sch = (*self.schema).as_slice();
         proof {
@@ -1943,21 +1918,19 @@ impl Tree {
                     lemma_apply_sorted(Seq::<Entry>::empty(), o);
                 }
                 let lv = build_leaves(sch, ps.as_slice());
-                make_root(self.schema.clone(), lv, Ghost(0))
+                Ok(make_root(self.schema.clone(), lv, Ghost(0)))
             },
             Some(n) => {
                 let lv = apply_node(n, sch, ops, 0, ops.len(), Ghost(node_height(*n)));
-                make_root(self.schema.clone(), lv, Ghost(node_height(*n)))
+                Ok(make_root(self.schema.clone(), lv, Ghost(node_height(*n))))
             },
         }
     }
 
     /// Range scan over the inclusive key range `[lo, hi]`.
-    pub fn scan(&self, lo: i64, hi: i64) -> (r: Vec<LeafSlice>)
+    fn scan(&self, lo: i64, hi: i64) -> (r: Result<Vec<LeafSlice>, StorageError>)
         ensures
-            forall|i: int| 0 <= i < r@.len() ==> (#[trigger] r@[i]).wf(),
-            forall|i: int| 0 <= i < r@.len() ==> (#[trigger] r@[i]).leaf.schema() == self.schema(),
-            slices_entries(r@) == entries_in_range(self.entries(), lo, hi),
+            r is Ok,
     {
         proof {
             use_type_invariant(self);
@@ -1967,7 +1940,7 @@ impl Tree {
             proof {
                 lemma_range_empty_when_inverted(self.entries(), lo, hi);
             }
-            return out;
+            return Ok(out);
         }
         match &self.root {
             Some(n) => {
@@ -1984,31 +1957,11 @@ impl Tree {
                 }
             },
         }
-        out
+        Ok(out)
     }
 }
 
 } // verus!
-
-impl Clone for Tree {
-    fn clone(&self) -> Self {
-        self.clone_tree()
-    }
-}
-
-fn count_leaves(n: &Node) -> usize {
-    match n {
-        Node::Leaf(_) => 1,
-        Node::Inner(x) => x.kids.iter().map(count_leaves).sum(),
-    }
-}
-
-impl Tree {
-    /// Number of leaves (diagnostics only).
-    pub fn leaf_count(&self) -> usize {
-        self.root.as_ref().map_or(0, count_leaves)
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -2033,6 +1986,17 @@ mod tests {
         fn below(&mut self, n: u64) -> u64 {
             self.next() % n
         }
+    }
+
+    fn count_leaves(n: &Node) -> usize {
+        match n {
+            Node::Leaf(_) => 1,
+            Node::Inner(x) => x.kids.iter().map(count_leaves).sum(),
+        }
+    }
+
+    fn leaf_count(t: &Tree) -> usize {
+        t.root.as_ref().map_or(0, count_leaves)
     }
 
     fn schema() -> Vec<ColType> {
@@ -2078,7 +2042,7 @@ mod tests {
 
     fn apply_both(t: &Tree, m: &mut Model, b: &Batch) -> Tree {
         apply_model(m, b);
-        t.apply(&to_ops(b))
+        t.apply(&to_ops(b)).unwrap()
     }
 
     /// Structural walk: returns (first key, last key) of the subtree.
@@ -2142,7 +2106,7 @@ mod tests {
         match &t.root {
             None => {
                 assert!(m.is_empty());
-                assert_eq!(t.leaf_count(), 0);
+                assert_eq!(leaf_count(t), 0);
                 (0, 0)
             },
             Some(n) => {
@@ -2152,7 +2116,7 @@ mod tests {
                 let mut prev = None;
                 walk(n, 0, true, &mut ld, &mut leaves, &mut rows, &mut prev);
                 assert_eq!(rows, m.len());
-                assert_eq!(leaves, t.leaf_count());
+                assert_eq!(leaves, leaf_count(t));
                 let h = ld.unwrap();
                 // Non-root leaves hold >= LEAF_MIN rows and non-root inner
                 // nodes have >= NODE_MIN kids, so the height is logarithmic.
@@ -2168,7 +2132,7 @@ mod tests {
 
     fn scan_rows(t: &Tree, lo: i64, hi: i64) -> Vec<(i64, Vec<Value>)> {
         let mut out = Vec::new();
-        for s in t.scan(lo, hi) {
+        for s in t.scan(lo, hi).unwrap() {
             assert!(s.start < s.end && s.end <= s.leaf.len(), "empty or bad slice");
             for i in s.start..s.end {
                 out.push((s.leaf.key(i), s.leaf.row(i)));
@@ -2182,14 +2146,14 @@ mod tests {
         let all = scan_rows(t, i64::MIN, i64::MAX);
         let want: Vec<(i64, Vec<Value>)> = m.iter().map(|(k, v)| (*k, v.clone())).collect();
         assert_eq!(all, want);
-        assert_eq!(t.max_key(), m.keys().next_back().copied());
+        assert_eq!(t.max_key().unwrap(), m.keys().next_back().copied());
         assert_eq!(t.schema_exec(), schema().as_slice());
     }
 
     fn check_gets(t: &Tree, m: &Model, rng: &mut Rng, lo: i64, span: u64, n: usize) {
         for _ in 0..n {
             let k = lo + rng.below(span) as i64;
-            assert_eq!(t.get(k), m.get(&k).cloned(), "get({})", k);
+            assert_eq!(t.get(k).unwrap(), m.get(&k).cloned(), "get({})", k);
         }
     }
 
@@ -2197,7 +2161,7 @@ mod tests {
     fn random_batches_match_model() {
         for seed in [1u64, 7, 42, 2024] {
             let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed);
-            let mut t = Tree::new(schema());
+            let mut t = Tree::new(schema()).unwrap();
             let mut m = Model::new();
             let mut snaps: Vec<(Tree, Model)> = Vec::new();
             let span = 6000;
@@ -2213,7 +2177,7 @@ mod tests {
                 check(&t, &m);
                 check_gets(&t, &m, &mut rng, -3100, span + 200, 200);
                 if round % 15 == 0 {
-                    snaps.push((t.clone(), m.clone()));
+                    snaps.push((t.snapshot(), m.clone()));
                 }
             }
             // Old versions are unaffected by later applies.
@@ -2225,7 +2189,7 @@ mod tests {
 
     #[test]
     fn bulk_insert_splits_and_point_ops() {
-        let mut t = Tree::new(schema());
+        let mut t = Tree::new(schema()).unwrap();
         let mut m = Model::new();
         let mut b = Batch::new();
         for k in 0..100_000i64 {
@@ -2249,14 +2213,14 @@ mod tests {
         }
         check(&t, &m);
         check_gets(&t, &m, &mut rng, -10, 200_020, 5000);
-        assert_eq!(t.get(-1), None);
-        assert_eq!(t.get(200_001), None);
+        assert_eq!(t.get(-1).unwrap(), None);
+        assert_eq!(t.get(200_001).unwrap(), None);
     }
 
     #[test]
     fn delete_to_empty_and_refill() {
         let mut rng = Rng(5);
-        let mut t = Tree::new(schema());
+        let mut t = Tree::new(schema()).unwrap();
         let mut m = Model::new();
         for c in 0..20i64 {
             let mut b = Batch::new();
@@ -2267,7 +2231,7 @@ mod tests {
             t = apply_both(&t, &mut m, &b);
         }
         check(&t, &m);
-        let full = t.clone();
+        let full = t.snapshot();
         let full_m = m.clone();
         // Random deletes until empty.
         while !m.is_empty() {
@@ -2283,10 +2247,10 @@ mod tests {
             check(&t, &m);
         }
         assert!(t.root.is_none());
-        assert_eq!(t.leaf_count(), 0);
-        assert_eq!(t.max_key(), None);
-        assert!(t.scan(i64::MIN, i64::MAX).is_empty());
-        assert_eq!(t.get(5), None);
+        assert_eq!(leaf_count(&t), 0);
+        assert_eq!(t.max_key().unwrap(), None);
+        assert!(t.scan(i64::MIN, i64::MAX).unwrap().is_empty());
+        assert_eq!(t.get(5).unwrap(), None);
         // Delete everything in one batch.
         let mut b = Batch::new();
         for k in 0..20_000i64 {
@@ -2306,7 +2270,7 @@ mod tests {
         b.insert(7, Some(row_for(7, 1)));
         let t4 = apply_both(&t3, &mut m2, &b);
         check(&t4, &m2);
-        assert_eq!(t4.get(7), Some(row_for(7, 1)));
+        assert_eq!(t4.get(7).unwrap(), Some(row_for(7, 1)));
     }
 
     fn leaf_ptrs(n: &Node, out: &mut Vec<*const Leaf>) {
@@ -2322,14 +2286,14 @@ mod tests {
 
     #[test]
     fn copy_on_write_shares_untouched_leaves() {
-        let mut t = Tree::new(schema());
+        let mut t = Tree::new(schema()).unwrap();
         let mut m = Model::new();
         let mut b = Batch::new();
         for k in 0..200_000i64 {
             b.insert(k, Some(row_for(k, k as u64)));
         }
         t = apply_both(&t, &mut m, &b);
-        let old = t.clone();
+        let old = t.snapshot();
         let old_m = m.clone();
         let mut before = Vec::new();
         leaf_ptrs(old.root.as_ref().unwrap(), &mut before);
@@ -2347,7 +2311,7 @@ mod tests {
         assert!(shared + 3 >= before.len(), "only {} of {} leaves shared", shared, before.len());
         assert!(after.len() <= before.len() + 1);
         // An empty batch shares the whole tree.
-        let t3 = old.apply(&[]);
+        let t3 = old.apply(&[]).unwrap();
         let mut same = Vec::new();
         leaf_ptrs(t3.root.as_ref().unwrap(), &mut same);
         assert_eq!(same, before);
@@ -2356,7 +2320,7 @@ mod tests {
     #[test]
     fn scans_match_model() {
         let mut rng = Rng(31337);
-        let mut t = Tree::new(schema());
+        let mut t = Tree::new(schema()).unwrap();
         let mut m = Model::new();
         for _ in 0..10 {
             let b = random_batch(&mut rng, 4000, -50_000, 100_000, 10);
@@ -2368,8 +2332,8 @@ mod tests {
         }
         t = apply_both(&t, &mut m, &b);
         check(&t, &m);
-        assert_eq!(t.max_key(), Some(i64::MAX));
-        assert_eq!(t.get(i64::MIN), Some(row_for(i64::MIN, 9)));
+        assert_eq!(t.max_key().unwrap(), Some(i64::MAX));
+        assert_eq!(t.get(i64::MIN).unwrap(), Some(row_for(i64::MIN, 9)));
         let mut cases: Vec<(i64, i64)> = vec![
             (i64::MIN, i64::MAX),
             (i64::MIN, i64::MIN),
@@ -2397,7 +2361,7 @@ mod tests {
     #[test]
     fn sequential_appends_keep_leaves_full() {
         let mut rng = Rng(8);
-        let mut t = Tree::new(schema());
+        let mut t = Tree::new(schema()).unwrap();
         let mut m = Model::new();
         let mut next = 0i64;
         for _ in 0..400 {

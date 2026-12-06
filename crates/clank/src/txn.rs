@@ -9,9 +9,9 @@
 use crate::catalog::Catalog;
 use crate::commit::{CMsg, CommitJob, Ddl};
 use crate::error::{Error, Result};
-use crate::state::DbState;
+use crate::state::{DbState, Table};
 use clank_spec::{ops_valid, GKey, KeyOp, KeyRange, TableDef, Value, CATALOG_KEY, CATALOG_TABLE};
-use clank_store::{LeafSlice, Tree};
+use clank_store::{LeafSlice, Storage};
 use clank_txn::CommitRequest;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc::Sender;
@@ -20,8 +20,8 @@ use std::sync::{Arc, Mutex};
 pub type Ops = BTreeMap<i64, Option<Vec<Value>>>;
 
 pub struct TxnTable {
-    /// Snapshot tree with this transaction's writes applied.
-    pub cur: Arc<Tree>,
+    /// Snapshot table with this transaction's writes applied.
+    pub cur: Arc<Table>,
     pub ops: Ops,
 }
 
@@ -63,14 +63,14 @@ impl Txn {
         self.catalog.lookup(name).cloned().ok_or_else(|| Error::Bind(format!("no such table: {name}")))
     }
 
-    fn tree_ref(&self, id: u32) -> &Tree {
+    fn tree_ref(&self, id: u32) -> &Table {
         match self.tables.get(&id) {
             Some(t) => &t.cur,
             None => self.snap.trees.get(&id).expect("catalog and trees agree"),
         }
     }
 
-    pub fn tree(&self, id: u32) -> Arc<Tree> {
+    pub fn tree(&self, id: u32) -> Arc<Table> {
         match self.tables.get(&id) {
             Some(t) => t.cur.clone(),
             None => self.snap.trees.get(&id).cloned().expect("catalog and trees agree"),
@@ -84,25 +84,25 @@ impl Txn {
     }
 
     /// Scan `[lo, hi]` of a table and record the read.
-    pub fn scan(&mut self, table: u32, lo: i64, hi: i64) -> Vec<LeafSlice> {
+    pub fn scan(&mut self, table: u32, lo: i64, hi: i64) -> Result<Vec<LeafSlice>> {
         self.note_read(table, lo, hi);
         if lo > hi {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        self.tree_ref(table).scan(lo, hi)
+        Ok(self.tree_ref(table).scan(lo, hi)?)
     }
 
     /// Point read (recorded).
-    pub fn get(&mut self, table: u32, key: i64) -> Option<Vec<Value>> {
+    pub fn get(&mut self, table: u32, key: i64) -> Result<Option<Vec<Value>>> {
         self.note_read(table, key, key);
-        self.tree_ref(table).get(key)
+        Ok(self.tree_ref(table).get(key)?)
     }
 
     pub fn create_table(&mut self, mut def: TableDef) -> Result<()> {
         def.id = self.catalog.next_id;
-        let schema = def.schema();
+        let empty = Table::new(def.schema())?;
         Arc::make_mut(&mut self.catalog).create(def.clone())?;
-        self.tables.insert(def.id, TxnTable { cur: Arc::new(Tree::new(schema)), ops: Ops::new() });
+        self.tables.insert(def.id, TxnTable { cur: Arc::new(empty), ops: Ops::new() });
         self.ddl.push(Ddl::Create(def));
         Ok(())
     }
@@ -123,7 +123,7 @@ impl Txn {
             if !ops_valid(&batch, base.schema_exec()) {
                 return Err(Error::Constraint("row does not match the table schema".into()));
             }
-            staged.push((table, base.apply(&batch), batch));
+            staged.push((table, base.apply(&batch)?, batch));
         }
         for (table, tree, batch) in staged {
             let snap = &self.snap;

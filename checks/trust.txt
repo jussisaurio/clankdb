@@ -42,9 +42,6 @@ crates/spec/src/catalog.rs  | unverified_fn | name_str   | table name for error 
 crates/spec/src/entries.rs  | unverified_fn | clone      | Clone for KeyOp (glue only)
 crates/spec/src/entries.rs  | unverified_fn | fmt        | Debug for KeyOp
 crates/store/src/leaf.rs    | unverified_fn | clone      | Clone for LeafSlice (glue only)
-crates/store/src/tree.rs    | unverified_fn | clone      | Clone for Tree: calls the verified clone_tree
-crates/store/src/tree.rs    | unverified_fn | count_leaves | diagnostics only
-crates/store/src/tree.rs    | unverified_fn | leaf_count   | diagnostics only
 crates/exec/src/expr.rs     | unverified_fn | clone      | Clone for Expr (glue only)
 crates/exec/src/expr.rs     | unverified_fn | fmt        | Debug for Expr
 crates/exec/src/expr.rs     | unverified_fn | fmt        | Display for EvalError

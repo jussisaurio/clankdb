@@ -1,4 +1,5 @@
 use clank_exec::EvalError;
+use clank_store::StorageError;
 use std::fmt;
 
 /// Every error the engine reports.
@@ -24,6 +25,9 @@ pub enum Error {
     Corrupt(String),
     /// The database has been closed.
     Closed,
+    /// An allocation would exceed the memory budget. The database stays
+    /// usable.
+    OutOfMemory,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -41,6 +45,7 @@ impl fmt::Display for Error {
             Error::Io(m) => write!(f, "I/O error: {m}"),
             Error::Corrupt(m) => write!(f, "corrupt database: {m}"),
             Error::Closed => write!(f, "database is closed"),
+            Error::OutOfMemory => write!(f, "out of memory: the memory limit was reached"),
         }
     }
 }
@@ -50,6 +55,16 @@ impl std::error::Error for Error {}
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
         Error::Io(e.to_string())
+    }
+}
+
+impl From<StorageError> for Error {
+    fn from(e: StorageError) -> Self {
+        match e {
+            StorageError::OutOfMemory => Error::OutOfMemory,
+            StorageError::Io => Error::Io("storage page I/O failed".into()),
+            StorageError::Corrupt => Error::Corrupt("storage page failed validation".into()),
+        }
     }
 }
 

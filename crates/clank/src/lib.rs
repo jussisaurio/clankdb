@@ -97,7 +97,7 @@ impl Core {
         let (state, gen) = rrx.recv().map_err(|_| Error::Closed)??;
         // Checkpoint `gen` holds the state at the rotation boundary; log
         // generations >= `gen` hold everything after it.
-        let (image, blocks) = durability::checkpoint_image(&state, gen);
+        let (image, blocks) = durability::checkpoint_image(&state, gen)?;
         let CkptState { m, files } = &mut *ck;
         durability::run_checkpoint(m, files, gen, state.epoch, gen, image, blocks)?;
         Ok(())

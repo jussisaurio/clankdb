@@ -23,6 +23,7 @@ use clank_durable::recovery::{RCmd, RFail, Recovery};
 use clank_durable::writer::LogWriter;
 use clank_durable::{FileId, Io};
 use clank_spec::{TableDef, Value};
+use clank_store::Storage;
 use clank_wal::{encode_record, frame_record, EpochRecord, LogOp};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -267,7 +268,7 @@ const CKPT_CHUNK: usize = 4096;
 
 /// Serialize `state` as checkpoint `id` (framed with generation `id`).
 /// Returns the file image and its block count.
-pub fn checkpoint_image(state: &DbState, id: u64) -> (Vec<u8>, u64) {
+pub fn checkpoint_image(state: &DbState, id: u64) -> Result<(Vec<u8>, u64)> {
     let mut out = Vec::new();
     let mut blocks = 0u64;
     let mut payload = Vec::new();
@@ -281,7 +282,7 @@ pub fn checkpoint_image(state: &DbState, id: u64) -> (Vec<u8>, u64) {
     for def in &defs {
         let tree = &state.trees[&def.id];
         let mut ops = Vec::with_capacity(CKPT_CHUNK);
-        for s in tree.scan(i64::MIN, i64::MAX) {
+        for s in tree.scan(i64::MIN, i64::MAX)? {
             for i in s.start..s.end {
                 let row: Vec<Value> = s.leaf.row(i);
                 ops.push(LogOp::Put { table: def.id, key: s.leaf.key(i), row });
@@ -294,5 +295,5 @@ pub fn checkpoint_image(state: &DbState, id: u64) -> (Vec<u8>, u64) {
             emit(ops, &mut out, &mut blocks);
         }
     }
-    (out, blocks)
+    Ok((out, blocks))
 }

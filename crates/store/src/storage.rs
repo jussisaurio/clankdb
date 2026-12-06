@@ -1,0 +1,126 @@
+//! The storage interface: the table contract that every backend refines.
+//!
+//! A backend value is one immutable *version* of a table. Its meaning is the
+//! spec function `entries()` (strictly key-sorted `(key, row)` pairs whose
+//! rows fit `schema()`). The exec methods are proven against that meaning:
+//!
+//! * `get(k)` is `lookup(entries, k)`; `max_key()` is the last key;
+//! * `apply(ops)` returns a new version whose entries are
+//!   `apply_ops(entries, ops)`;
+//! * `scan(lo, hi)` returns leaf slices (morsels) whose concatenation is
+//!   `entries_in_range(entries, lo, hi)`.
+//!
+//! Versions are persistent: every method takes `&self`, so `apply` leaves
+//! the old version's `entries()` unchanged, and `snapshot` returns another
+//! handle on the same version (O(1) for every backend).
+//!
+//! `new`, `get`, `max_key`, `apply` and `scan` can fail with a
+//! [`StorageError`] on a backend that allocates under a memory budget or
+//! reads pages from a file. Their contracts hold when they return `Ok`. A
+//! backend that cannot fail proves `r is Ok` in its impl (the memory
+//! backend, `Tree`, does).
+//!
+//! The scan morsel is [`LeafSlice`], a range of rows of a shared
+//! `Arc<Leaf>`. The verified exec kernels consume it directly. A paged
+//! backend keeps decoded leaves in its buffer pool; a held `Arc` pins one.
+use crate::leaf::*;
+use clank_spec::*;
+use vstd::prelude::*;
+
+verus! {
+
+/// Spec view of an optional exec row.
+pub open spec fn opt_row_view(o: Option<Vec<Value>>) -> Option<Seq<Val>> {
+    match o {
+        Some(r) => Some(r.deep_view()),
+        None => None,
+    }
+}
+
+/// Why a storage operation did not complete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageError {
+    /// An allocation would exceed the memory budget.
+    OutOfMemory,
+    /// A page could not be read or written.
+    Io,
+    /// A page failed validation (checksum or format).
+    Corrupt,
+}
+
+/// One version of a table. See the module documentation.
+pub trait Storage: Sized {
+    /// The rows, strictly key-sorted (`lemma_wf`).
+    spec fn entries(&self) -> Seq<Entry>;
+
+    /// The column types every row fits.
+    spec fn schema(&self) -> Seq<ColType>;
+
+    proof fn lemma_wf(&self)
+        ensures
+            keys_sorted(self.entries()),
+            entries_fit(self.entries(), self.schema()),
+    ;
+
+    /// An empty table.
+    fn new(schema: Vec<ColType>) -> (r: Result<Self, StorageError>)
+        ensures
+            r matches Ok(t) ==> {
+                &&& t.entries() == Seq::<Entry>::empty()
+                &&& t.schema() == schema@
+            },
+    ;
+
+    /// Another handle on this version, in O(1).
+    fn snapshot(&self) -> (t: Self)
+        ensures
+            t.entries() == self.entries(),
+            t.schema() == self.schema(),
+    ;
+
+    fn schema_exec(&self) -> (r: &[ColType])
+        ensures
+            r@ == self.schema(),
+    ;
+
+    /// Point lookup.
+    fn get(&self, key: i64) -> (r: Result<Option<Vec<Value>>, StorageError>)
+        ensures
+            r matches Ok(v) ==> opt_row_view(v) == lookup(self.entries(), key),
+    ;
+
+    /// The largest key, if any.
+    fn max_key(&self) -> (r: Result<Option<i64>, StorageError>)
+        ensures
+            r matches Ok(k) ==> k == (if self.entries().len() == 0 {
+                None::<i64>
+            } else {
+                Some(self.entries().last().0)
+            }),
+    ;
+
+    /// Apply a sorted batch of upserts and deletes, producing a new version.
+    fn apply(&self, ops: &[KeyOp]) -> (r: Result<Self, StorageError>)
+        requires
+            ops_sorted(ops_view(ops@)),
+            ops_fit(ops_view(ops@), self.schema()),
+        ensures
+            r matches Ok(t) ==> {
+                &&& t.entries() == apply_ops(self.entries(), ops_view(ops@))
+                &&& t.schema() == self.schema()
+            },
+    ;
+
+    /// The rows with keys in the inclusive range `[lo, hi]`, as morsels.
+    fn scan(&self, lo: i64, hi: i64) -> (r: Result<Vec<LeafSlice>, StorageError>)
+        ensures
+            r matches Ok(s) ==> {
+                &&& forall|i: int| 0 <= i < s@.len() ==> (#[trigger] s@[i]).wf()
+                &&& forall|i: int|
+                    0 <= i < s@.len() ==> (#[trigger] s@[i]).leaf.schema() == self.schema()
+                &&& slices_entries(s@) == entries_in_range(self.entries(), lo, hi)
+            },
+    ;
+}
+
+} // verus!

@@ -16,13 +16,6 @@ unverified; this file lists what to do about it.
 
 ## Now
 
-- **Storage interface.** One verified `Storage` interface whose spec is the
-  current contract (`entries`, `get`, `max_key`, `apply` means `apply_ops`,
-  scan morsels concatenate to `entries_in_range`). Today's COW B+tree is the
-  memory backend.
-  Owner: storage agent.
-  Done when: the engine reaches tables only through the interface, and the
-  memory backend verifies against it.
 - **One verified grouped aggregation driver.** Generalize the verified
   `scalar` driver to GROUP BY (no GROUP BY is one group) and to DISTINCT
   aggregates. One entry lookup per row replaces `contains_key`/`insert`/
@@ -36,7 +29,6 @@ unverified; this file lists what to do about it.
   counts bytes against nested limits (query, transaction, database) and
   fails an allocation instead of exceeding a limit. Verified collections
   use fallible reservation only.
-  After: Storage interface (its `StorageError` carries allocation failure).
   Done when: a query over its budget returns an error and leaves the
   database usable (a test), and the state machines have proven size bounds.
 - **Engine machine and deterministic simulator.** Make the committer a
@@ -63,7 +55,6 @@ unverified; this file lists what to do about it.
   after a newer checkpoint is durable and no open snapshot reads it). With
   immutable nodes, swizzling needs a mutable slot per child; start with a
   page-number map and swizzle only if profiles show the lookup.
-  After: Storage interface.
   Done when: the crash and differential tests pass on the paged backend
   with a buffer pool smaller than the data.
 - **One value order.** Derive the ORDER BY and group-output comparator from
@@ -103,5 +94,9 @@ unverified; this file lists what to do about it.
   in bulk. Bulk load runs at about half of SQLite's speed.
 - **Spill to storage.** When a query exceeds its memory budget, spill hash
   tables and sorts to the paged backend instead of failing.
+- **Backend named once, as a check.** A `checks/` rule that the engine names
+  `clank_store::Tree` only in the alias `state::Table`. Today this is a
+  convention; the type system already keeps every table operation on the
+  `Storage` trait.
 - **Arc control blocks under the budget.** `Arc::new_in` is unstable
   (`allocator_ext`), so `Arc` allocations stay on the global allocator.

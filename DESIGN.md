@@ -18,7 +18,7 @@ stated argument) that they preserve results.
 2. **Small verified kernels, thin glue.** The engine crate (`clank`) is
    unverified glue that only calls verified kernels. Where a kernel has a
    precondition the glue cannot prove, a verified *certifying check*
-   establishes it at run time (`ops_valid` before `Tree::apply`).
+   establishes it at run time (`ops_valid` before `Storage::apply`).
 3. **One apply function.** Commit, log replay and checkpoint load all advance
    state through `apply_log_ops`. The in-memory state is by construction the
    replay of the log.
@@ -72,7 +72,7 @@ drive them. The status is in brackets; BACKLOG.md has the work.
             │ durability: MANIFEST, log.<g>, ckpt.<i>, recovery, checkpoints, Vfs      │
             └──────────────────────────────────────────────────────────────────────────┘
   verified:   clank-exec     eval, select, split_key_range, aggregates, join, DISTINCT
-              clank-store    PAX leaves, persistent COW B+tree
+              clank-store    Storage interface, PAX leaves, COW B+tree (memory backend)
               clank-txn      validate_batch, coalesce, theorem_serializable
               clank-durable  log writer, checkpointer, recovery (sans-I/O machines)
               clank-wal      record codec, block framing, recover, superblock
@@ -81,30 +81,65 @@ drive them. The status is in brackets; BACKLOG.md has the work.
 
 ### Storage (`clank-store`)
 
-A table is a persistent copy-on-write B+tree keyed by `i64`. Leaves are
-immutable PAX blocks (one vector per column, up to 1024 rows) shared between
-snapshots with `Arc`. Proven contract: `Tree::entries()` is strictly
-key-sorted; `Tree::apply(ops)` means `apply_ops`; `Tree::scan(lo, hi)` returns
-leaf slices whose concatenation is exactly `entries_in_range`. A snapshot is
-an immutable value (catalog plus one tree per table), so readers never block
-and never see partial state.
+**Interface.** The engine reaches tables only through the verified `Storage`
+trait (`storage.rs`). A value of a backend type is one immutable version of
+a table. Its meaning is two spec functions: `entries()`, the strictly
+key-sorted `(key, row)` sequence (`lemma_wf`), and `schema()`, the column
+types every row fits. The exec methods are proven against that meaning:
 
-**Pluggable storage** (planned). The contract above becomes one verified
-`Storage` interface, and the engine reaches tables only through it. Two
-backends implement it:
+* `get(k)` is `lookup(entries, k)`; `max_key()` is the last key;
+* `apply(ops)` returns a new version whose entries are
+  `apply_ops(entries, ops)`, under `ops_sorted` and `ops_fit` (the engine
+  establishes both with the certifying check `ops_valid`);
+* `scan(lo, hi)` returns well-formed leaf slices (morsels) whose
+  concatenation is exactly `entries_in_range(entries, lo, hi)`;
+* `new(schema)` is the empty table; `snapshot()` is another handle on the
+  same version, in O(1).
 
-* **Memory**: the tree above. A checkpoint writes a full image.
-* **Paged**: the same COW B+tree with nodes in variable-size pages on the
-  `Vfs`. A node reference is either a node in memory or a page reference
-  that the buffer pool resolves (swizzling). A checkpoint is shadow paging:
-  write the changed nodes bottom-up, then switch the root in the manifest.
-  Open reads the root and replays the log tail through `apply_log_ops`; it
-  does not load the data. A page is reused only after the next checkpoint
-  is durable and no snapshot can reach the page.
+Every method takes `&self`, so versions are persistent: `apply` leaves the
+old version unchanged. A snapshot is an immutable value (catalog plus one
+table version per table), so readers never block and never see partial
+state.
 
-The buffer pool is a verified sans-I/O machine. Proven: it stays within its
-capacity, it never evicts a pinned frame, and a read returns the last write
-(refinement to an abstract map from page to bytes).
+`new`, `get`, `max_key`, `apply` and `scan` return
+`Result<_, StorageError>` (`OutOfMemory`, `Io`, `Corrupt`), with the
+contract on `Ok`. This is for a backend under a memory budget or with pages
+on disk. A backend that cannot fail proves `r is Ok` in its impl. The engine
+converts `StorageError` into its own `Error` (`OutOfMemory`, `Io`,
+`Corrupt`).
+
+The engine names the backend in one place, the type alias `state::Table`.
+It does not go generic over `S: Storage`: the alias is a one-line change
+per backend, and the type system already keeps the engine on the
+interface, because the backend type has no public operations except the
+`Storage` impl. If one build must choose the backend per database at run
+time, `Table` becomes an enum of backends that implements `Storage`.
+
+The scan morsel is `LeafSlice`, a row range of a shared `Arc<Leaf>`. The
+verified exec kernels consume it directly. A paged backend keeps decoded
+leaves in its buffer pool; a held `Arc` pins the leaf, so a scan result
+stays valid while the pool evicts other frames.
+
+**Memory backend.** `Tree`, a persistent copy-on-write B+tree keyed by
+`i64`. Leaves are immutable PAX blocks (one vector per column, up to 1024
+rows) shared between versions with `Arc`. It implements `Storage` and
+proves that it never returns a `StorageError`. A checkpoint writes a full image, which the
+engine builds from one `scan` per table.
+
+**Paged backend** (planned). The same COW B+tree with nodes in
+variable-size pages on the `Vfs`, behind the same interface. A node
+reference is either a node in memory or a page reference that the buffer
+pool resolves (swizzling). A checkpoint is shadow paging: write the changed
+nodes bottom-up, then switch the root in the manifest. Open reads the root
+and replays the log tail through `apply_log_ops`; it does not load the
+data. A page is reused only after the next checkpoint is durable and no
+snapshot can reach the page. Checkpointing is not part of `Storage` today;
+the paged backend adds it.
+
+The buffer pool (planned) is a verified sans-I/O machine, with these
+proofs: it stays within its capacity, it never evicts a pinned frame, and a
+read returns the last write (refinement to an abstract map from page to
+bytes).
 
 ### Transactions (`clank-txn`)
 
@@ -248,12 +283,12 @@ evaluating it as a residual on all pairs.
 | crate         | verified items | what is proven                                                     |
 |---------------|---------------:|--------------------------------------------------------------------|
 | `clank-spec`  |  30 | value model, `apply_ops`, catalog and key lemmas                              |
-| `clank-store` | 126 | PAX leaf and COW B+tree refine `entries`/`apply_ops`/`entries_in_range`       |
+| `clank-store` | 128 | `Storage` interface; PAX leaf and COW B+tree (memory backend) refine `entries`/`apply_ops`/`entries_in_range` |
 | `clank-txn`   |  73 | `validate_batch`, `coalesce`, `theorem_serializable`                          |
 | `clank-wal`   | 125 | codec round-trip, block framing, `recover` under `crash_ok`, superblock codec |
 | `clank-durable` | 117 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model |
 | `clank-exec`  | 274 | `eval`, `select`, `pred_exec`, `split_key_range`, `lemma_split_restrict`, aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation without GROUP BY (`scalar_agg_*`, `lemma_scalar_merge`, `lemma_scalar_columns`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound` |
-| **total**     | **745** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
+| **total**     | **747** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
 
 Run `cargo verus verify` in a crate directory (Verus at
 `~/.local/verus/verus-arm64-macos`, vstd pinned in the workspace manifest).

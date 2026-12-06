@@ -372,16 +372,16 @@ pub fn table_scope(def: &TableDef, qual: &str) -> Scope {
 
 /// Scan one table with a predicate, narrowing the key range first. Records
 /// the scanned range as the transaction's read.
-pub fn scan_source(txn: &mut Txn, def: &TableDef, pred: Option<Expr>) -> Source {
+pub fn scan_source(txn: &mut Txn, def: &TableDef, pred: Option<Expr>) -> Result<Source> {
     // The residual drops the conjuncts the key range already decides; on
     // in-range rows it filters exactly as `pred` (`lemma_split_restrict`).
     let (lo, hi, pred) = match (pred, def.pk) {
         (Some(p), Some(k)) => split_key_range(p, k as usize),
         (p, _) => (i64::MIN, i64::MAX, p),
     };
-    let slices = txn.scan(def.id, lo, hi);
+    let slices = txn.scan(def.id, lo, hi)?;
     let rows = slices.iter().map(|s| s.end - s.start).sum();
-    Source::Leaves { slices, pred, rows }
+    Ok(Source::Leaves { slices, pred, rows })
 }
 
 enum Item<'a> {
@@ -717,7 +717,7 @@ fn run_select(txn: &mut Txn, s: &ast::Select, q: &ast::Query, params: &[Value]) 
 
     // Source.
     let src = match from.len() {
-        1 => scan_source(txn, &from[0].def, pred),
+        1 => scan_source(txn, &from[0].def, pred)?,
         n if n > 1 => Source::Rows(run_joins(txn, &from, &scopes, pred, params)?),
         _ => {
             let keep = match &pred {

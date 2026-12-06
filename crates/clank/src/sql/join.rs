@@ -188,7 +188,7 @@ fn place_total(c: Expr, from: &[FromTable<'_>], lay: &Layout, steps: &mut [Step]
 
 fn materialize(txn: &mut Txn, def: &TableDef, pred: Option<Expr>) -> Result<Vec<Vec<Value>>> {
     let all = (0..def.cols.len()).map(Expr::Col).collect();
-    project(scan_source(txn, def, pred), all, None)
+    project(scan_source(txn, def, pred)?, all, None)
 }
 
 fn join(left: Vec<Vec<Value>>, right: &[Vec<Value>], plan: &JoinPlan) -> Result<Vec<Vec<Value>>> {

@@ -2,7 +2,7 @@
 //!
 //! Every write statement produces a `StmtWrites` (a sorted batch per table)
 //! that the transaction validates with the verified `ops_valid` and applies
-//! with the verified `Tree::apply`; a failing statement changes nothing.
+//! with the verified `Storage::apply`; a failing statement changes nothing.
 //! Key uniqueness under concurrency is enforced by recording a point read
 //! for every key a statement creates: two transactions creating the same key
 //! cannot both commit.
@@ -12,6 +12,7 @@ use crate::error::{Error, Result};
 use crate::txn::{RowIds, StmtWrites, Txn};
 use clank_exec::{eval_list_exec, pred_exec, Expr, LeafRow};
 use clank_spec::{ColDef, ColType, TableDef, Value};
+use clank_store::Storage;
 use sqlparser::ast;
 use std::collections::{BTreeMap, HashSet};
 
@@ -142,7 +143,7 @@ pub fn insert(cx: &mut Ctx, ins: &ast::Insert) -> Result<u64> {
 
     // Allocate keys for rows without one.
     let tree = cx.txn.tree(def.id);
-    let tree_max = tree.max_key();
+    let tree_max = tree.max_key()?;
     let nauto = rows.iter().filter(|(k, _)| k.is_none()).count();
     let mut next = if nauto > 0 {
         let floor = tree_max.into_iter().chain(max_explicit).max().map_or(1, |m| m as i128 + 1);
@@ -168,7 +169,7 @@ pub fn insert(cx: &mut Ctx, ins: &ast::Insert) -> Result<u64> {
             row[c as usize] = Value::Int(k);
         }
         cx.txn.note_read(def.id, k, k);
-        if w.get(def.id, k).is_some() || (tree_max.is_some_and(|m| k <= m) && tree.get(k).is_some()) {
+        if w.get(def.id, k).is_some() || (tree_max.is_some_and(|m| k <= m) && tree.get(k)?.is_some()) {
             return Err(unique_err(&def));
         }
         w.put(def.id, k, Some(row));
@@ -242,7 +243,7 @@ pub fn update(cx: &mut Ctx, u: &ast::Update) -> Result<u64> {
         exprs.push(b.expr(&a.value)?);
     }
     let pred = where_pred(&b, &u.selection)?;
-    let src = scan_source(cx.txn, &def, pred);
+    let src = scan_source(cx.txn, &def, pred)?;
 
     // Evaluate every new row against the pre-statement state.
     let mut changes: Vec<(i64, i64, Vec<Value>)> = Vec::new();
@@ -294,7 +295,7 @@ pub fn update(cx: &mut Ctx, u: &ast::Update) -> Result<u64> {
         let clash = match w.get(def.id, new) {
             Some(Some(_)) => true,
             Some(None) => false,
-            None => tree.get(new).is_some(),
+            None => tree.get(new)?.is_some(),
         };
         if clash {
             return Err(unique_err(&def));
@@ -322,7 +323,7 @@ pub fn delete(cx: &mut Ctx, d: &ast::Delete) -> Result<u64> {
     let scope = scope_of(cx.txn, &def, alias.as_deref());
     let b = Binder::new(&scope, cx.params);
     let pred = where_pred(&b, &d.selection)?;
-    let src = scan_source(cx.txn, &def, pred);
+    let src = scan_source(cx.txn, &def, pred)?;
     let mut w = StmtWrites::default();
     let mut n = 0u64;
     for_each_match(&src, |r| {

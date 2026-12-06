@@ -1,25 +1,30 @@
 //! Database state values and THE apply function.
 //!
-//! A `DbState` is an immutable snapshot: catalog plus one persistent tree per
-//! table. The committer, log replay and checkpoint load all advance state
-//! through exactly one function, [`apply_log_ops`], so the in-memory state
-//! is by construction the replay of the log. Every batch handed to the
-//! verified `Tree::apply` is first certified by the verified `ops_valid`
-//! check, which establishes its precondition.
+//! A `DbState` is an immutable snapshot: catalog plus one persistent table
+//! version per table. The committer, log replay and checkpoint load all
+//! advance state through exactly one function, [`apply_log_ops`], so the
+//! in-memory state is by construction the replay of the log. Every batch
+//! handed to the verified `Storage::apply` is first certified by the
+//! verified `ops_valid` check, which establishes its precondition.
 use crate::catalog::Catalog;
 use crate::error::{Error, Result};
 use clank_spec::{ops_valid, KeyOp, TableDef};
-use clank_store::Tree;
+use clank_store::Storage;
 use clank_wal::LogOp;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+/// The storage backend. This is the one place the engine names it; every
+/// table operation goes through the verified `Storage` trait, and the
+/// backend has no other public operations.
+pub type Table = clank_store::Tree;
 
 #[derive(Clone, Default)]
 pub struct DbState {
     /// Last epoch reflected in this state.
     pub epoch: u64,
     pub catalog: Arc<Catalog>,
-    pub trees: HashMap<u32, Arc<Tree>>,
+    pub trees: HashMap<u32, Arc<Table>>,
 }
 
 impl DbState {
@@ -30,11 +35,11 @@ impl DbState {
         DbState { epoch: self.epoch, catalog: Arc::new(self.catalog.deep_clone()), trees: self.trees.clone() }
     }
 
-    pub fn tree(&self, id: u32) -> Option<&Arc<Tree>> {
+    pub fn tree(&self, id: u32) -> Option<&Arc<Table>> {
         self.trees.get(&id)
     }
 
-    pub fn table(&self, name: &str) -> Option<(&Arc<TableDef>, &Arc<Tree>)> {
+    pub fn table(&self, name: &str) -> Option<(&Arc<TableDef>, &Arc<Table>)> {
         let def = self.catalog.lookup(name)?;
         Some((def, self.trees.get(&def.id)?))
     }
@@ -50,7 +55,7 @@ fn flush(state: &mut DbState, table: u32, run: &mut Vec<KeyOp>) -> Result<()> {
     if !ops_valid(run, tree.schema_exec()) {
         return Err(Error::Corrupt(format!("invalid write batch for table {table}")));
     }
-    let next = tree.apply(run);
+    let next = tree.apply(run)?;
     state.trees.insert(table, Arc::new(next));
     run.clear();
     Ok(())
@@ -66,9 +71,9 @@ pub fn apply_log_ops(state: &mut DbState, ops: Vec<LogOp>) -> Result<()> {
             LogOp::CreateTable(def) => {
                 flush(state, run_table, &mut run)?;
                 let id = def.id;
-                let schema = def.schema();
+                let empty = Table::new(def.schema())?;
                 Arc::make_mut(&mut state.catalog).create(def).map_err(|e| Error::Corrupt(e.to_string()))?;
-                state.trees.insert(id, Arc::new(Tree::new(schema)));
+                state.trees.insert(id, Arc::new(empty));
             },
             LogOp::DropTable { table } => {
                 flush(state, run_table, &mut run)?;
