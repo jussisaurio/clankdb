@@ -18,12 +18,15 @@ unverified; this file lists what to do about it.
 
 - **End-to-end durability theorem (P6).** Over `DiskM`: in every crash
   image of every trace of `engine::Engine`, recovery returns a prefix of
-  the commit history that holds every acknowledged epoch. The step is
-  proven (`compose.rs`: each machine's IO keeps the other's start
-  condition and files; `sim_file` lifts one command). Open: the induction
-  over the interleaved trace, the writer's `adds` side condition (no log
-  generation above the writer's), log GC through checkpoint plus
-  recovery, crash images of the merged disk, and that frames carry the
+  the commit history that holds every acknowledged epoch. The lift is
+  proven (`Engine::lemma_lift`: over every interleaving of the two lanes'
+  IO, the real disk simulates each machine's ghost disk, given
+  `fresh_start`). Open: that recovery leaves `fresh_start` (no log
+  generation above the writer's, no checkpoint above the superblock's;
+  needs `DiskM` to tie a listing to the directory, and recovery to remove
+  every listed checkpoint above the superblock's and sync the directory
+  before `Recovered`), log GC through checkpoint plus recovery,
+  crash images of the real disk from `lifted`, and that frames carry the
   committer's payloads.
   Owner: durability agent.
   Done when: Theorem 1 in DESIGN.md has no open part except the stated

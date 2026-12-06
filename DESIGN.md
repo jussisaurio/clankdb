@@ -50,11 +50,13 @@ drive them. The status is in brackets; BACKLOG.md has the work.
    [Proven for the kernels (`recover`, the superblock codec, framing), for
    each durability machine on its own (P1–P5 below), for the committer
    (P7) and for the engine machine that composes committer, writer and
-   checkpointer (P8). Proven for the composition step: the writer's and
-   the checkpointer's IO touch disjoint files, so each keeps the other's
-   start condition. Open: the end-to-end theorem over the disk model (P6),
-   which lifts each machine's ghost disk to the one real disk by induction
-   over the interleaved trace.]
+   checkpointer (P8). Proven for the composition (P6,
+   `Engine::lemma_lift`): in every order the two lanes' IO takes effect
+   in, the real disk simulates each machine's ghost disk on the files it
+   depends on, from a start disk with no newer log generation or
+   checkpoint. Open: that recovery leaves such a disk, log garbage
+   collection through checkpoint plus recovery, crash images of the real
+   disk, and that the frames carry the committed payloads.]
 2. **Serializability.** The committed history equals `decisions` over the
    arrival order, and `theorem_serializable` holds for it. [Proven for the
    kernel. The read-set hypothesis is established by the glue.]
@@ -284,8 +286,19 @@ can bring back):
   on (`lemma_ckpt_keeps_writer`: `writer_start`, `log_durable`;
   `lemma_writer_keeps_ckpt`: `ckpt_start`, `mf_names`, `ckpt_ready`).
   `sim_file`, `lemma_sim_other` and `lemma_sim_own` are the step that
-  lifts a machine's ghost disk to the real disk; the induction over an
-  interleaved trace that uses them is P6 (open).
+  lifts a machine's ghost disk to the real disk.
+* **P6, lift** (`compose::lemma_lift`, `Engine::lemma_lift`). The driver
+  runs the log and checkpoint lanes' IO concurrently, so their effects
+  reach the disk in any order that keeps each lane's own. Take any
+  interleaving of the writer's and the checkpointer's completions, each
+  lane's perhaps ending in that of the command it was handed and has not
+  reported (`owed`, with any result). The real disk after it simulates
+  the writer's ghost disk on every log generation the current checkpoint
+  names, and the checkpointer's on the manifest and every checkpoint
+  (`lifted`): the same file, and a durable name stays durable. A machine
+  (re)makes only files fresh on its ghost disk (`lemma_w_fresh`,
+  `lemma_c_fresh`), given a start disk with no log generation above the
+  writer's and no checkpoint above the superblock's (`fresh_start`).
 
 Writing these proofs found a crash bug in the old driver: a process crash
 during init or rotation, then a power loss after the restart, could leave a
@@ -455,9 +468,9 @@ evaluating it as a residual on all pairs.
 | `clank-store` | 201 | `Storage` interface; PAX leaf and COW B+tree over a page store refine `entries`/`apply_ops`/`entries_in_range`; leaf codec (`decode` accepts exactly the encodings); buffer pool (capacity, no pinned or dirty eviction, refines a map from page to bytes) |
 | `clank-txn`   |  73 | `validate_batch`, `coalesce`, `theorem_serializable`                          |
 | `clank-wal`   | 125 | codec round-trip, block framing, `recover` under `crash_ok`, superblock codec |
-| `clank-durable` | 183 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model; committer (P7, `lemma_seals`); engine machine (P8, `Engine::lemma_safe`, `cut_ok`); writer/checkpointer IO disjointness (`lemma_ckpt_keeps_writer`, `lemma_writer_keeps_ckpt`) |
+| `clank-durable` | 194 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model; committer (P7, `lemma_seals`); engine machine (P8, `Engine::lemma_safe`, `cut_ok`); writer/checkpointer IO disjointness (`lemma_ckpt_keeps_writer`, `lemma_writer_keeps_ckpt`); the lift to one disk over every interleaving of their IO (P6, `Engine::lemma_lift`) |
 | `clank-exec`  | 327 | `eval`, `select`, `pred_exec`, `split_key_range`, `lemma_split_restrict`, aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound` |
-| **total**     | **944** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
+| **total**     | **955** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
 
 Run `cargo verus verify` in a crate directory (Verus at
 `~/.local/verus/verus-arm64-macos`, vstd pinned in the workspace manifest).
@@ -621,16 +634,19 @@ operation has no effect).
   at run time), and the explicit-request bookkeeping (which run serves a
   request);
 * the durability drivers: the `FileId` ↔ file name mapping, and that each
-  `Io` command is executed as issued and its result reported truthfully (a
-  complete listing; a read returns the page-cache contents);
+  `Io` command is executed as issued, takes effect once and atomically
+  between the call that hands it out and the report of its result, one at
+  a time per lane, and its result is reported truthfully (a complete
+  listing; a read returns the page-cache contents);
 * `checkpoint_image` and `apply_log_ops`;
-* the end-to-end lift from the machines' ghost disks to the one real disk
-  (P6). Proven: each step of one machine keeps the other's start condition
-  and files (`compose.rs`). Open: the induction over the interleaved
-  trace; the writer's `adds` side condition (recovery leaves no log
-  generation above the writer's); garbage collection of old logs, which
-  relies on checkpoint plus recovery; crash images of the merged disk; and
-  that the frames the writer writes carry the payloads the committer sent;
+* the end-to-end theorem over the disk model (P6). Proven: the lift from
+  the machines' ghost disks to the one real disk over every interleaving
+  of the two lanes' IO (`Engine::lemma_lift`). Open: that recovery leaves
+  no log generation above the writer's and no checkpoint above the
+  superblock's (`fresh_start`; `DiskM` does not tie a listing to the
+  directory); garbage collection of old logs, which relies on checkpoint
+  plus recovery; crash images of the real disk; and that the frames the
+  writer writes carry the payloads the committer sent;
 * the page cache (`pages.rs`): that `load` returns a leaf with the rows
   and schema of the leaf `store` was given for that page (the `Pages::load`
   contract the tree's proofs use), that it fills a frame only with the

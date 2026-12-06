@@ -154,8 +154,8 @@ pub open spec fn ckpt_start(d: DiskM, s: Superblock) -> bool {
 ///   at least `cur.ckpt_epoch`.
 /// * IO happens only during a run in which nothing failed yet.
 /// * Only the request's checkpoint file is created (never the current
-///   one), and written once, whole, at offset 0, while empty. Only it and
-///   the manifest are synced.
+///   one), right after the request, and written once, whole, at offset 0,
+///   while empty. Only it and the manifest are synced.
 /// * The manifest is written only when the checkpoint file is durable with
 ///   exactly the image (its write, sync and directory sync completed) and
 ///   the manifest durably names `cur`; the write is the slot image of the
@@ -167,6 +167,7 @@ pub open spec fn ckpt_start(d: DiskM, s: Superblock) -> bool {
 ///   `cur` does not name the file: never the manifest, never `cur`'s
 ///   checkpoint, never a log generation `>= cur.log_gen`.
 /// * Nothing is opened or read.
+/// * A completion is of the command issued just before it.
 pub open spec fn ckpt_ok(sb0: Superblock, d0: DiskM, t: Seq<Fact>, x: Fact) -> bool {
     let d = disk_of(d0, t);
     let cur = cur_sb(sb0, t);
@@ -179,7 +180,12 @@ pub open spec fn ckpt_ok(sb0: Superblock, d0: DiskM, t: Seq<Fact>, x: Fact) -> b
             &&& e >= cur.ckpt_epoch
         },
         Fact::Issue(io) => run_ok(t) && last_req(t) is Some && match io {
-            IoV::Create(f) => f == FileId::Ckpt(r.id) && r.id != cur.ckpt_id,
+            IoV::Create(f) => {
+                &&& t.len() > 0
+                &&& t.last() is Request
+                &&& f == FileId::Ckpt(r.id)
+                &&& r.id != cur.ckpt_id
+            },
             IoV::WriteAt(f, off, b) => {
                 ||| {
                     &&& f == FileId::Ckpt(r.id)
@@ -220,7 +226,7 @@ pub open spec fn ckpt_ok(sb0: Superblock, d0: DiskM, t: Seq<Fact>, x: Fact) -> b
             &&& ckpt_ready(d, r)
         },
         Fact::Finished(s) => run_ok(t) && s == cur && mf_names(d, s),
-        Fact::Done(_, _) => true,
+        Fact::Done(io, _) => t.len() > 0 && t.last() == Fact::Issue(io),
         Fact::Fail => true,
         _ => false,
     }
@@ -427,6 +433,16 @@ impl Checkpointer {
         self.phase is Idle
     }
 
+    /// The outstanding IO command, if any: issued, its completion not yet
+    /// recorded.
+    pub closed spec fn owed(&self) -> Option<IoV> {
+        if self.phase is Idle {
+            None
+        } else {
+            Some(self.io@)
+        }
+    }
+
     /// The checkpointer's safety properties hold for everything it has done.
     pub proof fn lemma_safe(&self)
         requires
@@ -434,6 +450,20 @@ impl Checkpointer {
         ensures
             every(self.trace(), cq(self.sb0(), self.d0())),
     {
+    }
+
+    /// They also hold once the outstanding command completes, with any
+    /// result.
+    pub proof fn lemma_owed(&self, r: ResV)
+        requires
+            self.inv(),
+            self.owed() is Some,
+        ensures
+            every(self.trace().push(Fact::Done(self.owed()->Some_0, r)), cq(self.sb0(), self.d0())),
+    {
+        let x = Fact::Done(self.io@, r);
+        assert(ckpt_ok(self.sb0@, self.d0@, self.trace@, x));
+        lemma_every_push(self.trace@, x, cq(self.sb0@, self.d0@));
     }
 
     /// Start with superblock `cur` current.
@@ -546,6 +576,7 @@ impl Checkpointer {
             final(self).d0() == old(self).d0(),
             final(self).sb0() == old(self).sb0(),
             c_cmd_ok(final(self).trace(), c),
+            c is Io ==> final(self).owed() == Some(c->Io_0@),
             c is Io ==> last_req(final(self).trace()) == Some(
                 ReqV { id, epoch, log_gen, image: image@, blocks },
             ),
@@ -625,6 +656,7 @@ impl Checkpointer {
             final(self).d0() == old(self).d0(),
             final(self).sb0() == old(self).sb0(),
             c_cmd_ok(final(self).trace(), c),
+            c is Io ==> final(self).owed() == Some(c->Io_0@),
     {
         let ghost t00 = self.trace@;
         let c = self.io_done_inner(r);
@@ -644,6 +676,7 @@ impl Checkpointer {
             final(self).d0() == old(self).d0(),
             final(self).sb0() == old(self).sb0(),
             c_cmd_ok(final(self).trace(), c),
+            c is Io ==> final(self).owed() == Some(c->Io_0@),
     {
         let ghost t00 = self.trace@;
         let idle = matches!(self.phase, CPhase::Idle);

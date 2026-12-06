@@ -27,8 +27,24 @@
 //! correct boundary: every epoch at or below `b` went to a generation below
 //! `g`, every later epoch to `g` or later (`cut_ok`), and the request the
 //! checkpointer runs is `(id g, epoch b, log_gen g)` (`ck_image`).
+//!
+//! THE LIFT (`Engine::lemma_lift`): the driver runs the two lanes' IO
+//! concurrently, so their effects reach the disk in any order that keeps
+//! each lane's own. A lane's effects are its machine's recorded
+//! completions, then perhaps the completion, with any result, of the
+//! command it was handed and has not reported yet (`owed`: each call that
+//! hands out a command makes it the owed one, and the other lanes' calls
+//! keep it). Started on one disk with no newer log generation or
+//! checkpoint (`fresh_start`), the real disk after every interleaving of
+//! such prefixes simulates the writer's ghost disk on every log
+//! generation the checkpoint names, and the checkpointer's on the
+//! manifest and every checkpoint (`lifted`, by induction:
+//! `compose::lemma_lift`).
 use crate::ckpt::*;
 use crate::committer::*;
+// Used only by proofs, which rustc builds erase.
+#[allow(unused_imports)]
+use crate::compose::*;
 use crate::model::*;
 use crate::writer::*;
 use clank_wal::*;
@@ -255,6 +271,16 @@ impl Engine {
         &&& !self.failed ==> self.aligned()
     }
 
+    /// The machines started on one disk with no log generation above the
+    /// writer's and no checkpoint above the superblock's (what recovery
+    /// leaves).
+    pub open spec fn fresh_start(&self) -> bool {
+        let d0 = self.writer().d0();
+        &&& self.checkpointer().d0() == d0
+        &&& logs_fresh(d0, self.writer().g0())
+        &&& ckpts_fresh(d0, self.checkpointer().sb0().ckpt_id)
+    }
+
     /// `self` is `o` after zero or more steps: the same machines, whose
     /// traces have only grown.
     pub open spec fn extends(self, o: Engine) -> bool {
@@ -320,6 +346,38 @@ impl Engine {
         }
     }
 
+    /// THE LIFT. `it` interleaves the writer's completions, perhaps ending
+    /// in that of its owed command (result `rw`), with the checkpointer's
+    /// (result `rc`): the real disk after `it` simulates each machine's
+    /// ghost disk.
+    pub proof fn lemma_lift(&self, it: Seq<(bool, Fact)>, rw: ResV, rc: ResV)
+        requires
+            self.inv(),
+            self.fresh_start(),
+            side(it, true).is_prefix_of(with_owed(self.writer().trace(), self.writer().owed(), rw)),
+            side(it, false).is_prefix_of(
+                with_owed(self.checkpointer().trace(), self.checkpointer().owed(), rc),
+            ),
+        ensures
+            lifted(self.writer().d0(), self.checkpointer().sb0(), it),
+    {
+        let wq0 = wq(self.w.d0(), self.w.g0(), self.w.e0());
+        let cq0 = cq(self.ck.sb0(), self.ck.d0());
+        if self.w.owed() is Some {
+            self.w.lemma_owed(rw);
+        } else {
+            self.w.lemma_safe();
+        }
+        if self.ck.owed() is Some {
+            self.ck.lemma_owed(rc);
+        } else {
+            self.ck.lemma_safe();
+        }
+        lemma_every_prefix(side(it, true), with_owed(self.w.trace(), self.w.owed(), rw), wq0);
+        lemma_every_prefix(side(it, false), with_owed(self.ck.trace(), self.ck.owed(), rc), cq0);
+        crate::compose::lemma_lift(self.w.d0(), self.w.g0(), self.w.e0(), self.ck.sb0(), it);
+    }
+
     /// Start on a fresh writer (nothing done yet) and a checkpointer.
     /// Checkpoint runs start after `ckpt_bytes` of log.
     pub fn new(w: LogWriter, ck: Checkpointer, ckpt_bytes: u64) -> (e: Self)
@@ -382,6 +440,8 @@ impl Engine {
             final(self).inv(),
             final(self).failed,
             final(self).extends(*old(self)),
+            final(self).w.owed() == old(self).w.owed(),
+            final(self).ck == old(self).ck,
             final(self).co == old(self).co,
             final(self).kphase == old(self).kphase,
             r == LCmd::Fail(WFail::Protocol),
@@ -402,9 +462,12 @@ impl Engine {
             old(self).frame(),
             !old(self).failed,
             w_cmd_ok(old(self).w.trace(), c),
+            c is Io ==> old(self).w.owed() == Some(c->Io_0@),
         ensures
             final(self).inv(),
             final(self).extends(*old(self)),
+            r is Io ==> final(self).w.owed() == Some(r->Io_0@),
+            final(self).ck == old(self).ck,
             subs(final(self).co.trace()) == subs(old(self).co.trace()),
             nsent(final(self).co.trace()) == nsent(old(self).co.trace()),
             r is Idle ==> !final(self).failed && final(self).lane is Ready,
@@ -493,6 +556,8 @@ impl Engine {
         ensures
             final(self).inv(),
             final(self).extends(*old(self)),
+            r is Io ==> final(self).w.owed() == Some(r->Io_0@),
+            final(self).ck == old(self).ck,
     {
         let ghost s0 = *self;
         proof {
@@ -503,6 +568,7 @@ impl Engine {
                 self.inv(),
                 !self.failed,
                 self.extends(*old(self)),
+                self.ck == old(self).ck,
             decreases subs(self.co.trace()).len() - nsent(self.co.trace()),
         {
             let ghost s1 = *self;
@@ -577,6 +643,8 @@ impl Engine {
         ensures
             final(self).inv(),
             final(self).extends(*old(self)),
+            r is Io ==> final(self).writer().owed() == Some(r->Io_0@),
+            final(self).checkpointer().owed() == old(self).checkpointer().owed(),
     {
         let ghost s0 = *self;
         proof {
@@ -620,6 +688,8 @@ impl Engine {
         ensures
             final(self).inv(),
             final(self).extends(*old(self)),
+            c is Io ==> final(self).writer().owed() == Some(c->Io_0@),
+            final(self).checkpointer().owed() == old(self).checkpointer().owed(),
     {
         let ghost s0 = *self;
         proof {
@@ -673,6 +743,8 @@ impl Engine {
         ensures
             final(self).inv(),
             final(self).extends(*old(self)),
+            final(self).writer().owed() == old(self).writer().owed(),
+            final(self).checkpointer().owed() == old(self).checkpointer().owed(),
             ok ==> final(self).committer().trace() == old(self).committer().trace().push(
                 CoFact::Submit(e, payload@),
             ),
@@ -708,6 +780,8 @@ impl Engine {
         ensures
             final(self).inv(),
             final(self).extends(*old(self)),
+            final(self).writer().owed() == old(self).writer().owed(),
+            final(self).checkpointer().owed() == old(self).checkpointer().owed(),
             final(self).has_failed(),
     {
         let ghost s0 = *self;
@@ -729,6 +803,8 @@ impl Engine {
         ensures
             final(self).inv(),
             final(self).extends(*old(self)),
+            final(self).writer().owed() == old(self).writer().owed(),
+            final(self).checkpointer().owed() == old(self).checkpointer().owed(),
     {
         self.w.recycle(v);
         proof {
@@ -745,6 +821,8 @@ impl Engine {
         ensures
             final(self).inv(),
             final(self).extends(*old(self)),
+            final(self).writer().owed() == old(self).writer().owed(),
+            final(self).checkpointer().owed() == old(self).checkpointer().owed(),
     {
         proof {
             Self::lemma_ext_refl(*old(self));
@@ -763,6 +841,8 @@ impl Engine {
         ensures
             final(self).inv(),
             final(self).extends(*old(self)),
+            final(self).writer().owed() == old(self).writer().owed(),
+            final(self).checkpointer().owed() == old(self).checkpointer().owed(),
     {
         self.closed = true;
         proof {
@@ -777,6 +857,8 @@ impl Engine {
         ensures
             final(self).inv(),
             final(self).extends(*old(self)),
+            final(self).writer().owed() == old(self).writer().owed(),
+            final(self).checkpointer().owed() == old(self).checkpointer().owed(),
             c is Image ==> final(self).cut() == Some((c->Image_0, c->Image_1)),
     {
         let ghost s0 = *self;
@@ -843,12 +925,14 @@ impl Engine {
         ensures
             final(self).inv(),
             final(self).extends(*old(self)),
+            final(self).w.owed() == old(self).w.owed(),
             final(self).ck == old(self).ck,
             final(self).co == old(self).co,
             final(self).cut_gen == old(self).cut_gen,
             final(self).cut_epoch == old(self).cut_epoch,
             c is Io ==> r is Io && final(self).kphase is Io,
             r is Io ==> c is Io,
+            r is Io ==> r->Io_0@ == c->Io_0@,
     {
         let ghost s0 = *self;
         let r = match c {
@@ -888,6 +972,8 @@ impl Engine {
         ensures
             final(self).inv(),
             final(self).extends(*old(self)),
+            c is Io ==> final(self).checkpointer().owed() == Some(c->Io_0@),
+            final(self).writer().owed() == old(self).writer().owed(),
             c is Io ==> {
                 &&& final(self).cut() is Some
                 &&& last_req(final(self).checkpointer().trace()) == Some(
@@ -934,6 +1020,8 @@ impl Engine {
         ensures
             final(self).inv(),
             final(self).extends(*old(self)),
+            final(self).writer().owed() == old(self).writer().owed(),
+            final(self).checkpointer().owed() == old(self).checkpointer().owed(),
     {
         if matches!(self.kphase, KPhase::Build) {
             self.kphase = KPhase::Idle;
@@ -951,6 +1039,8 @@ impl Engine {
         ensures
             final(self).inv(),
             final(self).extends(*old(self)),
+            c is Io ==> final(self).checkpointer().owed() == Some(c->Io_0@),
+            final(self).writer().owed() == old(self).writer().owed(),
     {
         let ghost s0 = *self;
         proof {

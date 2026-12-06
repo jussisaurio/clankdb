@@ -14,7 +14,8 @@
 //! cannot survive a crash), `SyncDir`, then `Rotated(g + 1)`.
 //!
 //! After the first failed IO, external poison or protocol misuse, the
-//! machine only answers `Fail`.
+//! machine only answers `Fail`. It still records the completion of a
+//! command issued before the failure, which the driver ran.
 use crate::model::*;
 use clank_wal::*;
 use vstd::prelude::*;
@@ -128,6 +129,19 @@ pub open spec fn writer_start(d: DiskM, g: u64) -> bool {
     &&& d.files[FileId::Log(g)].durable == Seq::<u8>::empty()
 }
 
+/// The log writer's IO commands while it writes generation `g`: a write
+/// to `g`, a sync of `g` or of the next generation, the creation of the
+/// next generation, a directory sync.
+pub open spec fn w_io(g: u64, io: IoV) -> bool {
+    match io {
+        IoV::WriteAt(f, _, _) => f == FileId::Log(g),
+        IoV::Sync(f) => f == FileId::Log(g) || (g < u64::MAX && f == FileId::Log((g + 1) as u64)),
+        IoV::Create(f) => g < u64::MAX && f == FileId::Log((g + 1) as u64),
+        IoV::SyncDir => true,
+        _ => false,
+    }
+}
+
 /// THE LOG WRITER'S SAFETY PROPERTIES. Fact `x` may follow trace `t`, for
 /// a writer that started on disk `d0` with generation `g0` after epoch `e0`.
 ///
@@ -143,7 +157,8 @@ pub open spec fn writer_start(d: DiskM, g: u64) -> bool {
 ///   `g0` or one created and directory-synced by the writer is written.
 ///   Only the next generation is created; nothing is removed, read or
 ///   listed. `Rotated(g)` only when `g` is the next generation, created,
-///   directory-synced and durably empty.
+///   directory-synced and durably empty. A completion is of a command of
+///   that shape for the current generation (`w_io`).
 /// P3 (fail-stop): no IO is issued, nothing framed, published, acked or
 ///   rotated after a failure (`failed`).
 pub open spec fn writer_ok(d0: DiskM, g0: u64, e0: u64, t: Seq<Fact>, x: Fact) -> bool {
@@ -192,7 +207,7 @@ pub open spec fn writer_ok(d0: DiskM, g0: u64, e0: u64, t: Seq<Fact>, x: Fact) -
             &&& log_durable(d, t, g2)
             &&& d.files[FileId::Log(g2)].data == Seq::<u8>::empty()
         },
-        Fact::Done(_, _) => true,
+        Fact::Done(io, _) => w_io(g, io),
         Fact::Poisoned => true,
         Fact::Fail => true,
         _ => false,
@@ -311,6 +326,22 @@ impl LogWriter {
         &&& self.failed == failed(t)
         &&& self.g0@ <= self.gen
         &&& forall|h: u64| h > self.gen ==> #[trigger] pays(t, h) == Seq::<Seq<u8>>::empty()
+        &&& (self.outstanding() ==> w_io(self.gen, self.io@))
+    }
+
+    /// An IO command is outstanding.
+    closed spec fn outstanding(&self) -> bool {
+        !(self.phase is Idle) && !(self.phase is Ack)
+    }
+
+    /// The outstanding IO command, if any: issued, its completion not yet
+    /// recorded.
+    pub closed spec fn owed(&self) -> Option<IoV> {
+        if self.outstanding() {
+            Some(self.io@)
+        } else {
+            None
+        }
     }
 
     closed spec fn live_inv(&self) -> bool {
@@ -416,6 +447,20 @@ impl LogWriter {
     {
     }
 
+    /// They also hold once the outstanding command completes, with any
+    /// result.
+    pub proof fn lemma_owed(&self, r: ResV)
+        requires
+            self.inv(),
+            self.owed() is Some,
+        ensures
+            every(self.trace().push(Fact::Done(self.owed()->Some_0, r)), wq(self.d0(), self.g0(), self.e0())),
+    {
+        let x = Fact::Done(self.io@, r);
+        assert(writer_ok(self.d0@, self.g0@, self.e0@, self.trace@, x));
+        lemma_every_push(self.trace@, x, wq(self.d0@, self.g0@, self.e0@));
+    }
+
     /// Start writing generation `gen` (created, empty and directory-synced)
     /// after epoch `epoch`.
     pub fn new(gen: u64, epoch: u64, d0: Ghost<DiskM>) -> (w: Self)
@@ -489,6 +534,7 @@ impl LogWriter {
             final(self).d0() == old(self).d0(),
             final(self).g0() == old(self).g0(),
             final(self).e0() == old(self).e0(),
+            final(self).owed() == old(self).owed(),
     {
         if self.buf.is_empty() {
             let mut v = v;
@@ -573,6 +619,7 @@ impl LogWriter {
             final(self).g0() == old(self).g0(),
             final(self).e0() == old(self).e0(),
             w_cmd_ok(final(self).trace(), c),
+            c == WCmd::Fail(WFail::Protocol),
     {
         self.push(Ghost(Fact::Fail), true);
         proof {
@@ -597,6 +644,7 @@ impl LogWriter {
             final(self).g0() == old(self).g0(),
             final(self).e0() == old(self).e0(),
             w_cmd_ok(final(self).trace(), c),
+            c is Io ==> final(self).owed() == Some(c->Io_0@),
     {
         let ghost t = self.trace@;
         let ghost d = disk_of(self.d0@, t);
@@ -653,6 +701,7 @@ impl LogWriter {
             final(self).g0() == old(self).g0(),
             final(self).e0() == old(self).e0(),
             w_cmd_ok(final(self).trace(), c),
+            c is Io ==> final(self).owed() == Some(c->Io_0@),
     {
         if self.failed {
             return WCmd::Fail(WFail::Poisoned);
@@ -721,6 +770,7 @@ impl LogWriter {
             final(self).g0() == old(self).g0(),
             final(self).e0() == old(self).e0(),
             w_cmd_ok(final(self).trace(), c),
+            c is Io ==> final(self).owed() == Some(c->Io_0@),
     {
         if self.failed {
             return WCmd::Fail(WFail::Poisoned);
@@ -749,6 +799,7 @@ impl LogWriter {
             final(self).g0() == old(self).g0(),
             final(self).e0() == old(self).e0(),
             w_cmd_ok(final(self).trace(), c),
+            c is Io ==> final(self).owed() == Some(c->Io_0@),
     {
         if self.failed {
             return WCmd::Fail(WFail::Poisoned);
@@ -794,6 +845,7 @@ impl LogWriter {
             final(self).d0() == old(self).d0(),
             final(self).g0() == old(self).g0(),
             final(self).e0() == old(self).e0(),
+            final(self).owed() == old(self).owed(),
             w_cmd_ok(final(self).trace(), c),
             c == WCmd::Fail(WFail::Poisoned),
     {
@@ -817,6 +869,7 @@ impl LogWriter {
             final(self).g0() == old(self).g0(),
             final(self).e0() == old(self).e0(),
             w_cmd_ok(final(self).trace(), c),
+            c is Io ==> final(self).owed() == Some(c->Io_0@),
     {
         if self.failed {
             return WCmd::Fail(WFail::Poisoned);
@@ -873,25 +926,32 @@ impl LogWriter {
             final(self).g0() == old(self).g0(),
             final(self).e0() == old(self).e0(),
             w_cmd_ok(final(self).trace(), c),
+            c is Io ==> final(self).owed() == Some(c->Io_0@),
     {
-        if self.failed {
-            return WCmd::Fail(WFail::Poisoned);
-        }
         let outstanding = !matches!(self.phase, WPhase::Idle | WPhase::Ack);
-        if !outstanding {
-            return self.fail_protocol();
-        }
         let ok = matches!(r, Res::Ok);
-        let ghost t0 = self.trace@;
-        let ghost d0 = disk_of(self.d0@, t0);
         let ghost io = self.io@;
         let ghost x = Fact::Done(io, if ok {
             ResV::Ok
         } else {
             ResV::Err
         });
+        if self.failed {
+            // The command was issued before the failure and ran: record it.
+            if outstanding {
+                self.push(Ghost(x), !ok);
+                self.phase = WPhase::Idle;
+            }
+            return WCmd::Fail(WFail::Poisoned);
+        }
+        if !outstanding {
+            return self.fail_protocol();
+        }
+        let ghost t0 = self.trace@;
+        let ghost d0 = disk_of(self.d0@, t0);
         self.push(Ghost(x), !ok);
         if !ok {
+            self.phase = WPhase::Idle;
             return WCmd::Fail(WFail::Io);
         }
         let ghost t1 = self.trace@;
