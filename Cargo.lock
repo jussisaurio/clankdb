@@ -76,6 +76,7 @@ version = "0.1.0"
 dependencies = [
  "clank-spec",
  "clank-store",
+ "rayon",
  "vstd",
 ]
 

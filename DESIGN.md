@@ -128,6 +128,15 @@ Verus, with thin drivers executing the commands against the `Vfs`.
   fold of `a ++ b`. MIN/MAX use a total order on values that is proven to be
   strict and total (bytewise text order included). DISTINCT keeps a hash set
   of the values seen and passes each new value to the accumulator once.
+  Aggregation without GROUP BY or DISTINCT runs entirely in verified code
+  (`clank_exec::scalar`): `scalar_agg_spec` is a left fold over the scanned
+  rows (WHERE, the argument list, then each aggregate in order; the first
+  error in row order wins). `lemma_scalar_columns` shows that each output is
+  `agg_spec` of its own input column. `scalar_agg_leaves`/`scalar_agg_rows`
+  cut the input into morsels, run them through `par_map`, merge the results
+  in scan order, and are proven equal to the fold, including which error is
+  reported. `lemma_scalar_merge` is the step: within 2^63 − 1 rows, the fold
+  of `r1 ++ r2` is the merge of the two folds.
 * **DISTINCT**: first occurrences in order, NULLs equal; applied before
   ORDER BY, which must use output columns only.
 * **Joins**: left-deep chains of inner, LEFT and comma/CROSS joins. Each step
@@ -161,8 +170,8 @@ evaluating it as a residual on all pairs.
 | `clank-store` | 126 | PAX leaf and COW B+tree refine `entries`/`apply_ops`/`entries_in_range`       |
 | `clank-txn`   |  73 | `validate_batch`, `coalesce`, `theorem_serializable`                          |
 | `clank-wal`   | 126 | codec round-trip, block framing, `recover` under `crash_ok`, superblock pick  |
-| `clank-exec`  | 120 | `eval`, `select`, `pred_exec`, `split_key_range`, `lemma_split_restrict`, aggregate accumulators, `lemma_fold_merge` |
-| **total**     | **475** | 0 errors; one `external_body` (`crc32c`)                                  |
+| `clank-exec`  | 169 | `eval`, `select`, `pred_exec`, `split_key_range`, `lemma_split_restrict`, aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation without GROUP BY (`scalar_agg_*`, `lemma_scalar_merge`, `lemma_scalar_columns`) |
+| **total**     | **524** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
 
 Run `cargo verus verify` in a crate directory (Verus at
 `~/.local/verus/verus-arm64-macos`, vstd pinned in the workspace manifest).
@@ -211,9 +220,15 @@ Everything ClankDB's correctness relies on that is not machine-checked.
 and std (including `sort_by`/`par_sort_by` stability); rayon; sqlparser
 (a misparse yields a different query, never a crash in a kernel).
 
-**Trusted code inside verified crates.** Exactly one item:
-`clank_wal::crc32c` is `external_body`, with the uninterpreted spec
-`spec_crc32c`. No proof depends on CRC values.
+**Trusted code inside verified crates.** Two `external_body` items:
+* `clank_wal::crc32c`, with the uninterpreted spec `spec_crc32c`. No proof
+  depends on CRC values.
+* `clank_exec::par_map`, the only scheduling code the proofs rely on. Its
+  contract is purely functional: the output has one element per input, and
+  element `i` satisfies the closure's postcondition for input `i`. It runs
+  on rayon's indexed `collect`, which keeps input order; inputs of length
+  ≤ 1 run inline. `scalar_agg_morsels_agree` tests every morsel split
+  against the single-morsel result, error cases included.
 
 **Environment assumptions** (the `crash_ok` predicate):
 1. blocks written before a completed fsync read back exactly;
@@ -228,7 +243,9 @@ Also: the OS honours `F_FULLFSYNC`/`fdatasync` and directory fsync.
   proof, tested differentially) and `pred_total`'s use for pushdown;
 * grouping (the hash map from group key to accumulators), the DISTINCT
   value sets, sort comparators, LIMIT/OFFSET, DISTINCT placement;
-* morsel-parallel equivalence at the query level. The accumulator algebra
+* morsel-parallel equivalence for parallel SELECT (`concat_ordered`) and
+  for aggregation with GROUP BY or DISTINCT. Without them, aggregation is
+  proven end to end (`scalar_agg_*`; see Query execution). The accumulator algebra
   is proven (`lemma_fold_merge`; `lemma_step_err`: within the capacity bound
   of 2^63 − 1 inputs, whether a step fails does not depend on the state, so
   each morsel's first error is the sequential error at that row;

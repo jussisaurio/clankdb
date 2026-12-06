@@ -10,6 +10,11 @@
 //! * `agg`: COUNT/SUM/MIN/MAX accumulators, proven to compute a left fold
 //!   over the argument values, and the merge theorem behind morsel-parallel
 //!   aggregation.
+//! * `scalar`: aggregation without GROUP BY: the row-level semantics, the
+//!   theorem that each output is the aggregate of its argument column, and
+//!   the morsel-parallel driver, proven equal to the sequential fold.
+//! * `par`: `par_map`, the one trusted scheduling primitive (functional
+//!   contract: result `i` is `f(items[i])`).
 //! * `join`: hash equi-join, DISTINCT and the static totality check used for
 //!   predicate pushdown (contracts stated; verification in progress).
 // Verus-friendly idioms that clippy flags: an explicit `match` instead of
@@ -26,12 +31,16 @@ pub mod agg;
 pub mod expr;
 pub mod join;
 pub mod keyrange;
+pub mod par;
+pub mod scalar;
 pub mod select;
 
 pub use agg::*;
 pub use expr::*;
 pub use join::*;
 pub use keyrange::*;
+pub use par::*;
+pub use scalar::*;
 pub use select::*;
 
 #[cfg(test)]

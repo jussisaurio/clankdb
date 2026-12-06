@@ -290,7 +290,7 @@ pub open spec fn agg_wf(f: AggFn, s: AggAbs) -> bool {
 
 // ---------------------------------------------------------------- theorems
 
-proof fn lemma_step_wf(f: AggFn, s: AggAbs, v: Val)
+pub proof fn lemma_step_wf(f: AggFn, s: AggAbs, v: Val)
     requires
         agg_wf(f, s),
     ensures
@@ -341,6 +341,37 @@ pub proof fn lemma_step_err(f: AggFn, s: AggAbs, t: AggAbs, v: Val)
         agg_step(f, s, v) is Err <==> agg_step(f, t, v) is Err,
         agg_step(f, s, v) is Err ==> agg_step(f, s, v) == agg_step(f, t, v),
 {
+}
+
+/// Merging with the initial state is the identity.
+pub proof fn lemma_merge_init(f: AggFn, a: AggAbs)
+    requires
+        agg_wf(f, a),
+    ensures
+        agg_merge(f, a, agg_init()) == Ok::<AggAbs, EvalError>(a),
+{
+}
+
+/// One step commutes with merging a prefix state in front: stepping the
+/// merged state equals merging the stepped state, and an error is the same
+/// error.
+pub proof fn lemma_step_merge(f: AggFn, a: AggAbs, s: AggAbs, v: Val)
+    requires
+        agg_wf(f, a),
+        agg_wf(f, s),
+        a.n + s.n + 1 <= i64::MAX,
+    ensures
+        agg_merge(f, a, s) is Ok,
+        agg_step(f, s, v) is Ok ==> agg_step(f, agg_merge(f, a, s)->Ok_0, v) == agg_merge(
+            f,
+            a,
+            agg_step(f, s, v)->Ok_0,
+        ),
+        agg_step(f, s, v) is Err ==> agg_step(f, agg_merge(f, a, s)->Ok_0, v) == agg_step(f, s, v),
+{
+    let t = agg_merge(f, a, s)->Ok_0;
+    lemma_ext_add_assoc(f, a.ext, s.ext, v);
+    lemma_step_err(f, t, s, v);
 }
 
 proof fn lemma_ext_add_assoc(f: AggFn, e: Option<Val>, y: Option<Val>, v: Val)
@@ -603,6 +634,12 @@ impl Acc {
         agg_wf(self.f, self.abs())
     }
 
+    pub proof fn lemma_inv(&self)
+        ensures
+            self.inv() == agg_wf(self.func(), self.abs()),
+    {
+    }
+
     pub fn new(f: AggFn) -> (r: Acc)
         ensures
             r.func() == f,
@@ -699,7 +736,7 @@ impl Acc {
     }
 
     /// Merge another accumulator of the same function into this one.
-    pub fn merge(&mut self, o: Acc) -> (r: Result<(), EvalError>)
+    pub fn merge(&mut self, o: &Acc) -> (r: Result<(), EvalError>)
         requires
             old(self).inv(),
             o.inv(),
@@ -726,23 +763,23 @@ impl Acc {
         }
         self.n = self.n + o.n;
         self.sum = self.sum + o.sum;
-        if let Some(y) = o.ext {
+        if let Some(y) = &o.ext {
             let replace = match &self.ext {
                 None => true,
                 Some(c) => if is_min(self.f) {
-                    val_lt_exec(&y, c)
+                    val_lt_exec(y, c)
                 } else {
-                    val_lt_exec(c, &y)
+                    val_lt_exec(c, y)
                 },
             };
             if replace {
-                self.ext = Some(y);
+                self.ext = Some(y.clone_value());
             }
         }
         Ok(())
     }
 
-    pub fn finish(self) -> (r: Result<Value, EvalError>)
+    pub fn finish(&self) -> (r: Result<Value, EvalError>)
         requires
             self.inv(),
         ensures
@@ -762,8 +799,8 @@ impl Acc {
                     Ok(Value::Int(self.sum as i64))
                 }
             },
-            _ => match self.ext {
-                Some(v) => Ok(v),
+            _ => match &self.ext {
+                Some(v) => Ok(v.clone_value()),
                 None => Ok(Value::Null),
             },
         }

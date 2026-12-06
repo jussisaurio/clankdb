@@ -507,3 +507,59 @@ fn range_restricted_scan_agrees() {
         }
     }
 }
+
+// ===================================================================
+// aggregation without GROUP BY
+// ===================================================================
+
+/// `par_map` is trusted, so check it here: every morsel size must give the
+/// single-morsel result, including which error wins. Materialized rows must
+/// agree with the leaf scan.
+#[test]
+fn scalar_agg_morsels_agree() {
+    use AggFn::*;
+    use BinOp::*;
+    let a = leaf(&(0..50).collect::<Vec<_>>());
+    let b = leaf(&(100..140).collect::<Vec<_>>());
+    let empty = leaf(&[]);
+    let slices = vec![
+        LeafSlice { leaf: a.clone(), start: 3, end: 17 },
+        LeafSlice { leaf: empty.clone(), start: 0, end: 0 },
+        LeafSlice { leaf: a.clone(), start: 30, end: 30 },
+        LeafSlice { leaf: a.clone(), start: 40, end: 50 },
+        whole(&b),
+    ];
+    let rows: Vec<Vec<Value>> = slices.iter().flat_map(|s| (s.start..s.end).map(|i| s.leaf.row(i))).collect();
+    let calls = |fs: &[(AggFn, Option<usize>)]| fs.iter().map(|&(f, arg)| AggCall { f, arg }).collect::<Vec<_>>();
+    let all = calls(&[(CountStar, None), (Count, Some(2)), (Sum, Some(0)), (Min, Some(1)), (Max, Some(2)), (Sum, Some(2))]);
+    let cases: Vec<(Option<Expr>, Vec<Expr>, Vec<AggCall>)> = vec![
+        (None, vec![col(0), col(1), col(2)], all.clone()),
+        (Some(bin(Ne, col(2), int(2))), vec![col(0), col(1), col(2)], all.clone()),
+        (Some(boolean(false)), vec![col(0), col(1), col(2)], all.clone()),
+        // SUM over text: TypeMismatch at the first row.
+        (None, vec![col(1)], calls(&[(CountStar, None), (Sum, Some(0))])),
+        // The argument overflows from row 40 on; WHERE fails from row 45 on.
+        // The first error in scan order (Overflow) must win in every split.
+        (
+            Some(bin(Or, bin(Lt, col(0), int(45)), bin(Add, col(1), int(1)))),
+            vec![bin(Mul, col(0), int(i64::MAX / 20))],
+            calls(&[(Sum, Some(0))]),
+        ),
+        // Every value fits, the exact sum does not: Overflow at finish.
+        (None, vec![bin(Mul, col(0), int(i64::MAX / 200))], calls(&[(Sum, Some(0)), (CountStar, None)])),
+    ];
+    let expect_err = [None, None, None, Some(EvalError::TypeMismatch), Some(EvalError::Overflow), Some(EvalError::Overflow)];
+    for ((pred, args, calls), err) in cases.into_iter().zip(expect_err) {
+        let q = ScalarAgg { pred, args, calls };
+        let want = scalar_agg_leaves(&slices, &q, slices.len());
+        assert_eq!(want.as_ref().err(), err.as_ref(), "{:?}", q.pred);
+        for m in 1..=slices.len() {
+            assert_eq!(scalar_agg_leaves(&slices, &q, m), want, "leaves m={m} {:?}", q.pred);
+        }
+        for m in [1, 2, 3, 7, 50, 1000] {
+            assert_eq!(scalar_agg_rows(&rows, &q, m), want, "rows m={m} {:?}", q.pred);
+        }
+    }
+    let q = ScalarAgg { pred: None, args: vec![col(0), col(1), col(2)], calls: all };
+    assert_eq!(scalar_agg_leaves(&slices, &q, 1).unwrap()[0], Value::Int(64));
+}

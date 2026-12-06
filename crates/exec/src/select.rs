@@ -191,7 +191,7 @@ pub fn pred_exec<R: RowView>(pred: &Option<Expr>, r: &R) -> (res: Result<bool, E
     }
 }
 
-proof fn lemma_eval_list_err_extends(es: Seq<Expr>, k: int, row: Seq<Val>)
+pub proof fn lemma_eval_list_err_extends(es: Seq<Expr>, k: int, row: Seq<Val>)
     requires
         0 <= k <= es.len(),
         eval_list(es.take(k), row) is Err,
@@ -362,7 +362,7 @@ proof fn lemma_cont_empty(
     }
 }
 
-proof fn lemma_slices_entries_concat(a: Seq<LeafSlice>, b: Seq<LeafSlice>)
+pub proof fn lemma_slices_entries_concat(a: Seq<LeafSlice>, b: Seq<LeafSlice>)
     ensures
         slices_entries(a + b) == slices_entries(a) + slices_entries(b),
     decreases b.len(),

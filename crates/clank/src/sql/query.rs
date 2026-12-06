@@ -17,8 +17,8 @@ use super::join::{filter_rows, parse_from, run_joins};
 use crate::error::{Error, Result};
 use crate::txn::Txn;
 use clank_exec::{
-    distinct_rows, eval_in, eval_list_exec, eval_row, pred_exec, split_key_range, select, to_value, Acc, EvalError, Expr, LeafRow,
-    RowView, SelectPlan, ValuesRow,
+    distinct_rows, eval_in, eval_list_exec, eval_row, pred_exec, scalar_agg_leaves, scalar_agg_rows, split_key_range, select,
+    to_value, Acc, AggCall, EvalError, Expr, LeafRow, RowView, ScalarAgg, SelectPlan, ValuesRow,
 };
 use clank_spec::{TableDef, Value};
 use clank_store::LeafSlice;
@@ -182,7 +182,7 @@ fn update(st: &mut AggState, v: Option<&Value>) -> std::result::Result<(), EvalE
 
 fn merge(a: &mut AggState, b: AggState) -> std::result::Result<(), EvalError> {
     match (a, b) {
-        (AggState::Plain(x), AggState::Plain(y)) => x.merge(y),
+        (AggState::Plain(x), AggState::Plain(y)) => x.merge(&y),
         (AggState::Distinct(seen, x), AggState::Distinct(other, _)) => {
             for v in other {
                 if !seen.contains(&v) {
@@ -247,10 +247,36 @@ fn leaf_rows(m: &[LeafSlice]) -> impl Iterator<Item = LeafRow<'_>> {
     m.iter().flat_map(|s| (s.start..s.end).map(move |i| LeafRow { leaf: &s.leaf, i }))
 }
 
+/// Aggregation without GROUP BY or DISTINCT: the verified morsel-parallel
+/// driver (`clank_exec::scalar`), proven equal to the sequential fold. Its
+/// precondition `ScalarAgg::wf` (argument indices in range) holds by
+/// construction in `AggPlan::new`.
+fn scalar_aggregate(src: &Source, plan: &AggPlan) -> Result<Vec<Value>> {
+    let calls: Vec<AggCall> = plan.funcs.iter().map(|&(f, arg, _)| AggCall { f, arg }).collect();
+    debug_assert!(calls.iter().all(|c| c.arg.is_none_or(|k| k < plan.args.len())));
+    let out = match src {
+        Source::Leaves { slices, pred, rows } => {
+            let q = ScalarAgg { pred: pred.clone(), args: plan.args.clone(), calls };
+            // Small scans run as one morsel, inline.
+            let morsel = if *rows < PAR_MIN_ROWS { slices.len().max(1) } else { MORSEL_SLICES };
+            scalar_agg_leaves(slices, &q, morsel)
+        },
+        Source::Rows(rows) => {
+            let q = ScalarAgg { pred: None, args: plan.args.clone(), calls };
+            let morsel = if rows.len() < PAR_MIN_ROWS { rows.len().max(1) } else { MORSEL_ROWS };
+            scalar_agg_rows(rows, &q, morsel)
+        },
+    };
+    Ok(out?)
+}
+
 /// Run an aggregation: one output row per group, `[group keys.., aggs..]`,
 /// ordered by group key. Without GROUP BY there is exactly one output row.
 fn aggregate(src: &Source, ctx: &AggCtx) -> Result<Vec<Vec<Value>>> {
     let plan = AggPlan::new(ctx);
+    if plan.ngroups == 0 && plan.funcs.iter().all(|&(_, _, distinct)| !distinct) {
+        return Ok(vec![scalar_aggregate(src, &plan)?]);
+    }
     let parts: Vec<std::result::Result<Partial, EvalError>> = match src {
         Source::Leaves { slices, pred, rows } => {
             if *rows < PAR_MIN_ROWS {

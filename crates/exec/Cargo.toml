@@ -8,6 +8,7 @@ license.workspace = true
 vstd = { workspace = true }
 clank-spec = { workspace = true }
 clank-store = { workspace = true }
+rayon = "1.12.0"
 
 [package.metadata.verus]
 verify = true
