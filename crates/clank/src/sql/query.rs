@@ -2,8 +2,8 @@
 //!
 //! Single-table queries run directly on the verified kernels:
 //! * the WHERE clause is narrowed to a primary-key range with the verified
-//!   `extract_key_range` (sound: restricting the scan never changes a
-//!   successful result);
+//!   `split_key_range` (sound: restricting the scan never changes a
+//!   successful result, and the conjuncts the range decides are dropped);
 //! * filter + project + limit is the verified `select` over leaf slices;
 //! * scans and aggregations are split into morsels (runs of leaves) and run
 //!   on all cores; morsel results are combined in scan order, so the output
@@ -17,7 +17,7 @@ use super::join::{filter_rows, parse_from, run_joins};
 use crate::error::{Error, Result};
 use crate::txn::Txn;
 use clank_exec::{
-    distinct_rows, eval_in, eval_list_exec, eval_row, extract_key_range, pred_exec, select, to_value, EvalError, Expr, LeafRow, RowView,
+    distinct_rows, eval_in, eval_list_exec, eval_row, pred_exec, split_key_range, select, to_value, EvalError, Expr, LeafRow, RowView,
     SelectPlan, ValuesRow,
 };
 use clank_spec::{TableDef, Value};
@@ -399,9 +399,11 @@ pub fn table_scope(def: &TableDef, qual: &str) -> Scope {
 /// Scan one table with a predicate, narrowing the key range first. Records
 /// the scanned range as the transaction's read.
 pub fn scan_source(txn: &mut Txn, def: &TableDef, pred: Option<Expr>) -> Source {
-    let (lo, hi) = match (&pred, def.pk) {
-        (Some(p), Some(k)) => extract_key_range(p, k as usize),
-        _ => (i64::MIN, i64::MAX),
+    // The residual drops the conjuncts the key range already decides; on
+    // in-range rows it filters exactly as `pred` (`lemma_split_restrict`).
+    let (lo, hi, pred) = match (pred, def.pk) {
+        (Some(p), Some(k)) => split_key_range(p, k as usize),
+        (p, _) => (i64::MIN, i64::MAX, p),
     };
     let slices = txn.scan(def.id, lo, hi);
     let rows = slices.iter().map(|s| s.end - s.start).sum();

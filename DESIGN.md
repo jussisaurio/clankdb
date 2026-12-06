@@ -29,7 +29,9 @@ stated argument) that they preserve results.
    error is reported — do not depend on scheduling.
 5. **Optimizations carry theorems.** Restricting a scan to the extracted key
    range is proven not to change a successful result
-   (`lemma_range_restrict`). Join keys and predicate pushdown follow one
+   (`lemma_range_restrict`), and dropping the conjuncts that the range
+   already decides is proven not to change anything on the remaining rows
+   (`lemma_split_restrict`). Join keys and predicate pushdown follow one
    refinement rule (below). An optimized plan may succeed where the reference
    evaluation fails, never the reverse, and never with a different result.
 6. **The environment is a stated predicate.** The crash model is the spec
@@ -109,7 +111,9 @@ Verus, with thin drivers executing the commands against the `Vfs`.
 * **Expressions** bind to the verified expression language; constructs it
   cannot express exactly are rejected, never approximated (BETWEEN and IN
   lower to their textbook definitions).
-* **Single-table SELECT**: `extract_key_range` narrows the scan; `select`
+* **Single-table SELECT**: `split_key_range` narrows the scan to a key
+  range and returns the residual predicate (the conjuncts the range does not
+  decide, in order; for `id BETWEEN ? AND ?` nothing is left); `select`
   (verified: equal to a left-to-right fold over the scanned rows) does
   filter, projection and limit directly over leaf slices. Scans and
   aggregations run as morsels (8 leaves) on all cores when the input has
@@ -149,8 +153,8 @@ evaluating it as a residual on all pairs.
 | `clank-store` | 126 | PAX leaf and COW B+tree refine `entries`/`apply_ops`/`entries_in_range`       |
 | `clank-txn`   |  73 | `validate_batch`, `coalesce`, `theorem_serializable`                          |
 | `clank-wal`   | 126 | codec round-trip, block framing, `recover` under `crash_ok`, superblock pick  |
-| `clank-exec`  |  71 | `eval`, `select`, `pred_exec`, `extract_key_range` + `lemma_range_restrict`   |
-| **total**     | **426** | 0 errors; one `external_body` (`crc32c`)                                  |
+| `clank-exec`  |  79 | `eval`, `select`, `pred_exec`, `split_key_range`, `lemma_split_restrict`      |
+| **total**     | **434** | 0 errors; one `external_body` (`crc32c`)                                  |
 
 Run `cargo verus verify` in a crate directory (Verus at
 `~/.local/verus/verus-arm64-macos`, vstd pinned in the workspace manifest).
@@ -228,7 +232,7 @@ Also: the OS honours `F_FULLFSYNC`/`fdatasync` and directory fsync.
 **Verified kernels with open obligations:**
 * `clank-exec::join` — hash join, DISTINCT and `pred_total` have stated
   contracts; their verification is in progress.
-* `extract_key_range` is sound for *successful* results only: a predicate
+* `split_key_range` is sound for *successful* results only: a predicate
   that would fail on a row outside the extracted range may succeed when the
   scan is restricted (the same direction as join pushdown).
 * B+tree shape (fill factor, height bound) is not proven; it affects
