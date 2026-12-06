@@ -528,35 +528,36 @@ Also: rustfmt, and clippy with warnings as errors. CI
 `cargo run --release --bin clank-bench -- --rows 1000000 --threads 8`
 on an Apple M4 Pro (14 cores). Both databases fully durable: ClankDB uses
 F_FULLFSYNC per group commit; SQLite runs WAL with `synchronous=FULL`,
-`fullfsync=ON`. Both hold all data in memory (SQLite gets a 1 GB page
-cache). Memory use is not measured. Two runs; the ratio column gives both
-(more than 1 means ClankDB is better), the other columns the first run.
+`fullfsync=ON`. Both hold all data in memory: SQLite gets a 1 GB page
+cache, and ClankDB's buffer pool holds all leaves. Memory use is not
+measured. Two runs; the ratio column gives both (more than 1 means ClankDB
+is better), the other columns the first run.
 
 | workload (1M rows)                 | ClankDB        | SQLite        | ratio         |
 |------------------------------------|----------------|---------------|---------------|
-| bulk load (one transaction)        | 1.69M rows/s   | 3.48M rows/s  | 0.49×, 0.64×  |
-| bulk load + checkpoint             | 1.28M rows/s   | 3.48M rows/s  | 0.37×, 0.49×  |
-| point lookup, 1 thread             | 815K q/s       | 976K q/s      | 0.83×, 0.96×  |
-| point lookup, 8 threads            | 5.43M q/s      | 825K q/s      | 6.58×, 6.42×  |
-| range sum (100 rows)               | 396K q/s       | 330K q/s      | 1.20×, 1.26×  |
-| scan + filter + aggregate          | 321M rows/s    | 37.2M rows/s  | 8.63×, 9.60×  |
-| GROUP BY (1000 groups)             | 14.4M rows/s   | 2.85M rows/s  | 5.06×, 5.54×  |
-| durable 1-row commits, 1 thread    | 240 commits/s  | 247 commits/s | 0.97×, 1.11×  |
-| durable 1-row commits, 8 threads   | 954 commits/s  | 235 commits/s | 4.06×, 4.75×  |
-| close, reopen, first query         | 236 ms         | 23.1 ms       | 0.10×, 0.07×  |
+| bulk load (one transaction)        | 1.86M rows/s   | 3.78M rows/s  | 0.49×, 0.49×  |
+| bulk load + checkpoint             | 1.42M rows/s   | 3.77M rows/s  | 0.38×, 0.38×  |
+| point lookup, 1 thread             | 903K q/s       | 1.06M q/s     | 0.85×, 0.89×  |
+| point lookup, 8 threads            | 5.15M q/s      | 860K q/s      | 5.98×, 6.91×  |
+| range sum (100 rows)               | 379K q/s       | 324K q/s      | 1.17×, 1.21×  |
+| scan + filter + aggregate          | 318M rows/s    | 39.3M rows/s  | 8.09×, 8.76×  |
+| GROUP BY (1000 groups)             | 24.6M rows/s   | 2.87M rows/s  | 8.59×, 7.80×  |
+| durable 1-row commits, 1 thread    | 239 commits/s  | 246 commits/s | 0.97×, 1.17×  |
+| durable 1-row commits, 8 threads   | 979 commits/s  | 235 commits/s | 4.16×, 4.78×  |
+| close, reopen, first query         | 243 ms         | 18.8 ms       | 0.08×, 0.07×  |
 
 What the numbers say:
 * A single durable commit costs one fsync on both sides. ClankDB wins
   with concurrent writers only because group commit shares one fsync.
 * SQLite's checkpoint runs inside its commit (WAL auto-checkpoint), so
   its two load rows are the same. ClankDB's checkpoint writes a full image
-  of the database: about 0.18 s, a third of the load time.
-* Reopen is 10× slower: ClankDB reads the whole checkpoint into memory
-  before the first query. Shadow-paging checkpoints (BACKLOG.md) open
+  of the database: about 0.17 s, a third of the load time.
+* Reopen is about 13× slower: ClankDB reads the whole checkpoint into
+  memory before the first query. Shadow-paging checkpoints (BACKLOG.md) open
   without loading the data.
 * Read-only analytics (scan, GROUP BY, parallel lookups) is where the
-  morsel-parallel engine is far ahead; a single-thread point lookup is at
-  parity or slightly behind.
+  morsel-parallel engine is far ahead; a single-thread point lookup is
+  10-15% behind.
 
 ## Trust ledger
 
