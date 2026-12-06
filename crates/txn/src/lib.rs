@@ -7,6 +7,25 @@
 //!   whose transactions each computed their writes from their own snapshot
 //!   yields exactly the state of running the committed transactions serially,
 //!   in batch order, on the latest state.
+// Verified code is written in the Rust subset Verus accepts, in the shape its
+// proofs follow. Clippy's style rewrites (`matches!`, `if let` chains,
+// `RangeInclusive::contains`, `is_multiple_of`, slices for `&Vec` in
+// spec-facing signatures, ...) are often unsupported there, so they are off.
+#![allow(
+    clippy::single_match,
+    clippy::collapsible_match,
+    clippy::ptr_arg,
+    clippy::len_zero,
+    clippy::len_without_is_empty,
+    clippy::manual_map,
+    clippy::manual_range_contains,
+    clippy::manual_is_multiple_of,
+    clippy::implicit_saturating_sub,
+    clippy::vec_init_then_push,
+    clippy::explicit_auto_deref,
+    clippy::match_like_matches_macro,
+    clippy::needless_range_loop
+)]
 pub mod coalesce;
 pub mod theory;
 pub mod validate;

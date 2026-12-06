@@ -1,0 +1,240 @@
+# ClankDB design
+
+ClankDB is an in-process SQL database built proof-first: the semantics of
+every core component is a Verus specification, the code is proven to compute
+it, and everything that is *not* proven is listed in the trust ledger at the
+end of this document. Performance comes from the same structure: immutable
+columnar snapshots, deterministic batch commit, morsel parallelism, and
+optimizations that are admitted only with a theorem (or, in the glue, a
+stated argument) that they preserve results.
+
+## Principles
+
+1. **The spec is the semantics.** SQL scalar semantics is the spec function
+   `eval` (three-valued logic, short-circuit AND/OR, checked arithmetic,
+   strict typing). Table semantics is `apply_ops` over strictly sorted
+   `(key, row)` sequences. Commit semantics is `decisions`. Exec code is
+   proven to compute these; there is no second, informal definition.
+2. **Small verified kernels, thin glue.** The engine crate (`clank`) is
+   unverified glue that only calls verified kernels. Where a kernel has a
+   precondition the glue cannot prove, a verified *certifying check*
+   establishes it at run time (`ops_valid` before `Tree::apply`).
+3. **One apply function.** Commit, log replay and checkpoint load all advance
+   state through `apply_log_ops`. The in-memory state is by construction the
+   replay of the log.
+4. **Determinism.** Commit order is a pure function of arrival order
+   (epoch-batched OCC). Parallel scans and aggregations combine morsel results
+   in scan order, and aggregates are order-independent (exact SUM that errors
+   only if the final value is out of range), so results — including which
+   error is reported — do not depend on scheduling.
+5. **Optimizations carry theorems.** Restricting a scan to the extracted key
+   range is proven not to change a successful result
+   (`lemma_range_restrict`). Join keys and predicate pushdown follow one
+   refinement rule (below). An optimized plan may succeed where the reference
+   evaluation fails, never the reverse, and never with a different result.
+6. **The environment is a stated predicate.** The crash model is the spec
+   predicate `crash_ok`; recovery is proven correct for every disk image that
+   satisfies it.
+
+## Architecture
+
+```text
+            ┌──────────────────────── clank (unverified glue) ─────────────────────────┐
+ SQL ──▶    │ sqlparser ─▶ bind ─▶ plan (query.rs, join.rs) ─▶ kernels                 │
+            │ Txn: snapshot reads, buffered writes, read-range recording               │
+            │ commit pipeline: committer thread ─▶ log thread (group commit) ─▶ publish │
+            │ durability: MANIFEST, log.<g>, ckpt.<i>, recovery, checkpoints, Vfs      │
+            └──────────────────────────────────────────────────────────────────────────┘
+  verified:   clank-exec   eval, select, extract_key_range, (join: in progress)
+              clank-store  PAX leaves, persistent COW B+tree
+              clank-txn    validate_batch, coalesce, theorem_serializable
+              clank-wal    record codec, block framing, recover, superblock
+              clank-spec   Val/Value, entries + apply_ops, catalog, keys
+```
+
+### Storage (`clank-store`)
+
+A table is a persistent copy-on-write B+tree keyed by `i64`. Leaves are
+immutable PAX blocks (one vector per column, up to 1024 rows) shared between
+snapshots with `Arc`. Proven contract: `Tree::entries()` is strictly
+key-sorted; `Tree::apply(ops)` means `apply_ops`; `Tree::scan(lo, hi)` returns
+leaf slices whose concatenation is exactly `entries_in_range`. A snapshot is
+an immutable value (catalog plus one tree per table), so readers never block
+and never see partial state.
+
+### Transactions (`clank-txn`)
+
+Optimistic, serializable. A transaction reads one published snapshot plus its
+own writes and records every key range it scans. At commit it submits
+`(snapshot epoch, read ranges, written keys, writes)`. One committer thread
+collects requests into epoch batches and decides them with the verified
+`validate_batch`: a transaction commits iff no transaction committed after its
+snapshot wrote into a range it read. `theorem_serializable` proves that
+applying a validated batch gives exactly the state of running the committed
+transactions serially, in batch order, on the latest state. Its hypothesis is
+that each transaction's writes depend only on keys inside its read ranges;
+the engine meets it by recording every scanned range (trust ledger).
+
+### Durability (`clank-wal` + `durability.rs`, `commit.rs`)
+
+Files in one directory: `MANIFEST` (two 4 KiB superblock slots, the valid one
+with the higher sequence wins: `pick_superblock`), log generations `log.<g>`
+(4 KiB blocks, append-only, each epoch record framed with CRC32C, generation
+and position), and checkpoints `ckpt.<i>` (full state, framed like a log).
+
+The log thread writes each epoch batch and makes it durable with one fsync
+(group commit); only then is the new snapshot published and the
+transactions acknowledged, so no reader observes state a crash could lose.
+Recovery is a pure function of the directory: `recover` is proven to return a
+prefix of the logged records that contains every durable record, under
+`crash_ok`. Invariants the driver maintains:
+
+1. A recovered generation is never appended to; recovery starts a new one.
+2. Generations are created in order and the directory is synced before the
+   first record, so live generations are a contiguous range.
+3. Epoch numbers are contiguous across checkpoint and logs; a gap or repeat
+   is corruption, never skipped.
+4. A checkpoint is fully synced before the manifest names it; unnamed files
+   are garbage and are removed on open.
+5. Any I/O error poisons the database (fail-stop); nothing is retried.
+
+*In progress:* these invariants are currently maintained by driver code that
+interleaves I/O with logic. They are being moved into sans-I/O state machines
+(`step(event) -> commands`) whose properties (ack ⇒ durable, append-only,
+fail-stop, checkpoint/manifest ordering, recovery contiguity) are proven in
+Verus, with thin drivers executing the commands against the `Vfs`.
+
+### Query execution
+
+* **Expressions** bind to the verified expression language; constructs it
+  cannot express exactly are rejected, never approximated (BETWEEN and IN
+  lower to their textbook definitions).
+* **Single-table SELECT**: `extract_key_range` narrows the scan; `select`
+  (verified: equal to a left-to-right fold over the scanned rows) does
+  filter, projection and limit directly over leaf slices. Scans and
+  aggregations run as morsels (8 leaves) on all cores when the input has
+  ≥ 32K rows; results are concatenated or merged in scan order.
+* **Aggregation**: COUNT/SUM/MIN/MAX (± DISTINCT), GROUP BY, HAVING (a
+  predicate over the aggregation output row). Groups are emitted in key order.
+* **DISTINCT**: first occurrences in order, NULLs equal; applied before
+  ORDER BY, which must use output columns only.
+* **Joins**: left-deep chains of inner, LEFT and comma/CROSS joins. Each step
+  is a hash join (key columns from `l.x = r.y` conjuncts; build side = the new
+  table) with a residual predicate, and LEFT JOIN padding. Probes run in
+  parallel morsels and keep nested-loop output order.
+
+**Join planning rule.** The reference semantics is the nested loop that
+evaluates each step's full ON on every pair and then WHERE on every row. A
+conjunct is *total* if the static check `pred_total` shows it cannot fail on
+rows of the declared column types (comparisons of same-typed operands, IS
+NULL, NOT/AND/OR of those; not arithmetic, which can overflow). Only total
+conjuncts move: into a table scan (where they also feed `extract_key_range`),
+into hash keys, or to right after the step that introduces their last table.
+Non-total conjuncts stay at their reference position, in original order. A
+LEFT JOIN takes pushdown only into its right input, and WHERE conjuncts on its
+right table run after the padding. Consequently every non-total conjunct is
+evaluated only on rows where the reference evaluates it, and the plan returns
+the reference result whenever the reference succeeds. The full argument is
+in the module documentation of `crates/clank/src/sql/join.rs`.
+
+Known limitation: an equality whose sides are arithmetic (`r.id = l.x + 1`)
+is not total, so it cannot become a hash key, and the step falls back to
+evaluating it as a residual on all pairs.
+
+## Verification status
+
+| crate         | verified items | what is proven                                                     |
+|---------------|---------------:|--------------------------------------------------------------------|
+| `clank-spec`  |  30 | value model, `apply_ops`, catalog and key lemmas                              |
+| `clank-store` | 126 | PAX leaf and COW B+tree refine `entries`/`apply_ops`/`entries_in_range`       |
+| `clank-txn`   |  73 | `validate_batch`, `coalesce`, `theorem_serializable`                          |
+| `clank-wal`   | 126 | codec round-trip, block framing, `recover` under `crash_ok`, superblock pick  |
+| `clank-exec`  |  71 | `eval`, `select`, `pred_exec`, `extract_key_range` + `lemma_range_restrict`   |
+| **total**     | **426** | 0 errors; one `external_body` (`crc32c`)                                  |
+
+Run `cargo verus verify` in a crate directory (Verus at
+`~/.local/verus/verus-arm64-macos`, vstd pinned in the workspace manifest).
+
+## Testing
+
+* **Verification**: see above.
+* **Crash recovery** (`tests/crash.rs`): a deterministic simulated file system
+  (`SimVfs`) that loses or tears un-synced writes at random crash points;
+  after every crash the database must open without reporting corruption and
+  hold exactly the last acknowledged state (or, if a commit was in flight,
+  possibly that commit's state), compared with a model. Default 200 seeds;
+  `CLANK_CRASH_SEEDS=2000` runs 8000 crashes.
+* **Concurrency** (`tests/concurrency.rs`): threads running conflicting
+  transactions; checks serializability-visible invariants (e.g. conserved
+  totals) and that aborted transactions leave no trace.
+* **Differential** (`tests/differential.rs`): random DML and random queries
+  over two tables — projections, ORDER BY/LIMIT/OFFSET, aggregates, GROUP BY,
+  HAVING, DISTINCT, inner/LEFT/comma/self/three-way joins — run on ClankDB and
+  SQLite; results must agree (`CLANK_DIFF_SEEDS=2000`: 180K queries, 68K of
+  them joins). A second test runs joins, filters and DISTINCT on 60K-row
+  tables to exercise the parallel paths.
+
+## Benchmarks
+
+`cargo run --release --bin clank-bench -- --rows 1000000 --threads 8`
+on an Apple M4 Pro (14 cores). Both databases fully durable: ClankDB uses
+F_FULLFSYNC per group commit; SQLite runs WAL with `synchronous=FULL`,
+`fullfsync=ON`.
+
+| workload (1M rows)                 | ClankDB         | SQLite        | ratio |
+|------------------------------------|-----------------|---------------|-------|
+| bulk load                          | 1.74M rows/s    | 3.28M rows/s  | 0.53× |
+| point lookup, 1 thread             | 1.02M q/s       | 974K q/s      | 1.04× |
+| point lookup, 8 threads            | 6.62M q/s       | 991K q/s      | 6.68× |
+| range sum (100 rows)               | 230K q/s        | 340K q/s      | 0.68× |
+| scan + filter + aggregate          | 328M rows/s     | 36.8M rows/s  | 8.92× |
+| GROUP BY                           | 18.4M rows/s    | 2.87M rows/s  | 6.42× |
+| durable commits, 8 threads         | 923 commits/s   | 229 commits/s | 4.03× |
+
+## Trust ledger
+
+Everything ClankDB's correctness relies on that is not machine-checked.
+
+**Tools and libraries.** Verus, vstd and the Z3 SMT solver; rustc 1.100.0
+and std (including `sort_by`/`par_sort_by` stability); rayon; sqlparser
+(a misparse yields a different query, never a crash in a kernel).
+
+**Trusted code inside verified crates.** Exactly one item:
+`clank_wal::crc32c` is `external_body`, with the uninterpreted spec
+`spec_crc32c`. No proof depends on CRC values.
+
+**Environment assumptions** (the `crash_ok` predicate):
+1. blocks written before a completed fsync read back exactly;
+2. un-synced blocks may be lost, torn, stale, zero or garbage;
+3. the device does not invent a block valid for the current generation and
+   position (fresh generations; no CRC32C collision on a torn block);
+4. records are encodable and the log fits in `u64` block numbers.
+Also: the OS honours `F_FULLFSYNC`/`fdatasync` and directory fsync.
+
+**Unverified engine glue** (`crates/clank`):
+* SQL binding and planning, including the join planning rule above (a prose
+  proof, tested differentially) and `pred_total`'s use for pushdown;
+* aggregation state machines (`update`/`merge`/`finish` in `query.rs`), sort
+  comparators, LIMIT/OFFSET, DISTINCT placement;
+* morsel-parallel equivalence: combining per-morsel results in scan order is
+  argued, not proven, to equal the sequential evaluation;
+* read-set recording in `Txn` — the well-formedness hypothesis of
+  `theorem_serializable` (every key a transaction's writes depend on lies in
+  a recorded read range);
+* the commit pipeline and durability driver (being replaced by verified
+  sans-I/O state machines);
+* `Vfs` implementations.
+
+**Verified kernels with open obligations:**
+* `clank-exec::join` — hash join, DISTINCT and `pred_total` have stated
+  contracts; their verification is in progress.
+* `extract_key_range` is sound for *successful* results only: a predicate
+  that would fail on a row outside the extracted range may succeed when the
+  scan is restricted (the same direction as join pushdown).
+* B+tree shape (fill factor, height bound) is not proven; it affects
+  performance, not correctness.
+
+**Semantic deviations from SQLite** (by design): strict typing (no type
+affinity, no mixed-type comparison); integer overflow and division by zero
+are errors; BOOLEAN is a real type; key changes in UPDATE are checked on the
+final state.

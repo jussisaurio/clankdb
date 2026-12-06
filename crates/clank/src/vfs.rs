@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::{Arc, Mutex};
 
+#[allow(clippy::len_without_is_empty)] // a file's length is an I/O call; emptiness is not a separate question
 pub trait VFile: Send + Sync {
     fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize>;
     fn write_at(&self, off: u64, data: &[u8]) -> io::Result<()>;
@@ -187,6 +188,7 @@ impl SimRng {
         SimRng(seed)
     }
 
+    #[allow(clippy::should_implement_trait)] // an infinite generator, not an Iterator
     pub fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E3779B97F4A7C15);
         let mut z = self.0;

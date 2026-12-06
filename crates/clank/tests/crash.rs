@@ -8,6 +8,7 @@
 //!   * succeed (never report corruption), and
 //!   * produce exactly the last acknowledged state, or - if a commit was in
 //!     flight when power failed - possibly that commit's state,
+//!
 //! and the recovered database must keep working through further crashes.
 use clank::vfs::{SimRng, SimVfs, Vfs};
 use clank::{Database, Error, Options, Output, Value};
