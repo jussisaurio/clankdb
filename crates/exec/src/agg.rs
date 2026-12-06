@@ -673,6 +673,8 @@ impl Acc {
     }
 
     /// Fold one input value (any value for COUNT(*)).
+    // The per-row hot path: inlined into the scan loop.
+    #[inline(always)]
     pub fn update(&mut self, v: &Value) -> (r: Result<(), EvalError>)
         requires
             old(self).inv(),

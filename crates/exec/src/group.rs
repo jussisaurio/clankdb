@@ -1588,6 +1588,8 @@ fn grp_new(calls: &Vec<AggCall>, nsets: usize) -> (g: Grp)
 /// Feed one value (`v`, a one-value row with hash `h`) to a DISTINCT
 /// aggregate: skip NULL and a value already taken; otherwise update the
 /// accumulator and record the value.
+// Out of line, so the inlined plain fold stays small.
+#[inline(never)]
 fn distinct_step(
     Ghost(c): Ghost<AggCall>,
     acc: &mut Acc,
@@ -1631,6 +1633,8 @@ fn distinct_step(
 
 /// Feed one row's argument values to every aggregate of a group, in order;
 /// the first error wins.
+// The per-row hot path: inlined into the scan loop.
+#[inline(always)]
 fn grp_step_exec(calls: &Vec<AggCall>, g: &mut Grp, buf: &Vec<Value>, Ghost(s0): Ghost<Seq<CallAbs>>, Ghost(
     nsets,
 ): Ghost<usize>) -> (r: Result<(), EvalError>)
@@ -1668,7 +1672,18 @@ fn grp_step_exec(calls: &Vec<AggCall>, g: &mut Grp, buf: &Vec<Value>, Ghost(s0):
         assert(c == cs[i as int]);
         assert(call_wf(cs[i as int], blen as int));
         assert(call_rep(cs[i as int], g0.accs@[i as int], g0.sets@, i as int, ci));
-        let res: Result<(), EvalError> = if c.distinct {
+        // One (inlined) `update` site for the plain aggregates.
+        let res: Result<(), EvalError> = if !c.distinct {
+            let null = Value::Null;
+            let v: &Value = match c.arg {
+                Some(k) => {
+                    assert(buf.deep_view()[k as int] == buf@[k as int]@);
+                    &buf[k]
+                },
+                None => &null,
+            };
+            g.accs[i].update(v)
+        } else {
             match c.arg {
                 None => Ok(()),
                 Some(k) => {
@@ -1679,17 +1694,6 @@ fn grp_step_exec(calls: &Vec<AggCall>, g: &mut Grp, buf: &Vec<Value>, Ghost(s0):
                         assert(one@[0]@ == vs[k as int]);
                     }
                     distinct_step(Ghost(c), &mut g.accs[i], &mut g.sets[i], one, h, Ghost(ci))
-                },
-            }
-        } else {
-            match c.arg {
-                Some(k) => {
-                    assert(buf.deep_view()[k as int] == buf@[k as int]@);
-                    g.accs[i].update(&buf[k])
-                },
-                None => {
-                    let null = Value::Null;
-                    g.accs[i].update(&null)
                 },
             }
         };
@@ -1923,47 +1927,47 @@ fn grp_merge_exec(
 // Executable: the group table
 // ===================================================================
 
-/// The groups: the keys in first-occurrence order (indexed), and the
-/// aggregates of each, at the same position.
+/// The groups. With GROUP BY: the keys in first-occurrence order (indexed),
+/// and the aggregates of each, at the same position. Without: the one group
+/// (key `[]`) in `one`, and `idx` and `groups` stay empty, so a query
+/// allocates no index and hashes nothing.
 struct GroupTable {
     idx: KeyIndex,
     groups: Vec<Grp>,
+    one: Grp,
 }
 
-spec fn tbl_rep(cs: Seq<AggCall>, t: GroupTable, a: TblAbs, nsets: usize) -> bool {
-    &&& t.idx.wf()
-    &&& t.idx.kv() == a.keys
-    &&& t.groups@.len() == a.keys.len()
+spec fn tbl_rep(q: GroupQ, t: GroupTable, a: TblAbs, nsets: usize) -> bool {
     &&& forall|k: Seq<Val>|
         #![trigger a.grp.dom().contains(k)]
         #![trigger a.keys.contains(k)]
         a.grp.dom().contains(k) <==> a.keys.contains(k)
-    &&& forall|i: int| 0 <= i < a.keys.len() ==> grp_rep(cs, #[trigger] t.groups@[i], a.grp[a.keys[i]], nsets)
-    &&& nsets_ok(cs, nsets)
+    &&& nsets_ok(q.cs, nsets)
+    &&& if q.nkeys == 0 {
+        &&& a.keys == seq![Seq::<Val>::empty()]
+        &&& grp_rep(q.cs, t.one, a.grp[Seq::<Val>::empty()], nsets)
+    } else {
+        &&& t.idx.wf()
+        &&& t.idx.kv() == a.keys
+        &&& t.groups@.len() == a.keys.len()
+        &&& forall|i: int| 0 <= i < a.keys.len() ==> grp_rep(q.cs, #[trigger] t.groups@[i], a.grp[a.keys[i]], nsets)
+    }
 }
 
 fn tbl_new(plan: &GroupAgg, nsets: usize) -> (t: GroupTable)
     requires
         nsets_ok(plan.calls@, nsets),
     ensures
-        tbl_rep(plan.calls@, t, tbl_init(plan.q()), nsets),
+        tbl_rep(plan.q(), t, tbl_init(plan.q()), nsets),
 {
     let ghost q = plan.q();
-    let mut idx = KeyIndex::new();
-    let mut groups: Vec<Grp> = Vec::new();
+    let idx = KeyIndex::new();
+    let groups: Vec<Grp> = Vec::new();
     if plan.nkeys == 0 {
-        let key: Vec<Value> = Vec::new();
-        let h = row_hash(key.as_slice());
-        proof {
-            lemma_vv_deep(key);
-            assert(key.deep_view() =~= Seq::<Val>::empty());
-        }
-        idx.push(key, h);
-        groups.push(grp_new(&plan.calls, nsets));
+        let one = grp_new(&plan.calls, nsets);
         proof {
             let e = Seq::<Val>::empty();
             let a = tbl_init(q);
-            assert(idx.kv() =~= a.keys);
             assert(a.keys[0] == e);
             assert forall|k: Seq<Val>| #[trigger] a.grp.dom().contains(k) <==> a.keys.contains(k) by {
                 if a.keys.contains(k) {
@@ -1971,14 +1975,15 @@ fn tbl_new(plan: &GroupAgg, nsets: usize) -> (t: GroupTable)
                     assert(i == 0);
                 }
             }
-            assert(grp_rep(plan.calls@, groups@[0], a.grp[a.keys[0]], nsets));
         }
+        GroupTable { idx, groups, one }
     } else {
         proof {
             assert(idx.kv() =~= tbl_init(q).keys);
         }
+        // Unused with GROUP BY; allocates nothing.
+        GroupTable { idx, groups, one: Grp { accs: Vec::new(), sets: Vec::new() } }
     }
-    GroupTable { idx, groups }
 }
 
 /// Fold one row into the table. `buf` is scratch space for the argument
@@ -1995,12 +2000,10 @@ fn tbl_row_exec<R: RowView>(
     requires
         plan.wf(),
         row.wf(),
-        tbl_rep(plan.calls@, *old(t), a0, nsets),
-        plan.nkeys == 0 ==> a0.keys == seq![Seq::<Val>::empty()],
+        tbl_rep(plan.q(), *old(t), a0, nsets),
     ensures
         match tbl_row(plan.q(), a0, row.row()) {
-            Ok(a1) => r is Ok && tbl_rep(plan.calls@, *final(t), a1, nsets) && (plan.nkeys == 0 ==> a1.keys
-                == seq![Seq::<Val>::empty()]),
+            Ok(a1) => r is Ok && tbl_rep(plan.q(), *final(t), a1, nsets),
             Err(e) => r == Err::<(), EvalError>(e),
         },
 {
@@ -2058,29 +2061,20 @@ fn tbl_row_exec<R: RowView>(
         }
     }
     if plan.nkeys == 0 {
+        // The one group, without a lookup.
         proof {
             assert(key =~= Seq::<Val>::empty());
             assert(a0.keys[0] == key);
             assert(a0.keys.contains(key));
-            assert(grp_rep(cs, t.groups@[0], a0.grp[a0.keys[0]], nsets));
         }
-        let ghost t0 = *t;
         let ghost g0 = a0.grp[key];
-        grp_step_exec(&plan.calls, &mut t.groups[0], buf, Ghost(g0), Ghost(nsets))?;
+        grp_step_exec(&plan.calls, &mut t.one, buf, Ghost(g0), Ghost(nsets))?;
         proof {
             let g1 = grp_step(cs, g0, vs, cs.len() as int)->Ok_0;
             let a1 = TblAbs { keys: push_key(a0.keys, key), grp: a0.grp.insert(key, g1) };
             assert(a1.keys == a0.keys);
             assert forall|k: Seq<Val>| #[trigger] a1.grp.dom().contains(k) <==> a1.keys.contains(k) by {
                 assert(a0.grp.dom().contains(k) <==> a0.keys.contains(k));
-            }
-            assert forall|i: int| 0 <= i < a1.keys.len() implies grp_rep(
-                cs,
-                #[trigger] t.groups@[i],
-                a1.grp[a1.keys[i]],
-                nsets,
-            ) by {
-                assert(i == 0);
             }
         }
         return Ok(());
@@ -2174,7 +2168,7 @@ fn tbl_scan_leaves(slices: &[LeafSlice], plan: &GroupAgg, nsets: usize) -> (r: R
         nsets_ok(plan.calls@, nsets),
     ensures
         match tbl_rows_from(plan.q(), tbl_init(plan.q()), leaf_rows(slices@)) {
-            Ok(a) => r is Ok && tbl_rep(plan.calls@, r->Ok_0, a, nsets),
+            Ok(a) => r is Ok && tbl_rep(plan.q(), r->Ok_0, a, nsets),
             Err(e) => r == Err::<GroupTable, EvalError>(e),
         },
 {
@@ -2193,8 +2187,7 @@ fn tbl_scan_leaves(slices: &[LeafSlice], plan: &GroupAgg, nsets: usize) -> (r: R
             plan.wf(),
             q == plan.q(),
             init == tbl_init(q),
-            tbl_rep(plan.calls@, t, cur, nsets),
-            plan.nkeys == 0 ==> cur.keys == seq![Seq::<Val>::empty()],
+            tbl_rep(plan.q(), t, cur, nsets),
             tbl_rows_from(q, init, leaf_rows(slices@.take(si as int))) == Ok::<TblAbs, EvalError>(cur),
         decreases slices.len() - si,
     {
@@ -2219,8 +2212,7 @@ fn tbl_scan_leaves(slices: &[LeafSlice], plan: &GroupAgg, nsets: usize) -> (r: R
                 end == s.end,
                 s.start <= j <= end <= es.len(),
                 pre == leaf_rows(slices@.take(si as int)),
-                tbl_rep(plan.calls@, t, cur, nsets),
-                plan.nkeys == 0 ==> cur.keys == seq![Seq::<Val>::empty()],
+                tbl_rep(plan.q(), t, cur, nsets),
                 tbl_rows_from(q, init, pre + ents_rows(es.subrange(s.start as int, j as int))) == Ok::<
                     TblAbs,
                     EvalError,
@@ -2271,7 +2263,7 @@ fn tbl_scan_rows(rows: &[Vec<Value>], plan: &GroupAgg, nsets: usize) -> (r: Resu
         nsets_ok(plan.calls@, nsets),
     ensures
         match tbl_rows_from(plan.q(), tbl_init(plan.q()), vals_rows(rows@)) {
-            Ok(a) => r is Ok && tbl_rep(plan.calls@, r->Ok_0, a, nsets),
+            Ok(a) => r is Ok && tbl_rep(plan.q(), r->Ok_0, a, nsets),
             Err(e) => r == Err::<GroupTable, EvalError>(e),
         },
 {
@@ -2288,8 +2280,7 @@ fn tbl_scan_rows(rows: &[Vec<Value>], plan: &GroupAgg, nsets: usize) -> (r: Resu
             plan.wf(),
             q == plan.q(),
             init == tbl_init(q),
-            tbl_rep(plan.calls@, t, cur, nsets),
-            plan.nkeys == 0 ==> cur.keys == seq![Seq::<Val>::empty()],
+            tbl_rep(plan.q(), t, cur, nsets),
             tbl_rows_from(q, init, vals_rows(rows@.take(i as int))) == Ok::<TblAbs, EvalError>(cur),
         decreases rows.len() - i,
     {
@@ -2334,21 +2325,43 @@ fn tbl_merge_exec(
     Ghost(m): Ghost<(int, int)>,
 )
     requires
-        tbl_rep(plan.calls@, *old(a), ta, nsets),
-        tbl_rep(plan.calls@, b, tb, nsets),
+        tbl_rep(plan.q(), *old(a), ta, nsets),
+        tbl_rep(plan.q(), b, tb, nsets),
         tbl_wf(plan.q(), ta, m.0),
         tbl_wf(plan.q(), tb, m.1),
         0 <= m.0,
         0 <= m.1,
         m.0 + m.1 <= i64::MAX,
     ensures
-        tbl_rep(plan.calls@, *final(a), tbl_merge(plan.calls@, ta, tb), nsets),
+        tbl_rep(plan.q(), *final(a), tbl_merge(plan.calls@, ta, tb), nsets),
 {
     let ghost m1 = m.0;
     let ghost m2 = m.1;
     let ghost cs = plan.calls@;
     let ghost q = plan.q();
-    let GroupTable { idx: bidx, groups: mut bgroups } = b;
+    if plan.nkeys == 0 {
+        let ghost e = Seq::<Val>::empty();
+        proof {
+            assert(ta.keys[0] == e && tb.keys[0] == e);
+            assert(ta.keys.contains(e) && tb.keys.contains(e));
+            assert(ta.grp.dom().contains(e) && tb.grp.dom().contains(e));
+        }
+        grp_merge_exec(&plan.calls, &mut a.one, &b.one, Ghost(ta.grp[e]), Ghost(tb.grp[e]), Ghost(m), Ghost(nsets));
+        proof {
+            let mt = tbl_merge(cs, ta, tb);
+            assert(tb.keys.drop_last() =~= Seq::<Seq<Val>>::empty());
+            assert(tb.keys.last() == e);
+            assert(add_keys(ta.keys, tb.keys.drop_last()) == ta.keys);
+            assert(add_keys(ta.keys, tb.keys) == push_key(ta.keys, e));
+            assert(mt.keys == ta.keys);
+            assert forall|k: Seq<Val>| #[trigger] mt.grp.dom().contains(k) <==> mt.keys.contains(k) by {
+                assert(ta.grp.dom().contains(k) <==> ta.keys.contains(k));
+                assert(tb.grp.dom().contains(k) <==> tb.keys.contains(k));
+            }
+        }
+        return;
+    }
+    let GroupTable { idx: bidx, groups: mut bgroups, one: _ } = b;
     let KeyIndex { keys: mut bkeys, hashes: bhashes, heads: _, next: _ } = bidx;
     let n = bkeys.len();
     let ghost mut cur = ta;
@@ -2365,6 +2378,7 @@ fn tbl_merge_exec(
             n == tb.keys.len(),
             cs == plan.calls@,
             q == plan.q(),
+            q.nkeys != 0,
             bkeys@.len() == n,
             bhashes@.len() == n,
             bgroups@.len() == n,
@@ -2377,7 +2391,7 @@ fn tbl_merge_exec(
             0 <= m2,
             m1 + m2 <= i64::MAX,
             nsets_ok(cs, nsets),
-            tbl_rep(cs, *a, cur, nsets),
+            tbl_rep(q, *a, cur, nsets),
             cur == tbl_merge(cs, ta, tbl_prefix(tb, j as int)),
         decreases n - j,
     {
@@ -2487,6 +2501,70 @@ fn tbl_merge_exec(
     }
 }
 
+/// Append the finished aggregates of one group to `row` (its key).
+fn grp_finish_exec(
+    calls: &Vec<AggCall>,
+    g: &Grp,
+    row: Vec<Value>,
+    Ghost(s): Ghost<Seq<CallAbs>>,
+    Ghost(nsets): Ghost<usize>,
+) -> (r: Result<Vec<Value>, EvalError>)
+    requires
+        grp_rep(calls@, *g, s, nsets),
+    ensures
+        match grp_finish(calls@, s) {
+            Ok(o) => r is Ok && r->Ok_0.deep_view() == row.deep_view() + o,
+            Err(e) => r == Err::<Vec<Value>, EvalError>(e),
+        },
+{
+    let ghost cs = calls@;
+    let ghost st = s.map_values(|c: CallAbs| c.st);
+    let ghost key = row.deep_view();
+    let mut row = row;
+    proof {
+        assert(calls_finish(cs, st, 0) == Ok::<Seq<Val>, EvalError>(Seq::<Val>::empty()));
+        assert(key + Seq::<Val>::empty() =~= key);
+    }
+    let mut c: usize = 0;
+    while c < calls.len()
+        invariant
+            c <= cs.len(),
+            cs == calls@,
+            grp_rep(cs, *g, s, nsets),
+            st == s.map_values(|c: CallAbs| c.st),
+            calls_finish(cs, st, c as int) is Ok,
+            row.deep_view() == key + calls_finish(cs, st, c as int)->Ok_0,
+        decreases cs.len() - c,
+    {
+        proof {
+            assert(call_rep(cs[c as int], g.accs@[c as int], g.sets@, c as int, s[c as int]));
+            assert(st[c as int] == g.accs@[c as int].abs());
+        }
+        match g.accs[c].finish() {
+            Ok(v) => {
+                let ghost old_row = row.deep_view();
+                row.push(v);
+                proof {
+                    let p = calls_finish(cs, st, c as int)->Ok_0;
+                    assert(calls_finish(cs, st, c + 1) == Ok::<Seq<Val>, EvalError>(p.push(v@)));
+                    assert(row.deep_view() =~= old_row.push(v@));
+                    assert(key + p.push(v@) =~= (key + p).push(v@));
+                }
+            },
+            Err(e) => {
+                proof {
+                    assert(agg_finish(cs[c as int].f, st[c as int]) == Err::<Val, EvalError>(e));
+                    assert(calls_finish(cs, st, c + 1) == Err::<Seq<Val>, EvalError>(e));
+                    lemma_calls_finish_err(cs, st, c + 1, cs.len() as int);
+                }
+                return Err(e);
+            },
+        }
+        c += 1;
+    }
+    Ok(row)
+}
+
 /// Finish every group, in first-occurrence order: its key, then its
 /// aggregates.
 fn tbl_finish_exec(plan: &GroupAgg, Ghost(nsets): Ghost<usize>, t: GroupTable, Ghost(a): Ghost<TblAbs>) -> (r: Result<
@@ -2494,12 +2572,27 @@ fn tbl_finish_exec(plan: &GroupAgg, Ghost(nsets): Ghost<usize>, t: GroupTable, G
     EvalError,
 >)
     requires
-        tbl_rep(plan.calls@, t, a, nsets),
+        tbl_rep(plan.q(), t, a, nsets),
     ensures
         rows_view(r) == tbl_finish(plan.calls@, a, a.keys.len() as int),
 {
     let ghost cs = plan.calls@;
-    let GroupTable { idx: tidx, groups: tgroups } = t;
+    if plan.nkeys == 0 {
+        let ghost e = Seq::<Val>::empty();
+        let row = grp_finish_exec(&plan.calls, &t.one, Vec::new(), Ghost(a.grp[e]), Ghost(nsets));
+        proof {
+            assert(a.keys[0] == e);
+            assert(tbl_finish(cs, a, 0) == Ok::<Seq<Seq<Val>>, EvalError>(Seq::<Seq<Val>>::empty()));
+        }
+        let out: Vec<Vec<Value>> = vec![row?];
+        proof {
+            let o = grp_finish(cs, a.grp[e])->Ok_0;
+            assert(e + o =~= o);
+            assert(out.deep_view() =~= Seq::<Seq<Val>>::empty().push(e + o));
+        }
+        return Ok(out);
+    }
+    let GroupTable { idx: tidx, groups: tgroups, one: _ } = t;
     let KeyIndex { keys: tkeys, hashes: _, heads: _, next: _ } = tidx;
     let mut keys = tkeys;
     let groups = tgroups;
@@ -2524,68 +2617,22 @@ fn tbl_finish_exec(plan: &GroupAgg, Ghost(nsets): Ghost<usize>, t: GroupTable, G
             tbl_finish(cs, a, i as int) == Ok::<Seq<Seq<Val>>, EvalError>(out.deep_view()),
         decreases n - i,
     {
-        let mut row: Vec<Value> = Vec::new();
-        std::mem::swap(&mut keys[i], &mut row);
-        let g = &groups[i];
+        let mut key: Vec<Value> = Vec::new();
+        std::mem::swap(&mut keys[i], &mut key);
         let ghost s = a.grp[a.keys[i as int]];
-        let ghost st = s.map_values(|c: CallAbs| c.st);
-        let ghost key = a.keys[i as int];
+        let ghost k = a.keys[i as int];
+        let row = grp_finish_exec(&plan.calls, &groups[i], key, Ghost(s), Ghost(nsets));
         proof {
-            assert(grp_rep(cs, *g, s, nsets));
-            assert(row.deep_view() == key);
-            assert(calls_finish(cs, st, 0) == Ok::<Seq<Val>, EvalError>(Seq::<Val>::empty()));
-            assert(key + Seq::<Val>::empty() =~= key);
-        }
-        let mut c: usize = 0;
-        while c < plan.calls.len()
-            invariant
-                c <= cs.len(),
-                cs == plan.calls@,
-                i < n,
-                n == a.keys.len(),
-                key == a.keys[i as int],
-                s == a.grp[a.keys[i as int]],
-                tbl_finish(cs, a, i as int) == Ok::<Seq<Seq<Val>>, EvalError>(out.deep_view()),
-                grp_rep(cs, *g, s, nsets),
-                st == s.map_values(|c: CallAbs| c.st),
-                calls_finish(cs, st, c as int) is Ok,
-                row.deep_view() == key + calls_finish(cs, st, c as int)->Ok_0,
-            decreases cs.len() - c,
-        {
-            proof {
-                assert(call_rep(cs[c as int], g.accs@[c as int], g.sets@, c as int, s[c as int]));
-                assert(st[c as int] == g.accs@[c as int].abs());
+            if let Err(e) = grp_finish(cs, s) {
+                assert(tbl_finish(cs, a, i + 1) == Err::<Seq<Seq<Val>>, EvalError>(e));
+                lemma_tbl_finish_err(cs, a, i + 1, n as int);
             }
-            match g.accs[c].finish() {
-                Ok(v) => {
-                    let ghost old_row = row.deep_view();
-                    row.push(v);
-                    proof {
-                        let p = calls_finish(cs, st, c as int)->Ok_0;
-                        assert(calls_finish(cs, st, c + 1) == Ok::<Seq<Val>, EvalError>(p.push(v@)));
-                        assert(row.deep_view() =~= old_row.push(v@));
-                        assert(key + p.push(v@) =~= (key + p).push(v@));
-                    }
-                },
-                Err(e) => {
-                    proof {
-                        assert(agg_finish(cs[c as int].f, st[c as int]) == Err::<Val, EvalError>(e));
-                        assert(calls_finish(cs, st, c + 1) == Err::<Seq<Val>, EvalError>(e));
-                        lemma_calls_finish_err(cs, st, c + 1, cs.len() as int);
-                        assert(grp_finish(cs, s) == Err::<Seq<Val>, EvalError>(e));
-                        assert(tbl_finish(cs, a, i + 1) == Err::<Seq<Seq<Val>>, EvalError>(e));
-                        lemma_tbl_finish_err(cs, a, i + 1, n as int);
-                    }
-                    return Err(e);
-                },
-            }
-            c += 1;
         }
+        let row = row?;
         let ghost old_out = out.deep_view();
         out.push(row);
         proof {
-            assert(grp_finish(cs, s) == calls_finish(cs, st, cs.len() as int));
-            assert(out.deep_view() =~= old_out.push(key + grp_finish(cs, s)->Ok_0));
+            assert(out.deep_view() =~= old_out.push(k + grp_finish(cs, s)->Ok_0));
         }
         i += 1;
     }
@@ -2618,9 +2665,9 @@ fn nsets_for(calls: &Vec<AggCall>) -> (r: usize)
 // ===================================================================
 
 /// What a morsel produced: its table, or its first error.
-spec fn gpart_ok(cs: Seq<AggCall>, nsets: usize, p: Result<GroupTable, EvalError>, s: Result<TblAbs, EvalError>) -> bool {
+spec fn gpart_ok(q: GroupQ, nsets: usize, p: Result<GroupTable, EvalError>, s: Result<TblAbs, EvalError>) -> bool {
     match s {
-        Ok(t) => p is Ok && tbl_rep(cs, p->Ok_0, t, nsets),
+        Ok(t) => p is Ok && tbl_rep(q, p->Ok_0, t, nsets),
         Err(e) => p is Err && p->Err_0 == e,
     }
 }
@@ -2640,7 +2687,7 @@ fn combine(
         concat_all(chunks).len() <= i64::MAX,
         forall|i: int|
             0 <= i < chunks.len() ==> gpart_ok(
-                plan.calls@,
+                plan.q(),
                 nsets,
                 #[trigger] parts@[i],
                 tbl_rows_from(plan.q(), tbl_init(plan.q()), chunks[i]),
@@ -2692,8 +2739,8 @@ fn combine(
             plan.wf(),
             nsets_ok(cs, nsets),
             forall|i: int|
-                k <= i < chunks.len() ==> gpart_ok(cs, nsets, #[trigger] parts@[i], tbl_rows_from(q, init, chunks[i])),
-            tbl_rep(cs, t, cur, nsets),
+                k <= i < chunks.len() ==> gpart_ok(q, nsets, #[trigger] parts@[i], tbl_rows_from(q, init, chunks[i])),
+            tbl_rep(q, t, cur, nsets),
             tbl_rows_from(q, init, concat_all(chunks.take(k as int))) == Ok::<TblAbs, EvalError>(cur),
         decreases n - k,
     {
@@ -2708,7 +2755,7 @@ fn combine(
             lemma_concat_all_split(chunks, k + 1);
             lemma_group_merge(q, r1, r2);
             lemma_tbl_rows_concat(q, init, r12, concat_all(chunks.skip(k + 1)));
-            assert(gpart_ok(cs, nsets, parts@[k as int], tbl_rows_from(q, init, r2)));
+            assert(gpart_ok(q, nsets, parts@[k as int], tbl_rows_from(q, init, r2)));
         }
         let mut p: Result<GroupTable, EvalError> = Err(EvalError::Overflow);
         std::mem::swap(&mut parts[k], &mut p);
@@ -2777,7 +2824,7 @@ pub fn group_agg_leaves(slices: &[LeafSlice], plan: &GroupAgg, morsel: usize) ->
             nsets_ok(plan.calls@, nsets),
         ensures
             gpart_ok(
-                plan.calls@,
+                plan.q(),
                 nsets,
                 p,
                 tbl_rows_from(plan.q(), tbl_init(plan.q()), leaf_rows(slices@.subrange(b.0 as int, b.1 as int))),
@@ -2799,7 +2846,7 @@ pub fn group_agg_leaves(slices: &[LeafSlice], plan: &GroupAgg, morsel: usize) ->
         assert(chunks.take(chunks.len() as int) =~= chunks);
         assert(slices@.subrange(0, slices@.len() as int) =~= slices@);
         assert forall|i: int| 0 <= i < chunks.len() implies gpart_ok(
-            plan.calls@,
+            plan.q(),
             nsets,
             #[trigger] parts@[i],
             tbl_rows_from(plan.q(), tbl_init(plan.q()), chunks[i]),
@@ -2842,7 +2889,7 @@ pub fn group_agg_rows(rows: &[Vec<Value>], plan: &GroupAgg, morsel: usize) -> (r
             nsets_ok(plan.calls@, nsets),
         ensures
             gpart_ok(
-                plan.calls@,
+                plan.q(),
                 nsets,
                 p,
                 tbl_rows_from(plan.q(), tbl_init(plan.q()), vals_rows(rows@.subrange(b.0 as int, b.1 as int))),
@@ -2864,7 +2911,7 @@ pub fn group_agg_rows(rows: &[Vec<Value>], plan: &GroupAgg, morsel: usize) -> (r
         assert(chunks.take(chunks.len() as int) =~= chunks);
         assert(rows@.subrange(0, rows@.len() as int) =~= rows@);
         assert forall|i: int| 0 <= i < chunks.len() implies gpart_ok(
-            plan.calls@,
+            plan.q(),
             nsets,
             #[trigger] parts@[i],
             tbl_rows_from(plan.q(), tbl_init(plan.q()), chunks[i]),
