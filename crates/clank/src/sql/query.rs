@@ -24,8 +24,8 @@ use crate::error::{Error, Result};
 use crate::mem::{push, reserve};
 use crate::txn::Txn;
 use clank_exec::{
-    distinct_rows, eval_in, eval_list_exec, eval_row, pred_exec, scalar_agg_leaves, scalar_agg_rows, select,
-    split_key_range, to_value, Acc, AggCall, EvalError, Expr, LeafRow, RowView, ScalarAgg, SelectPlan, ValuesRow,
+    distinct_rows, eval_list_exec, eval_row, group_agg_leaves, group_agg_rows, pred_exec, select, split_key_range,
+    AggCall, Expr, GroupAgg, SelectPlan, ValuesRow,
 };
 use clank_spec::{Metered, TableDef, Value};
 use clank_store::LeafSlice;
@@ -33,7 +33,6 @@ use rayon::prelude::*;
 use sqlparser::ast;
 use std::alloc::Allocator;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Leaves per scan morsel (a leaf holds up to 1024 rows).
@@ -148,226 +147,50 @@ pub fn project<'q>(src: Source<'q>, proj: Vec<Expr>, limit: Option<u64>, alloc: 
 
 // ---------------------------------------------------------------- aggregation
 
-/// State of one aggregate (in one group). A plain aggregate is the verified
-/// accumulator (`clank_exec::agg`). DISTINCT also keeps the values seen and
-/// passes only new ones to the accumulator; the order in which they arrive
-/// does not change the result (`lemma_merge_comm`).
-enum AggState {
-    Plain(Acc),
-    Distinct(HashSet<Value>, Acc),
-}
-
-struct AggPlan {
-    /// Group-key expressions followed by aggregate arguments.
-    args: Vec<Expr>,
-    ngroups: usize,
-    /// (function, index into `args` of its argument, distinct)
-    funcs: Vec<(AggFunc, Option<usize>, bool)>,
-}
-
-impl AggPlan {
-    fn new(ctx: &AggCtx) -> AggPlan {
-        let mut args = ctx.groups.clone();
-        let mut funcs = Vec::new();
-        for a in &ctx.aggs {
-            let idx = a.arg.as_ref().map(|e| {
+/// Run an aggregation: one output row per group, `[group keys.., aggs..]`,
+/// ordered by group key. Without GROUP BY there is exactly one output row.
+///
+/// The rows and the error come from the verified driver
+/// (`clank_exec::group`): proven equal to `group_agg_spec`, the left fold
+/// over the scanned rows, for every morsel size. Its precondition
+/// `GroupAgg::wf` (argument indices in range) holds by construction. The
+/// driver returns the groups in first-occurrence order; only the sort into
+/// key order is glue.
+fn aggregate(src: &Source, ctx: &AggCtx) -> Result<Vec<Vec<Value>>> {
+    // Group-key expressions, then the aggregate arguments.
+    let mut args = ctx.groups.clone();
+    let calls: Vec<AggCall> = ctx
+        .aggs
+        .iter()
+        .map(|a| {
+            let arg = a.arg.as_ref().map(|e| {
                 args.push(e.clone());
                 args.len() - 1
             });
-            funcs.push((a.func, idx, a.distinct));
-        }
-        AggPlan { args, ngroups: ctx.groups.len(), funcs }
-    }
-
-    fn init(&self) -> Vec<AggState> {
-        self.funcs
-            .iter()
-            .map(
-                |&(f, _, distinct)| {
-                    if distinct {
-                        AggState::Distinct(HashSet::new(), Acc::new(f))
-                    } else {
-                        AggState::Plain(Acc::new(f))
-                    }
-                },
-            )
-            .collect()
-    }
-}
-
-/// Argument of COUNT(*), which ignores its value.
-static NO_ARG: Value = Value::Null;
-
-fn update(st: &mut AggState, v: Option<&Value>) -> std::result::Result<(), EvalError> {
-    let v = v.unwrap_or(&NO_ARG);
-    match st {
-        AggState::Plain(a) => a.update(v),
-        AggState::Distinct(seen, a) => {
-            // A value already seen was accepted then, and acceptance does
-            // not depend on the state (`lemma_step_err`): skipping it is
-            // exact.
-            if !matches!(v, Value::Null) && !seen.contains(v) {
-                a.update(v)?;
-                seen.insert(v.clone());
-            }
-            Ok(())
-        },
-    }
-}
-
-fn merge(a: &mut AggState, b: AggState) -> std::result::Result<(), EvalError> {
-    match (a, b) {
-        (AggState::Plain(x), AggState::Plain(y)) => x.merge(&y),
-        (AggState::Distinct(seen, x), AggState::Distinct(other, _)) => {
-            for v in other {
-                if !seen.contains(&v) {
-                    x.update(&v)?;
-                    seen.insert(v);
-                }
-            }
-            Ok(())
-        },
-        _ => unreachable!("states of one plan have the same shape"),
-    }
-}
-
-fn finish(st: AggState) -> std::result::Result<Value, EvalError> {
-    match st {
-        AggState::Plain(a) | AggState::Distinct(_, a) => a.finish(),
-    }
-}
-
-/// Partial aggregation result of one morsel.
-enum Partial {
-    Single(Vec<AggState>),
-    Groups(HashMap<Vec<Value>, Vec<AggState>>),
-}
-
-fn agg_rows<R: RowView>(
-    rows: impl Iterator<Item = R>,
-    pred: &Option<Expr>,
-    plan: &AggPlan,
-) -> std::result::Result<Partial, EvalError> {
-    let mut single = plan.init();
-    let mut groups: HashMap<Vec<Value>, Vec<AggState>> = HashMap::new();
-    // One argument buffer for all rows. Filling it is exactly what
-    // `eval_list_exec` does (left to right, first error wins), without a
-    // fresh allocation per row.
-    let mut vals: Vec<Value> = Vec::with_capacity(plan.args.len());
-    for r in rows {
-        if !pred_exec(pred, &r)? {
-            continue;
-        }
-        vals.clear();
-        for e in &plan.args {
-            vals.push(to_value(eval_in(e, &r)?));
-        }
-        let st = if plan.ngroups == 0 {
-            &mut single
-        } else {
-            let key = &vals[..plan.ngroups];
-            if !groups.contains_key(key) {
-                groups.insert(key.to_vec(), plan.init());
-            }
-            groups.get_mut(key).expect("inserted above")
-        };
-        for (s, &(_, idx, _)) in st.iter_mut().zip(&plan.funcs) {
-            update(s, idx.map(|i| &vals[i]))?;
-        }
-    }
-    Ok(if plan.ngroups == 0 { Partial::Single(single) } else { Partial::Groups(groups) })
-}
-
-fn leaf_rows(m: &[LeafSlice]) -> impl Iterator<Item = LeafRow<'_>> {
-    m.iter().flat_map(|s| (s.start..s.end).map(move |i| LeafRow { leaf: &s.leaf, i }))
-}
-
-/// Aggregation without GROUP BY or DISTINCT: the verified morsel-parallel
-/// driver (`clank_exec::scalar`), proven equal to the sequential fold. Its
-/// precondition `ScalarAgg::wf` (argument indices in range) holds by
-/// construction in `AggPlan::new`.
-fn scalar_aggregate(src: &Source, plan: &AggPlan) -> Result<Vec<Value>> {
-    let calls: Vec<AggCall> = plan.funcs.iter().map(|&(f, arg, _)| AggCall { f, arg }).collect();
-    debug_assert!(calls.iter().all(|c| c.arg.is_none_or(|k| k < plan.args.len())));
+            AggCall { f: a.func, arg, distinct: a.distinct }
+        })
+        .collect();
+    let nkeys = ctx.groups.len();
     let out = match src {
         Source::Leaves { slices, pred, rows } => {
-            let q = ScalarAgg { pred: pred.clone(), args: plan.args.clone(), calls };
+            let q = GroupAgg { pred: pred.clone(), args, nkeys, calls };
             // Small scans run as one morsel, inline.
             let morsel = if *rows < PAR_MIN_ROWS { slices.len().max(1) } else { MORSEL_SLICES };
-            scalar_agg_leaves(slices, &q, morsel)
+            group_agg_leaves(slices, &q, morsel)
         },
         Source::Rows(rows) => {
-            let q = ScalarAgg { pred: None, args: plan.args.clone(), calls };
+            let q = GroupAgg { pred: None, args, nkeys, calls };
             let morsel = if rows.len() < PAR_MIN_ROWS { rows.len().max(1) } else { MORSEL_ROWS };
-            scalar_agg_rows(rows, &q, morsel)
+            group_agg_rows(rows, &q, morsel)
         },
     };
-    Ok(out?)
-}
-
-/// Run an aggregation: one output row per group, `[group keys.., aggs..]`,
-/// ordered by group key. Without GROUP BY there is exactly one output row.
-fn aggregate(src: &Source, ctx: &AggCtx) -> Result<Vec<Vec<Value>>> {
-    let plan = AggPlan::new(ctx);
-    if plan.ngroups == 0 && plan.funcs.iter().all(|&(_, _, distinct)| !distinct) {
-        return Ok(vec![scalar_aggregate(src, &plan)?]);
+    let mut out = out?;
+    // The keys lead each row and are pairwise distinct, and `total_cmp` is
+    // `Equal` only on equal values: comparing whole rows is key order.
+    if nkeys > 0 {
+        out.sort_unstable_by(|a, b| rows_cmp(a, b));
     }
-    let parts: Vec<std::result::Result<Partial, EvalError>> = match src {
-        Source::Leaves { slices, pred, rows } => {
-            if *rows < PAR_MIN_ROWS {
-                vec![agg_rows(leaf_rows(slices), pred, &plan)]
-            } else {
-                slices.par_chunks(MORSEL_SLICES).map(|m| agg_rows(leaf_rows(m), pred, &plan)).collect()
-            }
-        },
-        Source::Rows(rows) => {
-            let it = |c: &[Vec<Value>]| agg_rows(c.iter().map(|r| ValuesRow { vals: r }), &None, &plan);
-            if rows.len() < PAR_MIN_ROWS {
-                vec![it(rows)]
-            } else {
-                rows.par_chunks(MORSEL_ROWS).map(it).collect()
-            }
-        },
-    };
-    // Merge in morsel order; the first error (in scan order) wins.
-    let mut single = plan.init();
-    let mut groups: HashMap<Vec<Value>, Vec<AggState>> = HashMap::new();
-    for p in parts {
-        match p? {
-            Partial::Single(st) => {
-                for (a, b) in single.iter_mut().zip(st) {
-                    merge(a, b)?;
-                }
-            },
-            Partial::Groups(g) => {
-                for (k, st) in g {
-                    match groups.get_mut(&k) {
-                        Some(cur) => {
-                            for (a, b) in cur.iter_mut().zip(st) {
-                                merge(a, b)?;
-                            }
-                        },
-                        None => {
-                            groups.insert(k, st);
-                        },
-                    }
-                }
-            },
-        }
-    }
-    let fin = |key: Vec<Value>, st: Vec<AggState>| -> Result<Vec<Value>> {
-        let mut row = key;
-        for s in st {
-            row.push(finish(s)?);
-        }
-        Ok(row)
-    };
-    if plan.ngroups == 0 {
-        return Ok(vec![fin(Vec::new(), single)?]);
-    }
-    let mut groups: Vec<(Vec<Value>, Vec<AggState>)> = groups.into_iter().collect();
-    groups.sort_by(|a, b| rows_cmp(&a.0, &b.0));
-    groups.into_iter().map(|(k, s)| fin(k, s)).collect()
+    Ok(out)
 }
 
 // ---------------------------------------------------------------- planning

@@ -16,12 +16,6 @@ unverified; this file lists what to do about it.
 
 ## Now
 
-- **One verified grouped aggregation driver.** Generalize the verified
-  `scalar` driver to GROUP BY (no GROUP BY is one group) and to DISTINCT
-  aggregates. One entry lookup per row replaces `contains_key`/`insert`/
-  `get_mut`.
-  Owner: aggregation agent.
-  Done when: all aggregation runs through the verified driver.
 - **Engine machine and deterministic simulator.** Make the committer a
   sans-I/O machine (proven: a rotation seals every earlier commit into the
   old generation). Compose committer, writer and checkpointer into one
@@ -77,15 +71,17 @@ unverified; this file lists what to do about it.
 ## Later
 
 - **Parallel SELECT proof.** Prove `project`'s morsel split and the join's
-  morsel-parallel probe with `par_map`, as `scalar` does (`concat_ordered`
+  morsel-parallel probe with `par_map`, as `group` does (`concat_ordered`
   is prose today; `lemma_join_split` is the spec side for joins).
 - **Join planner obligations.** Prove that the planner's conjunct split, key
   selection and column types meet `theorem_planner_join_refines`'
   hypotheses, and that pushdown of total conjuncts into scans and between
   join steps is sound (prose today).
-- **Glue invariants in the types.** Replace
-  `unreachable!("states of one plan have the same shape")` and
-  `expect("inserted above")` with constructions that cannot fail.
+- **Glue invariants in the types.** Replace the `expect`/`unreachable!`
+  invariants left in the glue (`"catalog and trees agree"` and
+  `"table exists"` in `txn.rs`, `"scan_source yields leaves"` in
+  `sql/dml.rs`, `"two or more tables"` in `sql/join.rs`) with
+  constructions that cannot fail.
 - **Lower the glue ratchet.** Drive the counts in `checks/ratchet.txt`
   (`unwrap`, indexing, unchecked arithmetic, `as` casts) toward zero, mostly
   by moving logic into verified kernels.
@@ -108,8 +104,9 @@ unverified; this file lists what to do about it.
   convention; the type system already keeps every table operation on the
   `Storage` trait.
 - **Query state under the budget.** Rows (`Vec<Value>`), text payloads
-  and the grouped aggregation tables come from the global allocator, so the
-  budget counts collection spines, not row contents. Give rows and the
+  and the aggregation driver's tables come from the global allocator (the
+  driver also grows them infallibly), so the budget counts collection
+  spines, not row contents. Give rows and the
   aggregation driver the statement's allocator, and make `Column::get` and
   `concat_bytes` fallible. `Arc` control blocks stay global until
   `Arc::new_in` is stable.

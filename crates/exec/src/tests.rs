@@ -488,14 +488,63 @@ fn range_restricted_scan_agrees() {
 }
 
 // ===================================================================
-// aggregation without GROUP BY
+// aggregation (GROUP BY, DISTINCT)
 // ===================================================================
 
+/// A reference group: its key, and per aggregate the accumulator and the
+/// DISTINCT values taken so far.
+type RefGroup = (Vec<Value>, Vec<(Acc, Vec<Value>)>);
+
+/// Reference: a direct transcription of `group_agg_spec` over materialized
+/// rows, with a linear key search and explicit DISTINCT value lists.
+fn group_ref(rows: &[Vec<Value>], q: &GroupAgg) -> Result<Vec<Vec<Value>>, EvalError> {
+    let new_group = || q.calls.iter().map(|c| (Acc::new(c.f), Vec::<Value>::new())).collect::<Vec<_>>();
+    let mut groups: Vec<RefGroup> = Vec::new();
+    if q.nkeys == 0 {
+        groups.push((vec![], new_group()));
+    }
+    for row in rows {
+        if let Some(p) = &q.pred {
+            if eval_row(p, row)? != Value::Bool(true) {
+                continue;
+            }
+        }
+        let vs = q.args.iter().map(|e| eval_row(e, row)).collect::<Result<Vec<_>, _>>()?;
+        let key = vs[..q.nkeys].to_vec();
+        let gi = match groups.iter().position(|(k, _)| *k == key) {
+            Some(i) => i,
+            None => {
+                groups.push((key, new_group()));
+                groups.len() - 1
+            },
+        };
+        for (c, (acc, seen)) in q.calls.iter().zip(groups[gi].1.iter_mut()) {
+            let v = c.arg.map_or(Value::Null, |k| vs[k].clone());
+            if c.distinct && (v == Value::Null || seen.contains(&v)) {
+                continue;
+            }
+            acc.update(&v)?;
+            if c.distinct {
+                seen.push(v);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (key, accs) in groups {
+        let mut row = key;
+        for (acc, _) in &accs {
+            row.push(acc.finish()?);
+        }
+        out.push(row);
+    }
+    Ok(out)
+}
+
 /// `par_map` is trusted, so check it here: every morsel size must give the
-/// single-morsel result, including which error wins. Materialized rows must
-/// agree with the leaf scan.
+/// single-morsel result, including which error wins, and that result must
+/// be the reference. Materialized rows must agree with the leaf scan.
 #[test]
-fn scalar_agg_morsels_agree() {
+fn group_agg_morsels_agree() {
     use AggFn::*;
     use BinOp::*;
     let a = leaf(&(0..50).collect::<Vec<_>>());
@@ -509,40 +558,94 @@ fn scalar_agg_morsels_agree() {
         whole(&b),
     ];
     let rows: Vec<Vec<Value>> = slices.iter().flat_map(|s| (s.start..s.end).map(|i| s.leaf.row(i).unwrap())).collect();
-    let calls = |fs: &[(AggFn, Option<usize>)]| fs.iter().map(|&(f, arg)| AggCall { f, arg }).collect::<Vec<_>>();
-    let all =
-        calls(&[(CountStar, None), (Count, Some(2)), (Sum, Some(0)), (Min, Some(1)), (Max, Some(2)), (Sum, Some(2))]);
-    let cases: Vec<(Option<Expr>, Vec<Expr>, Vec<AggCall>)> = vec![
-        (None, vec![col(0), col(1), col(2)], all.clone()),
-        (Some(bin(Ne, col(2), int(2))), vec![col(0), col(1), col(2)], all.clone()),
-        (Some(boolean(false)), vec![col(0), col(1), col(2)], all.clone()),
+    let calls = |fs: &[(AggFn, Option<usize>, bool)]| {
+        fs.iter().map(|&(f, arg, distinct)| AggCall { f, arg, distinct }).collect::<Vec<_>>()
+    };
+    let cols = || vec![col(0), col(1), col(2)];
+    let all = calls(&[
+        (CountStar, None, false),
+        (Count, Some(2), false),
+        (Sum, Some(0), false),
+        (Min, Some(1), false),
+        (Max, Some(2), false),
+        (Sum, Some(2), false),
+    ]);
+    // Over `[c, k % 7, k, "r<k>"]` grouped by c (NULL when k % 5 == 0).
+    let grouped = || vec![col(2), bin(Rem, col(0), int(7)), col(0), col(1)];
+    let dist = calls(&[
+        (CountStar, None, false),
+        (Count, Some(1), true),
+        (Sum, Some(1), true),
+        (Sum, Some(1), false),
+        (Min, Some(3), true),
+        (Max, Some(2), true),
+        (Count, Some(0), true),
+    ]);
+    let big = |m: i64| bin(Mul, col(0), int(i64::MAX / m));
+    // WHERE fails from row 45 on.
+    let late_err = || Some(bin(Or, bin(Lt, col(0), int(45)), bin(Add, col(1), int(1))));
+    // (WHERE, arguments, key count, aggregates, expected error)
+    type Case = (Option<Expr>, Vec<Expr>, usize, Vec<AggCall>, Option<EvalError>);
+    let cases: Vec<Case> = vec![
+        (None, cols(), 0, all.clone(), None),
+        (Some(bin(Ne, col(2), int(2))), cols(), 0, all.clone(), None),
+        // No rows: one group without GROUP BY, none with it.
+        (Some(boolean(false)), cols(), 0, all.clone(), None),
+        (Some(boolean(false)), cols(), 1, all.clone(), None),
+        // GROUP BY c, then GROUP BY (c, k % 3); DISTINCT aggregates.
+        (None, grouped(), 1, dist.clone(), None),
+        (Some(bin(Gt, col(0), int(10))), grouped(), 1, dist.clone(), None),
+        (None, vec![col(2), bin(Rem, col(0), int(3)), col(0)], 2, all.clone(), None),
+        // DISTINCT without GROUP BY.
+        (None, grouped(), 0, dist.clone(), None),
         // SUM over text: TypeMismatch at the first row.
-        (None, vec![col(1)], calls(&[(CountStar, None), (Sum, Some(0))])),
-        // The argument overflows from row 40 on; WHERE fails from row 45 on.
-        // The first error in scan order (Overflow) must win in every split.
         (
-            Some(bin(Or, bin(Lt, col(0), int(45)), bin(Add, col(1), int(1)))),
-            vec![bin(Mul, col(0), int(i64::MAX / 20))],
-            calls(&[(Sum, Some(0))]),
+            None,
+            vec![col(1)],
+            0,
+            calls(&[(CountStar, None, false), (Sum, Some(0), false)]),
+            Some(EvalError::TypeMismatch),
         ),
+        (None, vec![col(2), col(1)], 1, calls(&[(Sum, Some(1), true)]), Some(EvalError::TypeMismatch)),
+        // The argument overflows from row 40 on. The first error in scan
+        // order (Overflow) must win in every split.
+        (late_err(), vec![big(20)], 0, calls(&[(Sum, Some(0), false)]), Some(EvalError::Overflow)),
+        (late_err(), vec![col(2), big(20)], 1, calls(&[(Sum, Some(1), true)]), Some(EvalError::Overflow)),
+        // The group key itself overflows from row 40 on.
+        (None, vec![big(20)], 1, calls(&[(CountStar, None, false)]), Some(EvalError::Overflow)),
         // Every value fits, the exact sum does not: Overflow at finish.
-        (None, vec![bin(Mul, col(0), int(i64::MAX / 200))], calls(&[(Sum, Some(0)), (CountStar, None)])),
+        (None, vec![big(200)], 0, calls(&[(Sum, Some(0), false), (CountStar, None, false)]), Some(EvalError::Overflow)),
+        (
+            None,
+            vec![bin(Rem, col(0), int(2)), big(200)],
+            1,
+            calls(&[(CountStar, None, false), (Sum, Some(1), true)]),
+            Some(EvalError::Overflow),
+        ),
     ];
-    let expect_err =
-        [None, None, None, Some(EvalError::TypeMismatch), Some(EvalError::Overflow), Some(EvalError::Overflow)];
-    for ((pred, args, calls), err) in cases.into_iter().zip(expect_err) {
-        let q = ScalarAgg { pred, args, calls };
-        let want = scalar_agg_leaves(&slices, &q, slices.len());
-        assert_eq!(want.as_ref().err(), err.as_ref(), "{:?}", q.pred);
+    for (pred, args, nkeys, calls, err) in cases {
+        let q = GroupAgg { pred, args, nkeys, calls };
+        let want = group_agg_leaves(&slices, &q, slices.len());
+        assert_eq!(want.as_ref().err(), err.as_ref(), "{:?} {nkeys}", q.pred);
+        assert_eq!(want, group_ref(&rows, &q), "reference {:?} {nkeys}", q.pred);
         for m in 1..=slices.len() {
-            assert_eq!(scalar_agg_leaves(&slices, &q, m), want, "leaves m={m} {:?}", q.pred);
+            assert_eq!(group_agg_leaves(&slices, &q, m), want, "leaves m={m} {:?} {nkeys}", q.pred);
         }
         for m in [1, 2, 3, 7, 50, 1000] {
-            assert_eq!(scalar_agg_rows(&rows, &q, m), want, "rows m={m} {:?}", q.pred);
+            assert_eq!(group_agg_rows(&rows, &q, m), want, "rows m={m} {:?} {nkeys}", q.pred);
         }
     }
-    let q = ScalarAgg { pred: None, args: vec![col(0), col(1), col(2)], calls: all };
-    assert_eq!(scalar_agg_leaves(&slices, &q, 1).unwrap()[0], Value::Int(64));
+    let q = GroupAgg { pred: None, args: cols(), nkeys: 0, calls: all };
+    let got = group_agg_leaves(&slices, &q, 1).unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0][0], Value::Int(64));
+    // Groups in first-occurrence order: k = 3, 4, 5, 6, 9 give c = 3, 0,
+    // NULL, 2, 1. Every group sees all 7 values of k % 7.
+    let q = GroupAgg { pred: None, args: grouped(), nkeys: 1, calls: calls(&[(Count, Some(1), true)]) };
+    let got = group_agg_leaves(&slices, &q, 2).unwrap();
+    let keys: Vec<Value> = got.iter().map(|r| r[0].clone()).collect();
+    assert_eq!(keys, vec![Value::Int(3), Value::Int(0), Value::Null, Value::Int(2), Value::Int(1)]);
+    assert!(got.iter().all(|r| r[1] == Value::Int(7)), "{got:?}");
 }
 
 /// A meter that refuses charges above `cap` bytes in total.

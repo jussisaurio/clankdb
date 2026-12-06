@@ -12,7 +12,10 @@
 //!   aggregation.
 //! * `scalar`: aggregation without GROUP BY: the row-level semantics, the
 //!   theorem that each output is the aggregate of its argument column, and
-//!   the morsel-parallel driver, proven equal to the sequential fold.
+//!   the rows and morsel bounds of a scan.
+//! * `group`: aggregation with GROUP BY and DISTINCT aggregates (no GROUP BY
+//!   is one group, proven equal to `scalar`), and the morsel-parallel
+//!   driver, proven equal to the sequential fold, errors included.
 //! * `par`: `par_map`, the one trusted scheduling primitive (functional
 //!   contract: result `i` is `f(items[i])`).
 //! * `join`: hash equi-join (proven equal to a nested-loop spec, and key
@@ -30,6 +33,7 @@
 )]
 pub mod agg;
 pub mod expr;
+pub mod group;
 pub mod join;
 pub mod keyrange;
 pub mod par;
@@ -38,6 +42,7 @@ pub mod select;
 
 pub use agg::*;
 pub use expr::*;
+pub use group::*;
 pub use join::*;
 pub use keyrange::*;
 pub use par::*;

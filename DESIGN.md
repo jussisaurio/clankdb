@@ -25,9 +25,9 @@ stated argument) that they preserve results.
 4. **Determinism.** Commit order is a pure function of arrival order
    (epoch-batched OCC). Parallel scans and aggregations combine morsel results
    in scan order, and aggregates are order-independent (exact SUM that errors
-   only if the final value is out of range; merging per-morsel accumulators
-   is proven equal to the sequential fold), so results — including which
-   error is reported — do not depend on scheduling.
+   only if the final value is out of range; merging per-morsel group tables,
+   DISTINCT included, is proven equal to the sequential fold), so results —
+   including which error is reported — do not depend on scheduling.
 5. **Optimizations carry theorems.** Restricting a scan to the extracted key
    range is proven not to change a successful result
    (`lemma_range_restrict`), and dropping the conjuncts that the range
@@ -56,8 +56,8 @@ drive them. The status is in brackets; BACKLOG.md has the work.
    kernel. The read-set hypothesis is established by the glue.]
 3. **Query results.** A result equals the spec evaluation of its plan over
    the snapshot that the query reads. [Proven for scans, filters,
-   projection and aggregation without GROUP BY. Binding and planning are
-   glue.]
+   projection and aggregation, GROUP BY and DISTINCT aggregates included.
+   Binding, planning and the sort of groups into key order are glue.]
 4. **Resources.** The engine stays within its memory limit and never aborts
    on allocation failure: an over-budget query fails with an error.
    [Partial. The verified scan, filter, projection, join and DISTINCT
@@ -76,7 +76,7 @@ drive them. The status is in brackets; BACKLOG.md has the work.
             │ commit pipeline: committer thread ─▶ log thread (group commit) ─▶ publish │
             │ durability: MANIFEST, log.<g>, ckpt.<i>, recovery, checkpoints, Vfs      │
             └──────────────────────────────────────────────────────────────────────────┘
-  verified:   clank-exec     eval, select, split_key_range, aggregates, join, DISTINCT
+  verified:   clank-exec     eval, select, split_key_range, aggregation, join, DISTINCT
               clank-store    Storage interface, PAX leaves, COW B+tree (memory backend)
               clank-txn      validate_batch, coalesce, theorem_serializable
               clank-durable  log writer, checkpointer, recovery (sans-I/O machines)
@@ -269,7 +269,8 @@ it charged; the connection, its transaction and the database stay usable
 Not under a budget yet (BACKLOG.md, Later):
 * the rows themselves (`Vec<Value>` and text payloads) and `Arc` control
   blocks: rows are reserved fallibly but on the global allocator;
-* hash tables and output of aggregation with GROUP BY or DISTINCT (the
+* aggregation (`clank_exec::group`): its group table, DISTINCT value sets
+  and output come from the global allocator and grow infallibly (the
   output is moved into the budget after it is built), and the list of
   per-morsel results of a parallel scan (each result is in the budget);
 * the UPDATE change list, the transaction write buffer, the commit pipeline
@@ -299,17 +300,26 @@ Not under a budget yet (BACKLOG.md, Later):
   the SQL result, and `merge` refines the combination of two folds.
   `lemma_fold_merge` proves that merging the folds of `a` and `b` equals the
   fold of `a ++ b`. MIN/MAX use a total order on values that is proven to be
-  strict and total (bytewise text order included). DISTINCT keeps a hash set
-  of the values seen and passes each new value to the accumulator once.
-  Aggregation without GROUP BY or DISTINCT runs entirely in verified code
-  (`clank_exec::scalar`): `scalar_agg_spec` is a left fold over the scanned
-  rows (WHERE, the argument list, then each aggregate in order; the first
-  error in row order wins). `lemma_scalar_columns` shows that each output is
-  `agg_spec` of its own input column. `scalar_agg_leaves`/`scalar_agg_rows`
-  cut the input into morsels, run them through `par_map`, merge the results
-  in scan order, and are proven equal to the fold, including which error is
-  reported. `lemma_scalar_merge` is the step: within 2^63 − 1 rows, the fold
-  of `r1 ++ r2` is the merge of the two folds.
+  strict and total (bytewise text order included).
+  All aggregation runs in verified code (`clank_exec::group`).
+  `group_agg_spec` is a left fold over the scanned rows. Per row: WHERE,
+  the argument list (its first values are the group key), then each
+  aggregate of that row's group in order; the first error in row order
+  wins. Groups come out in first-occurrence order; the glue sorts them into
+  key order (`rows_cmp`). A DISTINCT aggregate keeps the values it has
+  taken: it skips NULL and values already taken, and passes every other
+  value to the accumulator. Without GROUP BY there is one group:
+  `lemma_group_scalar` proves the result equal to `scalar_agg_spec`, and
+  `lemma_scalar_columns` shows that each output is `agg_spec` of its own
+  input column. `group_agg_leaves`/`group_agg_rows` cut the input into
+  morsels, run them through `par_map`, merge the morsel tables in scan
+  order, and are proven equal to the fold, including which error is
+  reported. `lemma_group_merge` is the step: within 2^63 − 1 rows, the fold
+  of `r1 ++ r2` is the merge of the two folds. For DISTINCT this needs
+  `lemma_step_err`: a value accepted once is accepted from every state, so
+  taking it in a later morsel instead of an earlier one cannot change an
+  error. Each row does one hash lookup of its group key, and copies the key
+  only when the group is new.
 * **DISTINCT**: first occurrences in order, NULLs equal; applied before
   ORDER BY, which must use output columns only.
 * **Joins**: left-deep chains of inner, LEFT and comma/CROSS joins. Each step
@@ -344,8 +354,8 @@ evaluating it as a residual on all pairs.
 | `clank-txn`   |  73 | `validate_batch`, `coalesce`, `theorem_serializable`                          |
 | `clank-wal`   | 125 | codec round-trip, block framing, `recover` under `crash_ok`, superblock codec |
 | `clank-durable` | 117 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model |
-| `clank-exec`  | 274 | `eval`, `select`, `pred_exec`, `split_key_range`, `lemma_split_restrict`, aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation without GROUP BY (`scalar_agg_*`, `lemma_scalar_merge`, `lemma_scalar_columns`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound` |
-| **total**     | **752** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
+| `clank-exec`  | 326 | `eval`, `select`, `pred_exec`, `split_key_range`, `lemma_split_restrict`, aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound` |
+| **total**     | **804** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
 
 Run `cargo verus verify` in a crate directory (Verus at
 `~/.local/verus/verus-arm64-macos`, vstd pinned in the workspace manifest).
@@ -451,8 +461,9 @@ Two `external_body` items:
   contract is purely functional: the output has one element per input, and
   element `i` satisfies the closure's postcondition for input `i`. It runs
   on rayon's indexed `collect`, which keeps input order; inputs of length
-  ≤ 1 run inline. `scalar_agg_morsels_agree` tests every morsel split
-  against the single-morsel result, error cases included.
+  ≤ 1 run inline. `group_agg_morsels_agree` tests every morsel split
+  against the single-morsel result and a reference implementation, error
+  cases included.
 
 One allocator shim: `clank_spec::Metered` (`Allocator` is an unsafe trait;
 four lines in `checks/trust.txt`). It charges a `Meter`, then forwards the
@@ -481,17 +492,11 @@ operation has no effect).
 **Unverified engine glue** (`crates/clank`):
 * SQL binding and planning, including the join planning rule above (a prose
   proof, tested differentially) and `pred_total`'s use for pushdown;
-* grouping (the hash map from group key to accumulators), the DISTINCT
-  value sets, sort comparators, LIMIT/OFFSET, DISTINCT placement;
-* morsel-parallel equivalence for parallel SELECT (`concat_ordered`) and
-  for aggregation with GROUP BY or DISTINCT. Without them, aggregation is
-  proven end to end (`scalar_agg_*`; see Query execution). The accumulator algebra
-  is proven (`lemma_fold_merge`; `lemma_step_err`: within the capacity bound
-  of 2^63 − 1 inputs, whether a step fails does not depend on the state, so
-  each morsel's first error is the sequential error at that row;
-  `lemma_merge_comm`). The argument that the per-row loop (predicate,
-  argument evaluation, then each aggregate in order) composes these into the
-  sequential result is prose;
+* sort comparators (the sort of groups into key order included),
+  LIMIT/OFFSET, DISTINCT placement, HAVING and the projection over the
+  aggregation output;
+* morsel-parallel equivalence for parallel SELECT (`concat_ordered`).
+  Aggregation is proven end to end (`group_agg_*`; see Query execution);
 * read-set recording in `Txn` — the well-formedness hypothesis of
   `theorem_serializable` (every key a transaction's writes depend on lies in
   a recorded read range);

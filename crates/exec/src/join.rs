@@ -225,7 +225,7 @@ pub proof fn lemma_join_split(
 
 const KEY_SEED: u64 = 0x1234_5678_9abc_def0;
 
-const ROW_SEED: u64 = 0x0fed_cba9_8765_4321;
+pub(crate) const ROW_SEED: u64 = 0x0fed_cba9_8765_4321;
 
 spec fn mix_spec(x: u64) -> u64 {
     let a = x ^ (x >> 30u64);
@@ -272,7 +272,7 @@ spec fn hash_val_spec(v: Val, h: u64) -> u64 {
     }
 }
 
-spec fn hash_vals_spec(vs: Seq<Val>, seed: u64) -> u64
+pub(crate) closed spec fn hash_vals_spec(vs: Seq<Val>, seed: u64) -> u64
     decreases vs.len(),
 {
     if vs.len() == 0 {
@@ -388,7 +388,7 @@ fn key_hash(row: &[Value], keys: &[usize]) -> (r: Option<u64>)
 }
 
 /// Hash of a whole row.
-fn row_hash(row: &[Value]) -> (r: u64)
+pub(crate) fn row_hash(row: &[Value]) -> (r: u64)
     ensures
         r == hash_vals_spec(values_view(row@), ROW_SEED),
 {
@@ -414,11 +414,11 @@ fn row_hash(row: &[Value]) -> (r: u64)
     h
 }
 
-spec fn bucket_of(h: u64, mask: usize) -> usize {
+pub(crate) open spec fn bucket_of(h: u64, mask: usize) -> usize {
     (h & (mask as u64)) as usize
 }
 
-fn bucket(h: u64, mask: usize) -> (b: usize)
+pub(crate) fn bucket(h: u64, mask: usize) -> (b: usize)
     ensures
         b == bucket_of(h, mask),
         b <= mask,
@@ -512,7 +512,7 @@ proof fn lemma_pair_false(
 // Equality and row building
 // ===================================================================
 
-fn value_eq(a: &Value, b: &Value) -> (r: bool)
+pub(crate) fn value_eq(a: &Value, b: &Value) -> (r: bool)
     ensures
         r == (a@ == b@),
 {
@@ -545,7 +545,7 @@ fn value_eq(a: &Value, b: &Value) -> (r: bool)
 }
 
 /// Spec rows of two materialized rows are equal.
-fn row_eq(a: &[Value], b: &[Value]) -> (r: bool)
+pub(crate) fn row_eq(a: &[Value], b: &[Value]) -> (r: bool)
     ensures
         r == (values_view(a@) == values_view(b@)),
 {
@@ -617,7 +617,7 @@ fn keys_eq(l: &[Value], r: &[Value], lk: &[usize], rk: &[usize]) -> (m: bool)
     true
 }
 
-proof fn lemma_vv_deep(v: Vec<Value>)
+pub(crate) proof fn lemma_vv_deep(v: Vec<Value>)
     ensures
         values_view(v@) == v.deep_view(),
 {
@@ -1439,7 +1439,7 @@ spec fn kept_bks(s: Seq<Seq<Val>>, mask: usize) -> Seq<usize> {
 }
 
 /// One plus the last `j < k` with `kb[j] == b`, or 0.
-spec fn lst1(kb: Seq<usize>, b: int, k: int) -> int
+pub(crate) open spec fn lst1(kb: Seq<usize>, b: int, k: int) -> int
     decreases k,
 {
     if k <= 0 {
@@ -1451,7 +1451,7 @@ spec fn lst1(kb: Seq<usize>, b: int, k: int) -> int
     }
 }
 
-proof fn lemma_lst1(kb: Seq<usize>, b: int, k: int)
+pub(crate) proof fn lemma_lst1(kb: Seq<usize>, b: int, k: int)
     requires
         0 <= k <= kb.len(),
     ensures
@@ -1485,7 +1485,7 @@ proof fn lemma_first_occ(s: Seq<Seq<Val>>, k: int) -> (f: int)
     }
 }
 
-proof fn lemma_lst1_step(kb: Seq<usize>, b: int, i: int)
+pub(crate) proof fn lemma_lst1_step(kb: Seq<usize>, b: int, i: int)
     requires
         0 <= i,
     ensures

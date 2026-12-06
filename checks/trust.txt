@@ -10,7 +10,7 @@
 # file | kind | item | reason
 
 # Trusted kernels (DESIGN.md, trust ledger).
-crates/exec/src/par.rs | verifier::external_body | par_map | rayon is outside Verus; contract is purely functional (one output per input, element i satisfies the closure's ensures for input i); tested by scalar_agg_morsels_agree
+crates/exec/src/par.rs | verifier::external_body | par_map | rayon is outside Verus; contract is purely functional (one output per input, element i satisfies the closure's ensures for input i); tested by group_agg_morsels_agree
 crates/wal/src/crc.rs  | verifier::external_body | crc32c  | hardware CRC32C; uninterpreted spec spec_crc32c, no proof depends on CRC values
 
 # The metered allocator (DESIGN.md, Memory limits). Verified kernels are
