@@ -151,11 +151,6 @@ pub open spec fn adds(d: DiskM, io: IoV, f: FileId) -> bool {
     ||| !d.files.contains_key(f) && (io == IoV::Open(f) || io == IoV::Read(f))
 }
 
-/// File `f` was never made on `d`: no entry, no durable name.
-pub open spec fn unborn(d: DiskM, f: FileId) -> bool {
-    !d.files.contains_key(f) && !d.dnames.contains(f)
-}
-
 /// (Re)making `f` on `d` gives the same file whatever `f`'s durable name:
 /// `f` is unborn, or present and durably empty.
 pub open spec fn fresh_for(d: DiskM, f: FileId) -> bool {
@@ -216,31 +211,6 @@ pub proof fn lemma_sim_own(rd: DiskM, gd: DiskM, io: IoV, r: ResV, f: FileId)
 }
 
 // ------------------------------------------------------------- freshness
-
-/// No log generation above `g` was ever made on `d`.
-pub open spec fn logs_fresh(d: DiskM, g: u64) -> bool {
-    forall|h: u64| h > g ==> #[trigger] unborn(d, FileId::Log(h))
-}
-
-/// No checkpoint above `i` was ever made on `d`.
-pub open spec fn ckpts_fresh(d: DiskM, i: u64) -> bool {
-    forall|j: u64| j > i ==> #[trigger] unborn(d, FileId::Ckpt(j))
-}
-
-/// A command that does not (re)make `f` keeps it unborn.
-pub proof fn lemma_unborn_keep(d: DiskM, io: IoV, r: ResV, f: FileId)
-    requires
-        unborn(d, f),
-        io != IoV::Create(f),
-        io != IoV::Open(f),
-        io != IoV::Read(f),
-    ensures
-        unborn(io_effect(d, io, r), f),
-{
-    if io_file(io) != Some(f) {
-        lemma_keep(d, io, r, f);
-    }
-}
 
 /// `every` of a longer trace holds for the shorter one and its next fact.
 pub proof fn lemma_every_pop(t: Seq<Fact>, x: Fact, q: spec_fn(Seq<Fact>, Fact) -> bool)

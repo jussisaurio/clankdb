@@ -35,7 +35,8 @@
 //! command it was handed and has not reported yet (`owed`: each call that
 //! hands out a command makes it the owed one, and the other lanes' calls
 //! keep it). Started on one disk with no newer log generation or
-//! checkpoint (`fresh_start`), the real disk after every interleaving of
+//! checkpoint (`fresh_start`: what recovery leaves, given a listing of the
+//! directory, `Recovery::finish`), the real disk after every interleaving of
 //! such prefixes simulates the writer's ghost disk on every log
 //! generation the checkpoint names, and the checkpointer's on the
 //! manifest and every checkpoint (`lifted`, by induction:
@@ -272,8 +273,8 @@ impl Engine {
     }
 
     /// The machines started on one disk with no log generation above the
-    /// writer's and no checkpoint above the superblock's (what recovery
-    /// leaves).
+    /// writer's and no checkpoint above the superblock's: what recovery
+    /// leaves, given a listing of the directory (`Recovery::finish`, `new`).
     pub open spec fn fresh_start(&self) -> bool {
         let d0 = self.writer().d0();
         &&& self.checkpointer().d0() == d0
@@ -396,6 +397,8 @@ impl Engine {
             e.committer().trace() == Seq::<CoFact>::empty(),
             e.committer().e0() == w.e0(),
             e.committer().g0() == w.g0(),
+            w.d0() == ck.d0() && logs_fresh(w.d0(), w.g0()) && ckpts_fresh(w.d0(), ck.sb0().ckpt_id)
+                ==> e.fresh_start(),
     {
         let co = Committer::new(w.epoch(), w.gen());
         let mut e = Engine {

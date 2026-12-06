@@ -21,13 +21,10 @@ unverified; this file lists what to do about it.
   the commit history that holds every acknowledged epoch. The lift is
   proven (`Engine::lemma_lift`: over every interleaving of the two lanes'
   IO, the real disk simulates each machine's ghost disk, given
-  `fresh_start`). Open: that recovery leaves `fresh_start` (no log
-  generation above the writer's, no checkpoint above the superblock's;
-  needs `DiskM` to tie a listing to the directory, and recovery to remove
-  every listed checkpoint above the superblock's and sync the directory
-  before `Recovered`), log GC through checkpoint plus recovery,
-  crash images of the real disk from `lifted`, and that frames carry the
-  committer's payloads.
+  `fresh_start`), and recovery leaves `fresh_start`, given a listing of
+  the whole directory (`Recovery::finish`, `lq`). Open: log GC through
+  checkpoint plus recovery, crash images of the real disk from `lifted`,
+  and that frames carry the committer's payloads.
   Owner: durability agent.
   Done when: Theorem 1 in DESIGN.md has no open part except the stated
   environment assumptions.

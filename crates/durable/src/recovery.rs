@@ -21,7 +21,9 @@
 //!    is created: `Create`, `Sync`, `SyncDir`. Recovery never appends to a
 //!    generation it found.
 //! 6. Every listed file the superblock does not name is removed, then
-//!    `SyncDir`.
+//!    `SyncDir`. Given a listing of the whole directory, no log generation
+//!    above the new one and no checkpoint above the superblock's is left,
+//!    as an entry or a durable name (`clean`, `finish`).
 //! 7. `Done(sb, gen, epoch)`; `finish` hands out the log writer (on the new
 //!    generation) and the checkpointer (on the superblock).
 //!
@@ -166,6 +168,78 @@ pub open spec fn no_logs_from(s: RS, g: u64) -> bool {
     forall|h: u64| h >= g ==> !#[trigger] listed(s, FileId::Log(h))
 }
 
+/// `f` is newer than superblock `sb` and log generation `g`: a generation
+/// above `g` or a checkpoint above `sb`'s.
+pub open spec fn newer(sb: Superblock, g: u64, f: FileId) -> bool {
+    match f {
+        FileId::Manifest => false,
+        FileId::Ckpt(j) => j > sb.ckpt_id,
+        FileId::Log(h) => h > g,
+    }
+}
+
+/// `f` is on `d` (an entry or a durable name) only if it was on `d0`.
+pub open spec fn kept(d0: DiskM, d: DiskM, f: FileId) -> bool {
+    !unborn(d, f) ==> d0.files.contains_key(f)
+}
+
+/// Every file newer than `(sb, g)` left on `d` was on `d0` and is not in
+/// listing `s`.
+pub open spec fn clean(d0: DiskM, d: DiskM, s: RS, sb: Superblock, g: u64) -> bool {
+    forall|f: FileId| newer(sb, g, f) && !#[trigger] unborn(d, f) ==> d0.files.contains_key(f) && !listed(s, f)
+}
+
+/// Given a listing of `d0` (`lists`), a clean disk holds no log generation
+/// above `g` and no checkpoint above `sb`'s.
+pub proof fn lemma_clean_fresh(d0: DiskM, d: DiskM, s: RS, sb: Superblock, g: u64)
+    requires
+        clean(d0, d, s, sb, g),
+        s.listed is Some,
+        forall|f: FileId| #[trigger] d0.files.contains_key(f) ==> s.listed->Some_0.contains(f),
+    ensures
+        logs_fresh(d, g),
+        ckpts_fresh(d, sb.ckpt_id),
+{
+    assert forall|h: u64| h > g implies #[trigger] unborn(d, FileId::Log(h)) by {
+        assert(newer(sb, g, FileId::Log(h)));
+    }
+    assert forall|j: u64| j > sb.ckpt_id implies #[trigger] unborn(d, FileId::Ckpt(j)) by {
+        assert(newer(sb, g, FileId::Ckpt(j)));
+    }
+}
+
+/// A command that (re)makes no file newer than `(sb, g)` keeps them `kept`.
+proof fn lemma_kept_newer(d0: DiskM, d: DiskM, io: IoV, r: ResV, sb: Superblock, g: u64)
+    requires
+        forall|f: FileId| newer(sb, g, f) ==> #[trigger] kept(d0, d, f),
+        io_file(io) is Some && !(io is Remove) ==> !newer(sb, g, io_file(io)->Some_0),
+    ensures
+        forall|f: FileId| newer(sb, g, f) ==> #[trigger] kept(d0, io_effect(d, io, r), f),
+{
+    assert forall|f: FileId| newer(sb, g, f) implies #[trigger] kept(d0, io_effect(d, io, r), f) by {
+        assert(kept(d0, d, f));
+        if unborn(d, f) {
+            lemma_unborn_keep(d, io, r, f);
+        }
+    }
+}
+
+/// A command on the manifest, or none, keeps every other file `kept`.
+proof fn lemma_kept_mf(d0: DiskM, d: DiskM, io: IoV, r: ResV)
+    requires
+        forall|f: FileId| f != FileId::Manifest ==> #[trigger] kept(d0, d, f),
+        io_file(io) is Some ==> io_file(io) == Some(FileId::Manifest),
+    ensures
+        forall|f: FileId| f != FileId::Manifest ==> #[trigger] kept(d0, io_effect(d, io, r), f),
+{
+    assert forall|f: FileId| f != FileId::Manifest implies #[trigger] kept(d0, io_effect(d, io, r), f) by {
+        assert(kept(d0, d, f));
+        if unborn(d, f) {
+            lemma_unborn_keep(d, io, r, f);
+        }
+    }
+}
+
 /// `recs` and `blocks` are what `clank_wal::recover` returns for a file of
 /// generation `gen` holding `bytes` (its verified postcondition): for every
 /// log the file may hold by the crash model, a prefix of it containing every
@@ -233,7 +307,10 @@ pub open spec fn fresh_image() -> Seq<u8> {
 ///   replayed, `g` is the next generation and none from `g` on is listed,
 ///   `e` is the replayed epoch; the new generation is created, durably
 ///   empty and its directory entry durable (`writer_start`), and the
-///   manifest durably names `sb` (`ckpt_start`, `mf_names`).
+///   manifest durably names `sb` (`ckpt_start`, `mf_names`); a log
+///   generation above `g` or checkpoint above `sb`'s that is still on the
+///   disk, as an entry or a durable name, was on `d0` and is not listed
+///   (`clean`): so given a listing of `d0`, there is none (`finish`).
 /// * Nothing else is emitted (open, read, sync and directory sync are
 ///   harmless and always allowed).
 pub open spec fn rec_ok(d0: DiskM, t: Seq<Fact>, x: Fact) -> bool {
@@ -317,6 +394,7 @@ pub open spec fn rec_ok(d0: DiskM, t: Seq<Fact>, x: Fact) -> bool {
             &&& writer_start(d, g)
             &&& ckpt_start(d, p)
             &&& mf_names(d, p)
+            &&& clean(d0, d, s, p, g)
         },
         Fact::Done(_, _) => true,
         Fact::Fail => true,
@@ -757,6 +835,16 @@ impl Recovery {
         let rv = records_view(self.recs@);
         &&& (!(self.phase is List) ==> s.listed == Some(self.names@) && s.other == self.other)
         &&& (!(self.phase is List) && !(self.phase is LSyncDir) ==> s.dsync)
+        &&& (self.phase is List ==> t.len() == 1 && t[0] == Fact::Issue(IoV::List))
+        &&& (!(self.phase is List) ==> {
+            &&& t.len() >= 2
+            &&& t[0] == Fact::Issue(IoV::List)
+            &&& t[1] == Fact::Done(IoV::List, ResV::Names(self.names@, self.other))
+        })
+        &&& (self.phase is List || self.phase is LSyncDir ==> d == self.d0@)
+        &&& (self.pre_pick() && !(self.phase is List) && !(self.phase is LSyncDir) ==> forall|f: FileId|
+            f != mf ==> #[trigger] kept(self.d0@, d, f))
+        &&& (!self.pre_pick() ==> forall|f: FileId| newer(sb, self.gen, f) ==> #[trigger] kept(self.d0@, d, f))
         &&& (self.pre_pick() ==> s.picked is None && !s.ckpt)
         &&& (!self.pre_pick() ==> {
             &&& s.picked == Some(sb)
@@ -813,9 +901,19 @@ impl Recovery {
                 &&& self.idx < self.dead@.len()
                 &&& forall|j: int| 0 <= j < self.dead@.len() ==> !named(sb, #[trigger] self.dead@[j])
                 &&& forall|j: int| 0 <= j < self.dead@.len() ==> self.names@.contains(#[trigger] self.dead@[j])
+                &&& forall|f: FileId| #[trigger] listed(s, f) && !named(sb, f) ==> self.dead@.contains(f)
+                &&& forall|j: int| 0 <= j < self.idx ==> !d.files.contains_key(#[trigger] self.dead@[j])
             },
-            RPhase::GcSync => self.gc_ready(),
-            RPhase::Done => self.gc_ready() && t.last() == Fact::Recovered(sb, self.gen, self.epoch),
+            RPhase::GcSync => {
+                &&& self.gc_ready()
+                &&& forall|f: FileId| #[trigger] listed(s, f) && !named(sb, f) ==> self.dead@.contains(f)
+                &&& forall|j: int| 0 <= j < self.dead@.len() ==> !d.files.contains_key(#[trigger] self.dead@[j])
+            },
+            RPhase::Done => {
+                &&& self.gc_ready()
+                &&& t.last() == Fact::Recovered(sb, self.gen, self.epoch)
+                &&& clean(self.d0@, d, s, sb, self.gen)
+            },
             _ => true,
         }
     }
@@ -984,6 +1082,9 @@ impl Recovery {
         let ghost t00 = self.trace@;
         let c = match self.phase {
             RPhase::Start => {
+                proof {
+                    assert(disk_of(self.d0@, t00) == self.d0@);
+                }
                 let c = self.issue(Io::List, RPhase::List);
                 proof {
                     assert(rs(self.trace@) == rs(t00));
@@ -1041,7 +1142,10 @@ impl Recovery {
 
     /// Hand out the log writer (on the new generation, after the recovered
     /// epoch) and the checkpointer (on the recovered superblock), both
-    /// starting on the disk recovery left.
+    /// starting on the disk recovery left. Given that the listing was one
+    /// of the directory (`lq`), that disk holds no log generation above the
+    /// writer's and no checkpoint above the superblock's: an engine of the
+    /// two has `Engine::fresh_start`.
     pub fn finish(self) -> (r: Option<(LogWriter, Checkpointer)>)
         requires
             self.inv(),
@@ -1061,6 +1165,10 @@ impl Recovery {
                 &&& c.idle()
                 &&& c.trace() == Seq::<Fact>::empty()
                 &&& c.d0() == d
+                &&& every(self.trace(), lq(self.d0())) ==> logs_fresh(d, w.g0()) && ckpts_fresh(
+                    d,
+                    c.sb0().ckpt_id,
+                )
             },
     {
         match self.phase {
@@ -1068,6 +1176,14 @@ impl Recovery {
                 let ghost d = disk_of(self.d0@, self.trace@);
                 proof {
                     assert(ckpt_start(d, self.sb));
+                    let t = self.trace@;
+                    if every(t, lq(self.d0@)) {
+                        assert(lq(self.d0@)(t.take(1), t[1]));
+                        assert(disk_of(self.d0@, Seq::<Fact>::empty()) == self.d0@);
+                        assert(t.take(1).drop_last() =~= Seq::<Fact>::empty());
+                        assert(disk_of(self.d0@, t.take(1)) == self.d0@);
+                        lemma_clean_fresh(self.d0@, d, rs(t), self.sb, self.gen);
+                    }
                 }
                 let w = LogWriter::new(self.gen, self.epoch, Ghost(d));
                 let c = Checkpointer::new(self.sb, Ghost(d));
@@ -1120,6 +1236,12 @@ impl Recovery {
                 self.record(Ghost(rv));
                 let ghost s = rs(self.trace@);
                 assert(s.dsync);
+                proof {
+                    let d = disk_of(self.d0@, self.trace@);
+                    assert forall|f: FileId| f != FileId::Manifest implies #[trigger] kept(self.d0@, d, f) by {
+                        assert(d.dnames.contains(f) ==> self.d0@.files.contains_key(f));
+                    }
+                }
                 if has_file(&self.names, FileId::Manifest) {
                     self.issue(Io::Open(FileId::Manifest), RPhase::MfOpen)
                 } else if self.other || any_data(&self.names) {
@@ -1148,10 +1270,15 @@ impl Recovery {
     {
         let ghost rv = r@;
         let mf = FileId::Manifest;
+        let ghost d1 = disk_of(self.d0@, self.trace@);
+        let ghost io = self.pio();
         match self.phase {
             RPhase::MfOpen => match r {
                 Res::Ok => {
                     self.record(Ghost(rv));
+                    proof {
+                        lemma_kept_mf(self.d0@, d1, io, rv);
+                    }
                     self.issue(Io::Read(mf), RPhase::MfRead)
                 },
                 Res::Err => self.fail_done(Ghost(rv), RFail::Io),
@@ -1160,6 +1287,9 @@ impl Recovery {
             RPhase::MfRead => match r {
                 Res::Data(v) => {
                     self.record(Ghost(rv));
+                    proof {
+                        lemma_kept_mf(self.d0@, d1, io, rv);
+                    }
                     let ghost d = disk_of(self.d0@, self.trace@);
                     let ghost s = rs(self.trace@);
                     assert(d.files.contains_key(mf) && d.files[mf].data == v@);
@@ -1184,6 +1314,9 @@ impl Recovery {
             _ => match r {
                 Res::Ok => {
                     self.record(Ghost(rv));
+                    proof {
+                        lemma_kept_mf(self.d0@, d1, io, rv);
+                    }
                     self.on_picked()
                 },
                 Res::Err => self.fail_done(Ghost(rv), RFail::Io),
@@ -1205,12 +1338,17 @@ impl Recovery {
     {
         let ghost rv = r@;
         let mf = FileId::Manifest;
+        let ghost d1 = disk_of(self.d0@, self.trace@);
+        let ghost io = self.pio();
         match r {
             Res::Ok => {},
             Res::Err => return self.fail_done(Ghost(rv), RFail::Io),
             _ => return self.fail_done(Ghost(rv), RFail::Protocol),
         }
         self.record(Ghost(rv));
+        proof {
+            lemma_kept_mf(self.d0@, d1, io, rv);
+        }
         match self.phase {
             RPhase::FCreate => {
                 let img = fresh_bytes();
@@ -1247,6 +1385,15 @@ impl Recovery {
             rs(old(self).trace@).picked is None,
             !rs(old(self).trace@).ckpt,
             mf_ok(disk_of(old(self).d0@, old(self).trace@), old(self).sb),
+            old(self).trace@.len() >= 2,
+            old(self).trace@[0] == Fact::Issue(IoV::List),
+            old(self).trace@[1] == Fact::Done(IoV::List, ResV::Names(old(self).names@, old(self).other)),
+            forall|f: FileId|
+                f != FileId::Manifest ==> #[trigger] kept(
+                    old(self).d0@,
+                    disk_of(old(self).d0@, old(self).trace@),
+                    f,
+                ),
         ensures
             final(self).inv(),
             grows(old(self).trace@, final(self).trace@),
@@ -1257,6 +1404,14 @@ impl Recovery {
         let ghost x = Fact::Picked(self.sb);
         proof {
             lemma_rpush(self.d0@, t0, x);
+            let d = disk_of(self.d0@, t0);
+            assert forall|f: FileId| newer(self.sb, self.sb.log_gen, f) implies #[trigger] kept(
+                self.d0@,
+                d,
+                f,
+            ) by {
+                assert(f != FileId::Manifest);
+            }
         }
         self.trace = Ghost(t0.push(x));
         self.gen = self.sb.log_gen;
@@ -1288,12 +1443,14 @@ impl Recovery {
         let id = self.sb.ckpt_id;
         let ck = FileId::Ckpt(id);
         let ghost d0 = disk_of(self.d0@, self.trace@);
+        let ghost io = self.pio();
         match self.phase {
             RPhase::CkOpen => match r {
                 Res::Ok => {
                     self.record(Ghost(rv));
                     proof {
                         lemma_keep(d0, IoV::Open(ck), rv, FileId::Manifest);
+                        lemma_kept_newer(self.d0@, d0, io, rv, self.sb, self.gen);
                     }
                     self.issue(Io::Read(ck), RPhase::CkRead)
                 },
@@ -1305,6 +1462,7 @@ impl Recovery {
                     self.record(Ghost(rv));
                     proof {
                         lemma_keep(d0, IoV::Read(ck), rv, FileId::Manifest);
+                        lemma_kept_newer(self.d0@, d0, io, rv, self.sb, self.gen);
                     }
                     let (recs, n) = recover(id, v.as_slice());
                     if n != self.sb.ckpt_blocks {
@@ -1326,6 +1484,7 @@ impl Recovery {
                     self.record(Ghost(rv));
                     proof {
                         lemma_keep(d0, IoV::Sync(ck), rv, FileId::Manifest);
+                        lemma_kept_newer(self.d0@, d0, io, rv, self.sb, self.gen);
                     }
                     let ghost t1 = self.trace@;
                     let ghost x = Fact::Replay(ck, records_view(self.recs@));
@@ -1380,12 +1539,14 @@ impl Recovery {
         let g = self.gen;
         let lg = FileId::Log(g);
         let ghost d0 = disk_of(self.d0@, self.trace@);
+        let ghost io = self.pio();
         match self.phase {
             RPhase::LogOpen => match r {
                 Res::Ok => {
                     self.record(Ghost(rv));
                     proof {
                         lemma_keep(d0, IoV::Open(lg), rv, FileId::Manifest);
+                        lemma_kept_newer(self.d0@, d0, io, rv, self.sb, self.gen);
                     }
                     self.issue(Io::Read(lg), RPhase::LogRead)
                 },
@@ -1397,6 +1558,7 @@ impl Recovery {
                     self.record(Ghost(rv));
                     proof {
                         lemma_keep(d0, IoV::Read(lg), rv, FileId::Manifest);
+                        lemma_kept_newer(self.d0@, d0, io, rv, self.sb, self.gen);
                     }
                     if g == u64::MAX {
                         return self.fail(RFail::Overflow);
@@ -1418,6 +1580,7 @@ impl Recovery {
                     self.record(Ghost(rv));
                     proof {
                         lemma_keep(d0, IoV::Sync(lg), rv, FileId::Manifest);
+                        lemma_kept_newer(self.d0@, d0, io, rv, self.sb, self.gen);
                     }
                     let ghost t1 = self.trace@;
                     let ghost recv = records_view(self.recs@);
@@ -1472,6 +1635,7 @@ impl Recovery {
         let g = self.gen;
         let lg = FileId::Log(g);
         let ghost d0 = disk_of(self.d0@, self.trace@);
+        let ghost io = self.pio();
         match r {
             Res::Ok => {},
             Res::Err => return self.fail_done(Ghost(rv), RFail::Io),
@@ -1482,18 +1646,21 @@ impl Recovery {
             RPhase::NewCreate => {
                 proof {
                     lemma_keep(d0, IoV::Create(lg), rv, FileId::Manifest);
+                    lemma_kept_newer(self.d0@, d0, io, rv, self.sb, self.gen);
                 }
                 self.issue(Io::Sync(lg), RPhase::NewSync)
             },
             RPhase::NewSync => {
                 proof {
                     lemma_keep(d0, IoV::Sync(lg), rv, FileId::Manifest);
+                    lemma_kept_newer(self.d0@, d0, io, rv, self.sb, self.gen);
                 }
                 self.issue(Io::SyncDir, RPhase::NewSyncDir)
             },
             _ => {
                 proof {
                     lemma_keep(d0, IoV::SyncDir, rv, FileId::Manifest);
+                    lemma_kept_newer(self.d0@, d0, io, rv, self.sb, self.gen);
                 }
                 self.phase = RPhase::Gc;
                 self.gc_start()
@@ -1518,6 +1685,21 @@ impl Recovery {
             let f = self.dead[0];
             self.issue(Io::Remove(f), RPhase::Remove)
         } else {
+            proof {
+                let d = disk_of(self.d0@, self.trace@);
+                let s = rs(self.trace@);
+                assert forall|f: FileId| newer(self.sb, self.gen, f) && !#[trigger] unborn(d, f) implies self.d0@.files.contains_key(f)
+                    && !listed(s, f) by {
+                    assert(kept(self.d0@, d, f));
+                    match f {
+                        FileId::Log(h) => assert(!listed(s, FileId::Log(h))),
+                        _ => if listed(s, f) {
+                            assert(self.names@.contains(f));
+                            assert(dead@.contains(f));
+                        },
+                    }
+                }
+            }
             self.finish_ok()
         }
     }
@@ -1549,6 +1731,15 @@ impl Recovery {
                     assert(!named(self.sb, f));
                     lemma_keep(d0, io, rv, FileId::Manifest);
                     lemma_keep(d0, io, rv, lg);
+                    lemma_kept_newer(self.d0@, d0, io, rv, self.sb, self.gen);
+                    let d1 = disk_of(self.d0@, self.trace@);
+                    assert forall|j: int| 0 <= j <= self.idx implies !d1.files.contains_key(
+                        #[trigger] self.dead@[j],
+                    ) by {
+                        if j < self.idx {
+                            assert(!d0.files.contains_key(self.dead@[j]));
+                        }
+                    }
                 }
                 let n = self.dead.len();
                 let i = self.idx + 1;
@@ -1564,6 +1755,22 @@ impl Recovery {
                 proof {
                     lemma_keep(d0, io, rv, FileId::Manifest);
                     lemma_keep(d0, io, rv, lg);
+                    lemma_kept_newer(self.d0@, d0, io, rv, self.sb, self.gen);
+                    let d1 = disk_of(self.d0@, self.trace@);
+                    let s = rs(self.trace@);
+                    assert forall|f: FileId| newer(self.sb, self.gen, f) && !#[trigger] unborn(d1, f) implies self.d0@.files.contains_key(
+                        f,
+                    ) && !listed(s, f) by {
+                        assert(kept(self.d0@, d1, f));
+                        match f {
+                            FileId::Log(h) => assert(!listed(s, FileId::Log(h))),
+                            _ => if listed(s, f) {
+                                assert(self.dead@.contains(f));
+                                let j = choose|j: int| 0 <= j < self.dead@.len() && self.dead@[j] == f;
+                                assert(!d0.files.contains_key(self.dead@[j]));
+                            },
+                        }
+                    }
                 }
                 self.phase = RPhase::Gc;
                 self.finish_ok()
@@ -1575,6 +1782,13 @@ impl Recovery {
         requires
             old(self).inv(),
             old(self).phase is Gc,
+            clean(
+                old(self).d0@,
+                disk_of(old(self).d0@, old(self).trace@),
+                rs(old(self).trace@),
+                old(self).sb,
+                old(self).gen,
+            ),
         ensures
             final(self).inv(),
             grows(old(self).trace@, final(self).trace@),

@@ -289,6 +289,7 @@ pub fn dead_files(s: &Superblock, names: &[FileId]) -> (v: Vec<FileId>)
     ensures
         forall|j: int| 0 <= j < v.len() ==> !named(*s, #[trigger] v@[j]),
         forall|j: int| 0 <= j < v.len() ==> names@.contains(#[trigger] v@[j]),
+        forall|f: FileId| #[trigger] names@.contains(f) && !named(*s, f) ==> v@.contains(f),
 {
     let mut v: Vec<FileId> = Vec::new();
     let mut i: usize = 0;
@@ -297,16 +298,35 @@ pub fn dead_files(s: &Superblock, names: &[FileId]) -> (v: Vec<FileId>)
             0 <= i <= names.len(),
             forall|j: int| 0 <= j < v.len() ==> !named(*s, #[trigger] v@[j]),
             forall|j: int| 0 <= j < v.len() ==> names@.contains(#[trigger] v@[j]),
+            forall|k: int| 0 <= k < i && !named(*s, #[trigger] names@[k]) ==> v@.contains(names@[k]),
         decreases names.len() - i,
     {
         let f = names[i];
+        let ghost v0 = v@;
         if !is_named(s, f) {
             proof {
                 assert(names@[i as int] == f);
             }
             v.push(f);
+            proof {
+                assert(v@[v0.len() as int] == f);
+                assert forall|k: int| 0 <= k <= i && !named(*s, #[trigger] names@[k]) implies v@.contains(
+                    names@[k],
+                ) by {
+                    if k < i {
+                        let m = choose|m: int| 0 <= m < v0.len() && v0[m] == names@[k];
+                        assert(v@[m] == names@[k]);
+                    }
+                }
+            }
         }
         i += 1;
+    }
+    proof {
+        assert forall|f: FileId| #[trigger] names@.contains(f) && !named(*s, f) implies v@.contains(f) by {
+            let k = choose|k: int| 0 <= k < names@.len() && names@[k] == f;
+            assert(!named(*s, names@[k]));
+        }
     }
     v
 }

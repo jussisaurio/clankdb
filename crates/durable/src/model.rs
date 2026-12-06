@@ -285,6 +285,54 @@ pub open spec fn disk_of(d0: DiskM, t: Seq<Fact>) -> DiskM
     }
 }
 
+/// THE LISTING. The model leaves a listing's result free; `lists` ties it
+/// to the directory: a completed listing names every file present on the
+/// disk it ran on. The driver lists the whole directory, so every listing
+/// of a trace from `d0` is such a listing (`every(t, lq(d0))`): an
+/// environment assumption (DESIGN.md), which a theorem that needs it takes
+/// as a hypothesis.
+pub open spec fn lists(d: DiskM, x: Fact) -> bool {
+    match x {
+        Fact::Done(IoV::List, ResV::Names(n, _)) => forall|f: FileId|
+            #[trigger] d.files.contains_key(f) ==> n.contains(f),
+        _ => true,
+    }
+}
+
+pub open spec fn lq(d0: DiskM) -> spec_fn(Seq<Fact>, Fact) -> bool {
+    |t: Seq<Fact>, x: Fact| lists(disk_of(d0, t), x)
+}
+
+/// File `f` was never made on `d`: no entry, no durable name.
+pub open spec fn unborn(d: DiskM, f: FileId) -> bool {
+    !d.files.contains_key(f) && !d.dnames.contains(f)
+}
+
+/// No log generation above `g` was ever made on `d`.
+pub open spec fn logs_fresh(d: DiskM, g: u64) -> bool {
+    forall|h: u64| h > g ==> #[trigger] unborn(d, FileId::Log(h))
+}
+
+/// No checkpoint above `i` was ever made on `d`.
+pub open spec fn ckpts_fresh(d: DiskM, i: u64) -> bool {
+    forall|j: u64| j > i ==> #[trigger] unborn(d, FileId::Ckpt(j))
+}
+
+/// A command that does not (re)make `f` keeps it unborn.
+pub proof fn lemma_unborn_keep(d: DiskM, io: IoV, r: ResV, f: FileId)
+    requires
+        unborn(d, f),
+        io != IoV::Create(f),
+        io != IoV::Open(f),
+        io != IoV::Read(f),
+    ensures
+        unborn(io_effect(d, io, r), f),
+{
+    if io_file(io) != Some(f) {
+        lemma_keep(d, io, r, f);
+    }
+}
+
 // ------------------------------------------------------------- traces
 
 pub proof fn lemma_disk_push(d0: DiskM, t: Seq<Fact>, x: Fact)
