@@ -34,8 +34,9 @@ pub struct Built {
     pub epoch: Option<Epoch>,
     /// Replies owed `Error::Conflict`.
     pub conflicts: Vec<Ack>,
-    /// Applying the epoch failed (a bug if validation is sound): these
-    /// replies are owed the error, and the database must stop.
+    /// Applying the epoch failed: a page write failed (`Error::Io`), or the
+    /// batch does not apply (a bug if validation is sound). These replies
+    /// are owed the error, and the database must stop.
     pub failed: Option<(Error, Vec<Ack>)>,
 }
 

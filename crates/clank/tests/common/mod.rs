@@ -107,6 +107,11 @@ pub fn rows_of(r: QueryResult) -> Model {
         .collect()
 }
 
+/// An I/O error from the simulated file system. An "internal" message is
+/// a bug, never an I/O error.
 pub fn is_io(e: &Error) -> bool {
+    if let Error::Io(m) = e {
+        assert!(!m.contains("internal"), "{m}");
+    }
     matches!(e, Error::Io(_))
 }

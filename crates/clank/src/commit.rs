@@ -414,10 +414,15 @@ impl Pipeline {
                 }
             }
             if let Some((e, acks)) = failed {
-                // Unreachable if validation is sound; never let it go silent.
+                // A failed page write is an I/O error. Any other failure is
+                // a bug if validation is sound; never let it go silent.
                 reply_all(acks, &e);
                 let _ = g.eng.poison();
-                self.fail(&mut g, Error::Io(format!("internal: commit apply failed: {e}")));
+                let why = match e {
+                    Error::Io(_) => e,
+                    e => Error::Io(format!("internal: commit apply failed: {e}")),
+                };
+                self.fail(&mut g, why);
             }
         }
         // Conflicts are reported after the head advances, so a conflicted

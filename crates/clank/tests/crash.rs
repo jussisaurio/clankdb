@@ -151,6 +151,29 @@ fn scenario(seed: u64, st: &mut Stats) {
     }
 }
 
+/// A page write that fails while the commit lane applies a batch is an I/O
+/// error that stops the database, not an internal error, and the commit is
+/// lost.
+#[test]
+fn page_write_failure_in_commit_is_io() {
+    let vfs = SimVfs::new();
+    let opts = Options { pool_pages: 0, ..Options::default() };
+    let db = Database::open_with(Arc::new(vfs.clone()) as Arc<dyn Vfs>, opts.clone()).unwrap();
+    let mut c = db.connect();
+    c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT)").unwrap();
+    c.execute("BEGIN").unwrap();
+    c.execute("INSERT INTO t VALUES (1, 1, 'x')").unwrap();
+    vfs.fail_after(0);
+    let e = c.execute("COMMIT").unwrap_err();
+    assert!(is_io(&e), "{e}");
+    let e = c.execute("SELECT id FROM t").unwrap_err();
+    assert!(is_io(&e), "{e}");
+    drop(c);
+    drop(db);
+    let db = Database::open_with(Arc::new(vfs.crash_image(1)) as Arc<dyn Vfs>, opts).unwrap();
+    assert_eq!(read_all(&db), Model::new());
+}
+
 #[test]
 fn crash_recovery_matches_model() {
     let n: u64 = std::env::var("CLANK_CRASH_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(300);
