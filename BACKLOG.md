@@ -31,6 +31,16 @@ unverified; this file lists what to do about it.
   Done when: `commit.rs` and the checkpoint code in `lib.rs` only pump
   events, and a single-thread simulator runs the whole engine, crashes
   included, from one seed.
+- **Paged tree.** The COW B+tree with nodes in pages, behind the
+  `Storage` interface: a page codec and a sans-I/O buffer pool, verified
+  (stays within capacity, never evicts a pinned frame, a read returns the
+  last write), and a driver that does the page I/O on the `Vfs`. The page
+  file is a cache: durability stays with the log and the checkpoint image.
+  Start with a page-number map; swizzle only if profiles show the lookup.
+  Owner: storage agent.
+  Done when: the crash and differential tests pass on the paged tree with
+  a buffer pool smaller than the data, and with a pool that holds all data
+  no benchmark row is more than 10% slower than the memory backend.
 
 ## Next
 
@@ -42,16 +52,13 @@ unverified; this file lists what to do about it.
   After: Engine machine and deterministic simulator.
   Done when: Theorem 1 in DESIGN.md has no open part except the stated
   environment assumptions.
-- **Paged storage backend.** The same COW B+tree with nodes in pages on the
-  `Vfs`, behind the storage interface: swizzled references, a verified
-  sans-I/O buffer pool (stays within capacity, never evicts a pinned frame,
-  reads return the last write), shadow-paging checkpoints, and open without
-  loading all data. Includes reclaiming free pages (a page is reused only
-  after a newer checkpoint is durable and no open snapshot reads it). With
-  immutable nodes, swizzling needs a mutable slot per child; start with a
-  page-number map and swizzle only if profiles show the lookup.
-  Done when: the crash and differential tests pass on the paged backend
-  with a buffer pool smaller than the data.
+- **Shadow-paging checkpoints.** A checkpoint writes the paged tree's
+  dirty pages, then a superblock that names the root. Open reads the root
+  and does not load or replay the data. A page is reused only after a newer
+  checkpoint is durable and no open snapshot reads it.
+  After: Paged tree; Engine machine and deterministic simulator.
+  Done when: reopen time does not grow with the data (a test), and the
+  crash tests pass with a buffer pool smaller than the data.
 - **Machine size bounds.** The engine machine buffers at most a configured
   number of bytes (the writer applies backpressure to commits), and
   recovery replays a log of any size in bounded memory (a chunked

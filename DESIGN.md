@@ -131,10 +131,13 @@ stays valid while the pool evicts other frames.
 **Memory backend.** `Tree`, a persistent copy-on-write B+tree keyed by
 `i64`. Leaves are immutable PAX blocks (one vector per column, up to 1024
 rows) shared between versions with `Arc`. It implements `Storage` and
-proves that it never returns a `StorageError`. A checkpoint writes a full image, which the
-engine builds from one `scan` per table.
+proves that it fails only with `OutOfMemory`, in `get` and `scan`. A
+checkpoint writes a full image, which the engine builds from one `scan`
+per table.
 
-**Paged backend** (planned). The same COW B+tree with nodes in
+**Paged backend** (planned, in two steps: BACKLOG.md "Paged tree", with
+the page file as a cache and durability from the log and image, then
+"Shadow-paging checkpoints"). The same COW B+tree with nodes in
 variable-size pages on the `Vfs`, behind the same interface. A node
 reference is either a node in memory or a page reference that the buffer
 pool resolves (swizzling). A checkpoint is shadow paging: write the changed
@@ -425,8 +428,8 @@ What the numbers say:
   its two load rows are the same. ClankDB's checkpoint writes a full image
   of the database: about 0.18 s, a third of the load time.
 * Reopen is 10× slower: ClankDB reads the whole checkpoint into memory
-  before the first query. The paged backend (BACKLOG Next) opens without
-  loading the data.
+  before the first query. Shadow-paging checkpoints (BACKLOG.md) open
+  without loading the data.
 * Read-only analytics (scan, GROUP BY, parallel lookups) is where the
   morsel-parallel engine is far ahead; a single-thread point lookup is at
   parity or slightly behind.
