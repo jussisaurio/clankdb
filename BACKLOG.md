@@ -28,6 +28,11 @@ unverified; this file lists what to do about it.
   Owner: durability agent.
   Done when: Theorem 1 in DESIGN.md has no open part except the stated
   environment assumptions.
+- **One value order.** Derive the ORDER BY and group-output comparator from
+  `val_lt_exec`, with a proven `Ordering`, in place of `total_cmp` and
+  `rows_cmp`.
+  Owner: ordering agent.
+  Done when: `query.rs` has no comparator of its own.
 
 ## Next
 
@@ -36,18 +41,17 @@ unverified; this file lists what to do about it.
   and does not load or replay the data. A page is reused only after a newer
   checkpoint is durable and no open snapshot reads it. Inner nodes move
   into pages too; the page file stops being only a cache.
+  After: End-to-end durability theorem (P6), which proves the checkpoint
+  and recovery machines that this item changes.
   Done when: reopen time does not grow with the data (a test), and the
   crash tests pass with a buffer pool smaller than the data.
 - **Machine size bounds.** The engine machine buffers at most a configured
   number of bytes (the writer applies backpressure to commits), and
   recovery replays a log of any size in bounded memory (a chunked
   `recover`).
+  After: End-to-end durability theorem (P6).
   Done when: both bounds are proven, and a test recovers a log larger than
   the bound.
-- **One value order.** Derive the ORDER BY and group-output comparator from
-  `val_lt_exec`, with a proven `Ordering`, in place of `total_cmp` and
-  `rows_cmp`.
-  Done when: `query.rs` has no comparator of its own.
 - **Prepared plans.** Cache the bound plan per SQL text and substitute
   parameters. About 45% of range-sum time is allocation in bind and plan.
   Done when: a repeated parameterized query does not bind or plan again.
