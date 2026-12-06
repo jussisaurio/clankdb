@@ -22,23 +22,25 @@ unverified; this file lists what to do about it.
   `get_mut`.
   Owner: aggregation agent.
   Done when: all aggregation runs through the verified driver.
-
-## Next
-
 - **Memory limits.** A budget allocator (`std::alloc::Allocator` is stable)
   counts bytes against nested limits (query, transaction, database) and
-  fails an allocation instead of exceeding a limit. Verified collections
-  use fallible reservation only.
+  fails an allocation instead of exceeding a limit.
+  Owner: memory agent.
   Done when: a query over its budget returns an error and leaves the
-  database usable (a test), and the state machines have proven size bounds.
+  database usable (a test), and the verified collections a query fills in
+  `clank-store` and `clank-exec` use fallible reservation only.
 - **Engine machine and deterministic simulator.** Make the committer a
   sans-I/O machine (proven: a rotation seals every earlier commit into the
   old generation). Compose committer, writer and checkpointer into one
   machine that owns the checkpoint/rotation boundary and the trigger
   policy. Time becomes an input event (`EpochSignal::wait_published`).
+  Owner: engine agent.
   Done when: `commit.rs` and the checkpoint code in `lib.rs` only pump
   events, and a single-thread simulator runs the whole engine, crashes
   included, from one seed.
+
+## Next
+
 - **End-to-end durability theorem (P6).** Over `DiskM`: in every crash
   image of every trace of the composed engine machine, recovery returns a
   prefix of the commit history that holds every acknowledged epoch. This
@@ -57,6 +59,13 @@ unverified; this file lists what to do about it.
   page-number map and swizzle only if profiles show the lookup.
   Done when: the crash and differential tests pass on the paged backend
   with a buffer pool smaller than the data.
+- **Machine size bounds.** The engine machine buffers at most a configured
+  number of bytes (the writer applies backpressure to commits), and
+  recovery replays a log of any size in bounded memory (a chunked
+  `recover`).
+  After: Engine machine and deterministic simulator.
+  Done when: both bounds are proven, and a test recovers a log larger than
+  the bound.
 - **One value order.** Derive the ORDER BY and group-output comparator from
   `val_lt_exec`, with a proven `Ordering`, in place of `total_cmp` and
   `rows_cmp`.
