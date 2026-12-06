@@ -85,10 +85,17 @@ unverified; this file lists what to do about it.
   in bulk. Bulk load runs at about half of SQLite's speed.
 - **Spill to storage.** When a query exceeds its memory budget, spill hash
   tables and sorts to the paged backend instead of failing.
-- **Backend named once, as a check.** A `checks/` rule that the engine names
-  `clank_store::Tree` only in the alias `state::Table`. Today this is a
-  convention; the type system already keeps every table operation on the
-  `Storage` trait.
+- **Two conventions as checks.** `checks/` rules that (a) the engine names
+  `clank_store::Tree` only in the alias `state::Table` (the type system
+  already keeps every table operation on the `Storage` trait), and (b)
+  verified crates grow vectors on query paths only through
+  `try_push`/`try_reserve`, so a new kernel cannot bring back an aborting
+  `push`.
+- **Byte compare as fast as memcmp.** With the verified `bytes_cmp_exec`,
+  `sort_unstable_by` on 100k distinct text keys takes 1.6 to 2.1 times as
+  long as with `memcmp`. Inlined, the last compare is a branch that
+  mispredicts; the result of the opaque `memcmp` call stays data. ORDER BY
+  on 1M rows is within noise, because memory traffic bounds that sort.
 - **Query state under the budget.** Rows (`Vec<Value>`), text payloads
   and the aggregation driver's tables come from the global allocator (the
   driver also grows them infallibly), so the budget counts collection
@@ -105,9 +112,6 @@ unverified; this file lists what to do about it.
 - **Top-k for ORDER BY with LIMIT.** Keep the best `LIMIT + OFFSET` rows in
   a bounded heap instead of sorting all rows. Today such a query sorts every
   row and can exceed a small statement budget.
-- **Fallible growth, as a check.** A `checks/` rule that verified crates
-  grow vectors on query paths only through `try_push`/`try_reserve`, so a
-  new kernel cannot bring back an aborting `push`.
 - **Concurrent clients in the simulator.** Each simulated connection
   waits for its own commit, so an epoch holds one transaction. Let a
   commit return a pending handle, so the simulator also covers batches of
