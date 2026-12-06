@@ -26,9 +26,6 @@ unverified; this file lists what to do about it.
   Done when: the crash and differential tests pass on the paged tree with
   a buffer pool smaller than the data, and with a pool that holds all data
   no benchmark row is more than 10% slower than the memory backend.
-
-## Next
-
 - **End-to-end durability theorem (P6).** Over `DiskM`: in every crash
   image of every trace of `engine::Engine`, recovery returns a prefix of
   the commit history that holds every acknowledged epoch. The step is
@@ -38,8 +35,12 @@ unverified; this file lists what to do about it.
   generation above the writer's), log GC through checkpoint plus
   recovery, crash images of the merged disk, and that frames carry the
   committer's payloads.
+  Owner: durability agent.
   Done when: Theorem 1 in DESIGN.md has no open part except the stated
   environment assumptions.
+
+## Next
+
 - **Shadow-paging checkpoints.** A checkpoint writes the paged tree's
   dirty pages, then a superblock that names the root. Open reads the root
   and does not load or replay the data. A page is reused only after a newer
