@@ -1,0 +1,2422 @@
+//! Persistent copy-on-write B+tree of columnar leaves.
+//!
+//! Layout: a tree of `Node`s.  A `Node` is either a shared leaf
+//! (`Arc<Leaf>`, at most `LEAF_MAX` rows, never empty) or a shared inner node
+//! (`Arc<Inner>`) holding its children and, for each child, the child's
+//! smallest key (`mins`, used as separator keys for binary search).  All
+//! leaves are at the same depth.  Each inner node carries ghost copies of its
+//! contents, schema and height so that specs never have to recurse through
+//! the tree.
+//!
+//! `apply` rebuilds only the root-to-leaf paths touched by the batch and shares
+//! every other subtree with the old version via `Arc::clone`.
+use crate::leaf::*;
+use crate::lemmas::*;
+use clank_spec::*;
+use std::sync::Arc;
+use vstd::prelude::*;
+
+verus! {
+
+/// Spec view of an optional exec row.
+pub open spec fn opt_row_view(o: Option<Vec<Value>>) -> Option<Seq<Val>> {
+    match o {
+        Some(r) => Some(r.deep_view()),
+        None => None,
+    }
+}
+
+/// A touched leaf with fewer rows than this is merged with a neighbour.
+const LEAF_MIN: usize = 128;
+
+/// Maximum children per inner node produced by grouping.
+const NODE_MAX: usize = 64;
+
+/// Children per inner node when a level is split into several nodes.
+const NODE_TARGET: usize = 32;
+
+/// A touched inner node with fewer children than this is merged with a
+/// neighbour.
+const NODE_MIN: usize = 8;
+
+// ---------------------------------------------------------------------------
+// Nodes
+// ---------------------------------------------------------------------------
+enum Node {
+    Leaf(Arc<Leaf>),
+    Inner(Arc<Inner>),
+}
+
+// The ghost fields are erased (never read) in plain rustc builds.
+#[allow(dead_code)]
+struct Inner {
+    /// `mins[i]` is the smallest key of `kids[i]`.
+    mins: Vec<i64>,
+    kids: Vec<Node>,
+    /// Ghost: the rows of this subtree (the concatenation of the children).
+    ents: Ghost<Seq<Entry>>,
+    /// Ghost: the schema of every row in this subtree.
+    sch: Ghost<Seq<ColType>>,
+    /// Ghost: the height of this node (leaves have height 0).
+    ht: Ghost<nat>,
+}
+
+spec fn node_ents(n: Node) -> Seq<Entry> {
+    match n {
+        Node::Leaf(l) => l.entries(),
+        Node::Inner(x) => x.ents@,
+    }
+}
+
+spec fn node_schema(n: Node) -> Seq<ColType> {
+    match n {
+        Node::Leaf(l) => l.schema(),
+        Node::Inner(x) => x.sch@,
+    }
+}
+
+spec fn node_height(n: Node) -> nat {
+    match n {
+        Node::Leaf(_) => 0,
+        Node::Inner(x) => x.ht@,
+    }
+}
+
+spec fn node_first(n: Node) -> i64 {
+    node_ents(n)[0].0
+}
+
+spec fn node_last(n: Node) -> i64 {
+    node_ents(n).last().0
+}
+
+/// A non-empty, sorted, schema-conforming subtree of height `h`.
+spec fn node_good(n: Node, sch: Seq<ColType>, h: nat) -> bool {
+    &&& node_ents(n).len() > 0
+    &&& keys_sorted(node_ents(n))
+    &&& entries_fit(node_ents(n), sch)
+    &&& node_schema(n) == sch
+    &&& node_height(n) == h
+    &&& (n is Leaf <==> h == 0)
+}
+
+/// A key-ordered run of good sibling subtrees of height `h`.
+spec fn kids_ok(s: Seq<Node>, sch: Seq<ColType>, h: nat) -> bool {
+    &&& forall|i: int| 0 <= i < s.len() ==> node_good(#[trigger] s[i], sch, h)
+    &&& forall|i: int|
+        #![trigger node_last(s[i])]
+        0 <= i < s.len() - 1 ==> node_last(s[i]) < node_first(s[i + 1])
+}
+
+spec fn node_fn() -> spec_fn(Node) -> Seq<Entry> {
+    |n: Node| node_ents(n)
+}
+
+/// The rows of a run of subtrees.
+spec fn nodes_cat(s: Seq<Node>) -> Seq<Entry> {
+    cat(s, node_fn())
+}
+
+impl Inner {
+    spec fn inv(&self) -> bool {
+        &&& self.kids@.len() >= 1
+        &&& self.mins@.len() == self.kids@.len()
+        &&& self.ht@ >= 1
+        &&& kids_ok(self.kids@, self.sch@, (self.ht@ - 1) as nat)
+        &&& forall|i: int|
+            0 <= i < self.kids@.len() ==> #[trigger] self.mins@[i] == node_first(self.kids@[i])
+        &&& self.ents@ == nodes_cat(self.kids@)
+    }
+
+    #[verifier::type_invariant]
+    spec fn type_inv(&self) -> bool {
+        self.inv()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Node lemmas
+// ---------------------------------------------------------------------------
+proof fn lemma_node(n: Node, sch: Seq<ColType>, h: nat)
+    requires
+        node_good(n, sch, h),
+    ensures
+        node_first(n) <= node_last(n),
+        keys_in(node_ents(n), node_first(n) as int, node_last(n) + 1),
+{
+    lemma_sorted_keys_in(node_ents(n));
+}
+
+proof fn lemma_kids_sub(s: Seq<Node>, sch: Seq<ColType>, h: nat, a: int, b: int)
+    requires
+        kids_ok(s, sch, h),
+        0 <= a <= b <= s.len(),
+    ensures
+        kids_ok(s.subrange(a, b), sch, h),
+{
+    let t = s.subrange(a, b);
+    assert forall|i: int| 0 <= i < t.len() implies node_good(#[trigger] t[i], sch, h) by {
+        assert(t[i] == s[a + i]);
+    }
+    assert forall|i: int|
+        #![trigger node_last(t[i])]
+        0 <= i < t.len() - 1 implies node_last(t[i]) < node_first(t[i + 1]) by {
+        assert(t[i] == s[a + i]);
+        assert(t[i + 1] == s[a + i + 1]);
+        assert(node_last(s[a + i]) < node_first(s[a + i + 1]));
+    }
+}
+
+/// Basic facts about the rows of a run of subtrees.
+proof fn lemma_kids(s: Seq<Node>, sch: Seq<ColType>, h: nat)
+    requires
+        kids_ok(s, sch, h),
+    ensures
+        keys_sorted(nodes_cat(s)),
+        entries_fit(nodes_cat(s), sch),
+        s.len() == 0 ==> nodes_cat(s) == Seq::<Entry>::empty(),
+        s.len() > 0 ==> nodes_cat(s).len() > 0,
+        s.len() > 0 ==> nodes_cat(s)[0].0 == node_first(s[0]),
+        s.len() > 0 ==> nodes_cat(s).last().0 == node_last(s.last()),
+        s.len() > 0 ==> keys_in(nodes_cat(s), node_first(s[0]) as int, node_last(s.last()) + 1),
+    decreases s.len(),
+{
+    if s.len() > 0 {
+        let p = s.drop_last();
+        assert(p =~= s.subrange(0, s.len() - 1));
+        lemma_kids_sub(s, sch, h, 0, s.len() - 1);
+        lemma_kids(p, sch, h);
+        let a = nodes_cat(p);
+        let x = s.last();
+        let b = node_ents(x);
+        assert(nodes_cat(s) == a + b);
+        assert(node_good(s[s.len() - 1], sch, h));
+        lemma_node(x, sch, h);
+        if p.len() > 0 {
+            assert(p.last() == s[s.len() - 2]);
+            assert(p[0] == s[0]);
+            assert(node_last(s[s.len() - 2]) < node_first(s[s.len() - 2 + 1]));
+            lemma_keys_in_weaken(
+                a,
+                node_first(p[0]) as int,
+                node_last(p.last()) + 1,
+                kmin(),
+                node_first(x) as int,
+            );
+            lemma_keys_in_weaken(
+                b,
+                node_first(x) as int,
+                node_last(x) + 1,
+                node_first(x) as int,
+                kmax(),
+            );
+            lemma_sorted_add(a, b, node_first(x) as int);
+            lemma_fit_add(a, b, sch);
+            lemma_node(s[0], sch, h);
+            lemma_keys_in_weaken(
+                a,
+                node_first(p[0]) as int,
+                node_last(p.last()) + 1,
+                node_first(s[0]) as int,
+                node_last(x) + 1,
+            );
+            lemma_keys_in_weaken(
+                b,
+                node_first(x) as int,
+                node_last(x) + 1,
+                node_first(s[0]) as int,
+                node_last(x) + 1,
+            );
+            lemma_keys_in_add(a, b, node_first(s[0]) as int, node_last(x) + 1);
+            assert((a + b)[0] == a[0]);
+            assert((a + b).last() == b.last());
+        } else {
+            assert(a + b =~= b);
+        }
+    } else {
+        lemma_cat_empty(node_fn());
+    }
+}
+
+/// Siblings are ordered: every key of `s[i]` is below every key of `s[j]`.
+proof fn lemma_kids_order(s: Seq<Node>, sch: Seq<ColType>, h: nat, i: int, j: int)
+    requires
+        kids_ok(s, sch, h),
+        0 <= i < j < s.len(),
+    ensures
+        node_last(s[i]) < node_first(s[j]),
+    decreases j - i,
+{
+    assert(node_last(s[j - 1]) < node_first(s[j - 1 + 1]));
+    if i < j - 1 {
+        lemma_kids_order(s, sch, h, i, j - 1);
+        lemma_node(s[j - 1], sch, h);
+    }
+}
+
+/// Concatenating two ordered runs.
+proof fn lemma_kids_append(a: Seq<Node>, b: Seq<Node>, sch: Seq<ColType>, h: nat)
+    requires
+        kids_ok(a, sch, h),
+        kids_ok(b, sch, h),
+        a.len() > 0 && b.len() > 0 ==> node_last(a.last()) < node_first(b[0]),
+    ensures
+        kids_ok(a + b, sch, h),
+        nodes_cat(a + b) == nodes_cat(a) + nodes_cat(b),
+{
+    let s = a + b;
+    assert forall|i: int| 0 <= i < s.len() implies node_good(#[trigger] s[i], sch, h) by {
+        if i < a.len() {
+            assert(s[i] == a[i]);
+        } else {
+            assert(s[i] == b[i - a.len()]);
+        }
+    }
+    assert forall|i: int|
+        #![trigger node_last(s[i])]
+        0 <= i < s.len() - 1 implies node_last(s[i]) < node_first(s[i + 1]) by {
+        if i < a.len() - 1 {
+            assert(s[i] == a[i]);
+            assert(s[i + 1] == a[i + 1]);
+            assert(node_last(a[i]) < node_first(a[i + 1]));
+        } else if i == a.len() - 1 {
+            assert(s[i] == a.last());
+            assert(s[i + 1] == b[0]);
+        } else {
+            assert(s[i] == b[i - a.len()]);
+            assert(s[i + 1] == b[i - a.len() + 1]);
+            assert(node_last(b[i - a.len()]) < node_first(b[i - a.len() + 1]));
+        }
+    }
+    lemma_cat_add(a, b, node_fn());
+}
+
+/// The rows of `s[a..b]` lie in `[lo, hi)` when its end subtrees do.
+proof fn lemma_kids_range_in(
+    s: Seq<Node>,
+    sch: Seq<ColType>,
+    h: nat,
+    a: int,
+    b: int,
+    lo: int,
+    hi: int,
+)
+    requires
+        kids_ok(s, sch, h),
+        0 <= a <= b <= s.len(),
+        a < b ==> lo <= node_first(s[a]),
+        a < b ==> node_last(s[b - 1]) < hi,
+    ensures
+        keys_in(nodes_cat(s.subrange(a, b)), lo, hi),
+{
+    let t = s.subrange(a, b);
+    lemma_kids_sub(s, sch, h, a, b);
+    lemma_kids(t, sch, h);
+    if a < b {
+        assert(t[0] == s[a]);
+        assert(t.last() == s[b - 1]);
+        lemma_keys_in_weaken(nodes_cat(t), node_first(t[0]) as int, node_last(t.last()) + 1, lo, hi);
+    }
+}
+
+/// A one-element run.
+proof fn lemma_kids_one(n: Node, sch: Seq<ColType>, h: nat)
+    requires
+        node_good(n, sch, h),
+    ensures
+        kids_ok(seq![n], sch, h),
+        nodes_cat(seq![n]) == node_ents(n),
+{
+    lemma_cat_one(n, node_fn());
+}
+
+/// Splitting the rows of an inner node around child `c`.
+proof fn lemma_kids_around(s: Seq<Node>, sch: Seq<ColType>, h: nat, c: int)
+    requires
+        kids_ok(s, sch, h),
+        0 <= c < s.len(),
+    ensures
+        nodes_cat(s) == nodes_cat(s.subrange(0, c)) + node_ents(s[c]) + nodes_cat(
+            s.subrange(c + 1, s.len() as int),
+        ),
+        keys_in(nodes_cat(s.subrange(0, c)), kmin(), node_first(s[c]) as int),
+        keys_in(nodes_cat(s.subrange(c + 1, s.len() as int)), node_last(s[c]) + 1, kmax()),
+{
+    lemma_cat_split3(s, c, c + 1, node_fn());
+    assert(s.subrange(c, c + 1) =~= seq![s[c]]);
+    lemma_cat_one(s[c], node_fn());
+    if c > 0 {
+        lemma_kids_order(s, sch, h, c - 1, c);
+    }
+    lemma_kids_range_in(s, sch, h, 0, c, kmin(), node_first(s[c]) as int);
+    if c + 1 < s.len() {
+        lemma_kids_order(s, sch, h, c, c + 1);
+        lemma_node(s[s.len() - 1], sch, h);
+    }
+    lemma_kids_range_in(s, sch, h, c + 1, s.len() as int, node_last(s[c]) + 1, kmax());
+}
+
+// ---------------------------------------------------------------------------
+// Small node helpers
+// ---------------------------------------------------------------------------
+fn clone_node(n: &Node) -> (r: Node)
+    ensures
+        r == *n,
+{
+    match n {
+        Node::Leaf(l) => Node::Leaf(l.clone()),
+        Node::Inner(x) => Node::Inner(x.clone()),
+    }
+}
+
+/// O(1): the smallest key of a subtree.
+fn first_key(n: &Node, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<nat>) -> (k: i64)
+    requires
+        node_good(*n, sch, h),
+    ensures
+        k == node_first(*n),
+{
+    match n {
+        Node::Leaf(l) => l.key(0),
+        Node::Inner(x) => {
+            proof {
+                use_type_invariant(&**x);
+                lemma_kids(x.kids@, x.sch@, (x.ht@ - 1) as nat);
+            }
+            x.mins[0]
+        },
+    }
+}
+
+/// O(height): the largest key of a subtree.
+fn last_key(n: &Node, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<nat>) -> (k: i64)
+    requires
+        node_good(*n, sch, h),
+    ensures
+        k == node_last(*n),
+    decreases h,
+{
+    match n {
+        Node::Leaf(l) => l.key(l.len() - 1),
+        Node::Inner(x) => {
+            proof {
+                use_type_invariant(&**x);
+                lemma_kids(x.kids@, x.sch@, (x.ht@ - 1) as nat);
+            }
+            let m = x.kids.len();
+            last_key(&x.kids[m - 1], Ghost(sch), Ghost((h - 1) as nat))
+        },
+    }
+}
+
+/// Is this subtree small enough that it should be merged with a neighbour?
+fn is_small(n: &Node) -> bool {
+    match n {
+        Node::Leaf(l) => l.len() < LEAF_MIN,
+        Node::Inner(x) => x.kids.len() < NODE_MIN,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Point lookup and range scan
+// ---------------------------------------------------------------------------
+fn node_get(n: &Node, key: i64, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<nat>) -> (r:
+    Option<Vec<Value>>)
+    requires
+        node_good(*n, sch, h),
+    ensures
+        opt_row_view(r) == lookup(node_ents(*n), key),
+    decreases h,
+{
+    match n {
+        Node::Leaf(l) => {
+            let ks = l.keys();
+            proof {
+                l.lemma_wf();
+            }
+            let ghost e = l.entries();
+            assert forall|i: int, j: int| 0 <= i < j < ks@.len() implies #[trigger] ks@[i]
+                < #[trigger] ks@[j] by {
+                assert(e[i].0 < e[j].0);
+            }
+            let i = lower_bound(ks, 0, ks.len(), key);
+            if i < ks.len() && ks[i] == key {
+                proof {
+                    lemma_lookup_sorted(e, i as int);
+                }
+                Some(l.row(i))
+            } else {
+                proof {
+                    assert forall|t: int| 0 <= t < e.len() implies (#[trigger] e[t]).0 != key by {
+                        assert(e[t].0 == ks@[t]);
+                        if t > i {
+                            assert(ks@[i as int] < ks@[t]);
+                        }
+                    }
+                    lemma_lookup_none(e, key);
+                }
+                None
+            }
+        },
+        Node::Inner(x) => {
+            proof {
+                use_type_invariant(&**x);
+            }
+            let ghost kids = x.kids@;
+            let ghost hk = (h - 1) as nat;
+            let mins = x.mins.as_slice();
+            proof {
+                assert forall|i: int, j: int| 0 <= i < j < mins@.len() implies #[trigger] mins@[i]
+                    < #[trigger] mins@[j] by {
+                    lemma_kids_order(kids, sch, hk, i, j);
+                    lemma_node(kids[i], sch, hk);
+                }
+            }
+            let u = upper_bound(mins, 0, mins.len(), key);
+            if u == 0 {
+                proof {
+                    lemma_kids(kids, sch, hk);
+                    assert(mins@[0] > key);
+                    assert forall|t: int| 0 <= t < x.ents@.len() implies (#[trigger] x.ents@[t]).0
+                        != key by {
+                        assert(node_first(kids[0]) <= x.ents@[t].0);
+                    }
+                    lemma_lookup_none(x.ents@, key);
+                }
+                return None;
+            }
+            let c = u - 1;
+            proof {
+                lemma_kids_around(kids, sch, hk, c as int);
+                assert(x.mins@[c as int] == node_first(kids[c as int]));
+                assert(mins@[c as int] <= key);
+                lemma_keys_in_weaken(
+                    nodes_cat(kids.subrange(0, c as int)),
+                    kmin(),
+                    node_first(kids[c as int]) as int,
+                    kmin(),
+                    key as int,
+                );
+                if c + 1 < kids.len() {
+                    assert(x.mins@[c + 1] == node_first(kids[c + 1]));
+                    lemma_kids_range_in(
+                        kids,
+                        sch,
+                        hk,
+                        c + 1,
+                        kids.len() as int,
+                        key + 1,
+                        kmax(),
+                    );
+                    lemma_kids(kids.subrange(c + 1, kids.len() as int), sch, hk);
+                    lemma_node(kids[kids.len() - 1], sch, hk);
+                    assert(mins@[c + 1] > key);
+                } else {
+                    assert(kids.subrange(c + 1, kids.len() as int) =~= Seq::<Node>::empty());
+                    lemma_cat_empty(node_fn());
+                }
+                lemma_lookup_mid(
+                    nodes_cat(kids.subrange(0, c as int)),
+                    node_ents(kids[c as int]),
+                    nodes_cat(kids.subrange(c + 1, kids.len() as int)),
+                    key,
+                );
+            }
+            node_get(&x.kids[c], key, Ghost(sch), Ghost(hk))
+        },
+    }
+}
+
+/// Append to `out` the slices of `n` that hold keys in `[lo, hi]`.
+fn scan_node(
+    n: &Node,
+    lo: i64,
+    hi: i64,
+    out: &mut Vec<LeafSlice>,
+    Ghost(sch): Ghost<Seq<ColType>>,
+    Ghost(h): Ghost<nat>,
+)
+    requires
+        node_good(*n, sch, h),
+        lo <= hi,
+        forall|i: int| 0 <= i < old(out)@.len() ==> (#[trigger] old(out)@[i]).wf(),
+        forall|i: int| 0 <= i < old(out)@.len() ==> (#[trigger] old(out)@[i]).leaf.schema() == sch,
+    ensures
+        forall|i: int| 0 <= i < final(out)@.len() ==> (#[trigger] final(out)@[i]).wf(),
+        forall|i: int|
+            0 <= i < final(out)@.len() ==> (#[trigger] final(out)@[i]).leaf.schema() == sch,
+        slices_entries(final(out)@) == slices_entries(old(out)@) + entries_in_range(
+            node_ents(*n),
+            lo,
+            hi,
+        ),
+    decreases h,
+{
+    match n {
+        Node::Leaf(l) => {
+            let ks = l.keys();
+            proof {
+                l.lemma_wf();
+            }
+            let ghost e = l.entries();
+            assert forall|i: int, j: int| 0 <= i < j < ks@.len() implies #[trigger] ks@[i]
+                < #[trigger] ks@[j] by {
+                assert(e[i].0 < e[j].0);
+            }
+            let s = lower_bound(ks, 0, ks.len(), lo);
+            let t = upper_bound(ks, s, ks.len(), hi);
+            proof {
+                assert forall|i: int| 0 <= i < s implies (#[trigger] e[i]).0 < lo by {
+                    assert(e[i].0 == ks@[i]);
+                }
+                assert forall|i: int| s <= i < t implies in_range(#[trigger] e[i], lo, hi) by {
+                    assert(e[i].0 == ks@[i]);
+                }
+                assert forall|i: int| t <= i < e.len() implies (#[trigger] e[i]).0 > hi by {
+                    assert(e[i].0 == ks@[i]);
+                }
+                lemma_range_sorted(e, s as int, t as int, lo, hi);
+            }
+            if s < t {
+                let ghost old_out = out@;
+                out.push(LeafSlice { leaf: l.clone(), start: s, end: t });
+                proof {
+                    assert(out@.drop_last() =~= old_out);
+                }
+            } else {
+                assert(e.subrange(s as int, t as int) =~= Seq::<Entry>::empty());
+                assert(slices_entries(out@) + Seq::<Entry>::empty() =~= slices_entries(out@));
+            }
+        },
+        Node::Inner(x) => {
+            proof {
+                use_type_invariant(&**x);
+            }
+            let ghost kids = x.kids@;
+            let ghost hk = (h - 1) as nat;
+            let ghost old_out = out@;
+            let mins = x.mins.as_slice();
+            let m = mins.len();
+            proof {
+                assert forall|i: int, j: int| 0 <= i < j < mins@.len() implies #[trigger] mins@[i]
+                    < #[trigger] mins@[j] by {
+                    lemma_kids_order(kids, sch, hk, i, j);
+                    lemma_node(kids[i], sch, hk);
+                }
+            }
+            let u = upper_bound(mins, 0, m, lo);
+            let c0 = if u == 0 {
+                0
+            } else {
+                u - 1
+            };
+            let c1 = upper_bound(mins, c0, m, hi);
+            proof {
+                lemma_cat_split3(kids, c0 as int, c1 as int, node_fn());
+                if c0 > 0 {
+                    lemma_kids_order(kids, sch, hk, c0 - 1, c0 as int);
+                    assert(x.mins@[c0 as int] == node_first(kids[c0 as int]));
+                    assert(mins@[c0 as int] <= lo);
+                }
+                if c1 < m {
+                    assert(x.mins@[c1 as int] == node_first(kids[c1 as int]));
+                    assert(mins@[c1 as int] > hi);
+                }
+                lemma_kids_range_in(kids, sch, hk, 0, c0 as int, kmin(), lo as int);
+                if c1 < m {
+                    lemma_node(kids[m - 1], sch, hk);
+                }
+                lemma_kids_range_in(kids, sch, hk, c1 as int, m as int, hi + 1, kmax());
+                lemma_range_mid(
+                    nodes_cat(kids.subrange(0, c0 as int)),
+                    nodes_cat(kids.subrange(c0 as int, c1 as int)),
+                    nodes_cat(kids.subrange(c1 as int, m as int)),
+                    lo,
+                    hi,
+                );
+                assert(kids.subrange(c0 as int, c0 as int) =~= Seq::<Node>::empty());
+                lemma_cat_empty(node_fn());
+                lemma_range_none(Seq::<Entry>::empty(), lo, hi);
+                assert(slices_entries(old_out) + Seq::<Entry>::empty() =~= slices_entries(old_out));
+            }
+            let mut c = c0;
+            while c < c1
+                invariant
+                    c0 <= c <= c1 <= m,
+                    m == kids.len(),
+                    kids == x.kids@,
+                    kids_ok(kids, sch, hk),
+                    hk + 1 == h,
+                    lo <= hi,
+                    forall|i: int| 0 <= i < out@.len() ==> (#[trigger] out@[i]).wf(),
+                    forall|i: int| 0 <= i < out@.len() ==> (#[trigger] out@[i]).leaf.schema() == sch,
+                    slices_entries(out@) == slices_entries(old_out) + entries_in_range(
+                        nodes_cat(kids.subrange(c0 as int, c as int)),
+                        lo,
+                        hi,
+                    ),
+                decreases c1 - c,
+            {
+                let ghost before = out@;
+                scan_node(&x.kids[c], lo, hi, out, Ghost(sch), Ghost(hk));
+                proof {
+                    lemma_cat_range_step(kids, c0 as int, c as int, node_fn());
+                    lemma_range_add(
+                        nodes_cat(kids.subrange(c0 as int, c as int)),
+                        node_ents(kids[c as int]),
+                        lo,
+                        hi,
+                    );
+                    assert(slices_entries(out@) =~= slices_entries(old_out) + entries_in_range(
+                        nodes_cat(kids.subrange(c0 as int, c + 1)),
+                        lo,
+                        hi,
+                    ));
+                }
+                c += 1;
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Leaf building
+// ---------------------------------------------------------------------------
+/// The rows of piece `p` from relative offset `off` on.
+spec fn piece_rest(p: Piece, off: int) -> Seq<Entry> {
+    match p {
+        Piece::Run(l, s, e) => l.entries().subrange(s + off, e as int),
+        Piece::Put(k, r) => seq![(k, r.deep_view())],
+    }
+}
+
+spec fn piece_off_ok(p: Piece, off: int) -> bool {
+    match p {
+        Piece::Run(l, s, e) => 0 <= off && s + off <= e,
+        Piece::Put(k, r) => off == 0,
+    }
+}
+
+proof fn lemma_plan_unfold<'a>(ps: Seq<Piece<'a>>, i: int)
+    requires
+        0 <= i <= ps.len(),
+    ensures
+        i < ps.len() ==> plan_ents(ps.subrange(i, ps.len() as int)) == piece_rest(ps[i], 0)
+            + plan_ents(ps.subrange(i + 1, ps.len() as int)),
+        i == ps.len() ==> plan_ents(ps.subrange(i, ps.len() as int)) == Seq::<Entry>::empty(),
+{
+    if i < ps.len() {
+        let t = ps.subrange(i + 1, ps.len() as int);
+        assert(ps.subrange(i, ps.len() as int) =~= seq![ps[i]] + t);
+        lemma_cat_add(seq![ps[i]], t, piece_fn());
+        lemma_cat_one(ps[i], piece_fn());
+        match ps[i] {
+            Piece::Run(l, s, e) => {
+                assert(piece_rest(ps[i], 0) == piece_ents(ps[i]));
+            },
+            Piece::Put(k, r) => {},
+        }
+    } else {
+        assert(ps.subrange(i, ps.len() as int) =~= Seq::<Piece<'a>>::empty());
+        lemma_cat_empty(piece_fn::<'a>());
+    }
+}
+
+fn chunk_target(rem: usize) -> (t: usize)
+    ensures
+        1 <= t <= LEAF_MAX,
+{
+    if rem == 0 {
+        1
+    } else if rem <= LEAF_MAX {
+        rem
+    } else {
+        LEAF_TARGET
+    }
+}
+
+/// Turn the pending pieces `cur` into one leaf appended to `out`.
+fn flush<'a>(
+    out: &mut Vec<Node>,
+    sch: &[ColType],
+    cur: &Vec<Piece<'a>>,
+    Ghost(rest): Ghost<Seq<Entry>>,
+)
+    requires
+        kids_ok(old(out)@, sch@, 0),
+        forall|t: int| 0 <= t < cur@.len() ==> piece_ok(#[trigger] cur@[t], sch@),
+        plan_ents(cur@).len() > 0,
+        keys_sorted(nodes_cat(old(out)@) + plan_ents(cur@) + rest),
+    ensures
+        kids_ok(final(out)@, sch@, 0),
+        nodes_cat(final(out)@) == nodes_cat(old(out)@) + plan_ents(cur@),
+{
+    let ghost cc = plan_ents(cur@);
+    let ghost dd = nodes_cat(out@);
+    proof {
+        lemma_sorted_add_rev(dd + cc, rest);
+        lemma_sorted_add_rev(dd, cc);
+        lemma_plan_fit(cur@, sch@);
+    }
+    let leaf = Leaf::from_pieces(sch, cur.as_slice());
+    let node = Node::Leaf(Arc::new(leaf));
+    proof {
+        lemma_kids(out@, sch@, 0);
+        lemma_kids_one(node, sch@, 0);
+        if out@.len() > 0 {
+            assert(cc[0].0 >= dd.last().0 + 1);
+        }
+        lemma_kids_append(out@, seq![node], sch@, 0);
+        assert(out@.push(node) =~= out@ + seq![node]);
+    }
+    out.push(node);
+}
+
+/// Cut a plan into non-empty leaves of at most `LEAF_MAX` rows (about
+/// `LEAF_TARGET` rows each when the plan is larger than `LEAF_MAX`).
+fn build_leaves<'a>(sch: &[ColType], ps: &[Piece<'a>]) -> (r: Vec<Node>)
+    requires
+        forall|i: int| 0 <= i < ps@.len() ==> piece_ok(#[trigger] ps@[i], sch@),
+        keys_sorted(plan_ents(ps@)),
+    ensures
+        kids_ok(r@, sch@, 0),
+        nodes_cat(r@) == plan_ents(ps@),
+{
+    let ghost pe = plan_ents(ps@);
+    let np = ps.len();
+    // Total row count (saturating; only used to size the chunks).
+    let mut total: usize = 0;
+    let mut q: usize = 0;
+    while q < np
+        invariant
+            q <= np,
+            np == ps@.len(),
+        decreases np - q,
+    {
+        let len: usize = match &ps[q] {
+            Piece::Run(_, s, e) => if *s <= *e {
+                *e - *s
+            } else {
+                0
+            },
+            Piece::Put(_, _) => 1,
+        };
+        total = total.saturating_add(len);
+        q += 1;
+    }
+    let mut out: Vec<Node> = Vec::new();
+    let mut cur: Vec<Piece<'a>> = Vec::new();
+    let mut cur_n: usize = 0;
+    let mut rem: usize = total;
+    let mut target: usize = chunk_target(rem);
+    let mut i: usize = 0;
+    let mut off: usize = 0;
+    let ghost mut rest: Seq<Entry> = pe;
+    proof {
+        lemma_cat_empty(node_fn());
+        lemma_cat_empty(piece_fn::<'a>());
+        assert(ps@.subrange(0, np as int) =~= ps@);
+        lemma_plan_unfold(ps@, 0);
+        assert(Seq::<Entry>::empty() + Seq::<Entry>::empty() + pe =~= pe);
+    }
+    while i < np
+        invariant
+            np == ps@.len(),
+            i <= np,
+            forall|t: int| 0 <= t < ps@.len() ==> piece_ok(#[trigger] ps@[t], sch@),
+            keys_sorted(pe),
+            pe == plan_ents(ps@),
+            1 <= target <= LEAF_MAX,
+            cur_n < target,
+            cur_n == plan_ents(cur@).len(),
+            forall|t: int| 0 <= t < cur@.len() ==> piece_ok(#[trigger] cur@[t], sch@),
+            kids_ok(out@, sch@, 0),
+            nodes_cat(out@) + plan_ents(cur@) + rest == pe,
+            i < np ==> piece_off_ok(ps@[i as int], off as int),
+            i < np ==> rest == piece_rest(ps@[i as int], off as int) + plan_ents(
+                ps@.subrange(i + 1, np as int),
+            ),
+            i == np ==> rest == Seq::<Entry>::empty(),
+        decreases rest.len() + (np - i),
+    {
+        let ghost c0 = plan_ents(cur@);
+        let ghost cur0 = cur@;
+        let ghost d0 = nodes_cat(out@);
+        let ghost r0 = rest;
+        let ghost i0 = i as int;
+        let ghost tail = plan_ents(ps@.subrange(i + 1, np as int));
+        match &ps[i] {
+            Piece::Put(k, r) => {
+                let ghost x = seq![(*k, r.deep_view())];
+                cur.push(Piece::Put(*k, *r));
+                cur_n += 1;
+                i += 1;
+                off = 0;
+                proof {
+                    lemma_cat_push(cur0, Piece::Put(*k, *r), piece_fn());
+                    lemma_plan_unfold(ps@, i as int);
+                    rest = tail;
+                    assert(d0 + plan_ents(cur@) + rest =~= d0 + c0 + r0);
+                }
+            },
+            Piece::Run(l, s, e) => {
+                let st = *s + off;
+                let avail = *e - st;
+                let room = target - cur_n;
+                let take = if avail < room {
+                    avail
+                } else {
+                    room
+                };
+                let ghost le = l.entries();
+                let ghost xs = le.subrange(st as int, st + take);
+                let ghost ys = le.subrange(st + take, *e as int);
+                proof {
+                    assert(le.subrange(st as int, *e as int) =~= xs + ys);
+                }
+                if take > 0 {
+                    let en = st + take;
+                    cur.push(Piece::Run(*l, st, en));
+                    cur_n += take;
+                    proof {
+                        lemma_cat_push(cur0, Piece::Run(*l, st, en), piece_fn());
+                    }
+                } else {
+                    assert(xs =~= Seq::<Entry>::empty());
+                    assert(c0 + xs =~= c0);
+                }
+                if take == avail {
+                    i += 1;
+                    off = 0;
+                    proof {
+                        lemma_plan_unfold(ps@, i as int);
+                        rest = tail;
+                        assert(ys =~= Seq::<Entry>::empty());
+                    }
+                } else {
+                    off += take;
+                    proof {
+                        rest = ys + tail;
+                    }
+                }
+                proof {
+                    assert(plan_ents(cur@) == c0 + xs);
+                    assert(d0 + plan_ents(cur@) + rest =~= d0 + c0 + r0);
+                }
+            },
+        }
+        if cur_n == target {
+            flush(&mut out, sch, &cur, Ghost(rest));
+            cur.clear();
+            cur_n = 0;
+            rem = rem.saturating_sub(target);
+            target = chunk_target(rem);
+            proof {
+                lemma_cat_empty(piece_fn::<'a>());
+                assert(nodes_cat(out@) + plan_ents(cur@) + rest =~= pe);
+            }
+        }
+    }
+    if cur_n > 0 {
+        flush(&mut out, sch, &cur, Ghost(rest));
+        assert(nodes_cat(out@) =~= pe);
+    } else {
+        assert(plan_ents(cur@) =~= Seq::<Entry>::empty());
+        assert(nodes_cat(out@) =~= pe);
+    }
+    out
+}
+
+/// The plan that merges `ops[a..b]` into the rows of leaf `l`.
+fn merge_plan<'a>(l: &'a Leaf, ops: &'a [KeyOp], a: usize, b: usize) -> (ps: Vec<Piece<'a>>)
+    requires
+        a <= b <= ops@.len(),
+        ops_sorted(ops_view(ops@)),
+        ops_fit(ops_view(ops@), l.schema()),
+    ensures
+        forall|i: int| 0 <= i < ps@.len() ==> piece_ok(#[trigger] ps@[i], l.schema()),
+        plan_ents(ps@) == apply_ops(l.entries(), ops_view(ops@).subrange(a as int, b as int)),
+{
+    let ghost le = l.entries();
+    let ghost o = ops_view(ops@);
+    let ghost total = apply_ops(le, o.subrange(a as int, b as int));
+    let ks = l.keys();
+    let n = ks.len();
+    proof {
+        l.lemma_wf();
+    }
+    assert forall|x: int, y: int| 0 <= x < y < ks@.len() implies #[trigger] ks@[x]
+        < #[trigger] ks@[y] by {
+        assert(le[x].0 < le[y].0);
+    }
+    let mut ps: Vec<Piece<'a>> = Vec::new();
+    let mut i: usize = 0;
+    let mut j: usize = a;
+    proof {
+        lemma_cat_empty(piece_fn::<'a>());
+        assert(le.subrange(0, n as int) =~= le);
+        assert(Seq::<Entry>::empty() + total =~= total);
+    }
+    while j < b
+        invariant
+            a <= j <= b <= ops@.len(),
+            i <= n,
+            n == le.len(),
+            ks@.len() == n,
+            forall|t: int| 0 <= t < n ==> #[trigger] ks@[t] == le[t].0,
+            forall|x: int, y: int| 0 <= x < y < ks@.len() ==> #[trigger] ks@[x] < #[trigger] ks@[y],
+            o == ops_view(ops@),
+            ops_sorted(o),
+            ops_fit(o, l.schema()),
+            le == l.entries(),
+            total == apply_ops(le, o.subrange(a as int, b as int)),
+            forall|t: int| 0 <= t < ps@.len() ==> piece_ok(#[trigger] ps@[t], l.schema()),
+            plan_ents(ps@) + apply_ops(le.subrange(i as int, n as int), o.subrange(j as int, b as int))
+                == total,
+        decreases b - j,
+    {
+        let k = ops[j].key;
+        let i2 = lower_bound(ks, i, n, k);
+        let ghost base = le.subrange(i as int, n as int);
+        let ghost base2 = le.subrange(i2 as int, n as int);
+        let ghost oo = o.subrange(j as int, b as int);
+        let ghost oo2 = o.subrange(j + 1, b as int);
+        let ghost ps0 = ps@;
+        let ghost run = le.subrange(i as int, i2 as int);
+        proof {
+            assert(oo[0] == o[j as int]);
+            assert(oo[0].0 == k);
+            assert forall|t: int| 0 <= t < i2 - i implies (#[trigger] base[t]).0 < oo[0].0 by {
+                assert(base[t] == le[i + t]);
+                assert(ks@[i + t] < k);
+            }
+            lemma_apply_run(base, oo, (i2 - i) as int);
+            assert(base.subrange(0, (i2 - i) as int) =~= run);
+            assert(base.subrange((i2 - i) as int, base.len() as int) =~= base2);
+        }
+        if i < i2 {
+            ps.push(Piece::Run(l, i, i2));
+            proof {
+                lemma_cat_push(ps0, Piece::Run(l, i, i2), piece_fn());
+            }
+        } else {
+            assert(run =~= Seq::<Entry>::empty());
+            assert(plan_ents(ps0) + run =~= plan_ents(ps0));
+        }
+        proof {
+            assert(plan_ents(ps@) == plan_ents(ps0) + run);
+            assert(plan_ents(ps@) + apply_ops(base2, oo) =~= total);
+        }
+        let eq = i2 < n && ks[i2] == k;
+        let ghost ps1 = ps@;
+        let ghost nb = if eq {
+            le.subrange(i2 + 1, n as int)
+        } else {
+            base2
+        };
+        proof {
+            assert(oo.drop_first() =~= oo2);
+            if eq {
+                assert(base2[0] == le[i2 as int]);
+                lemma_apply_step_eq(base2, oo);
+                assert(base2.drop_first() =~= nb);
+            } else {
+                if base2.len() > 0 {
+                    assert(base2[0] == le[i2 as int]);
+                    assert(ks@[i2 as int] >= k);
+                }
+                lemma_apply_step_op(base2, oo);
+            }
+            assert(apply_ops(base2, oo) == op_entries(oo[0]) + apply_ops(nb, oo2));
+        }
+        match &ops[j].row {
+            Some(r) => {
+                proof {
+                    assert(o[j as int] == ops@[j as int]@);
+                    assert(op_entries(oo[0]) == seq![(k, r.deep_view())]);
+                }
+                ps.push(Piece::Put(k, r));
+                proof {
+                    lemma_cat_push(ps1, Piece::Put(k, r), piece_fn());
+                    assert(row_fits(r.deep_view(), l.schema()));
+                }
+            },
+            None => {
+                proof {
+                    assert(o[j as int] == ops@[j as int]@);
+                    assert(op_entries(oo[0]) == Seq::<Entry>::empty());
+                    assert(plan_ents(ps1) + Seq::<Entry>::empty() =~= plan_ents(ps1));
+                }
+            },
+        }
+        proof {
+            assert(plan_ents(ps@) == plan_ents(ps1) + op_entries(oo[0]));
+            assert(plan_ents(ps@) + apply_ops(nb, oo2) =~= total);
+        }
+        i = if eq {
+            i2 + 1
+        } else {
+            i2
+        };
+        j += 1;
+    }
+    let ghost ps2 = ps@;
+    let ghost tailr = le.subrange(i as int, n as int);
+    proof {
+        assert(o.subrange(j as int, b as int) =~= Seq::<OpV>::empty());
+        assert(apply_ops(tailr, o.subrange(j as int, b as int)) == tailr);
+    }
+    if i < n {
+        ps.push(Piece::Run(l, i, n));
+        proof {
+            lemma_cat_push(ps2, Piece::Run(l, i, n), piece_fn());
+        }
+    } else {
+        assert(tailr =~= Seq::<Entry>::empty());
+        assert(plan_ents(ps2) + tailr =~= plan_ents(ps2));
+    }
+    ps
+}
+
+// ---------------------------------------------------------------------------
+// Grouping and rebalancing
+// ---------------------------------------------------------------------------
+/// A new inner node over clones of `kids[a..b]`.
+fn make_inner(
+    kids: &Vec<Node>,
+    a: usize,
+    b: usize,
+    Ghost(sch): Ghost<Seq<ColType>>,
+    Ghost(h): Ghost<nat>,
+) -> (r: Node)
+    requires
+        kids_ok(kids@, sch, h),
+        a < b <= kids@.len(),
+    ensures
+        node_good(r, sch, h + 1),
+        node_ents(r) == nodes_cat(kids@.subrange(a as int, b as int)),
+{
+    let mut mins: Vec<i64> = Vec::new();
+    let mut ks: Vec<Node> = Vec::new();
+    let mut i = a;
+    while i < b
+        invariant
+            a <= i <= b <= kids@.len(),
+            kids_ok(kids@, sch, h),
+            ks@ == kids@.subrange(a as int, i as int),
+            mins@.len() == ks@.len(),
+            forall|t: int| 0 <= t < ks@.len() ==> #[trigger] mins@[t] == node_first(ks@[t]),
+        decreases b - i,
+    {
+        let k = first_key(&kids[i], Ghost(sch), Ghost(h));
+        mins.push(k);
+        ks.push(clone_node(&kids[i]));
+        proof {
+            assert(ks@ =~= kids@.subrange(a as int, i + 1));
+        }
+        i += 1;
+    }
+    proof {
+        lemma_kids_sub(kids@, sch, h, a as int, b as int);
+        lemma_kids(ks@, sch, h);
+        assert((h + 1 - 1) as nat == h);
+    }
+    let ghost e = nodes_cat(ks@);
+    Node::Inner(
+        Arc::new(Inner { mins, kids: ks, ents: Ghost(e), sch: Ghost(sch), ht: Ghost(h + 1) }),
+    )
+}
+
+/// Group a run of height-`h` subtrees into inner nodes of height `h + 1`
+/// with at most `NODE_MAX` children each.
+fn group(kids: &Vec<Node>, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<nat>) -> (r: Vec<Node>)
+    requires
+        kids_ok(kids@, sch, h),
+    ensures
+        kids_ok(r@, sch, h + 1),
+        nodes_cat(r@) == nodes_cat(kids@),
+        kids@.len() >= 2 ==> r@.len() < kids@.len(),
+        kids@.len() >= 1 ==> r@.len() >= 1,
+{
+    let m = kids.len();
+    let mut out: Vec<Node> = Vec::new();
+    let mut i: usize = 0;
+    proof {
+        lemma_cat_empty(node_fn());
+        assert(kids@.subrange(0, 0) =~= Seq::<Node>::empty());
+    }
+    while i < m
+        invariant
+            i <= m == kids@.len(),
+            kids_ok(kids@, sch, h),
+            kids_ok(out@, sch, h + 1),
+            nodes_cat(out@) == nodes_cat(kids@.subrange(0, i as int)),
+            i == 0 || i == m || m - i > NODE_TARGET,
+            i == 0 ==> out@.len() == 0,
+            i > 0 ==> out@.len() >= 1,
+            m >= 2 && i > 0 ==> out@.len() < i,
+            i > 0 ==> node_last(out@.last()) == node_last(kids@[i - 1]),
+        decreases m - i,
+    {
+        let rem = m - i;
+        let take = if rem <= NODE_MAX {
+            rem
+        } else {
+            NODE_TARGET
+        };
+        let node = make_inner(kids, i, i + take, Ghost(sch), Ghost(h));
+        proof {
+            let sub = kids@.subrange(i as int, i + take);
+            lemma_kids_sub(kids@, sch, h, i as int, i + take);
+            lemma_kids(sub, sch, h);
+            assert(sub[0] == kids@[i as int]);
+            assert(sub.last() == kids@[i + take - 1]);
+            if i > 0 {
+                lemma_kids_order(kids@, sch, h, i - 1, i as int);
+            }
+            lemma_kids_one(node, sch, h + 1);
+            lemma_kids_append(out@, seq![node], sch, h + 1);
+            assert(out@.push(node) =~= out@ + seq![node]);
+            lemma_cat_range_split(kids@, 0, i as int, i + take, node_fn());
+        }
+        out.push(node);
+        i += take;
+    }
+    proof {
+        assert(kids@.subrange(0, m as int) =~= kids@);
+    }
+    out
+}
+
+fn extend_nodes(dst: &mut Vec<Node>, src: &Vec<Node>)
+    ensures
+        final(dst)@ == old(dst)@ + src@,
+{
+    let ghost d0 = dst@;
+    let mut i: usize = 0;
+    while i < src.len()
+        invariant
+            i <= src@.len(),
+            dst@ == d0 + src@.subrange(0, i as int),
+        decreases src@.len() - i,
+    {
+        dst.push(clone_node(&src[i]));
+        proof {
+            assert(dst@ =~= d0 + src@.subrange(0, i + 1));
+        }
+        i += 1;
+    }
+    proof {
+        assert(src@.subrange(0, src@.len() as int) =~= src@);
+    }
+}
+
+/// Merge two adjacent subtrees of the same height into a new run.
+fn combine(sch: &[ColType], p: &Node, q: &Node, Ghost(h): Ghost<nat>) -> (r: Vec<Node>)
+    requires
+        node_good(*p, sch@, h),
+        node_good(*q, sch@, h),
+        node_last(*p) < node_first(*q),
+    ensures
+        kids_ok(r@, sch@, h),
+        nodes_cat(r@) == node_ents(*p) + node_ents(*q),
+        r@.len() >= 1,
+    decreases h, 1int,
+{
+    let ghost ep = node_ents(*p);
+    let ghost eq = node_ents(*q);
+    proof {
+        lemma_node(*p, sch@, h);
+        lemma_node(*q, sch@, h);
+        lemma_keys_in_weaken(ep, node_first(*p) as int, node_last(*p) + 1, kmin(), node_first(*q) as int);
+        lemma_keys_in_weaken(eq, node_first(*q) as int, node_last(*q) + 1, node_first(*q) as int, kmax());
+        lemma_sorted_add(ep, eq, node_first(*q) as int);
+    }
+    match p {
+        Node::Leaf(lp) => match q {
+            Node::Leaf(lq) => {
+                let mut ps: Vec<Piece> = Vec::new();
+                let p1 = Piece::Run(&**lp, 0, lp.len());
+                let p2 = Piece::Run(&**lq, 0, lq.len());
+                ps.push(p1);
+                ps.push(p2);
+                proof {
+                    lemma_cat_empty(piece_fn());
+                    lemma_cat_push(Seq::<Piece>::empty(), p1, piece_fn());
+                    lemma_cat_push(seq![p1], p2, piece_fn());
+                    assert(Seq::<Piece>::empty().push(p1) =~= seq![p1]);
+                    assert(ps@ =~= seq![p1].push(p2));
+                    assert(lp.entries().subrange(0, lp.entries().len() as int) =~= ep);
+                    assert(lq.entries().subrange(0, lq.entries().len() as int) =~= eq);
+                    assert(plan_ents(ps@) =~= ep + eq);
+                }
+                let r = build_leaves(sch, ps.as_slice());
+                proof {
+                    lemma_kids(r@, sch@, h);
+                }
+                r
+            },
+            Node::Inner(_) => {
+                proof {
+                    assert(false);
+                }
+                Vec::new()
+            },
+        },
+        Node::Inner(xp) => match q {
+            Node::Inner(xq) => {
+                proof {
+                    use_type_invariant(&**xp);
+                    use_type_invariant(&**xq);
+                }
+                let ghost hk = (h - 1) as nat;
+                let mut ks: Vec<Node> = Vec::new();
+                extend_nodes(&mut ks, &xp.kids);
+                proof {
+                    assert(ks@ =~= xp.kids@);
+                    lemma_kids(xp.kids@, sch@, hk);
+                    lemma_kids(xq.kids@, sch@, hk);
+                    assert(hk + 1 == h);
+                }
+                // Merging (rather than concatenating) the kid runs also fixes
+                // a small kid at the seam, one level down.
+                append_nodes(&mut ks, sch, &xq.kids, Ghost(hk));
+                proof {
+                    lemma_kids(ks@, sch@, hk);
+                    assert(nodes_cat(ks@).len() > 0);
+                }
+                group(&ks, Ghost(sch@), Ghost(hk))
+            },
+            Node::Leaf(_) => {
+                proof {
+                    assert(false);
+                }
+                Vec::new()
+            },
+        },
+    }
+}
+
+/// Append `n` to a run, merging it with the last element when either is
+/// small (so runs never accumulate tiny leaves or nodes).
+fn push_combine(kids: &mut Vec<Node>, sch: &[ColType], n: Node, Ghost(h): Ghost<nat>)
+    requires
+        kids_ok(old(kids)@, sch@, h),
+        node_good(n, sch@, h),
+        old(kids)@.len() > 0 ==> node_last(old(kids)@.last()) < node_first(n),
+    ensures
+        kids_ok(final(kids)@, sch@, h),
+        nodes_cat(final(kids)@) == nodes_cat(old(kids)@) + node_ents(n),
+        final(kids)@.len() > 0,
+        node_last(final(kids)@.last()) == node_last(n),
+    decreases h, 2int,
+{
+    let ghost k0 = kids@;
+    let len = kids.len();
+    if len > 0 && (is_small(&kids[len - 1]) || is_small(&n)) {
+        let p = match kids.pop() {
+            Some(p) => p,
+            None => {
+                proof {
+                    assert(false);
+                }
+                return;
+            },
+        };
+        let ghost k1 = kids@;
+        proof {
+            assert(k1 =~= k0.subrange(0, len - 1));
+            assert(p == k0[len - 1]);
+            assert(node_good(k0[len - 1], sch@, h));
+            lemma_kids_sub(k0, sch@, h, 0, len - 1);
+            assert(k0.drop_last() =~= k1);
+        }
+        let mut r = combine(sch, &p, &n, Ghost(h));
+        let ghost r0 = r@;
+        proof {
+            lemma_kids(r0, sch@, h);
+            lemma_node(p, sch@, h);
+            assert((node_ents(p) + node_ents(n))[0] == node_ents(p)[0]);
+            if len > 1 {
+                assert(k1.last() == k0[len - 2]);
+                assert(node_last(k0[len - 2]) < node_first(k0[len - 2 + 1]));
+            }
+            lemma_kids_append(k1, r0, sch@, h);
+        }
+        kids.append(&mut r);
+        proof {
+            lemma_kids(kids@, sch@, h);
+            assert(nodes_cat(kids@) =~= nodes_cat(k0) + node_ents(n));
+            assert(kids@.last() == r0.last());
+            assert((node_ents(p) + node_ents(n)).last() == node_ents(n).last());
+        }
+    } else {
+        proof {
+            lemma_kids_one(n, sch@, h);
+            lemma_kids_append(k0, seq![n], sch@, h);
+            assert(k0.push(n) =~= k0 + seq![n]);
+        }
+        kids.push(n);
+    }
+}
+
+/// Append the run `r` to the run `kids` (via `push_combine`).
+fn append_nodes(kids: &mut Vec<Node>, sch: &[ColType], r: &Vec<Node>, Ghost(h): Ghost<nat>)
+    requires
+        kids_ok(old(kids)@, sch@, h),
+        kids_ok(r@, sch@, h),
+        old(kids)@.len() > 0 && r@.len() > 0 ==> node_last(old(kids)@.last()) < node_first(r@[0]),
+    ensures
+        kids_ok(final(kids)@, sch@, h),
+        nodes_cat(final(kids)@) == nodes_cat(old(kids)@) + nodes_cat(r@),
+    decreases h, 3int,
+{
+    let ghost k0 = kids@;
+    let mut i: usize = 0;
+    proof {
+        lemma_cat_empty(node_fn());
+        assert(r@.subrange(0, 0) =~= Seq::<Node>::empty());
+        assert(nodes_cat(k0) + Seq::<Entry>::empty() =~= nodes_cat(k0));
+    }
+    while i < r.len()
+        invariant
+            i <= r@.len(),
+            kids_ok(r@, sch@, h),
+            kids_ok(kids@, sch@, h),
+            nodes_cat(kids@) == nodes_cat(k0) + nodes_cat(r@.subrange(0, i as int)),
+            kids@.len() > 0 && i < r@.len() ==> node_last(kids@.last()) < node_first(r@[i as int]),
+        decreases r@.len() - i,
+    {
+        let ghost kb = kids@;
+        proof {
+            assert(node_good(r@[i as int], sch@, h));
+        }
+        push_combine(kids, sch, clone_node(&r[i]), Ghost(h));
+        proof {
+            lemma_cat_prefix_step(r@, i as int, node_fn());
+            if i + 1 < r@.len() {
+                assert(node_last(r@[i as int]) < node_first(r@[i + 1]));
+            }
+            assert(nodes_cat(kids@) =~= nodes_cat(k0) + nodes_cat(r@.subrange(0, i + 1)));
+        }
+        i += 1;
+    }
+    proof {
+        assert(r@.subrange(0, r@.len() as int) =~= r@);
+    }
+}
+
+/// First index in `[j, b)` whose op key is `>= bound`.
+fn ops_lower_bound(ops: &[KeyOp], j: usize, b: usize, bound: i64) -> (r: usize)
+    requires
+        j <= b <= ops@.len(),
+        ops_sorted(ops_view(ops@)),
+    ensures
+        j <= r <= b,
+        forall|t: int| j <= t < r ==> (#[trigger] ops_view(ops@)[t]).0 < bound,
+        forall|t: int| r <= t < b ==> (#[trigger] ops_view(ops@)[t]).0 >= bound,
+{
+    let ghost o = ops_view(ops@);
+    let mut lo = j;
+    let mut hi = b;
+    while lo < hi
+        invariant
+            j <= lo <= hi <= b <= ops@.len(),
+            o == ops_view(ops@),
+            ops_sorted(o),
+            forall|t: int| j <= t < lo ==> (#[trigger] o[t]).0 < bound,
+            forall|t: int| hi <= t < b ==> (#[trigger] o[t]).0 >= bound,
+        decreases hi - lo,
+    {
+        let mid = lo + (hi - lo) / 2;
+        proof {
+            assert(o[mid as int] == ops@[mid as int]@);
+        }
+        if ops[mid].key < bound {
+            proof {
+                assert forall|t: int| j <= t < mid + 1 implies (#[trigger] o[t]).0 < bound by {
+                    if t < mid {
+                        assert(o[t].0 < o[mid as int].0);
+                    }
+                }
+            }
+            lo = mid + 1;
+        } else {
+            proof {
+                assert forall|t: int| mid <= t < b implies (#[trigger] o[t]).0 >= bound by {
+                    if t > mid {
+                        assert(o[mid as int].0 < o[t].0);
+                    }
+                }
+            }
+            hi = mid;
+        }
+    }
+    lo
+}
+
+spec fn lower_of(kids: Seq<Node>, c: int) -> int {
+    if c == 0 {
+        kmin()
+    } else {
+        node_first(kids[c]) as int
+    }
+}
+
+spec fn upper_of(kids: Seq<Node>, c: int) -> int {
+    if c + 1 < kids.len() {
+        node_first(kids[c + 1]) as int
+    } else {
+        kmax()
+    }
+}
+
+/// One step of the child loop in `apply_node`: the result for children
+/// `[0, c]` is the result for `[0, c)` followed by the result for child `c`.
+proof fn lemma_inner_step(
+    kids: Seq<Node>,
+    sch: Seq<ColType>,
+    hk: nat,
+    c: int,
+    o: Seq<OpV>,
+    a: int,
+    j: int,
+    j2: int,
+    b: int,
+    prev: Seq<Entry>,
+)
+    requires
+        kids_ok(kids, sch, hk),
+        0 <= c < kids.len(),
+        0 <= a <= j <= j2 <= b <= o.len(),
+        prev == apply_ops(nodes_cat(kids.subrange(0, c)), o.subrange(a, j)),
+        keys_in(prev, kmin(), lower_of(kids, c)),
+        ops_keys_in(o.subrange(j, b), lower_of(kids, c), kmax()),
+        ops_keys_in(o.subrange(a, j), kmin(), lower_of(kids, c)),
+        forall|t: int| j <= t < j2 ==> (#[trigger] o[t]).0 < upper_of(kids, c),
+        forall|t: int| j2 <= t < b ==> (#[trigger] o[t]).0 >= upper_of(kids, c),
+    ensures
+        lower_of(kids, c) <= node_first(kids[c]),
+        apply_ops(nodes_cat(kids.subrange(0, c + 1)), o.subrange(a, j2)) == prev + apply_ops(
+            node_ents(kids[c]),
+            o.subrange(j, j2),
+        ),
+        keys_in(
+            apply_ops(node_ents(kids[c]), o.subrange(j, j2)),
+            lower_of(kids, c),
+            upper_of(kids, c),
+        ),
+        c + 1 < kids.len() ==> keys_in(
+            prev + apply_ops(node_ents(kids[c]), o.subrange(j, j2)),
+            kmin(),
+            lower_of(kids, c + 1),
+        ),
+        c + 1 < kids.len() ==> ops_keys_in(o.subrange(j2, b), lower_of(kids, c + 1), kmax()),
+        c + 1 < kids.len() ==> ops_keys_in(o.subrange(a, j2), kmin(), lower_of(kids, c + 1)),
+{
+    let child = kids[c];
+    let ec = node_ents(child);
+    let oc = o.subrange(j, j2);
+    let pa = o.subrange(a, j);
+    let t = lower_of(kids, c);
+    let u = upper_of(kids, c);
+    let base = nodes_cat(kids.subrange(0, c));
+    let res = apply_ops(ec, oc);
+    assert(node_good(child, sch, hk));
+    lemma_node(child, sch, hk);
+    lemma_kids_around(kids, sch, hk, c);
+    if c + 1 < kids.len() {
+        lemma_kids_order(kids, sch, hk, c, c + 1);
+    }
+    if c == 0 {
+        lemma_cat_empty(node_fn());
+        assert(kids.subrange(0, 0) =~= Seq::<Node>::empty());
+    }
+    assert(t <= node_first(child));
+    assert(keys_in(base, kmin(), t));
+    lemma_keys_in_weaken(ec, node_first(child) as int, node_last(child) + 1, t, kmax());
+    lemma_keys_in_weaken(ec, node_first(child) as int, node_last(child) + 1, t, u);
+    assert forall|i: int| 0 <= i < oc.len() implies t <= (#[trigger] oc[i]).0 < u by {
+        assert(oc[i] == o[j + i]);
+        assert(o.subrange(j, b)[i] == o[j + i]);
+    }
+    assert(ops_keys_in(oc, t, kmax()));
+    lemma_apply_split(base, ec, pa, oc, t);
+    lemma_cat_prefix_step(kids, c, node_fn());
+    assert(pa + oc =~= o.subrange(a, j2));
+    lemma_apply_keys_in(ec, oc, t, u);
+    if c + 1 < kids.len() {
+        assert(lower_of(kids, c + 1) == u);
+        lemma_keys_in_weaken(prev, kmin(), t, kmin(), u);
+        lemma_keys_in_weaken(res, t, u, kmin(), u);
+        lemma_keys_in_add(prev, res, kmin(), u);
+        assert forall|i: int| 0 <= i < o.subrange(j2, b).len() implies u <= (#[trigger] o.subrange(
+            j2,
+            b,
+        )[i]).0 < kmax() by {
+            assert(o.subrange(j2, b)[i] == o[j2 + i]);
+        }
+        assert forall|i: int| 0 <= i < o.subrange(a, j2).len() implies kmin() <= (
+        #[trigger] o.subrange(a, j2)[i]).0 < u by {
+            assert(o.subrange(a, j2)[i] == o[a + i]);
+            if a + i < j {
+                assert(pa[i] == o[a + i]);
+            } else {
+                assert(oc[a + i - j] == o[a + i]);
+            }
+        }
+    }
+}
+
+/// Apply `ops[a..b]` to subtree `n`, producing a run of subtrees of the same
+/// height.  Only children that receive ops are rebuilt; the others are shared.
+fn apply_node<'a>(
+    n: &'a Node,
+    sch: &[ColType],
+    ops: &'a [KeyOp],
+    a: usize,
+    b: usize,
+    Ghost(h): Ghost<nat>,
+) -> (r: Vec<Node>)
+    requires
+        node_good(*n, sch@, h),
+        a < b <= ops@.len(),
+        ops_sorted(ops_view(ops@)),
+        ops_fit(ops_view(ops@), sch@),
+    ensures
+        kids_ok(r@, sch@, h),
+        nodes_cat(r@) == apply_ops(node_ents(*n), ops_view(ops@).subrange(a as int, b as int)),
+    decreases h,
+{
+    let ghost o = ops_view(ops@);
+    match n {
+        Node::Leaf(l) => {
+            let ps = merge_plan(&**l, ops, a, b);
+            proof {
+                lemma_ops_sorted_sub(o, a as int, b as int);
+                l.lemma_wf();
+                lemma_apply_sorted(l.entries(), o.subrange(a as int, b as int));
+            }
+            build_leaves(sch, ps.as_slice())
+        },
+        Node::Inner(x) => {
+            proof {
+                use_type_invariant(&**x);
+            }
+            let ghost kids = x.kids@;
+            let ghost hk = (h - 1) as nat;
+            let m = x.kids.len();
+            let mut out: Vec<Node> = Vec::new();
+            let mut c: usize = 0;
+            let mut j: usize = a;
+            proof {
+                lemma_cat_empty(node_fn());
+                assert(kids.subrange(0, 0) =~= Seq::<Node>::empty());
+                assert(o.subrange(a as int, a as int) =~= Seq::<OpV>::empty());
+                assert forall|t: int| 0 <= t < o.subrange(a as int, b as int).len() implies kmin()
+                    <= (#[trigger] o.subrange(a as int, b as int)[t]).0 < kmax() by {
+                    assert(o.subrange(a as int, b as int)[t] == o[a + t]);
+                }
+            }
+            while c < m
+                invariant
+                    m == kids.len(),
+                    kids == x.kids@,
+                    kids_ok(kids, sch@, hk),
+                    hk + 1 == h,
+                    x.mins@.len() == m,
+                    forall|i: int| 0 <= i < m ==> #[trigger] x.mins@[i] == node_first(kids[i]),
+                    nodes_cat(kids) == node_ents(*n),
+                    o == ops_view(ops@),
+                    ops_sorted(o),
+                    ops_fit(o, sch@),
+                    c <= m,
+                    a <= j <= b <= ops@.len(),
+                    kids_ok(out@, sch@, hk),
+                    nodes_cat(out@) == apply_ops(
+                        nodes_cat(kids.subrange(0, c as int)),
+                        o.subrange(a as int, j as int),
+                    ),
+                    c < m ==> keys_in(nodes_cat(out@), kmin(), lower_of(kids, c as int)),
+                    c < m ==> ops_keys_in(
+                        o.subrange(j as int, b as int),
+                        lower_of(kids, c as int),
+                        kmax(),
+                    ),
+                    c < m ==> ops_keys_in(
+                        o.subrange(a as int, j as int),
+                        kmin(),
+                        lower_of(kids, c as int),
+                    ),
+                    c == m ==> j == b,
+                decreases m - c,
+            {
+                let j2 = if c + 1 < m {
+                    ops_lower_bound(ops, j, b, x.mins[c + 1])
+                } else {
+                    b
+                };
+                let ghost out0 = out@;
+                let ghost prev = nodes_cat(out0);
+                let ghost res = apply_ops(
+                    node_ents(kids[c as int]),
+                    o.subrange(j as int, j2 as int),
+                );
+                proof {
+                    if c + 1 < m {
+                        assert(x.mins@[c + 1] == node_first(kids[c + 1]));
+                    }
+                    lemma_inner_step(
+                        kids,
+                        sch@,
+                        hk,
+                        c as int,
+                        o,
+                        a as int,
+                        j as int,
+                        j2 as int,
+                        b as int,
+                        prev,
+                    );
+                    assert(node_good(kids[c as int], sch@, hk));
+                    lemma_kids(out0, sch@, hk);
+                    if out0.len() > 0 {
+                        assert(prev[prev.len() - 1].0 < lower_of(kids, c as int));
+                    }
+                }
+                if j2 == j {
+                    proof {
+                        assert(o.subrange(j as int, j2 as int) =~= Seq::<OpV>::empty());
+                    }
+                    push_combine(&mut out, sch, clone_node(&x.kids[c]), Ghost(hk));
+                } else {
+                    proof {
+                        lemma_ops_sorted_sub(o, j as int, j2 as int);
+                    }
+                    let r = apply_node(&x.kids[c], sch, ops, j, j2, Ghost(hk));
+                    proof {
+                        lemma_kids(r@, sch@, hk);
+                        if r@.len() > 0 {
+                            assert(res[0].0 >= lower_of(kids, c as int));
+                        }
+                    }
+                    append_nodes(&mut out, sch, &r, Ghost(hk));
+                }
+                proof {
+                    assert(nodes_cat(out@) == prev + res);
+                }
+                j = j2;
+                c += 1;
+            }
+            proof {
+                assert(kids.subrange(0, m as int) =~= kids);
+            }
+            group(&out, Ghost(sch@), Ghost(hk))
+        },
+    }
+}
+
+/// Strip single-child inner nodes off the top of a root.
+fn collapse(n: Node, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<nat>) -> (r: Node)
+    requires
+        node_good(n, sch, h),
+    ensures
+        node_good(r, sch, node_height(r)),
+        node_ents(r) == node_ents(n),
+    decreases h,
+{
+    match &n {
+        Node::Inner(x) => {
+            proof {
+                use_type_invariant(&**x);
+            }
+            if x.kids.len() == 1 {
+                let c = clone_node(&x.kids[0]);
+                proof {
+                    assert(x.kids@ =~= seq![c]);
+                    lemma_cat_one(c, node_fn());
+                    assert(node_good(x.kids@[0], sch, (h - 1) as nat));
+                }
+                return collapse(c, Ghost(sch), Ghost((h - 1) as nat));
+            }
+        },
+        Node::Leaf(_) => {},
+    }
+    n
+}
+
+/// Build a tree from a run of subtrees, adding levels until one root remains.
+fn make_root(schema: Arc<Vec<ColType>>, level: Vec<Node>, Ghost(h): Ghost<nat>) -> (t: Tree)
+    requires
+        kids_ok(level@, schema@, h),
+    ensures
+        t.entries() == nodes_cat(level@),
+        t.schema() == schema@,
+{
+    let ghost sch = schema@;
+    let mut lv = level;
+    let ghost mut hh = h;
+    while lv.len() > 1
+        invariant
+            sch == schema@,
+            kids_ok(lv@, sch, hh),
+            nodes_cat(lv@) == nodes_cat(level@),
+        decreases lv@.len(),
+    {
+        let next = group(&lv, Ghost(sch), Ghost(hh));
+        lv = next;
+        proof {
+            hh = hh + 1;
+        }
+    }
+    proof {
+        lemma_kids(lv@, sch, hh);
+    }
+    let ghost lv0 = lv@;
+    match lv.pop() {
+        None => Tree { schema, root: None },
+        Some(n) => {
+            proof {
+                assert(lv0 =~= seq![n]);
+                lemma_cat_one(n, node_fn());
+                assert(node_good(lv0[0], sch, hh));
+            }
+            let r = collapse(n, Ghost(sch), Ghost(hh));
+            Tree { schema, root: Some(r) }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tree
+// ---------------------------------------------------------------------------
+/// A persistent (immutable, structurally shared) ordered table.
+///
+/// Every operation that "modifies" a tree returns a new tree and leaves the
+/// old one intact; unchanged subtrees are shared via `Arc`. Snapshots are
+/// therefore just tree values.
+pub struct Tree {
+    schema: Arc<Vec<ColType>>,
+    /// `None` for the empty table.
+    root: Option<Node>,
+}
+
+impl Tree {
+    spec fn raw(&self) -> Seq<Entry> {
+        match self.root {
+            Some(n) => node_ents(n),
+            None => Seq::empty(),
+        }
+    }
+
+    spec fn inv(&self) -> bool {
+        match self.root {
+            Some(n) => node_good(n, self.schema@, node_height(n)),
+            None => true,
+        }
+    }
+
+    #[verifier::type_invariant]
+    spec fn type_inv(&self) -> bool {
+        self.inv()
+    }
+
+    /// The table contents, strictly key-sorted.
+    ///
+    /// (Guarded so that `lemma_wf` holds without the type invariant; under
+    /// the invariant the guard is always true.)
+    pub closed spec fn entries(&self) -> Seq<Entry> {
+        if keys_sorted(self.raw()) && entries_fit(self.raw(), self.schema@) {
+            self.raw()
+        } else {
+            Seq::empty()
+        }
+    }
+
+    pub closed spec fn schema(&self) -> Seq<ColType> {
+        self.schema@
+    }
+
+    pub proof fn lemma_wf(&self)
+        ensures
+            keys_sorted(self.entries()),
+            entries_fit(self.entries(), self.schema()),
+    {
+    }
+
+    pub fn new(schema: Vec<ColType>) -> (t: Tree)
+        ensures
+            t.entries() == Seq::<Entry>::empty(),
+            t.schema() == schema@,
+    {
+        Tree { schema: Arc::new(schema), root: None }
+    }
+
+    /// O(1) (structural sharing).
+    pub fn clone_tree(&self) -> (t: Tree)
+        ensures
+            t.entries() == self.entries(),
+            t.schema() == self.schema(),
+    {
+        proof {
+            use_type_invariant(self);
+        }
+        let root = match &self.root {
+            Some(n) => Some(clone_node(n)),
+            None => None,
+        };
+        Tree { schema: self.schema.clone(), root }
+    }
+
+    pub fn schema_exec(&self) -> (r: &[ColType])
+        ensures
+            r@ == self.schema(),
+    {
+        (*self.schema).as_slice()
+    }
+
+    /// Point lookup.
+    pub fn get(&self, key: i64) -> (r: Option<Vec<Value>>)
+        ensures
+            opt_row_view(r) == lookup(self.entries(), key),
+    {
+        proof {
+            use_type_invariant(self);
+        }
+        match &self.root {
+            Some(n) => node_get(n, key, Ghost(self.schema@), Ghost(node_height(*n))),
+            None => None,
+        }
+    }
+
+    /// Largest key, if any.
+    pub fn max_key(&self) -> (r: Option<i64>)
+        ensures
+            r == (if self.entries().len() == 0 {
+                None::<i64>
+            } else {
+                Some(self.entries().last().0)
+            }),
+    {
+        proof {
+            use_type_invariant(self);
+        }
+        match &self.root {
+            Some(n) => Some(last_key(n, Ghost(self.schema@), Ghost(node_height(*n)))),
+            None => None,
+        }
+    }
+
+    /// Apply a sorted batch of upserts/deletes, producing a new version.
+    ///
+    /// Copy-on-write: only the root-to-leaf paths that receive ops are
+    /// rebuilt; all other subtrees are shared with `self`.
+    pub fn apply(&self, ops: &[KeyOp]) -> (t: Tree)
+        requires
+            ops_sorted(ops_view(ops@)),
+            ops_fit(ops_view(ops@), self.schema()),
+        ensures
+            t.entries() == apply_ops(self.entries(), ops_view(ops@)),
+            t.schema() == self.schema(),
+    {
+        proof {
+            use_type_invariant(self);
+        }
+        let ghost o = ops_view(ops@);
+        if ops.len() == 0 {
+            return self.clone_tree();
+        }
+        let sch = (*self.schema).as_slice();
+        proof {
+            assert(o.subrange(0, ops@.len() as int) =~= o);
+        }
+        match &self.root {
+            None => {
+                let no_keys: Vec<i64> = Vec::new();
+                let no_rows: Vec<Vec<Value>> = Vec::new();
+                let empty = Leaf::from_rows(sch, no_keys.as_slice(), no_rows.as_slice());
+                proof {
+                    assert(empty.entries() =~= Seq::<Entry>::empty());
+                }
+                let ps = merge_plan(&empty, ops, 0, ops.len());
+                proof {
+                    lemma_apply_sorted(Seq::<Entry>::empty(), o);
+                }
+                let lv = build_leaves(sch, ps.as_slice());
+                make_root(self.schema.clone(), lv, Ghost(0))
+            },
+            Some(n) => {
+                let lv = apply_node(n, sch, ops, 0, ops.len(), Ghost(node_height(*n)));
+                make_root(self.schema.clone(), lv, Ghost(node_height(*n)))
+            },
+        }
+    }
+
+    /// Range scan over the inclusive key range `[lo, hi]`.
+    pub fn scan(&self, lo: i64, hi: i64) -> (r: Vec<LeafSlice>)
+        ensures
+            forall|i: int| 0 <= i < r@.len() ==> (#[trigger] r@[i]).wf(),
+            forall|i: int| 0 <= i < r@.len() ==> (#[trigger] r@[i]).leaf.schema() == self.schema(),
+            slices_entries(r@) == entries_in_range(self.entries(), lo, hi),
+    {
+        proof {
+            use_type_invariant(self);
+        }
+        let mut out: Vec<LeafSlice> = Vec::new();
+        if lo > hi {
+            proof {
+                lemma_range_empty_when_inverted(self.entries(), lo, hi);
+            }
+            return out;
+        }
+        match &self.root {
+            Some(n) => {
+                proof {
+                    assert(slices_entries(out@) == Seq::<Entry>::empty());
+                    assert(Seq::<Entry>::empty() + entries_in_range(node_ents(*n), lo, hi)
+                        =~= entries_in_range(node_ents(*n), lo, hi));
+                }
+                scan_node(n, lo, hi, &mut out, Ghost(self.schema@), Ghost(node_height(*n)));
+            },
+            None => {
+                proof {
+                    lemma_range_none(Seq::<Entry>::empty(), lo, hi);
+                }
+            },
+        }
+        out
+    }
+}
+
+} // verus!
+
+impl Clone for Tree {
+    fn clone(&self) -> Self {
+        self.clone_tree()
+    }
+}
+
+fn count_leaves(n: &Node) -> usize {
+    match n {
+        Node::Leaf(_) => 1,
+        Node::Inner(x) => x.kids.iter().map(count_leaves).sum(),
+    }
+}
+
+impl Tree {
+    /// Number of leaves (diagnostics only).
+    pub fn leaf_count(&self) -> usize {
+        self.root.as_ref().map_or(0, count_leaves)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    type Model = BTreeMap<i64, Vec<Value>>;
+    type Batch = BTreeMap<i64, Option<Vec<Value>>>;
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    fn schema() -> Vec<ColType> {
+        vec![ColType::Int, ColType::Text]
+    }
+
+    fn row_for(k: i64, salt: u64) -> Vec<Value> {
+        let a = if salt % 5 == 0 { Value::Null } else { Value::Int(k.wrapping_mul(3) ^ salt as i64) };
+        let b = if salt % 7 == 0 {
+            Value::Null
+        } else {
+            Value::Text(format!("v{}-{}", k, salt % 1000).into_bytes())
+        };
+        vec![a, b]
+    }
+
+    fn random_batch(rng: &mut Rng, n: usize, lo: i64, span: u64, del_pct: u64) -> Batch {
+        let mut b = Batch::new();
+        for _ in 0..n {
+            let k = lo + rng.below(span) as i64;
+            let salt = rng.next();
+            if rng.below(100) < del_pct {
+                b.insert(k, None);
+            } else {
+                b.insert(k, Some(row_for(k, salt)));
+            }
+        }
+        b
+    }
+
+    fn to_ops(b: &Batch) -> Vec<KeyOp> {
+        b.iter().map(|(k, r)| KeyOp { key: *k, row: r.clone() }).collect()
+    }
+
+    fn apply_model(m: &mut Model, b: &Batch) {
+        for (k, r) in b {
+            match r {
+                Some(r) => {
+                    m.insert(*k, r.clone());
+                },
+                None => {
+                    m.remove(k);
+                },
+            }
+        }
+    }
+
+    fn apply_both(t: &Tree, m: &mut Model, b: &Batch) -> Tree {
+        apply_model(m, b);
+        t.apply(&to_ops(b))
+    }
+
+    /// Structural walk: returns (first key, last key) of the subtree.
+    fn walk(
+        n: &Node,
+        depth: usize,
+        root: bool,
+        leaf_depth: &mut Option<usize>,
+        leaves: &mut usize,
+        rows: &mut usize,
+        prev: &mut Option<i64>,
+    ) -> (i64, i64) {
+        match n {
+            Node::Leaf(l) => {
+                let len = l.len();
+                assert!(len >= 1 && len <= LEAF_MAX, "leaf size {}", len);
+                if !root {
+                    assert!(len >= LEAF_MIN, "non-root leaf of {} rows", len);
+                }
+                match leaf_depth {
+                    Some(d) => assert_eq!(*d, depth, "leaves at different depths"),
+                    None => *leaf_depth = Some(depth),
+                }
+                let ks = l.keys();
+                for k in ks {
+                    if let Some(p) = prev {
+                        assert!(*p < *k, "keys out of order");
+                    }
+                    *prev = Some(*k);
+                }
+                *leaves += 1;
+                *rows += len;
+                (ks[0], ks[len - 1])
+            },
+            Node::Inner(x) => {
+                let m = x.kids.len();
+                assert!(m >= 1 && m <= NODE_MAX, "inner fanout {}", m);
+                assert_eq!(x.mins.len(), m);
+                if root {
+                    assert!(m >= 2, "root with a single child");
+                } else {
+                    assert!(m >= NODE_MIN, "non-root inner node with {} kids", m);
+                }
+                let mut first = None;
+                let mut last = 0;
+                for (i, c) in x.kids.iter().enumerate() {
+                    let (f, l) = walk(c, depth + 1, false, leaf_depth, leaves, rows, prev);
+                    assert_eq!(x.mins[i], f, "separator mismatch");
+                    if first.is_none() {
+                        first = Some(f);
+                    }
+                    last = l;
+                }
+                (first.unwrap(), last)
+            },
+        }
+    }
+
+    /// Returns (height, leaves).
+    fn check_shape(t: &Tree, m: &Model) -> (usize, usize) {
+        match &t.root {
+            None => {
+                assert!(m.is_empty());
+                assert_eq!(t.leaf_count(), 0);
+                (0, 0)
+            },
+            Some(n) => {
+                let mut ld = None;
+                let mut leaves = 0;
+                let mut rows = 0;
+                let mut prev = None;
+                walk(n, 0, true, &mut ld, &mut leaves, &mut rows, &mut prev);
+                assert_eq!(rows, m.len());
+                assert_eq!(leaves, t.leaf_count());
+                let h = ld.unwrap();
+                // Non-root leaves hold >= LEAF_MIN rows and non-root inner
+                // nodes have >= NODE_MIN kids, so the height is logarithmic.
+                let mut cap = 1usize; // leaves reachable at height h (lower bound)
+                for lvl in 0..h {
+                    cap = cap.saturating_mul(if lvl == 0 { 2 } else { NODE_MIN });
+                }
+                assert!(h == 0 || cap <= leaves, "height {} too large for {} leaves", h, leaves);
+                (h, leaves)
+            },
+        }
+    }
+
+    fn scan_rows(t: &Tree, lo: i64, hi: i64) -> Vec<(i64, Vec<Value>)> {
+        let mut out = Vec::new();
+        for s in t.scan(lo, hi) {
+            assert!(s.start < s.end && s.end <= s.leaf.len(), "empty or bad slice");
+            for i in s.start..s.end {
+                out.push((s.leaf.key(i), s.leaf.row(i)));
+            }
+        }
+        out
+    }
+
+    fn check(t: &Tree, m: &Model) {
+        check_shape(t, m);
+        let all = scan_rows(t, i64::MIN, i64::MAX);
+        let want: Vec<(i64, Vec<Value>)> = m.iter().map(|(k, v)| (*k, v.clone())).collect();
+        assert_eq!(all, want);
+        assert_eq!(t.max_key(), m.keys().next_back().copied());
+        assert_eq!(t.schema_exec(), schema().as_slice());
+    }
+
+    fn check_gets(t: &Tree, m: &Model, rng: &mut Rng, lo: i64, span: u64, n: usize) {
+        for _ in 0..n {
+            let k = lo + rng.below(span) as i64;
+            assert_eq!(t.get(k), m.get(&k).cloned(), "get({})", k);
+        }
+    }
+
+    #[test]
+    fn random_batches_match_model() {
+        for seed in [1u64, 7, 42, 2024] {
+            let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed);
+            let mut t = Tree::new(schema());
+            let mut m = Model::new();
+            let mut snaps: Vec<(Tree, Model)> = Vec::new();
+            let span = 6000;
+            for round in 0..120 {
+                let n = match rng.below(10) {
+                    0 => 3000,
+                    1..=3 => 1 + rng.below(5) as usize,
+                    _ => 1 + rng.below(700) as usize,
+                };
+                let del = if round % 3 == 0 { 60 } else { 25 };
+                let b = random_batch(&mut rng, n, -3000, span, del);
+                t = apply_both(&t, &mut m, &b);
+                check(&t, &m);
+                check_gets(&t, &m, &mut rng, -3100, span + 200, 200);
+                if round % 15 == 0 {
+                    snaps.push((t.clone(), m.clone()));
+                }
+            }
+            // Old versions are unaffected by later applies.
+            for (st, sm) in &snaps {
+                check(st, sm);
+            }
+        }
+    }
+
+    #[test]
+    fn bulk_insert_splits_and_point_ops() {
+        let mut t = Tree::new(schema());
+        let mut m = Model::new();
+        let mut b = Batch::new();
+        for k in 0..100_000i64 {
+            b.insert(k * 2, Some(row_for(k * 2, k as u64)));
+        }
+        t = apply_both(&t, &mut m, &b);
+        let (h, leaves) = check_shape(&t, &m);
+        assert!(leaves >= 100_000 / LEAF_MAX && leaves <= 100_000 / LEAF_TARGET + 1);
+        assert!(h >= 1 && h <= 3, "height {}", h);
+        check(&t, &m);
+        // Fill the odd keys of one dense region: forces repeated leaf splits.
+        let mut rng = Rng(99);
+        for step in 0..20 {
+            let mut b = Batch::new();
+            for k in 0..300i64 {
+                let key = 2 * (10_000 + step * 300 + k) + 1;
+                b.insert(key, Some(row_for(key, rng.next())));
+            }
+            t = apply_both(&t, &mut m, &b);
+            check_shape(&t, &m);
+        }
+        check(&t, &m);
+        check_gets(&t, &m, &mut rng, -10, 200_020, 5000);
+        assert_eq!(t.get(-1), None);
+        assert_eq!(t.get(200_001), None);
+    }
+
+    #[test]
+    fn delete_to_empty_and_refill() {
+        let mut rng = Rng(5);
+        let mut t = Tree::new(schema());
+        let mut m = Model::new();
+        for c in 0..20i64 {
+            let mut b = Batch::new();
+            for k in 0..1000i64 {
+                let key = c * 1000 + k;
+                b.insert(key, Some(row_for(key, rng.next())));
+            }
+            t = apply_both(&t, &mut m, &b);
+        }
+        check(&t, &m);
+        let full = t.clone();
+        let full_m = m.clone();
+        // Random deletes until empty.
+        while !m.is_empty() {
+            let mut b = Batch::new();
+            let n = 1 + rng.below(1500);
+            for _ in 0..n {
+                b.insert(rng.below(20_000) as i64, None);
+            }
+            // Make sure we make progress with some existing key too.
+            let k = *m.keys().nth(rng.below(m.len() as u64) as usize).unwrap();
+            b.insert(k, None);
+            t = apply_both(&t, &mut m, &b);
+            check(&t, &m);
+        }
+        assert!(t.root.is_none());
+        assert_eq!(t.leaf_count(), 0);
+        assert_eq!(t.max_key(), None);
+        assert!(t.scan(i64::MIN, i64::MAX).is_empty());
+        assert_eq!(t.get(5), None);
+        // Delete everything in one batch.
+        let mut b = Batch::new();
+        for k in 0..20_000i64 {
+            b.insert(k, None);
+        }
+        let mut m2 = full_m.clone();
+        let t2 = apply_both(&full, &mut m2, &b);
+        assert!(m2.is_empty());
+        check(&t2, &m2);
+        assert!(t2.root.is_none());
+        // The snapshot is untouched.
+        check(&full, &full_m);
+        // Deleting from an empty tree is a no-op; refill works.
+        let t3 = apply_both(&t2, &mut m2, &b);
+        check(&t3, &m2);
+        let mut b = Batch::new();
+        b.insert(7, Some(row_for(7, 1)));
+        let t4 = apply_both(&t3, &mut m2, &b);
+        check(&t4, &m2);
+        assert_eq!(t4.get(7), Some(row_for(7, 1)));
+    }
+
+    fn leaf_ptrs(n: &Node, out: &mut Vec<*const Leaf>) {
+        match n {
+            Node::Leaf(l) => out.push(Arc::as_ptr(l)),
+            Node::Inner(x) => {
+                for c in x.kids.iter() {
+                    leaf_ptrs(c, out);
+                }
+            },
+        }
+    }
+
+    #[test]
+    fn copy_on_write_shares_untouched_leaves() {
+        let mut t = Tree::new(schema());
+        let mut m = Model::new();
+        let mut b = Batch::new();
+        for k in 0..200_000i64 {
+            b.insert(k, Some(row_for(k, k as u64)));
+        }
+        t = apply_both(&t, &mut m, &b);
+        let old = t.clone();
+        let old_m = m.clone();
+        let mut before = Vec::new();
+        leaf_ptrs(old.root.as_ref().unwrap(), &mut before);
+        // One update, one insert and one delete in three different leaves.
+        let mut b = Batch::new();
+        b.insert(10, Some(row_for(10, 777)));
+        b.insert(100_000, None);
+        b.insert(250_000, Some(row_for(250_000, 3)));
+        let t2 = apply_both(&old, &mut m, &b);
+        check(&t2, &m);
+        check(&old, &old_m);
+        let mut after = Vec::new();
+        leaf_ptrs(t2.root.as_ref().unwrap(), &mut after);
+        let shared = after.iter().filter(|p| before.contains(p)).count();
+        assert!(shared + 3 >= before.len(), "only {} of {} leaves shared", shared, before.len());
+        assert!(after.len() <= before.len() + 1);
+        // An empty batch shares the whole tree.
+        let t3 = old.apply(&[]);
+        let mut same = Vec::new();
+        leaf_ptrs(t3.root.as_ref().unwrap(), &mut same);
+        assert_eq!(same, before);
+    }
+
+    #[test]
+    fn scans_match_model() {
+        let mut rng = Rng(31337);
+        let mut t = Tree::new(schema());
+        let mut m = Model::new();
+        for _ in 0..10 {
+            let b = random_batch(&mut rng, 4000, -50_000, 100_000, 10);
+            t = apply_both(&t, &mut m, &b);
+        }
+        let mut b = Batch::new();
+        for k in [i64::MIN, i64::MIN + 1, i64::MAX - 1, i64::MAX] {
+            b.insert(k, Some(row_for(k, 9)));
+        }
+        t = apply_both(&t, &mut m, &b);
+        check(&t, &m);
+        assert_eq!(t.max_key(), Some(i64::MAX));
+        assert_eq!(t.get(i64::MIN), Some(row_for(i64::MIN, 9)));
+        let mut cases: Vec<(i64, i64)> = vec![
+            (i64::MIN, i64::MAX),
+            (i64::MIN, i64::MIN),
+            (i64::MAX, i64::MAX),
+            (0, 0),
+            (10, -10),
+            (i64::MAX, i64::MIN),
+            (-60_000, 60_000),
+        ];
+        for _ in 0..500 {
+            let a = -60_000 + rng.below(120_000) as i64;
+            let wide = rng.below(4) == 0;
+            let w = rng.below(if wide { 50_000 } else { 2_000 }) as i64;
+            cases.push((a, a + w));
+            cases.push((a + w, a));
+        }
+        for (lo, hi) in cases {
+            let got = scan_rows(&t, lo, hi);
+            let want: Vec<(i64, Vec<Value>)> = if lo <= hi {
+                m.range(lo..=hi).map(|(k, v)| (*k, v.clone())).collect()
+            } else {
+                Vec::new()
+            };
+            assert_eq!(got, want, "scan({}, {})", lo, hi);
+        }
+    }
+
+    #[test]
+    fn sequential_appends_keep_leaves_full() {
+        let mut rng = Rng(8);
+        let mut t = Tree::new(schema());
+        let mut m = Model::new();
+        let mut next = 0i64;
+        for _ in 0..400 {
+            let mut b = Batch::new();
+            for _ in 0..(1 + rng.below(100)) {
+                b.insert(next, Some(row_for(next, rng.next())));
+                next += 1;
+            }
+            t = apply_both(&t, &mut m, &b);
+        }
+        check(&t, &m);
+        let (_, leaves) = check_shape(&t, &m);
+        assert!(leaves <= m.len() / LEAF_TARGET + 1, "{} leaves for {} rows", leaves, m.len());
+    }
+}

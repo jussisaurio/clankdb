@@ -1,0 +1,16 @@
+[package]
+name = "clank-exec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+vstd = { workspace = true }
+clank-spec = { workspace = true }
+clank-store = { workspace = true }
+
+[package.metadata.verus]
+verify = true
+
+[lints]
+workspace = true

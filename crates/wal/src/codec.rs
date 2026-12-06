@@ -1,0 +1,2427 @@
+//! Canonical binary encoding of epoch records. All integers little-endian;
+//! all lengths are u64. Decoding is the exact inverse of encoding (it rejects
+//! every byte string that is not the encoding of some record).
+use clank_spec::*;
+use vstd::bytes::*;
+use vstd::prelude::*;
+use vstd::slice::*;
+
+/// Little-endian round-trip facts, as broadcast lemmas. They live in their own
+/// module because a module-level `broadcast use` must not cover the lemmas'
+/// own definitions.
+pub mod le {
+    #[allow(unused_imports)]
+    use vstd::bytes::*;
+    use vstd::prelude::*;
+
+    verus! {
+
+    pub broadcast proof fn lemma_u32_le(x: u32)
+        ensures
+            (#[trigger] spec_u32_to_le_bytes(x)).len() == 4,
+            spec_u32_from_le_bytes(spec_u32_to_le_bytes(x)) == x,
+    {
+        lemma_auto_spec_u32_to_from_le_bytes();
+        assert(spec_u32_to_le_bytes(x).len() == 4);
+    }
+
+    pub broadcast proof fn lemma_u64_le(x: u64)
+        ensures
+            (#[trigger] spec_u64_to_le_bytes(x)).len() == 8,
+            spec_u64_from_le_bytes(spec_u64_to_le_bytes(x)) == x,
+    {
+        lemma_auto_spec_u64_to_from_le_bytes();
+    }
+
+    pub broadcast group group_le {
+        lemma_u32_le,
+        lemma_u64_le,
+    }
+
+    } // verus!
+}
+
+verus! {
+
+pub enum LogOp {
+    CreateTable(TableDef),
+    DropTable { table: u32 },
+    Put { table: u32, key: i64, row: Vec<Value> },
+    Del { table: u32, key: i64 },
+}
+
+pub ghost enum LogOpV {
+    CreateTable(TableDefV),
+    DropTable(u32),
+    Put(u32, i64, Seq<Val>),
+    Del(u32, i64),
+}
+
+impl View for LogOp {
+    type V = LogOpV;
+
+    open spec fn view(&self) -> LogOpV {
+        match self {
+            LogOp::CreateTable(t) => LogOpV::CreateTable(t@),
+            LogOp::DropTable { table } => LogOpV::DropTable(*table),
+            LogOp::Put { table, key, row } => LogOpV::Put(*table, *key, row.deep_view()),
+            LogOp::Del { table, key } => LogOpV::Del(*table, *key),
+        }
+    }
+}
+
+impl DeepView for LogOp {
+    type V = LogOpV;
+
+    open spec fn deep_view(&self) -> LogOpV {
+        self@
+    }
+}
+
+/// Everything committed in one epoch, in apply order.
+pub struct EpochRecord {
+    pub epoch: u64,
+    pub ops: Vec<LogOp>,
+}
+
+pub type RecordV = (u64, Seq<LogOpV>);
+
+impl View for EpochRecord {
+    type V = RecordV;
+
+    open spec fn view(&self) -> RecordV {
+        (self.epoch, self.ops.deep_view())
+    }
+}
+
+pub open spec fn records_view(s: Seq<EpochRecord>) -> Seq<RecordV> {
+    s.map_values(|r: EpochRecord| r@)
+}
+
+// ---------------------------------------------------------------- encoding
+
+pub open spec fn enc_u32(x: u32) -> Seq<u8> {
+    spec_u32_to_le_bytes(x)
+}
+
+pub open spec fn enc_u64(x: u64) -> Seq<u8> {
+    spec_u64_to_le_bytes(x)
+}
+
+/// Two's-complement bit pattern of an i64.
+pub open spec fn i64_bits(x: i64) -> u64 {
+    (if x >= 0 {
+        x as int
+    } else {
+        x + 0x1_0000_0000_0000_0000
+    }) as u64
+}
+
+pub open spec fn enc_i64(x: i64) -> Seq<u8> {
+    spec_u64_to_le_bytes(i64_bits(x))
+}
+
+pub open spec fn len_ok(n: nat) -> bool {
+    n <= u64::MAX
+}
+
+pub open spec fn enc_len(n: nat) -> Seq<u8> {
+    enc_u64(n as u64)
+}
+
+pub open spec fn enc_bytes(b: Seq<u8>) -> Seq<u8> {
+    enc_len(b.len()) + b
+}
+
+pub open spec fn enc_val(v: Val) -> Seq<u8> {
+    match v {
+        Val::Null => seq![0u8],
+        Val::Int(i) => seq![1u8] + enc_i64(i),
+        Val::Text(t) => seq![2u8] + enc_bytes(t),
+        Val::Bool(b) => seq![3u8, if b { 1u8 } else { 0u8 }],
+    }
+}
+
+pub open spec fn enc_vals(r: Seq<Val>) -> Seq<u8>
+    decreases r.len(),
+{
+    if r.len() == 0 {
+        Seq::empty()
+    } else {
+        enc_vals(r.drop_last()) + enc_val(r.last())
+    }
+}
+
+pub open spec fn enc_row(r: Seq<Val>) -> Seq<u8> {
+    enc_len(r.len()) + enc_vals(r)
+}
+
+pub open spec fn enc_coltype(t: ColType) -> Seq<u8> {
+    match t {
+        ColType::Int => seq![0u8],
+        ColType::Text => seq![1u8],
+    }
+}
+
+pub open spec fn enc_coldef(c: ColDefV) -> Seq<u8> {
+    enc_bytes(c.0) + enc_coltype(c.1) + seq![if c.2 { 1u8 } else { 0u8 }]
+}
+
+pub open spec fn enc_coldefs(s: Seq<ColDefV>) -> Seq<u8>
+    decreases s.len(),
+{
+    if s.len() == 0 {
+        Seq::empty()
+    } else {
+        enc_coldefs(s.drop_last()) + enc_coldef(s.last())
+    }
+}
+
+pub open spec fn enc_tabledef(t: TableDefV) -> Seq<u8> {
+    enc_u32(t.0) + enc_bytes(t.1) + enc_len(t.2.len()) + enc_coldefs(t.2) + match t.3 {
+        None => seq![0u8],
+        Some(p) => seq![1u8] + enc_u32(p),
+    }
+}
+
+pub open spec fn enc_op(op: LogOpV) -> Seq<u8> {
+    match op {
+        LogOpV::CreateTable(t) => seq![1u8] + enc_tabledef(t),
+        LogOpV::DropTable(t) => seq![2u8] + enc_u32(t),
+        LogOpV::Put(t, k, r) => seq![3u8] + enc_u32(t) + enc_i64(k) + enc_row(r),
+        LogOpV::Del(t, k) => seq![4u8] + enc_u32(t) + enc_i64(k),
+    }
+}
+
+pub open spec fn enc_ops(s: Seq<LogOpV>) -> Seq<u8>
+    decreases s.len(),
+{
+    if s.len() == 0 {
+        Seq::empty()
+    } else {
+        enc_ops(s.drop_last()) + enc_op(s.last())
+    }
+}
+
+pub open spec fn enc_record(r: RecordV) -> Seq<u8> {
+    enc_u64(r.0) + enc_len(r.1.len()) + enc_ops(r.1)
+}
+
+// ------------------------------------------------------------ encodability
+
+pub open spec fn val_encodable(v: Val) -> bool {
+    match v {
+        Val::Text(t) => len_ok(t.len()),
+        _ => true,
+    }
+}
+
+pub open spec fn row_encodable(r: Seq<Val>) -> bool {
+    len_ok(r.len()) && forall|i: int| 0 <= i < r.len() ==> val_encodable(#[trigger] r[i])
+}
+
+pub open spec fn tabledef_encodable(t: TableDefV) -> bool {
+    len_ok(t.1.len()) && len_ok(t.2.len()) && forall|i: int|
+        0 <= i < t.2.len() ==> len_ok((#[trigger] t.2[i]).0.len())
+}
+
+pub open spec fn op_encodable(op: LogOpV) -> bool {
+    match op {
+        LogOpV::CreateTable(t) => tabledef_encodable(t),
+        LogOpV::Put(_, _, r) => row_encodable(r),
+        _ => true,
+    }
+}
+
+pub open spec fn record_encodable(r: RecordV) -> bool {
+    len_ok(r.1.len()) && forall|i: int| 0 <= i < r.1.len() ==> op_encodable(#[trigger] r.1[i])
+}
+
+// ------------------------------------------------------ byte-level lemmas
+
+/// `e` occurs in `b` at offset `p`.
+pub open spec fn prefix_at(b: Seq<u8>, p: int, e: Seq<u8>) -> bool {
+    0 <= p && p + e.len() <= b.len() && b.subrange(p, p + e.len()) == e
+}
+
+broadcast use le::group_le;
+
+/// An occurrence of `x + y` is an occurrence of `x` followed by one of `y`.
+pub proof fn lemma_prefix_cat(b: Seq<u8>, p: int, x: Seq<u8>, y: Seq<u8>)
+    ensures
+        prefix_at(b, p, x + y) <==> (prefix_at(b, p, x) && prefix_at(b, p + x.len(), y)),
+{
+    let xy = x + y;
+    if prefix_at(b, p, xy) {
+        assert(b.subrange(p, p + x.len()) =~= x) by {
+            assert forall|i: int| 0 <= i < x.len() implies b.subrange(p, p + x.len())[i] == x[i] by {
+                assert(b.subrange(p, p + xy.len())[i] == xy[i]);
+            }
+        }
+        assert(b.subrange(p + x.len(), p + x.len() + y.len()) =~= y) by {
+            assert forall|i: int| 0 <= i < y.len() implies b.subrange(
+                p + x.len(),
+                p + x.len() + y.len(),
+            )[i] == y[i] by {
+                assert(b.subrange(p, p + xy.len())[x.len() + i] == xy[x.len() + i]);
+            }
+        }
+    }
+    if prefix_at(b, p, x) && prefix_at(b, p + x.len(), y) {
+        assert(b.subrange(p, p + xy.len()) =~= xy) by {
+            assert forall|i: int| 0 <= i < xy.len() implies b.subrange(p, p + xy.len())[i]
+                == xy[i] by {
+                if i < x.len() {
+                    assert(b.subrange(p, p + x.len())[i] == x[i]);
+                } else {
+                    assert(b.subrange(p + x.len(), p + x.len() + y.len())[i - x.len()] == y[i
+                        - x.len()]);
+                }
+            }
+        }
+    }
+}
+
+pub proof fn lemma_prefix_byte(b: Seq<u8>, p: int, t: u8)
+    ensures
+        prefix_at(b, p, seq![t]) <==> (0 <= p < b.len() && b[p] == t),
+{
+    if 0 <= p < b.len() && b[p] == t {
+        assert(b.subrange(p, p + 1) =~= seq![t]);
+    }
+    if prefix_at(b, p, seq![t]) {
+        assert(b.subrange(p, p + 1)[0] == b[p]);
+    }
+}
+
+/// An occurrence of `x` contains an occurrence of each prefix of `x`.
+pub proof fn lemma_prefix_take(b: Seq<u8>, p: int, x: Seq<u8>, n: int)
+    requires
+        prefix_at(b, p, x),
+        0 <= n <= x.len(),
+    ensures
+        prefix_at(b, p, x.subrange(0, n)),
+{
+    assert(b.subrange(p, p + n) =~= x.subrange(0, n)) by {
+        assert forall|i: int| 0 <= i < n implies b.subrange(p, p + n)[i] == x.subrange(0, n)[i] by {
+            assert(b.subrange(p, p + x.len())[i] == x[i]);
+        }
+    }
+}
+
+pub proof fn lemma_prefix_first(b: Seq<u8>, p: int, x: Seq<u8>)
+    requires
+        prefix_at(b, p, x),
+        x.len() > 0,
+    ensures
+        b[p] == x[0],
+{
+    assert(b.subrange(p, p + x.len())[0] == x[0]);
+}
+
+/// An occurrence of the whole input at offset 0.
+pub proof fn lemma_prefix_whole(b: Seq<u8>)
+    ensures
+        prefix_at(b, 0, b),
+{
+    assert(b.subrange(0, b.len() as int) =~= b);
+}
+
+// ------------------------------------------------- exec little-endian I/O
+
+/// Little-endian bytes of `x`.
+pub fn u32_le(x: u32) -> (a: [u8; 4])
+    ensures
+        a@ == spec_u32_to_le_bytes(x),
+{
+    proof {
+        lemma_auto_spec_u32_to_from_le_bytes();
+    }
+    let a: [u8; 4] = [
+        (x & 0xff) as u8,
+        ((x >> 8) & 0xff) as u8,
+        ((x >> 16) & 0xff) as u8,
+        ((x >> 24) & 0xff) as u8,
+    ];
+    if u32::from_le_bytes(a) == x {
+        // spec_u32_to_le_bytes(x) == spec_u32_to_le_bytes(spec_u32_from_le_bytes(a@)) == a@
+        a
+    } else {
+        // Unreachable: `a` is the little-endian encoding of `x`. vstd keeps
+        // `spec_u32_to_le_bytes` closed, so the verifier only sees this through
+        // the round trip above. This branch keeps the function total without a
+        // trusted assumption; the optimizer folds the comparison away.
+        let v = u32_to_le_bytes(x);
+        let a2: [u8; 4] = [v[0], v[1], v[2], v[3]];
+        assert(a2@ =~= v@);
+        a2
+    }
+}
+
+pub fn push_u32(out: &mut Vec<u8>, x: u32)
+    ensures
+        final(out)@ == old(out)@ + spec_u32_to_le_bytes(x),
+{
+    let a = u32_le(x);
+    out.push(a[0]);
+    out.push(a[1]);
+    out.push(a[2]);
+    out.push(a[3]);
+    assert(out@ =~= old(out)@ + a@);
+}
+
+pub fn push_u64(out: &mut Vec<u8>, x: u64)
+    ensures
+        final(out)@ == old(out)@ + spec_u64_to_le_bytes(x),
+{
+    proof {
+        spec_u64_to_le_bytes_to_open(x);
+    }
+    out.push((x & 0xff) as u8);
+    out.push(((x >> 8) & 0xff) as u8);
+    out.push(((x >> 16) & 0xff) as u8);
+    out.push(((x >> 24) & 0xff) as u8);
+    out.push(((x >> 32) & 0xff) as u8);
+    out.push(((x >> 40) & 0xff) as u8);
+    out.push(((x >> 48) & 0xff) as u8);
+    out.push(((x >> 56) & 0xff) as u8);
+    assert(out@ =~= old(out)@ + spec_u64_to_le_bytes(x));
+}
+
+pub fn push_len(out: &mut Vec<u8>, n: usize)
+    ensures
+        final(out)@ == old(out)@ + enc_len(n as nat),
+        len_ok(n as nat),
+{
+    push_u64(out, n as u64);
+}
+
+pub fn push_bytes(out: &mut Vec<u8>, b: &[u8])
+    ensures
+        final(out)@ == old(out)@ + enc_bytes(b@),
+        len_ok(b@.len()),
+{
+    push_len(out, b.len());
+    out.extend_from_slice(b);
+    assert(out@ =~= old(out)@ + enc_bytes(b@));
+}
+
+/// Reads a little-endian u32 at `p`.
+pub fn read_u32(b: &[u8], p: usize) -> (r: Option<(u32, usize)>)
+    ensures
+        r is None <==> p + 4 > b@.len(),
+        r matches Some((x, q)) ==> q == p + 4 && prefix_at(b@, p as int, spec_u32_to_le_bytes(x)),
+{
+    proof {
+        lemma_auto_spec_u32_to_from_le_bytes();
+    }
+    if p > b.len() || b.len() - p < 4 {
+        return None;
+    }
+    let x = u32_from_le_bytes(slice_subrange(b, p, p + 4));
+    assert(spec_u32_to_le_bytes(x) == b@.subrange(p as int, p + 4));
+    Some((x, p + 4))
+}
+
+/// Reads a little-endian u64 at `p`.
+pub fn read_u64(b: &[u8], p: usize) -> (r: Option<(u64, usize)>)
+    ensures
+        r is None <==> p + 8 > b@.len(),
+        r matches Some((x, q)) ==> q == p + 8 && prefix_at(b@, p as int, spec_u64_to_le_bytes(x)),
+{
+    proof {
+        lemma_auto_spec_u64_to_from_le_bytes();
+    }
+    if p > b.len() || b.len() - p < 8 {
+        return None;
+    }
+    let x = u64_from_le_bytes(slice_subrange(b, p, p + 8));
+    assert(spec_u64_to_le_bytes(x) == b@.subrange(p as int, p + 8));
+    Some((x, p + 8))
+}
+
+/// Reads a length at `p` and checks that at least that many bytes follow it
+/// (every element of an encoded list or byte string takes at least one byte,
+/// so a larger count can never be the start of a valid encoding).
+pub fn read_len(b: &[u8], p: usize) -> (r: Option<(usize, usize)>)
+    ensures
+        r matches Some((n, q)) ==> q == p + 8 && n + q <= b@.len() && prefix_at(
+            b@,
+            p as int,
+            enc_len(n as nat),
+        ),
+        r is None ==> forall|m: nat|
+            len_ok(m) && #[trigger] prefix_at(b@, p as int, enc_len(m)) ==> p + 8 + m > b@.len(),
+{
+    match read_u64(b, p) {
+        None => None,
+        Some((x, q)) => {
+            if x > (b.len() - q) as u64 {
+                proof {
+                    assert forall|m: nat|
+                        len_ok(m) && #[trigger] prefix_at(b@, p as int, enc_len(m)) implies p + 8
+                        + m > b@.len() by {
+                        assert(spec_u64_to_le_bytes(x) == spec_u64_to_le_bytes(m as u64));
+                    }
+                }
+                None
+            } else {
+                let n = x as usize;
+                assert(enc_len(n as nat) == spec_u64_to_le_bytes(x));
+                Some((n, q))
+            }
+        },
+    }
+}
+
+/// Reads a flag byte (0 or 1) at `p`.
+pub fn read_flag(b: &[u8], p: usize) -> (r: Option<(bool, usize)>)
+    ensures
+        r is None <==> !(p < b@.len() && (b@[p as int] == 0 || b@[p as int] == 1)),
+        r matches Some((x, q)) ==> q == p + 1 && b@[p as int] == (if x {
+            1u8
+        } else {
+            0u8
+        }),
+{
+    if p >= b.len() {
+        None
+    } else if b[p] == 0 {
+        Some((false, p + 1))
+    } else if b[p] == 1 {
+        Some((true, p + 1))
+    } else {
+        None
+    }
+}
+
+pub fn i64_to_bits(k: i64) -> (r: u64)
+    ensures
+        r == i64_bits(k),
+{
+    if k >= 0 {
+        k as u64
+    } else {
+        u64::MAX - ((-(k + 1)) as u64)
+    }
+}
+
+pub fn bits_to_i64(u: u64) -> (r: i64)
+    ensures
+        i64_bits(r) == u,
+{
+    if u <= i64::MAX as u64 {
+        u as i64
+    } else {
+        -((u64::MAX - u) as i64) - 1
+    }
+}
+
+pub proof fn lemma_i64_bits_inj(a: i64, b: i64)
+    requires
+        i64_bits(a) == i64_bits(b),
+    ensures
+        a == b,
+{
+}
+
+pub proof fn lemma_prefix_eq(b: Seq<u8>, p: int, x: Seq<u8>, y: Seq<u8>)
+    ensures
+        prefix_at(b, p, x) && prefix_at(b, p, y) && x.len() == y.len() ==> x == y,
+{
+}
+
+pub proof fn lemma_prefix_cat3(b: Seq<u8>, p: int, x: Seq<u8>, y: Seq<u8>, z: Seq<u8>)
+    ensures
+        prefix_at(b, p, x + y + z) <==> (prefix_at(b, p, x) && prefix_at(b, p + x.len(), y)
+            && prefix_at(b, p + x.len() + y.len(), z)),
+{
+    lemma_prefix_cat(b, p, x + y, z);
+    lemma_prefix_cat(b, p, x, y);
+}
+
+pub proof fn lemma_prefix_cat4(b: Seq<u8>, p: int, x: Seq<u8>, y: Seq<u8>, z: Seq<u8>, w: Seq<u8>)
+    ensures
+        prefix_at(b, p, x + y + z + w) <==> (prefix_at(b, p, x) && prefix_at(b, p + x.len(), y)
+            && prefix_at(b, p + x.len() + y.len(), z) && prefix_at(
+            b,
+            p + x.len() + y.len() + z.len(),
+            w,
+        )),
+{
+    lemma_prefix_cat(b, p, x + y + z, w);
+    lemma_prefix_cat3(b, p, x, y, z);
+}
+
+pub proof fn lemma_prefix_cat5(
+    b: Seq<u8>,
+    p: int,
+    x: Seq<u8>,
+    y: Seq<u8>,
+    z: Seq<u8>,
+    w: Seq<u8>,
+    v: Seq<u8>,
+)
+    ensures
+        prefix_at(b, p, x + y + z + w + v) <==> (prefix_at(b, p, x) && prefix_at(b, p + x.len(), y)
+            && prefix_at(b, p + x.len() + y.len(), z) && prefix_at(
+            b,
+            p + x.len() + y.len() + z.len(),
+            w,
+        ) && prefix_at(b, p + x.len() + y.len() + z.len() + w.len(), v)),
+{
+    lemma_prefix_cat(b, p, x + y + z + w, v);
+    lemma_prefix_cat4(b, p, x, y, z, w);
+}
+
+// ------------------------------------------------------------ list lemmas
+
+pub open spec fn vals_ok(s: Seq<Val>) -> bool {
+    forall|i: int| 0 <= i < s.len() ==> val_encodable(#[trigger] s[i])
+}
+
+pub open spec fn coldefs_ok(s: Seq<ColDefV>) -> bool {
+    forall|i: int| 0 <= i < s.len() ==> len_ok((#[trigger] s[i]).0.len())
+}
+
+pub open spec fn ops_ok(s: Seq<LogOpV>) -> bool {
+    forall|i: int| 0 <= i < s.len() ==> op_encodable(#[trigger] s[i])
+}
+
+pub proof fn lemma_vals_snoc(s: Seq<Val>, i: int)
+    requires
+        0 <= i < s.len(),
+    ensures
+        enc_vals(s.take(i + 1)) == enc_vals(s.take(i)) + enc_val(s[i]),
+{
+    assert(s.take(i + 1).drop_last() =~= s.take(i));
+}
+
+pub proof fn lemma_vals_len(s: Seq<Val>)
+    ensures
+        enc_vals(s).len() >= s.len(),
+    decreases s.len(),
+{
+    if s.len() > 0 {
+        lemma_vals_len(s.drop_last());
+        lemma_val_tag(s.last());
+    }
+}
+
+pub proof fn lemma_vals_prefix(b: Seq<u8>, p: int, s: Seq<Val>, i: int)
+    requires
+        prefix_at(b, p, enc_vals(s)),
+        0 <= i <= s.len(),
+    ensures
+        prefix_at(b, p, enc_vals(s.take(i))),
+    decreases s.len(),
+{
+    if i == s.len() {
+        assert(s.take(i) =~= s);
+    } else {
+        lemma_prefix_cat(b, p, enc_vals(s.drop_last()), enc_val(s.last()));
+        lemma_vals_prefix(b, p, s.drop_last(), i);
+        assert(s.drop_last().take(i) =~= s.take(i));
+    }
+}
+
+/// Element `i` of an encoded list sits right after the first `i` elements.
+pub proof fn lemma_vals_step(b: Seq<u8>, p: int, s: Seq<Val>, i: int)
+    requires
+        prefix_at(b, p, enc_vals(s)),
+        0 <= i < s.len(),
+    ensures
+        enc_vals(s.take(i + 1)) == enc_vals(s.take(i)) + enc_val(s[i]),
+        prefix_at(b, p + enc_vals(s.take(i)).len(), enc_val(s[i])),
+{
+    lemma_vals_prefix(b, p, s, i + 1);
+    lemma_vals_snoc(s, i);
+    lemma_prefix_cat(b, p, enc_vals(s.take(i)), enc_val(s[i]));
+}
+
+pub proof fn lemma_coldefs_snoc(s: Seq<ColDefV>, i: int)
+    requires
+        0 <= i < s.len(),
+    ensures
+        enc_coldefs(s.take(i + 1)) == enc_coldefs(s.take(i)) + enc_coldef(s[i]),
+{
+    assert(s.take(i + 1).drop_last() =~= s.take(i));
+}
+
+pub proof fn lemma_coldefs_len(s: Seq<ColDefV>)
+    ensures
+        enc_coldefs(s).len() >= s.len(),
+    decreases s.len(),
+{
+    if s.len() > 0 {
+        lemma_coldefs_len(s.drop_last());
+    }
+}
+
+pub proof fn lemma_coldefs_prefix(b: Seq<u8>, p: int, s: Seq<ColDefV>, i: int)
+    requires
+        prefix_at(b, p, enc_coldefs(s)),
+        0 <= i <= s.len(),
+    ensures
+        prefix_at(b, p, enc_coldefs(s.take(i))),
+    decreases s.len(),
+{
+    if i == s.len() {
+        assert(s.take(i) =~= s);
+    } else {
+        lemma_prefix_cat(b, p, enc_coldefs(s.drop_last()), enc_coldef(s.last()));
+        lemma_coldefs_prefix(b, p, s.drop_last(), i);
+        assert(s.drop_last().take(i) =~= s.take(i));
+    }
+}
+
+pub proof fn lemma_coldefs_step(b: Seq<u8>, p: int, s: Seq<ColDefV>, i: int)
+    requires
+        prefix_at(b, p, enc_coldefs(s)),
+        0 <= i < s.len(),
+    ensures
+        enc_coldefs(s.take(i + 1)) == enc_coldefs(s.take(i)) + enc_coldef(s[i]),
+        prefix_at(b, p + enc_coldefs(s.take(i)).len(), enc_coldef(s[i])),
+{
+    lemma_coldefs_prefix(b, p, s, i + 1);
+    lemma_coldefs_snoc(s, i);
+    lemma_prefix_cat(b, p, enc_coldefs(s.take(i)), enc_coldef(s[i]));
+}
+
+pub proof fn lemma_ops_snoc(s: Seq<LogOpV>, i: int)
+    requires
+        0 <= i < s.len(),
+    ensures
+        enc_ops(s.take(i + 1)) == enc_ops(s.take(i)) + enc_op(s[i]),
+{
+    assert(s.take(i + 1).drop_last() =~= s.take(i));
+}
+
+pub proof fn lemma_ops_len(s: Seq<LogOpV>)
+    ensures
+        enc_ops(s).len() >= s.len(),
+    decreases s.len(),
+{
+    if s.len() > 0 {
+        lemma_ops_len(s.drop_last());
+        lemma_op_tag(s.last());
+    }
+}
+
+pub proof fn lemma_ops_prefix(b: Seq<u8>, p: int, s: Seq<LogOpV>, i: int)
+    requires
+        prefix_at(b, p, enc_ops(s)),
+        0 <= i <= s.len(),
+    ensures
+        prefix_at(b, p, enc_ops(s.take(i))),
+    decreases s.len(),
+{
+    if i == s.len() {
+        assert(s.take(i) =~= s);
+    } else {
+        lemma_prefix_cat(b, p, enc_ops(s.drop_last()), enc_op(s.last()));
+        lemma_ops_prefix(b, p, s.drop_last(), i);
+        assert(s.drop_last().take(i) =~= s.take(i));
+    }
+}
+
+pub proof fn lemma_ops_step(b: Seq<u8>, p: int, s: Seq<LogOpV>, i: int)
+    requires
+        prefix_at(b, p, enc_ops(s)),
+        0 <= i < s.len(),
+    ensures
+        enc_ops(s.take(i + 1)) == enc_ops(s.take(i)) + enc_op(s[i]),
+        prefix_at(b, p + enc_ops(s.take(i)).len(), enc_op(s[i])),
+{
+    lemma_ops_prefix(b, p, s, i + 1);
+    lemma_ops_snoc(s, i);
+    lemma_prefix_cat(b, p, enc_ops(s.take(i)), enc_op(s[i]));
+}
+
+// ------------------------------------------------- per-production splits
+
+pub open spec fn val_tag(w: Val) -> u8 {
+    match w {
+        Val::Null => 0,
+        Val::Int(_) => 1,
+        Val::Text(_) => 2,
+        Val::Bool(_) => 3,
+    }
+}
+
+pub open spec fn flag_byte(x: bool) -> u8 {
+    if x {
+        1
+    } else {
+        0
+    }
+}
+
+pub proof fn lemma_val_tag(w: Val)
+    ensures
+        enc_val(w).len() >= 1,
+        enc_val(w)[0] == val_tag(w),
+{
+}
+
+pub proof fn lemma_val_split(b: Seq<u8>, p: int, w: Val)
+    requires
+        prefix_at(b, p, enc_val(w)),
+    ensures
+        0 <= p < b.len(),
+        b[p] == val_tag(w),
+        w matches Val::Int(i) ==> prefix_at(b, p + 1, enc_i64(i)),
+        w matches Val::Text(t) ==> prefix_at(b, p + 1, enc_bytes(t)),
+        w matches Val::Bool(x) ==> (0 <= p + 1 < b.len() && b[p + 1] == flag_byte(x)),
+{
+    lemma_val_tag(w);
+    lemma_prefix_first(b, p, enc_val(w));
+    match w {
+        Val::Null => {},
+        Val::Int(i) => {
+            lemma_prefix_cat(b, p, seq![1u8], enc_i64(i));
+        },
+        Val::Text(t) => {
+            lemma_prefix_cat(b, p, seq![2u8], enc_bytes(t));
+        },
+        Val::Bool(x) => {
+            assert(b.subrange(p, p + 2)[1] == b[p + 1]);
+        },
+    }
+}
+
+pub proof fn lemma_coldef_split(b: Seq<u8>, p: int, w: ColDefV)
+    ensures
+        prefix_at(b, p, enc_coldef(w)) <==> (prefix_at(b, p, enc_bytes(w.0)) && prefix_at(
+            b,
+            p + enc_bytes(w.0).len(),
+            enc_coltype(w.1),
+        ) && prefix_at(b, p + enc_bytes(w.0).len() + 1, seq![flag_byte(w.2)])),
+        enc_coltype(w.1).len() == 1,
+{
+    assert(enc_coltype(w.1).len() == 1);
+    assert(seq![if w.2 {
+        1u8
+    } else {
+        0u8
+    }] == seq![flag_byte(w.2)]);
+    lemma_prefix_cat3(b, p, enc_bytes(w.0), enc_coltype(w.1), seq![flag_byte(w.2)]);
+}
+
+pub open spec fn enc_pk(pk: Option<u32>) -> Seq<u8> {
+    match pk {
+        None => seq![0u8],
+        Some(p) => seq![1u8] + enc_u32(p),
+    }
+}
+
+pub proof fn lemma_tabledef_split(b: Seq<u8>, p: int, w: TableDefV)
+    ensures
+        prefix_at(b, p, enc_tabledef(w)) <==> (prefix_at(b, p, enc_u32(w.0)) && prefix_at(
+            b,
+            p + 4,
+            enc_bytes(w.1),
+        ) && prefix_at(b, p + 4 + enc_bytes(w.1).len(), enc_len(w.2.len())) && prefix_at(
+            b,
+            p + 12 + enc_bytes(w.1).len(),
+            enc_coldefs(w.2),
+        ) && prefix_at(b, p + 12 + enc_bytes(w.1).len() + enc_coldefs(w.2).len(), enc_pk(w.3))),
+{
+    assert(enc_tabledef(w) == enc_u32(w.0) + enc_bytes(w.1) + enc_len(w.2.len()) + enc_coldefs(w.2)
+        + enc_pk(w.3));
+    lemma_prefix_cat5(
+        b,
+        p,
+        enc_u32(w.0),
+        enc_bytes(w.1),
+        enc_len(w.2.len()),
+        enc_coldefs(w.2),
+        enc_pk(w.3),
+    );
+}
+
+pub proof fn lemma_pk_split(b: Seq<u8>, p: int, o: Option<u32>)
+    requires
+        prefix_at(b, p, enc_pk(o)),
+    ensures
+        0 <= p < b.len(),
+        b[p] == (if o is Some {
+            1u8
+        } else {
+            0u8
+        }),
+        o matches Some(x) ==> prefix_at(b, p + 1, enc_u32(x)),
+{
+    lemma_prefix_first(b, p, enc_pk(o));
+    match o {
+        None => {},
+        Some(x) => {
+            lemma_prefix_cat(b, p, seq![1u8], enc_u32(x));
+        },
+    }
+}
+
+pub open spec fn op_tag(w: LogOpV) -> u8 {
+    match w {
+        LogOpV::CreateTable(_) => 1,
+        LogOpV::DropTable(_) => 2,
+        LogOpV::Put(_, _, _) => 3,
+        LogOpV::Del(_, _) => 4,
+    }
+}
+
+pub proof fn lemma_op_tag(w: LogOpV)
+    ensures
+        enc_op(w).len() >= 1,
+        enc_op(w)[0] == op_tag(w),
+{
+}
+
+pub proof fn lemma_op_split(b: Seq<u8>, p: int, w: LogOpV)
+    requires
+        prefix_at(b, p, enc_op(w)),
+    ensures
+        0 <= p < b.len(),
+        b[p] == op_tag(w),
+        w matches LogOpV::CreateTable(t) ==> prefix_at(b, p + 1, enc_tabledef(t)),
+        w matches LogOpV::DropTable(t) ==> prefix_at(b, p + 1, enc_u32(t)),
+        w matches LogOpV::Put(t, k, r) ==> (prefix_at(b, p + 1, enc_u32(t)) && prefix_at(
+            b,
+            p + 5,
+            enc_i64(k),
+        ) && prefix_at(b, p + 13, enc_row(r))),
+        w matches LogOpV::Del(t, k) ==> (prefix_at(b, p + 1, enc_u32(t)) && prefix_at(
+            b,
+            p + 5,
+            enc_i64(k),
+        )),
+{
+    lemma_op_tag(w);
+    lemma_prefix_first(b, p, enc_op(w));
+    match w {
+        LogOpV::CreateTable(t) => {
+            lemma_prefix_cat(b, p, seq![1u8], enc_tabledef(t));
+        },
+        LogOpV::DropTable(t) => {
+            lemma_prefix_cat(b, p, seq![2u8], enc_u32(t));
+        },
+        LogOpV::Put(t, k, r) => {
+            lemma_prefix_cat4(b, p, seq![3u8], enc_u32(t), enc_i64(k), enc_row(r));
+        },
+        LogOpV::Del(t, k) => {
+            lemma_prefix_cat3(b, p, seq![4u8], enc_u32(t), enc_i64(k));
+        },
+    }
+}
+
+pub proof fn lemma_record_split(b: Seq<u8>, w: RecordV)
+    ensures
+        prefix_at(b, 0, enc_record(w)) <==> (prefix_at(b, 0, enc_u64(w.0)) && prefix_at(
+            b,
+            8,
+            enc_len(w.1.len()),
+        ) && prefix_at(b, 16, enc_ops(w.1))),
+{
+    lemma_prefix_cat3(b, 0, enc_u64(w.0), enc_len(w.1.len()), enc_ops(w.1));
+}
+
+// ---------------------------------------------------------------- encoder
+
+fn encode_val(v: &Value, out: &mut Vec<u8>)
+    ensures
+        final(out)@ == old(out)@ + enc_val(v@),
+        val_encodable(v@),
+{
+    let ghost o = out@;
+    match v {
+        Value::Null => {
+            out.push(0u8);
+            assert(out@ =~= o + enc_val(v@));
+        },
+        Value::Int(i) => {
+            out.push(1u8);
+            push_u64(out, i64_to_bits(*i));
+            assert(out@ =~= o + enc_val(v@));
+        },
+        Value::Text(t) => {
+            out.push(2u8);
+            push_bytes(out, t.as_slice());
+            assert(out@ =~= o + enc_val(v@));
+        },
+        Value::Bool(x) => {
+            out.push(3u8);
+            out.push(if *x {
+                1u8
+            } else {
+                0u8
+            });
+            assert(out@ =~= o + enc_val(v@));
+        },
+    }
+}
+
+fn encode_row(row: &Vec<Value>, out: &mut Vec<u8>)
+    ensures
+        final(out)@ == old(out)@ + enc_row(row.deep_view()),
+        row_encodable(row.deep_view()),
+{
+    let ghost dv = row.deep_view();
+    push_len(out, row.len());
+    let ghost o = out@;
+    let mut i: usize = 0;
+    while i < row.len()
+        invariant
+            dv == row.deep_view(),
+            dv.len() == row@.len(),
+            i <= row@.len(),
+            o == old(out)@ + enc_len(dv.len()),
+            out@ == o + enc_vals(dv.take(i as int)),
+            forall|j: int| 0 <= j < i ==> val_encodable(#[trigger] dv[j]),
+        decreases row@.len() - i,
+    {
+        encode_val(&row[i], out);
+        proof {
+            lemma_vals_snoc(dv, i as int);
+        }
+        assert(out@ =~= o + enc_vals(dv.take(i + 1)));
+        i += 1;
+    }
+    assert(dv.take(i as int) =~= dv);
+    assert(out@ =~= old(out)@ + enc_row(dv));
+}
+
+fn encode_coldef(c: &ColDef, out: &mut Vec<u8>)
+    ensures
+        final(out)@ == old(out)@ + enc_coldef(c@),
+        len_ok(c@.0.len()),
+{
+    let ghost o = out@;
+    push_bytes(out, c.name.as_slice());
+    let t: u8 = match c.ty {
+        ColType::Int => 0u8,
+        ColType::Text => 1u8,
+    };
+    assert(seq![t] == enc_coltype(c.ty));
+    out.push(t);
+    out.push(if c.not_null {
+        1u8
+    } else {
+        0u8
+    });
+    assert(out@ =~= o + enc_coldef(c@));
+}
+
+fn encode_tabledef(t: &TableDef, out: &mut Vec<u8>)
+    ensures
+        final(out)@ == old(out)@ + enc_tabledef(t@),
+        tabledef_encodable(t@),
+{
+    let ghost dv = t.cols.deep_view();
+    push_u32(out, t.id);
+    push_bytes(out, t.name.as_slice());
+    push_len(out, t.cols.len());
+    let ghost o = out@;
+    let mut i: usize = 0;
+    while i < t.cols.len()
+        invariant
+            dv == t.cols.deep_view(),
+            dv.len() == t.cols@.len(),
+            i <= t.cols@.len(),
+            len_ok(t.name@.len()),
+            o == old(out)@ + enc_u32(t.id) + enc_bytes(t.name@) + enc_len(dv.len()),
+            out@ == o + enc_coldefs(dv.take(i as int)),
+            forall|j: int| 0 <= j < i ==> len_ok((#[trigger] dv[j]).0.len()),
+        decreases t.cols@.len() - i,
+    {
+        encode_coldef(&t.cols[i], out);
+        proof {
+            lemma_coldefs_snoc(dv, i as int);
+        }
+        assert(out@ =~= o + enc_coldefs(dv.take(i + 1)));
+        i += 1;
+    }
+    assert(dv.take(i as int) =~= dv);
+    let ghost o2 = out@;
+    match t.pk {
+        None => out.push(0u8),
+        Some(p) => {
+            out.push(1u8);
+            push_u32(out, p);
+        },
+    }
+    assert(out@ =~= o2 + enc_pk(t.pk));
+    assert(out@ =~= old(out)@ + enc_tabledef(t@));
+}
+
+fn encode_op(op: &LogOp, out: &mut Vec<u8>)
+    ensures
+        final(out)@ == old(out)@ + enc_op(op@),
+        op_encodable(op@),
+{
+    let ghost o = out@;
+    match op {
+        LogOp::CreateTable(t) => {
+            out.push(1u8);
+            encode_tabledef(t, out);
+            assert(out@ =~= o + enc_op(op@));
+        },
+        LogOp::DropTable { table } => {
+            out.push(2u8);
+            push_u32(out, *table);
+            assert(out@ =~= o + enc_op(op@));
+        },
+        LogOp::Put { table, key, row } => {
+            out.push(3u8);
+            push_u32(out, *table);
+            push_u64(out, i64_to_bits(*key));
+            encode_row(row, out);
+            assert(out@ =~= o + enc_op(op@));
+        },
+        LogOp::Del { table, key } => {
+            out.push(4u8);
+            push_u32(out, *table);
+            push_u64(out, i64_to_bits(*key));
+            assert(out@ =~= o + enc_op(op@));
+        },
+    }
+}
+
+/// Append the encoding of `r` to `out`.
+pub fn encode_record(r: &EpochRecord, out: &mut Vec<u8>)
+    ensures
+        final(out)@ == old(out)@ + enc_record(r@),
+        record_encodable(r@),
+{
+    let ghost dv = r.ops.deep_view();
+    push_u64(out, r.epoch);
+    push_len(out, r.ops.len());
+    let ghost o = out@;
+    let mut i: usize = 0;
+    while i < r.ops.len()
+        invariant
+            dv == r.ops.deep_view(),
+            dv.len() == r.ops@.len(),
+            i <= r.ops@.len(),
+            o == old(out)@ + enc_u64(r.epoch) + enc_len(dv.len()),
+            out@ == o + enc_ops(dv.take(i as int)),
+            forall|j: int| 0 <= j < i ==> op_encodable(#[trigger] dv[j]),
+        decreases r.ops@.len() - i,
+    {
+        encode_op(&r.ops[i], out);
+        proof {
+            lemma_ops_snoc(dv, i as int);
+        }
+        assert(out@ =~= o + enc_ops(dv.take(i + 1)));
+        i += 1;
+    }
+    assert(dv.take(i as int) =~= dv);
+    assert(out@ =~= old(out)@ + enc_record(r@));
+}
+
+// ---------------------------------------------------------------- decoder
+//
+// Every parser `parse_x(b, p)` reads one `x` starting at offset `p` and
+// returns it together with the offset just past it. Each one is
+//   sound:    a result `(x, q)` means `enc_x(x)` occurs at `p` and ends at `q`;
+//   complete: if `enc_x(w)` occurs at `p` for an encodable `w`, the result is
+//             `Some` and its value is `w`.
+// Parsers never copy the input except to build the decoded byte strings, so
+// decoding is linear in the input length.
+
+fn parse_bytes(b: &[u8], p: usize) -> (r: Option<(Vec<u8>, usize)>)
+    ensures
+        r matches Some((x, q)) ==> q == p + enc_bytes(x@).len() && prefix_at(
+            b@,
+            p as int,
+            enc_bytes(x@),
+        ) && len_ok(x@.len()),
+        forall|t: Seq<u8>|
+            len_ok(t.len()) && #[trigger] prefix_at(b@, p as int, enc_bytes(t)) ==> (r matches Some(
+                (x, q),
+            ) && x@ == t),
+{
+    let r1 = read_len(b, p);
+    match r1 {
+        None => {
+            proof {
+                assert forall|t: Seq<u8>|
+                    len_ok(t.len()) && #[trigger] prefix_at(b@, p as int, enc_bytes(t)) implies false by {
+                    lemma_prefix_cat(b@, p as int, enc_len(t.len()), t);
+                }
+            }
+            None
+        },
+        Some((n, q)) => {
+            let _ = b.len();
+            let x = slice_to_vec(slice_subrange(b, q, q + n));
+            proof {
+                assert(x@ == b@.subrange(q as int, q + n));
+                lemma_prefix_cat(b@, p as int, enc_len(n as nat), x@);
+                assert forall|t: Seq<u8>|
+                    len_ok(t.len()) && #[trigger] prefix_at(b@, p as int, enc_bytes(t)) implies x@
+                    == t by {
+                    lemma_prefix_cat(b@, p as int, enc_len(t.len()), t);
+                    lemma_prefix_eq(b@, p as int, enc_len(t.len()), enc_len(n as nat));
+                }
+            }
+            Some((x, q + n))
+        },
+    }
+}
+
+fn parse_val(b: &[u8], p: usize) -> (r: Option<(Value, usize)>)
+    ensures
+        r matches Some((v, q)) ==> q == p + enc_val(v@).len() && prefix_at(
+            b@,
+            p as int,
+            enc_val(v@),
+        ) && val_encodable(v@),
+        forall|w: Val|
+            val_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_val(w)) ==> (r matches Some(
+                (v, q),
+            ) && v@ == w),
+{
+    if p >= b.len() {
+        proof {
+            assert forall|w: Val|
+                val_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_val(w)) implies false by {
+                lemma_val_split(b@, p as int, w);
+            }
+        }
+        return None;
+    }
+    let tag = b[p];
+    if tag == 0 {
+        proof {
+            lemma_prefix_byte(b@, p as int, 0u8);
+            assert forall|w: Val|
+                val_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_val(w)) implies w
+                == Val::Null by {
+                lemma_val_split(b@, p as int, w);
+            }
+        }
+        Some((Value::Null, p + 1))
+    } else if tag == 1 {
+        let r1 = read_u64(b, p + 1);
+        match r1 {
+            None => {
+                proof {
+                    assert forall|w: Val|
+                        val_encodable(w) && #[trigger] prefix_at(
+                            b@,
+                            p as int,
+                            enc_val(w),
+                        ) implies false by {
+                        lemma_val_split(b@, p as int, w);
+                    }
+                }
+                None
+            },
+            Some((x, q)) => {
+                let k = bits_to_i64(x);
+                proof {
+                    lemma_prefix_cat(b@, p as int, seq![1u8], enc_i64(k));
+                    lemma_prefix_byte(b@, p as int, 1u8);
+                    assert forall|w: Val|
+                        val_encodable(w) && #[trigger] prefix_at(
+                            b@,
+                            p as int,
+                            enc_val(w),
+                        ) implies w == Val::Int(k) by {
+                        lemma_val_split(b@, p as int, w);
+                        match w {
+                            Val::Int(i) => {
+                                lemma_prefix_eq(b@, p + 1, enc_i64(i), enc_u64(x));
+                                lemma_i64_bits_inj(i, k);
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+                Some((Value::Int(k), q))
+            },
+        }
+    } else if tag == 2 {
+        let r1 = parse_bytes(b, p + 1);
+        match r1 {
+            None => {
+                proof {
+                    assert forall|w: Val|
+                        val_encodable(w) && #[trigger] prefix_at(
+                            b@,
+                            p as int,
+                            enc_val(w),
+                        ) implies false by {
+                        lemma_val_split(b@, p as int, w);
+                    }
+                }
+                None
+            },
+            Some((t, q)) => {
+                proof {
+                    lemma_prefix_cat(b@, p as int, seq![2u8], enc_bytes(t@));
+                    lemma_prefix_byte(b@, p as int, 2u8);
+                    assert forall|w: Val|
+                        val_encodable(w) && #[trigger] prefix_at(
+                            b@,
+                            p as int,
+                            enc_val(w),
+                        ) implies w == Val::Text(t@) by {
+                        lemma_val_split(b@, p as int, w);
+                    }
+                }
+                Some((Value::Text(t), q))
+            },
+        }
+    } else if tag == 3 {
+        let r1 = read_flag(b, p + 1);
+        match r1 {
+            None => {
+                proof {
+                    assert forall|w: Val|
+                        val_encodable(w) && #[trigger] prefix_at(
+                            b@,
+                            p as int,
+                            enc_val(w),
+                        ) implies false by {
+                        lemma_val_split(b@, p as int, w);
+                    }
+                }
+                None
+            },
+            Some((f, q)) => {
+                proof {
+                    assert(b@.subrange(p as int, p + 2) =~= enc_val(Val::Bool(f)));
+                    assert forall|w: Val|
+                        val_encodable(w) && #[trigger] prefix_at(
+                            b@,
+                            p as int,
+                            enc_val(w),
+                        ) implies w == Val::Bool(f) by {
+                        lemma_val_split(b@, p as int, w);
+                    }
+                }
+                Some((Value::Bool(f), q))
+            },
+        }
+    } else {
+        proof {
+            assert forall|w: Val|
+                val_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_val(w)) implies false by {
+                lemma_val_split(b@, p as int, w);
+            }
+        }
+        None
+    }
+}
+
+/// Parses `n` values.
+fn parse_vals(b: &[u8], p: usize, n: usize) -> (r: Option<(Vec<Value>, usize)>)
+    requires
+        p <= b@.len(),
+    ensures
+        r matches Some((row, q)) ==> row.deep_view().len() == n && q == p + enc_vals(
+            row.deep_view(),
+        ).len() && prefix_at(b@, p as int, enc_vals(row.deep_view())) && vals_ok(row.deep_view()),
+        forall|s: Seq<Val>|
+            s.len() == n && vals_ok(s) && #[trigger] prefix_at(b@, p as int, enc_vals(s)) ==> (r matches Some(
+                (row, q),
+            ) && row.deep_view() == s),
+{
+    let mut row: Vec<Value> = Vec::new();
+    let mut q = p;
+    let mut i: usize = 0;
+    assert(row.deep_view() =~= Seq::<Val>::empty());
+    assert(b@.subrange(p as int, p as int) =~= Seq::<u8>::empty());
+    while i < n
+        invariant
+            i <= n,
+            p <= q <= b@.len(),
+            row.deep_view().len() == i,
+            q == p + enc_vals(row.deep_view()).len(),
+            prefix_at(b@, p as int, enc_vals(row.deep_view())),
+            vals_ok(row.deep_view()),
+            forall|s: Seq<Val>|
+                s.len() == n && vals_ok(s) && #[trigger] prefix_at(b@, p as int, enc_vals(s))
+                    ==> row.deep_view() == s.take(i as int),
+        decreases n - i,
+    {
+        let r1 = parse_val(b, q);
+        match r1 {
+            None => {
+                proof {
+                    assert forall|s: Seq<Val>|
+                        s.len() == n && vals_ok(s) && #[trigger] prefix_at(
+                            b@,
+                            p as int,
+                            enc_vals(s),
+                        ) implies false by {
+                        lemma_vals_step(b@, p as int, s, i as int);
+                        assert(val_encodable(s[i as int]));
+                        assert(prefix_at(b@, q as int, enc_val(s[i as int])));
+                    }
+                }
+                return None;
+            },
+            Some((v, q2)) => {
+                let ghost old_dv = row.deep_view();
+                row.push(v);
+                proof {
+                    assert(row.deep_view() =~= old_dv.push(v@));
+                    assert(row.deep_view().drop_last() =~= old_dv);
+                    lemma_prefix_cat(b@, p as int, enc_vals(old_dv), enc_val(v@));
+                    assert forall|s: Seq<Val>|
+                        s.len() == n && vals_ok(s) && #[trigger] prefix_at(
+                            b@,
+                            p as int,
+                            enc_vals(s),
+                        ) implies row.deep_view() == s.take(i + 1) by {
+                        lemma_vals_step(b@, p as int, s, i as int);
+                        assert(val_encodable(s[i as int]));
+                        assert(prefix_at(b@, q as int, enc_val(s[i as int])));
+                        assert(s.take(i + 1) =~= s.take(i as int).push(s[i as int]));
+                    }
+                }
+                q = q2;
+                i += 1;
+            },
+        }
+    }
+    proof {
+        assert forall|s: Seq<Val>|
+            s.len() == n && vals_ok(s) && #[trigger] prefix_at(
+                b@,
+                p as int,
+                enc_vals(s),
+            ) implies row.deep_view() == s by {
+            assert(s.take(n as int) =~= s);
+        }
+    }
+    Some((row, q))
+}
+
+fn parse_row(b: &[u8], p: usize) -> (r: Option<(Vec<Value>, usize)>)
+    ensures
+        r matches Some((row, q)) ==> q == p + enc_row(row.deep_view()).len() && prefix_at(
+            b@,
+            p as int,
+            enc_row(row.deep_view()),
+        ) && row_encodable(row.deep_view()),
+        forall|s: Seq<Val>|
+            row_encodable(s) && #[trigger] prefix_at(b@, p as int, enc_row(s)) ==> (r matches Some(
+                (row, q),
+            ) && row.deep_view() == s),
+{
+    let r1 = read_len(b, p);
+    match r1 {
+        None => {
+            proof {
+                assert forall|s: Seq<Val>|
+                    row_encodable(s) && #[trigger] prefix_at(b@, p as int, enc_row(s)) implies false by {
+                    lemma_prefix_cat(b@, p as int, enc_len(s.len()), enc_vals(s));
+                    lemma_vals_len(s);
+                }
+            }
+            None
+        },
+        Some((n, q)) => {
+            let r2 = parse_vals(b, q, n);
+            match r2 {
+                None => {
+                    proof {
+                        assert forall|s: Seq<Val>|
+                            row_encodable(s) && #[trigger] prefix_at(
+                                b@,
+                                p as int,
+                                enc_row(s),
+                            ) implies false by {
+                            lemma_prefix_cat(b@, p as int, enc_len(s.len()), enc_vals(s));
+                            lemma_prefix_eq(b@, p as int, enc_len(s.len()), enc_len(n as nat));
+                            assert(vals_ok(s));
+                        }
+                    }
+                    None
+                },
+                Some((row, q2)) => {
+                    proof {
+                        lemma_prefix_cat(b@, p as int, enc_len(n as nat), enc_vals(row.deep_view()));
+                        assert forall|s: Seq<Val>|
+                            row_encodable(s) && #[trigger] prefix_at(
+                                b@,
+                                p as int,
+                                enc_row(s),
+                            ) implies row.deep_view() == s by {
+                            lemma_prefix_cat(b@, p as int, enc_len(s.len()), enc_vals(s));
+                            lemma_prefix_eq(b@, p as int, enc_len(s.len()), enc_len(n as nat));
+                            assert(vals_ok(s));
+                        }
+                    }
+                    Some((row, q2))
+                },
+            }
+        },
+    }
+}
+
+fn parse_coldef(b: &[u8], p: usize) -> (r: Option<(ColDef, usize)>)
+    ensures
+        r matches Some((c, q)) ==> q == p + enc_coldef(c@).len() && prefix_at(
+            b@,
+            p as int,
+            enc_coldef(c@),
+        ) && len_ok(c@.0.len()),
+        forall|w: ColDefV|
+            len_ok(w.0.len()) && #[trigger] prefix_at(b@, p as int, enc_coldef(w)) ==> (r matches Some(
+                (c, q),
+            ) && c@ == w),
+{
+    let r1 = parse_bytes(b, p);
+    let (name, q1) = match r1 {
+        None => {
+            proof {
+                assert forall|w: ColDefV|
+                    len_ok(w.0.len()) && #[trigger] prefix_at(
+                        b@,
+                        p as int,
+                        enc_coldef(w),
+                    ) implies false by {
+                    lemma_coldef_split(b@, p as int, w);
+                }
+            }
+            return None;
+        },
+        Some(x) => x,
+    };
+    if q1 >= b.len() {
+        proof {
+            assert forall|w: ColDefV|
+                len_ok(w.0.len()) && #[trigger] prefix_at(b@, p as int, enc_coldef(w)) implies false by {
+                lemma_coldef_split(b@, p as int, w);
+            }
+        }
+        return None;
+    }
+    let tb = b[q1];
+    let ty = if tb == 0 {
+        ColType::Int
+    } else if tb == 1 {
+        ColType::Text
+    } else {
+        proof {
+            assert forall|w: ColDefV|
+                len_ok(w.0.len()) && #[trigger] prefix_at(b@, p as int, enc_coldef(w)) implies false by {
+                lemma_coldef_split(b@, p as int, w);
+                lemma_prefix_first(b@, q1 as int, enc_coltype(w.1));
+            }
+        }
+        return None;
+    };
+    let r2 = read_flag(b, q1 + 1);
+    let (nn, q2) = match r2 {
+        None => {
+            proof {
+                assert forall|w: ColDefV|
+                    len_ok(w.0.len()) && #[trigger] prefix_at(
+                        b@,
+                        p as int,
+                        enc_coldef(w),
+                    ) implies false by {
+                    lemma_coldef_split(b@, p as int, w);
+                    lemma_prefix_byte(b@, q1 + 1, flag_byte(w.2));
+                }
+            }
+            return None;
+        },
+        Some(x) => x,
+    };
+    let c = ColDef { name, ty, not_null: nn };
+    proof {
+        assert(enc_coltype(ty) =~= seq![tb]);
+        lemma_prefix_byte(b@, q1 as int, tb);
+        lemma_prefix_byte(b@, q1 + 1, flag_byte(nn));
+        lemma_coldef_split(b@, p as int, c@);
+        assert forall|w: ColDefV|
+            len_ok(w.0.len()) && #[trigger] prefix_at(b@, p as int, enc_coldef(w)) implies c@
+            == w by {
+            lemma_coldef_split(b@, p as int, w);
+            lemma_prefix_first(b@, q1 as int, enc_coltype(w.1));
+            lemma_prefix_byte(b@, q1 + 1, flag_byte(w.2));
+        }
+    }
+    Some((c, q2))
+}
+
+/// Parses `n` column definitions.
+fn parse_coldefs(b: &[u8], p: usize, n: usize) -> (r: Option<(Vec<ColDef>, usize)>)
+    requires
+        p <= b@.len(),
+    ensures
+        r matches Some((cols, q)) ==> cols.deep_view().len() == n && q == p + enc_coldefs(
+            cols.deep_view(),
+        ).len() && prefix_at(b@, p as int, enc_coldefs(cols.deep_view())) && coldefs_ok(
+            cols.deep_view(),
+        ),
+        forall|s: Seq<ColDefV>|
+            s.len() == n && coldefs_ok(s) && #[trigger] prefix_at(b@, p as int, enc_coldefs(s))
+                ==> (r matches Some((cols, q)) && cols.deep_view() == s),
+{
+    let mut cols: Vec<ColDef> = Vec::new();
+    let mut q = p;
+    let mut i: usize = 0;
+    assert(cols.deep_view() =~= Seq::<ColDefV>::empty());
+    assert(b@.subrange(p as int, p as int) =~= Seq::<u8>::empty());
+    while i < n
+        invariant
+            i <= n,
+            p <= q <= b@.len(),
+            cols.deep_view().len() == i,
+            q == p + enc_coldefs(cols.deep_view()).len(),
+            prefix_at(b@, p as int, enc_coldefs(cols.deep_view())),
+            coldefs_ok(cols.deep_view()),
+            forall|s: Seq<ColDefV>|
+                s.len() == n && coldefs_ok(s) && #[trigger] prefix_at(b@, p as int, enc_coldefs(s))
+                    ==> cols.deep_view() == s.take(i as int),
+        decreases n - i,
+    {
+        let r1 = parse_coldef(b, q);
+        match r1 {
+            None => {
+                proof {
+                    assert forall|s: Seq<ColDefV>|
+                        s.len() == n && coldefs_ok(s) && #[trigger] prefix_at(
+                            b@,
+                            p as int,
+                            enc_coldefs(s),
+                        ) implies false by {
+                        lemma_coldefs_step(b@, p as int, s, i as int);
+                        assert(len_ok(s[i as int].0.len()));
+                        assert(prefix_at(b@, q as int, enc_coldef(s[i as int])));
+                    }
+                }
+                return None;
+            },
+            Some((c, q2)) => {
+                let ghost old_dv = cols.deep_view();
+                cols.push(c);
+                proof {
+                    assert(cols.deep_view() =~= old_dv.push(c@));
+                    assert(cols.deep_view().drop_last() =~= old_dv);
+                    lemma_prefix_cat(b@, p as int, enc_coldefs(old_dv), enc_coldef(c@));
+                    assert forall|s: Seq<ColDefV>|
+                        s.len() == n && coldefs_ok(s) && #[trigger] prefix_at(
+                            b@,
+                            p as int,
+                            enc_coldefs(s),
+                        ) implies cols.deep_view() == s.take(i + 1) by {
+                        lemma_coldefs_step(b@, p as int, s, i as int);
+                        assert(len_ok(s[i as int].0.len()));
+                        assert(prefix_at(b@, q as int, enc_coldef(s[i as int])));
+                        assert(s.take(i + 1) =~= s.take(i as int).push(s[i as int]));
+                    }
+                }
+                q = q2;
+                i += 1;
+            },
+        }
+    }
+    proof {
+        assert forall|s: Seq<ColDefV>|
+            s.len() == n && coldefs_ok(s) && #[trigger] prefix_at(
+                b@,
+                p as int,
+                enc_coldefs(s),
+            ) implies cols.deep_view() == s by {
+            assert(s.take(n as int) =~= s);
+        }
+    }
+    Some((cols, q))
+}
+
+fn parse_tabledef(b: &[u8], p: usize) -> (r: Option<(TableDef, usize)>)
+    ensures
+        r matches Some((t, q)) ==> q == p + enc_tabledef(t@).len() && prefix_at(
+            b@,
+            p as int,
+            enc_tabledef(t@),
+        ) && tabledef_encodable(t@),
+        forall|w: TableDefV|
+            tabledef_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_tabledef(w)) ==> (r matches Some(
+                (t, q),
+            ) && t@ == w),
+{
+    let r1 = read_u32(b, p);
+    let (id, q1) = match r1 {
+        None => {
+            proof {
+                assert forall|w: TableDefV|
+                    tabledef_encodable(w) && #[trigger] prefix_at(
+                        b@,
+                        p as int,
+                        enc_tabledef(w),
+                    ) implies false by {
+                    lemma_tabledef_split(b@, p as int, w);
+                }
+            }
+            return None;
+        },
+        Some(x) => x,
+    };
+    proof {
+        assert forall|w: TableDefV|
+            tabledef_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_tabledef(w)) implies w.0
+            == id by {
+            lemma_tabledef_split(b@, p as int, w);
+            lemma_prefix_eq(b@, p as int, enc_u32(w.0), enc_u32(id));
+        }
+    }
+    let r2 = parse_bytes(b, q1);
+    let (name, q2) = match r2 {
+        None => {
+            proof {
+                assert forall|w: TableDefV|
+                    tabledef_encodable(w) && #[trigger] prefix_at(
+                        b@,
+                        p as int,
+                        enc_tabledef(w),
+                    ) implies false by {
+                    lemma_tabledef_split(b@, p as int, w);
+                }
+            }
+            return None;
+        },
+        Some(x) => x,
+    };
+    proof {
+        assert forall|w: TableDefV|
+            tabledef_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_tabledef(w)) implies w.1
+            == name@ by {
+            lemma_tabledef_split(b@, p as int, w);
+        }
+    }
+    let r3 = read_len(b, q2);
+    let (n, q3) = match r3 {
+        None => {
+            proof {
+                assert forall|w: TableDefV|
+                    tabledef_encodable(w) && #[trigger] prefix_at(
+                        b@,
+                        p as int,
+                        enc_tabledef(w),
+                    ) implies false by {
+                    lemma_tabledef_split(b@, p as int, w);
+                    lemma_coldefs_len(w.2);
+                    assert(prefix_at(b@, q2 as int, enc_len(w.2.len())));
+                }
+            }
+            return None;
+        },
+        Some(x) => x,
+    };
+    proof {
+        assert forall|w: TableDefV|
+            tabledef_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_tabledef(w)) implies w.2.len()
+            == n by {
+            lemma_tabledef_split(b@, p as int, w);
+            lemma_prefix_eq(b@, q2 as int, enc_len(w.2.len()), enc_len(n as nat));
+        }
+    }
+    let r4 = parse_coldefs(b, q3, n);
+    let (cols, q4) = match r4 {
+        None => {
+            proof {
+                assert forall|w: TableDefV|
+                    tabledef_encodable(w) && #[trigger] prefix_at(
+                        b@,
+                        p as int,
+                        enc_tabledef(w),
+                    ) implies false by {
+                    lemma_tabledef_split(b@, p as int, w);
+                    assert(coldefs_ok(w.2));
+                    assert(prefix_at(b@, q3 as int, enc_coldefs(w.2)));
+                }
+            }
+            return None;
+        },
+        Some(x) => x,
+    };
+    proof {
+        assert forall|w: TableDefV|
+            tabledef_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_tabledef(w)) implies w.2
+            == cols.deep_view() && prefix_at(b@, q4 as int, enc_pk(w.3)) by {
+            lemma_tabledef_split(b@, p as int, w);
+            assert(coldefs_ok(w.2));
+            assert(prefix_at(b@, q3 as int, enc_coldefs(w.2)));
+        }
+    }
+    if q4 >= b.len() {
+        proof {
+            assert forall|w: TableDefV|
+                tabledef_encodable(w) && #[trigger] prefix_at(
+                    b@,
+                    p as int,
+                    enc_tabledef(w),
+                ) implies false by {
+                lemma_pk_split(b@, q4 as int, w.3);
+            }
+        }
+        return None;
+    }
+    let pb = b[q4];
+    let (pk, q5): (Option<u32>, usize) = if pb == 0 {
+        proof {
+            lemma_prefix_byte(b@, q4 as int, 0u8);
+        }
+        (None, q4 + 1)
+    } else if pb == 1 {
+        let r5 = read_u32(b, q4 + 1);
+        match r5 {
+            None => {
+                proof {
+                    assert forall|w: TableDefV|
+                        tabledef_encodable(w) && #[trigger] prefix_at(
+                            b@,
+                            p as int,
+                            enc_tabledef(w),
+                        ) implies false by {
+                        lemma_pk_split(b@, q4 as int, w.3);
+                    }
+                }
+                return None;
+            },
+            Some((x, q)) => {
+                proof {
+                    lemma_prefix_byte(b@, q4 as int, 1u8);
+                    lemma_prefix_cat(b@, q4 as int, seq![1u8], enc_u32(x));
+                }
+                (Some(x), q)
+            },
+        }
+    } else {
+        proof {
+            assert forall|w: TableDefV|
+                tabledef_encodable(w) && #[trigger] prefix_at(
+                    b@,
+                    p as int,
+                    enc_tabledef(w),
+                ) implies false by {
+                lemma_pk_split(b@, q4 as int, w.3);
+            }
+        }
+        return None;
+    };
+    assert(prefix_at(b@, q4 as int, enc_pk(pk)) && q5 == q4 + enc_pk(pk).len());
+    let t = TableDef { id, name, cols, pk };
+    proof {
+        lemma_tabledef_split(b@, p as int, t@);
+        assert forall|w: TableDefV|
+            tabledef_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_tabledef(w)) implies t@
+            == w by {
+            lemma_pk_split(b@, q4 as int, w.3);
+            match w.3 {
+                Some(x) => {
+                    lemma_prefix_eq(b@, q4 + 1, enc_u32(x), enc_u32(pk.unwrap()));
+                },
+                None => {},
+            }
+        }
+    }
+    Some((t, q5))
+}
+
+fn parse_op_create(b: &[u8], p: usize) -> (r: Option<(LogOp, usize)>)
+    requires
+        p < b@.len(),
+        b@[p as int] == 1,
+    ensures
+        r matches Some((op, q)) ==> q == p + enc_op(op@).len() && prefix_at(
+            b@,
+            p as int,
+            enc_op(op@),
+        ) && op_encodable(op@),
+        forall|w: LogOpV|
+            op_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_op(w)) ==> (r matches Some(
+                (op, q),
+            ) && op@ == w),
+{
+    let _ = b.len();
+    let r1 = parse_tabledef(b, p + 1);
+    match r1 {
+        None => {
+            proof {
+                assert forall|w: LogOpV|
+                    op_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_op(w)) implies false by {
+                    lemma_op_split(b@, p as int, w);
+                }
+            }
+            None
+        },
+        Some((t, q)) => {
+            proof {
+                lemma_prefix_byte(b@, p as int, 1u8);
+                lemma_prefix_cat(b@, p as int, seq![1u8], enc_tabledef(t@));
+                assert forall|w: LogOpV|
+                    op_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_op(w)) implies w
+                    == LogOpV::CreateTable(t@) by {
+                    lemma_op_split(b@, p as int, w);
+                }
+            }
+            Some((LogOp::CreateTable(t), q))
+        },
+    }
+}
+
+fn parse_op_drop(b: &[u8], p: usize) -> (r: Option<(LogOp, usize)>)
+    requires
+        p < b@.len(),
+        b@[p as int] == 2,
+    ensures
+        r matches Some((op, q)) ==> q == p + enc_op(op@).len() && prefix_at(
+            b@,
+            p as int,
+            enc_op(op@),
+        ) && op_encodable(op@),
+        forall|w: LogOpV|
+            op_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_op(w)) ==> (r matches Some(
+                (op, q),
+            ) && op@ == w),
+{
+    let _ = b.len();
+    let r1 = read_u32(b, p + 1);
+    match r1 {
+        None => {
+            proof {
+                assert forall|w: LogOpV|
+                    op_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_op(w)) implies false by {
+                    lemma_op_split(b@, p as int, w);
+                }
+            }
+            None
+        },
+        Some((t, q)) => {
+            proof {
+                lemma_prefix_byte(b@, p as int, 2u8);
+                lemma_prefix_cat(b@, p as int, seq![2u8], enc_u32(t));
+                assert forall|w: LogOpV|
+                    op_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_op(w)) implies w
+                    == LogOpV::DropTable(t) by {
+                    lemma_op_split(b@, p as int, w);
+                    match w {
+                        LogOpV::DropTable(t2) => {
+                            lemma_prefix_eq(b@, p + 1, enc_u32(t2), enc_u32(t));
+                        },
+                        _ => {},
+                    }
+                }
+            }
+            Some((LogOp::DropTable { table: t }, q))
+        },
+    }
+}
+
+fn parse_op_put(b: &[u8], p: usize) -> (r: Option<(LogOp, usize)>)
+    requires
+        p < b@.len(),
+        b@[p as int] == 3,
+    ensures
+        r matches Some((op, q)) ==> q == p + enc_op(op@).len() && prefix_at(
+            b@,
+            p as int,
+            enc_op(op@),
+        ) && op_encodable(op@),
+        forall|w: LogOpV|
+            op_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_op(w)) ==> (r matches Some(
+                (op, q),
+            ) && op@ == w),
+{
+    let _ = b.len();
+    let r1 = read_u32(b, p + 1);
+    let (t, q1) = match r1 {
+        None => {
+            proof {
+                assert forall|w: LogOpV|
+                    op_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_op(w)) implies false by {
+                    lemma_op_split(b@, p as int, w);
+                }
+            }
+            return None;
+        },
+        Some(x) => x,
+    };
+    let r2 = read_u64(b, q1);
+    let (x, q2) = match r2 {
+        None => {
+            proof {
+                assert forall|w: LogOpV|
+                    op_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_op(w)) implies false by {
+                    lemma_op_split(b@, p as int, w);
+                }
+            }
+            return None;
+        },
+        Some(y) => y,
+    };
+    let k = bits_to_i64(x);
+    let r3 = parse_row(b, q2);
+    let (row, q3) = match r3 {
+        None => {
+            proof {
+                assert forall|w: LogOpV|
+                    op_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_op(w)) implies false by {
+                    lemma_op_split(b@, p as int, w);
+                    match w {
+                        LogOpV::Put(_, _, rw) => {
+                            assert(prefix_at(b@, q2 as int, enc_row(rw)));
+                        },
+                        _ => {},
+                    }
+                }
+            }
+            return None;
+        },
+        Some(y) => y,
+    };
+    proof {
+        lemma_prefix_byte(b@, p as int, 3u8);
+        lemma_prefix_cat4(b@, p as int, seq![3u8], enc_u32(t), enc_i64(k), enc_row(row.deep_view()));
+        assert forall|w: LogOpV|
+            op_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_op(w)) implies w
+            == LogOpV::Put(t, k, row.deep_view()) by {
+            lemma_op_split(b@, p as int, w);
+            match w {
+                LogOpV::Put(t2, k2, rw) => {
+                    lemma_prefix_eq(b@, p + 1, enc_u32(t2), enc_u32(t));
+                    lemma_prefix_eq(b@, p + 5, enc_i64(k2), enc_u64(x));
+                    lemma_i64_bits_inj(k2, k);
+                    assert(prefix_at(b@, q2 as int, enc_row(rw)));
+                },
+                _ => {},
+            }
+        }
+    }
+    Some((LogOp::Put { table: t, key: k, row }, q3))
+}
+
+fn parse_op_del(b: &[u8], p: usize) -> (r: Option<(LogOp, usize)>)
+    requires
+        p < b@.len(),
+        b@[p as int] == 4,
+    ensures
+        r matches Some((op, q)) ==> q == p + enc_op(op@).len() && prefix_at(
+            b@,
+            p as int,
+            enc_op(op@),
+        ) && op_encodable(op@),
+        forall|w: LogOpV|
+            op_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_op(w)) ==> (r matches Some(
+                (op, q),
+            ) && op@ == w),
+{
+    let _ = b.len();
+    let r1 = read_u32(b, p + 1);
+    let (t, q1) = match r1 {
+        None => {
+            proof {
+                assert forall|w: LogOpV|
+                    op_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_op(w)) implies false by {
+                    lemma_op_split(b@, p as int, w);
+                }
+            }
+            return None;
+        },
+        Some(x) => x,
+    };
+    let r2 = read_u64(b, q1);
+    let (x, q2) = match r2 {
+        None => {
+            proof {
+                assert forall|w: LogOpV|
+                    op_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_op(w)) implies false by {
+                    lemma_op_split(b@, p as int, w);
+                }
+            }
+            return None;
+        },
+        Some(y) => y,
+    };
+    let k = bits_to_i64(x);
+    proof {
+        lemma_prefix_byte(b@, p as int, 4u8);
+        lemma_prefix_cat3(b@, p as int, seq![4u8], enc_u32(t), enc_i64(k));
+        assert forall|w: LogOpV|
+            op_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_op(w)) implies w
+            == LogOpV::Del(t, k) by {
+            lemma_op_split(b@, p as int, w);
+            match w {
+                LogOpV::Del(t2, k2) => {
+                    lemma_prefix_eq(b@, p + 1, enc_u32(t2), enc_u32(t));
+                    lemma_prefix_eq(b@, p + 5, enc_i64(k2), enc_u64(x));
+                    lemma_i64_bits_inj(k2, k);
+                },
+                _ => {},
+            }
+        }
+    }
+    Some((LogOp::Del { table: t, key: k }, q2))
+}
+
+fn parse_op(b: &[u8], p: usize) -> (r: Option<(LogOp, usize)>)
+    ensures
+        r matches Some((op, q)) ==> q == p + enc_op(op@).len() && prefix_at(
+            b@,
+            p as int,
+            enc_op(op@),
+        ) && op_encodable(op@),
+        forall|w: LogOpV|
+            op_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_op(w)) ==> (r matches Some(
+                (op, q),
+            ) && op@ == w),
+{
+    if p >= b.len() {
+        proof {
+            assert forall|w: LogOpV|
+                op_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_op(w)) implies false by {
+                lemma_op_split(b@, p as int, w);
+            }
+        }
+        return None;
+    }
+    let tag = b[p];
+    if tag == 1 {
+        parse_op_create(b, p)
+    } else if tag == 2 {
+        parse_op_drop(b, p)
+    } else if tag == 3 {
+        parse_op_put(b, p)
+    } else if tag == 4 {
+        parse_op_del(b, p)
+    } else {
+        proof {
+            assert forall|w: LogOpV|
+                op_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_op(w)) implies false by {
+                lemma_op_split(b@, p as int, w);
+            }
+        }
+        None
+    }
+}
+
+/// Parses `n` operations.
+fn parse_ops(b: &[u8], p: usize, n: usize) -> (r: Option<(Vec<LogOp>, usize)>)
+    requires
+        p <= b@.len(),
+    ensures
+        r matches Some((ops, q)) ==> ops.deep_view().len() == n && q == p + enc_ops(
+            ops.deep_view(),
+        ).len() && prefix_at(b@, p as int, enc_ops(ops.deep_view())) && ops_ok(ops.deep_view()),
+        forall|s: Seq<LogOpV>|
+            s.len() == n && ops_ok(s) && #[trigger] prefix_at(b@, p as int, enc_ops(s)) ==> (r matches Some(
+                (ops, q),
+            ) && ops.deep_view() == s),
+{
+    let mut ops: Vec<LogOp> = Vec::new();
+    let mut q = p;
+    let mut i: usize = 0;
+    assert(ops.deep_view() =~= Seq::<LogOpV>::empty());
+    assert(b@.subrange(p as int, p as int) =~= Seq::<u8>::empty());
+    while i < n
+        invariant
+            i <= n,
+            p <= q <= b@.len(),
+            ops.deep_view().len() == i,
+            q == p + enc_ops(ops.deep_view()).len(),
+            prefix_at(b@, p as int, enc_ops(ops.deep_view())),
+            ops_ok(ops.deep_view()),
+            forall|s: Seq<LogOpV>|
+                s.len() == n && ops_ok(s) && #[trigger] prefix_at(b@, p as int, enc_ops(s))
+                    ==> ops.deep_view() == s.take(i as int),
+        decreases n - i,
+    {
+        let r1 = parse_op(b, q);
+        match r1 {
+            None => {
+                proof {
+                    assert forall|s: Seq<LogOpV>|
+                        s.len() == n && ops_ok(s) && #[trigger] prefix_at(
+                            b@,
+                            p as int,
+                            enc_ops(s),
+                        ) implies false by {
+                        lemma_ops_step(b@, p as int, s, i as int);
+                        assert(op_encodable(s[i as int]));
+                        assert(prefix_at(b@, q as int, enc_op(s[i as int])));
+                    }
+                }
+                return None;
+            },
+            Some((op, q2)) => {
+                let ghost old_dv = ops.deep_view();
+                ops.push(op);
+                proof {
+                    assert(ops.deep_view() =~= old_dv.push(op@));
+                    assert(ops.deep_view().drop_last() =~= old_dv);
+                    lemma_prefix_cat(b@, p as int, enc_ops(old_dv), enc_op(op@));
+                    assert forall|s: Seq<LogOpV>|
+                        s.len() == n && ops_ok(s) && #[trigger] prefix_at(
+                            b@,
+                            p as int,
+                            enc_ops(s),
+                        ) implies ops.deep_view() == s.take(i + 1) by {
+                        lemma_ops_step(b@, p as int, s, i as int);
+                        assert(op_encodable(s[i as int]));
+                        assert(prefix_at(b@, q as int, enc_op(s[i as int])));
+                        assert(s.take(i + 1) =~= s.take(i as int).push(s[i as int]));
+                    }
+                }
+                q = q2;
+                i += 1;
+            },
+        }
+    }
+    proof {
+        assert forall|s: Seq<LogOpV>|
+            s.len() == n && ops_ok(s) && #[trigger] prefix_at(
+                b@,
+                p as int,
+                enc_ops(s),
+            ) implies ops.deep_view() == s by {
+            assert(s.take(n as int) =~= s);
+        }
+    }
+    Some((ops, q))
+}
+
+/// Exact inverse of `enc_record` on encodable records.
+pub fn decode_record(b: &[u8]) -> (r: Option<EpochRecord>)
+    ensures
+        r matches Some(rec) ==> enc_record(rec@) == b@ && record_encodable(rec@),
+        forall|rv: RecordV|
+            record_encodable(rv) && #[trigger] enc_record(rv) == b@ ==> (r matches Some(rec)
+                && rec@ == rv),
+{
+    proof {
+        lemma_prefix_whole(b@);
+        assert forall|rv: RecordV| #[trigger] enc_record(rv) == b@ implies prefix_at(
+            b@,
+            0,
+            enc_u64(rv.0),
+        ) && prefix_at(b@, 8, enc_len(rv.1.len())) && prefix_at(b@, 16, enc_ops(rv.1)) && b@.len()
+            == 16 + enc_ops(rv.1).len() by {
+            lemma_record_split(b@, rv);
+        }
+    }
+    let r1 = read_u64(b, 0);
+    let (epoch, q1) = match r1 {
+        None => {
+            return None;
+        },
+        Some(x) => x,
+    };
+    let r2 = read_len(b, q1);
+    let (n, q2) = match r2 {
+        None => {
+            proof {
+                assert forall|rv: RecordV|
+                    record_encodable(rv) && #[trigger] enc_record(rv) == b@ implies false by {
+                    lemma_ops_len(rv.1);
+                    assert(prefix_at(b@, 8, enc_len(rv.1.len())));
+                }
+            }
+            return None;
+        },
+        Some(x) => x,
+    };
+    let r3 = parse_ops(b, q2, n);
+    let (ops, q3) = match r3 {
+        None => {
+            proof {
+                assert forall|rv: RecordV|
+                    record_encodable(rv) && #[trigger] enc_record(rv) == b@ implies false by {
+                    lemma_prefix_eq(b@, 8, enc_len(rv.1.len()), enc_len(n as nat));
+                    assert(ops_ok(rv.1));
+                    assert(prefix_at(b@, 16, enc_ops(rv.1)));
+                }
+            }
+            return None;
+        },
+        Some(x) => x,
+    };
+    if q3 != b.len() {
+        proof {
+            assert forall|rv: RecordV|
+                record_encodable(rv) && #[trigger] enc_record(rv) == b@ implies false by {
+                lemma_prefix_eq(b@, 8, enc_len(rv.1.len()), enc_len(n as nat));
+                assert(ops_ok(rv.1));
+                assert(prefix_at(b@, 16, enc_ops(rv.1)));
+            }
+        }
+        return None;
+    }
+    let rec = EpochRecord { epoch, ops };
+    proof {
+        lemma_record_split(b@, rec@);
+        assert(b@.subrange(0, b@.len() as int) =~= b@);
+        assert forall|rv: RecordV|
+            record_encodable(rv) && #[trigger] enc_record(rv) == b@ implies rec@ == rv by {
+            lemma_prefix_eq(b@, 0, enc_u64(rv.0), enc_u64(epoch));
+            lemma_prefix_eq(b@, 8, enc_len(rv.1.len()), enc_len(n as nat));
+            assert(ops_ok(rv.1));
+            assert(prefix_at(b@, 16, enc_ops(rv.1)));
+        }
+    }
+    Some(rec)
+}
+
+} // verus!
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> EpochRecord {
+        EpochRecord {
+            epoch: 0x0102_0304_0506_0708,
+            ops: vec![
+                LogOp::CreateTable(TableDef {
+                    id: 7,
+                    name: b"users".to_vec(),
+                    cols: vec![
+                        ColDef { name: b"id".to_vec(), ty: ColType::Int, not_null: true },
+                        ColDef { name: b"name".to_vec(), ty: ColType::Text, not_null: false },
+                    ],
+                    pk: Some(0),
+                }),
+                LogOp::CreateTable(TableDef { id: 8, name: vec![], cols: vec![], pk: None }),
+                LogOp::Put {
+                    table: 7,
+                    key: -5,
+                    row: vec![
+                        Value::Int(-5),
+                        Value::Text(b"bob".to_vec()),
+                        Value::Text(vec![]),
+                        Value::Null,
+                        Value::Bool(true),
+                        Value::Bool(false),
+                        Value::Int(i64::MIN),
+                        Value::Int(i64::MAX),
+                    ],
+                },
+                LogOp::Put { table: 8, key: 0, row: vec![] },
+                LogOp::Del { table: 7, key: i64::MIN },
+                LogOp::DropTable { table: 8 },
+            ],
+        }
+    }
+
+    fn enc(r: &EpochRecord) -> Vec<u8> {
+        let mut v = Vec::new();
+        encode_record(r, &mut v);
+        v
+    }
+
+    fn one_op(op: LogOp) -> Vec<u8> {
+        enc(&EpochRecord { epoch: 1, ops: vec![op] })
+    }
+
+    #[test]
+    fn roundtrip() {
+        let r = sample();
+        let b = enc(&r);
+        let d = decode_record(&b).expect("valid encoding decodes");
+        assert_eq!(d.epoch, r.epoch);
+        assert_eq!(d.ops.len(), r.ops.len());
+        match (&d.ops[0], &d.ops[2]) {
+            (LogOp::CreateTable(t), LogOp::Put { table, key, row }) => {
+                assert_eq!((t.id, t.name.as_slice(), t.cols.len(), t.pk), (7, &b"users"[..], 2, Some(0)));
+                assert_eq!(t.cols[1].name, b"name".to_vec());
+                assert_eq!(t.cols[1].ty, ColType::Text);
+                assert!(t.cols[0].not_null && !t.cols[1].not_null);
+                assert_eq!((*table, *key), (7, -5));
+                assert_eq!(row[1], Value::Text(b"bob".to_vec()));
+                assert_eq!(row[6], Value::Int(i64::MIN));
+                assert_eq!(row[4], Value::Bool(true));
+            },
+            _ => panic!("wrong op kinds"),
+        }
+        // Re-encoding the decoded record gives the same bytes.
+        assert_eq!(enc(&d), b);
+
+        let empty = EpochRecord { epoch: 0, ops: vec![] };
+        let b = enc(&empty);
+        assert_eq!(b.len(), 16);
+        assert_eq!(enc(&decode_record(&b).unwrap()), b);
+    }
+
+    #[test]
+    fn encode_appends() {
+        let r = sample();
+        let mut v = vec![9u8, 9];
+        encode_record(&r, &mut v);
+        encode_record(&r, &mut v);
+        let one = enc(&r);
+        assert_eq!(&v[..2], &[9, 9]);
+        assert_eq!(&v[2..2 + one.len()], &one[..]);
+        assert_eq!(&v[2 + one.len()..], &one[..]);
+    }
+
+    #[test]
+    fn rejects_trailing_and_truncated() {
+        let b = enc(&sample());
+        let mut t = b.clone();
+        t.push(0);
+        assert!(decode_record(&t).is_none());
+        for n in 0..b.len() {
+            assert!(decode_record(&b[..n]).is_none(), "prefix of length {n} accepted");
+        }
+    }
+
+    #[test]
+    fn rejects_bad_tags_and_flags() {
+        // epoch(8) count(8) op-tag(1) ...
+        let mut b = one_op(LogOp::Del { table: 1, key: 2 });
+        assert!(decode_record(&b).is_some());
+        for tag in [0u8, 5, 255] {
+            b[16] = tag;
+            assert!(decode_record(&b).is_none(), "op tag {tag} accepted");
+        }
+
+        // Put: op-tag(1) table(4) key(8) row-len(8) value-tag(1) payload
+        let base = one_op(LogOp::Put { table: 1, key: 2, row: vec![Value::Bool(true)] });
+        assert!(decode_record(&base).is_some());
+        let vt = 16 + 1 + 4 + 8 + 8;
+        assert_eq!(base[vt], 3);
+        for tag in [4u8, 200] {
+            let mut b = base.clone();
+            b[vt] = tag;
+            assert!(decode_record(&b).is_none(), "value tag {tag} accepted");
+        }
+        let mut b = base.clone();
+        b[vt + 1] = 2; // bool byte must be 0 or 1
+        assert!(decode_record(&b).is_none());
+
+        // CreateTable: op-tag(1) id(4) name-len(8) name(1) ncols(8)
+        //   col: name-len(8) name(1) coltype(1) not-null(1)   then pk tag
+        let base = one_op(LogOp::CreateTable(TableDef {
+            id: 3,
+            name: b"t".to_vec(),
+            cols: vec![ColDef { name: b"c".to_vec(), ty: ColType::Int, not_null: true }],
+            pk: None,
+        }));
+        assert!(decode_record(&base).is_some());
+        let col = 16 + 1 + 4 + 8 + 1 + 8;
+        let ty = col + 8 + 1;
+        let nn = ty + 1;
+        let pk = nn + 1;
+        assert_eq!((base[ty], base[nn], base[pk]), (0, 1, 0));
+        assert_eq!(pk + 1, base.len());
+        for (at, v) in [(ty, 2u8), (nn, 2), (pk, 2), (pk, 1)] {
+            let mut b = base.clone();
+            b[at] = v;
+            assert!(decode_record(&b).is_none(), "byte {at} = {v} accepted");
+        }
+
+        // A huge count must be rejected without allocating.
+        let mut b = enc(&EpochRecord { epoch: 1, ops: vec![] });
+        b[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(decode_record(&b).is_none());
+    }
+}

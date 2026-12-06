@@ -1,0 +1,583 @@
+//! Differential testing against SQLite.
+//!
+//! Random data, random DML and random queries over the supported subset are
+//! run on ClankDB and on SQLite; results must agree. The generator avoids
+//! the documented semantic differences:
+//! * SQLite's type affinity (ClankDB is strictly typed): no mixed-type
+//!   comparisons, arithmetic or stores;
+//! * division/modulo by zero (SQLite yields NULL, ClankDB errors);
+//! * booleans (SQLite has none): ClankDB booleans are compared as 0/1;
+//! * ambiguous names: join queries qualify every column;
+//! * row order: unordered results are compared as multisets, and every
+//!   ORDER BY ends in columns that identify an output row;
+//! * key changes in UPDATE (SQLite checks uniqueness row by row, ClankDB on
+//!   the final state) and auto row ids after deletes.
+use clank::vfs::{SimRng, SimVfs, Vfs};
+use clank::{Database, Options, Value};
+use rusqlite::types::ValueRef;
+use std::sync::Arc;
+
+/// The columns a generated expression may use, and the FROM clause they
+/// come from.
+#[derive(Clone)]
+struct Cols {
+    from: &'static str,
+    ints: &'static [&'static str],
+    texts: &'static [&'static str],
+    /// Integer primary-key columns (for key-range predicates).
+    keys: &'static [&'static str],
+    /// Columns that together identify an output row: a sort tail that
+    /// makes ORDER BY a total order.
+    unique: &'static [&'static str],
+    stars: &'static [&'static str],
+}
+
+const T: Cols = Cols {
+    from: "t",
+    ints: &["id", "a", "b", "a", "b"],
+    texts: &["s"],
+    keys: &["id"],
+    unique: &["id"],
+    stars: &["*"],
+};
+
+const U: Cols = Cols { from: "u", ints: &["id", "tid", "c", "c"], texts: &["s"], keys: &["id"], unique: &["id"], stars: &["*"] };
+
+const TU_INTS: &[&str] = &["t.id", "t.a", "t.b", "u.tid", "u.c", "t.a", "u.c"];
+const TU_TEXTS: &[&str] = &["t.s", "u.s"];
+const TU_KEYS: &[&str] = &["t.id", "u.id"];
+const TU_STARS: &[&str] = &["*", "t.*", "u.*"];
+
+/// Two-table FROM forms over `t` and `u`: inner, LEFT and comma joins, with
+/// equi keys, non-unique keys, ON conjuncts on one side only (pushdown into
+/// the right input of a LEFT JOIN, or a residual that must not filter the
+/// left input) and non-equi residuals.
+const TU_FROMS: &[&str] = &[
+    "t JOIN u ON t.id = u.tid",
+    "t LEFT JOIN u ON t.id = u.tid",
+    "t INNER JOIN u ON u.tid = t.id",
+    "t JOIN u ON t.a = u.c",
+    "t LEFT JOIN u ON t.a = u.c",
+    "t LEFT JOIN u ON t.a = u.c AND u.c > 0",
+    "t LEFT JOIN u ON t.id = u.tid AND t.a > 0",
+    "t LEFT JOIN u ON u.tid = t.id AND u.s IS NOT NULL AND t.b < u.c",
+    "t JOIN u ON t.id < u.tid + 3 AND t.b = u.c",
+    "t LEFT JOIN u ON t.b - u.c > 10",
+    "t JOIN u ON t.a = u.c AND t.b = u.tid",
+    "t, u",
+    "t CROSS JOIN u",
+];
+
+fn tu(from: &'static str) -> Cols {
+    Cols { from, ints: TU_INTS, texts: TU_TEXTS, keys: TU_KEYS, unique: &["t.id", "u.id"], stars: TU_STARS }
+}
+
+const OTHER_JOINS: &[Cols] = &[
+    Cols {
+        from: "u LEFT JOIN t ON u.tid = t.id",
+        ints: TU_INTS,
+        texts: TU_TEXTS,
+        keys: TU_KEYS,
+        unique: &["u.id", "t.id"],
+        stars: TU_STARS,
+    },
+    Cols {
+        from: "t AS x JOIN t AS y ON x.a = y.b",
+        ints: &["x.id", "x.a", "x.b", "y.id", "y.a", "y.b"],
+        texts: &["x.s", "y.s"],
+        keys: &["x.id", "y.id"],
+        unique: &["x.id", "y.id"],
+        stars: &["*", "x.*", "y.*"],
+    },
+    Cols {
+        from: "t AS x LEFT JOIN t AS y ON y.id = x.a",
+        ints: &["x.id", "x.a", "x.b", "y.id", "y.a", "y.b"],
+        texts: &["x.s", "y.s"],
+        keys: &["x.id", "y.id"],
+        unique: &["x.id", "y.id"],
+        stars: &["*", "x.*", "y.*"],
+    },
+    Cols {
+        from: "t JOIN u ON t.id = u.tid LEFT JOIN t AS t2 ON t2.id = u.c",
+        ints: &["t.id", "t.a", "u.tid", "u.c", "t2.id", "t2.b"],
+        texts: &["t.s", "u.s", "t2.s"],
+        keys: &["t.id", "u.id", "t2.id"],
+        unique: &["t.id", "u.id", "t2.id"],
+        stars: &["*", "t2.*", "u.*"],
+    },
+    Cols {
+        from: "t LEFT JOIN u ON t.id = u.tid JOIN t AS t2 ON t2.a = u.c OR t2.a IS NULL",
+        ints: &["t.id", "t.a", "u.tid", "u.c", "t2.id", "t2.b"],
+        texts: &["t.s", "u.s", "t2.s"],
+        keys: &["t.id", "u.id", "t2.id"],
+        unique: &["t.id", "u.id", "t2.id"],
+        stars: &["*", "t.*", "u.*"],
+    },
+];
+
+struct G {
+    rng: SimRng,
+    cols: Cols,
+}
+
+impl G {
+    fn n(&mut self, k: u64) -> u64 {
+        self.rng.below(k)
+    }
+    fn col(&mut self, v: &'static [&'static str]) -> &'static str {
+        v[self.n(v.len() as u64) as usize]
+    }
+    fn int_col(&mut self) -> &'static str {
+        self.col(self.cols.ints)
+    }
+    fn text_col(&mut self) -> &'static str {
+        self.col(self.cols.texts)
+    }
+    fn pick<'a>(&mut self, v: &[&'a str]) -> &'a str {
+        v[self.n(v.len() as u64) as usize]
+    }
+    fn small(&mut self) -> i64 {
+        self.n(101) as i64 - 50
+    }
+    fn int_lit(&mut self) -> String {
+        let v = self.small();
+        if v < 0 {
+            format!("({v})")
+        } else {
+            v.to_string()
+        }
+    }
+    fn text_lit(&mut self) -> String {
+        format!("'{}'", self.pick(&["", "a", "ab", "abc", "b", "ba", "zz", "Q", "a b"]))
+    }
+
+    /// Integer-valued expression (may be NULL).
+    fn int_expr(&mut self, depth: u32) -> String {
+        if depth == 0 {
+            return match self.n(10) {
+                0..=5 => self.int_col().to_string(),
+                6 => "NULL".into(),
+                _ => self.int_lit(),
+            };
+        }
+        match self.n(9) {
+            0 => format!("({} + {})", self.int_expr(depth - 1), self.int_expr(depth - 1)),
+            1 => format!("({} - {})", self.int_expr(depth - 1), self.int_expr(depth - 1)),
+            2 => format!("({} * {})", self.int_expr(depth - 1), self.int_expr(depth - 1)),
+            3 => {
+                let d = 1 + self.n(9) as i64;
+                let d = if self.n(2) == 0 { d } else { -d };
+                let op = self.pick(&["/", "%"]);
+                format!("({} {op} ({d}))", self.int_expr(depth - 1))
+            },
+            4 => format!("(-{})", self.int_expr(depth - 1)),
+            _ => self.int_expr(0),
+        }
+    }
+
+    fn text_expr(&mut self) -> String {
+        match self.n(5) {
+            0 | 1 => self.text_col().into(),
+            2 => self.text_lit(),
+            3 => format!("({} || {})", self.text_col(), self.text_lit()),
+            _ => "NULL".into(),
+        }
+    }
+
+    fn cmp(&mut self) -> &'static str {
+        self.pick(&["=", "<>", "<", "<=", ">", ">="])
+    }
+
+    fn pred(&mut self, depth: u32) -> String {
+        let leaf = |g: &mut G| -> String {
+            match g.n(9) {
+                0..=2 => {
+                    let op = g.cmp();
+                    format!("{} {op} {}", g.int_expr(1), g.int_expr(1))
+                },
+                3 => {
+                    let op = g.cmp();
+                    format!("{} {op} {}", g.text_expr(), g.text_lit())
+                },
+                4 => {
+                    let c = if g.n(3) == 0 { g.text_col() } else { g.int_col() };
+                    format!("{c} IS {}NULL", g.pick(&["", "NOT "]))
+                },
+                5 => {
+                    let lo = g.n(80) as i64;
+                    format!("{} BETWEEN {lo} AND {}", g.col(g.cols.keys), lo + g.n(30) as i64)
+                },
+                6 => format!("{} {} {}", g.col(g.cols.keys), g.cmp(), g.n(80)),
+                7 => format!("{} IN ({}, {}, {})", g.int_col(), g.int_lit(), g.int_lit(), g.int_lit()),
+                _ => format!("{} = {}", g.col(g.cols.keys), g.n(80)),
+            }
+        };
+        if depth == 0 {
+            return leaf(self);
+        }
+        match self.n(6) {
+            0 => format!("({} AND {})", self.pred(depth - 1), self.pred(depth - 1)),
+            1 => format!("({} OR {})", self.pred(depth - 1), self.pred(depth - 1)),
+            2 => format!("(NOT {})", self.pred(depth - 1)),
+            _ => leaf(self),
+        }
+    }
+
+    /// A random query: (SQL, whether the row order is determined).
+    fn query(&mut self) -> (String, bool) {
+        self.cols = match self.n(8) {
+            0..=3 => T,
+            4 => U,
+            5 | 6 => tu(TU_FROMS[self.n(TU_FROMS.len() as u64) as usize]),
+            _ => OTHER_JOINS[self.n(OTHER_JOINS.len() as u64) as usize].clone(),
+        };
+        let from = self.cols.from;
+        let wh = if self.n(5) == 0 { String::new() } else { format!(" WHERE {}", self.pred(2)) };
+        match self.n(10) {
+            // Projection, possibly ordered by a unique key and limited.
+            0..=3 => {
+                let k = 1 + self.n(3);
+                let items: Vec<String> = (0..k)
+                    .map(|_| match self.n(5) {
+                        0 => self.int_expr(2),
+                        1 => self.text_expr(),
+                        2 => self.pred(1),
+                        3 => self.col(self.cols.stars).to_string(),
+                        _ => self.int_col().to_string(),
+                    })
+                    .collect();
+                let mut q = format!("SELECT {} FROM {from}{wh}", items.join(", "));
+                let ordered = self.n(2) == 0;
+                if ordered {
+                    let first = match self.n(3) {
+                        0 => self.text_col().to_string(),
+                        1 => format!("{} + {}", self.int_col(), self.int_col()),
+                        _ => self.int_col().to_string(),
+                    };
+                    let dir = self.pick(&["", " DESC", " ASC"]);
+                    q += &format!(" ORDER BY {first}{dir}");
+                    for u in self.cols.unique {
+                        q += &format!(", {u}{}", self.pick(&["", " DESC"]));
+                    }
+                    q += &self.limit();
+                }
+                (q, ordered)
+            },
+            // DISTINCT over low-cardinality outputs, possibly ordered by
+            // every output column (a total order on distinct rows).
+            4 | 5 => {
+                let k = 1 + self.n(3);
+                let items: Vec<String> = (0..k)
+                    .map(|_| match self.n(6) {
+                        0 => format!("{} % 3", self.int_col()),
+                        1 => self.text_col().to_string(),
+                        2 => format!("{} IS NULL", self.int_col()),
+                        3 => format!("{} > 0", self.int_col()),
+                        4 => self.int_col().to_string(),
+                        _ => self.col(self.cols.stars).to_string(),
+                    })
+                    .collect();
+                let mut q = format!("SELECT DISTINCT {} FROM {from}{wh}", items.join(", "));
+                let ordered = !items.iter().any(|i| i.ends_with('*')) && self.n(2) == 0;
+                if ordered {
+                    let ob: Vec<String> =
+                        (1..=k).map(|i| format!("{i}{}", self.pick(&["", " DESC", " ASC"]))).collect();
+                    q += &format!(" ORDER BY {}", ob.join(", "));
+                    q += &self.limit();
+                }
+                (q, ordered)
+            },
+            // Global aggregate, possibly with HAVING.
+            6 => {
+                let aggs = self.aggs();
+                let hv = if self.n(3) == 0 { format!(" HAVING {}", self.having(None)) } else { String::new() };
+                (format!("SELECT {aggs} FROM {from}{wh}{hv}"), true)
+            },
+            // Grouped aggregate, possibly with HAVING.
+            _ => {
+                let g = match self.n(5) {
+                    0 => self.int_col().to_string(),
+                    1 => self.text_col().to_string(),
+                    2 => format!("{} % 5", self.int_col()),
+                    3 => format!("{} > 0", self.int_col()),
+                    _ => format!("{} IS NULL", self.int_col()),
+                };
+                let aggs = self.aggs();
+                let hv = if self.n(2) == 0 { format!(" HAVING {}", self.having(Some(&g))) } else { String::new() };
+                let ordered = self.n(2) == 0;
+                let ob = if ordered { " ORDER BY 1" } else { "" };
+                (format!("SELECT {g}, {aggs} FROM {from}{wh} GROUP BY {g}{hv}{ob}"), ordered)
+            },
+        }
+    }
+
+    fn limit(&mut self) -> String {
+        let mut q = String::new();
+        if self.n(2) == 0 {
+            q += &format!(" LIMIT {}", self.n(20));
+            if self.n(2) == 0 {
+                q += &format!(" OFFSET {}", self.n(10));
+            }
+        }
+        q
+    }
+
+    /// A HAVING predicate: aggregates, and the group key `g` if any.
+    fn having(&mut self, g: Option<&str>) -> String {
+        let leaf = |s: &mut G| -> String {
+            match s.n(if g.is_some() { 6 } else { 5 }) {
+                0 => format!("count(*) > {}", s.n(4)),
+                1 => format!("sum({}) {} {}", s.int_col(), s.cmp(), s.int_lit()),
+                2 => format!("max({}) {} {}", s.int_col(), s.cmp(), s.int_lit()),
+                3 => format!("min({}) {} {}", s.text_col(), s.cmp(), s.text_lit()),
+                4 => format!("count(DISTINCT {}) >= {}", s.int_col(), s.n(3)),
+                _ => format!("({}) IS NOT NULL", g.unwrap()),
+            }
+        };
+        match self.n(4) {
+            0 => format!("({} AND {})", leaf(self), leaf(self)),
+            1 => format!("({} OR {})", leaf(self), leaf(self)),
+            _ => leaf(self),
+        }
+    }
+
+    fn aggs(&mut self) -> String {
+        let k = 1 + self.n(3);
+        (0..k)
+            .map(|_| {
+                let f = self.pick(&["count", "sum", "min", "max"]);
+                match self.n(6) {
+                    0 => "count(*)".to_string(),
+                    1 => format!("{f}(DISTINCT {})", self.int_col()),
+                    2 if f != "sum" => format!("{f}({})", self.text_col()),
+                    _ => format!("{f}({})", self.int_expr(1)),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// A random DML statement and the table it changes.
+    fn dml(&mut self) -> (String, &'static str) {
+        let on_u = self.n(3) == 0;
+        self.cols = if on_u { U } else { T };
+        let tbl = self.cols.from;
+        let sql = match self.n(6) {
+            0..=2 => {
+                let rows: Vec<String> = (0..1 + self.n(4))
+                    .map(|_| {
+                        let x = if self.n(6) == 0 { "NULL".into() } else { self.int_lit() };
+                        let y = if self.n(6) == 0 {
+                            "NULL".into()
+                        } else if on_u {
+                            // Mostly existing t ids, so joins match.
+                            self.n(100).to_string()
+                        } else {
+                            self.int_lit()
+                        };
+                        let s = if self.n(6) == 0 { "NULL".into() } else { self.text_lit() };
+                        if on_u {
+                            format!("({}, {y}, {x}, {s})", self.n(100))
+                        } else {
+                            format!("({}, {x}, {y}, {s})", self.n(100))
+                        }
+                    })
+                    .collect();
+                format!("INSERT INTO {tbl} VALUES {}", rows.join(", "))
+            },
+            3 | 4 => {
+                let set = match (on_u, self.n(4)) {
+                    (false, 0) => format!("a = a + {}", self.int_lit()),
+                    (false, 1) => "b = a - b".to_string(),
+                    (false, 2) => format!("s = {}", self.text_lit()),
+                    (false, _) => format!("a = b, b = {}", self.int_lit()),
+                    (true, 0) => format!("c = c + {}", self.int_lit()),
+                    (true, 1) => format!("tid = {}", self.n(100)),
+                    (true, 2) => format!("s = {}", self.text_lit()),
+                    (true, _) => "c = tid, tid = c".to_string(),
+                };
+                format!("UPDATE {tbl} SET {set} WHERE {}", self.pred(1))
+            },
+            _ => format!("DELETE FROM {tbl} WHERE {}", self.pred(1)),
+        };
+        (sql, tbl)
+    }
+}
+
+fn norm_clank(v: &Value) -> Value {
+    match v {
+        Value::Bool(b) => Value::Int(*b as i64),
+        other => other.clone(),
+    }
+}
+
+fn sqlite_rows(c: &rusqlite::Connection, sql: &str) -> rusqlite::Result<Vec<Vec<Value>>> {
+    let mut st = c.prepare(sql)?;
+    let n = st.column_count();
+    let mut rows = st.query([])?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        let mut row = Vec::with_capacity(n);
+        for i in 0..n {
+            row.push(match r.get_ref(i)? {
+                ValueRef::Null => Value::Null,
+                ValueRef::Integer(x) => Value::Int(x),
+                ValueRef::Text(t) => Value::Text(t.to_vec()),
+                other => panic!("unexpected SQLite value {other:?} for {sql}"),
+            });
+        }
+        out.push(row);
+    }
+    Ok(out)
+}
+
+fn sort(mut v: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
+    v.sort_by(|a, b| clank::sql::query::rows_cmp(a, b));
+    v
+}
+
+#[test]
+fn agrees_with_sqlite() {
+    let seeds: u64 = std::env::var("CLANK_DIFF_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(40);
+    let (mut queries, mut errors_both, mut dmls, mut rows_seen) = (0u64, 0u64, 0u64, 0u64);
+    let (mut join_queries, mut join_rows) = (0u64, 0u64);
+    for seed in 0..seeds {
+        let mut g = G { rng: SimRng::new(seed * 7919 + 17), cols: T };
+        let db = Database::open_with(Arc::new(SimVfs::new()) as Arc<dyn Vfs>, Options::default()).unwrap();
+        let mut c = db.connect();
+        let lite = rusqlite::Connection::open_in_memory().unwrap();
+        for ddl in [
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, s TEXT)",
+            "CREATE TABLE u (id INTEGER PRIMARY KEY, tid INTEGER, c INTEGER, s TEXT)",
+        ] {
+            c.execute(ddl).unwrap();
+            lite.execute_batch(ddl).unwrap();
+        }
+        for step in 0..160 {
+            let (sql, ordered, changed) = if step < 25 || g.n(3) == 0 {
+                let (d, tbl) = g.dml();
+                (d, true, Some(tbl))
+            } else {
+                let (q, o) = g.query();
+                (q, o, None)
+            };
+            let ours = c.execute(&sql);
+            if let Some(tbl) = changed {
+                dmls += 1;
+                let theirs = lite.execute_batch(&sql);
+                assert_eq!(ours.is_ok(), theirs.is_ok(), "seed {seed} step {step}: {sql}\n{ours:?}\n{theirs:?}");
+                let all = format!("SELECT * FROM {tbl} ORDER BY id");
+                let mine = c.query(&all, &[]).unwrap().rows;
+                assert_eq!(mine, sqlite_rows(&lite, &all).unwrap(), "seed {seed} step {step} after: {sql}");
+            } else {
+                let theirs = sqlite_rows(&lite, &sql);
+                queries += 1;
+                match (ours, theirs) {
+                    (Ok(clank::Output::Rows(r)), Ok(t)) => {
+                        let mine: Vec<Vec<Value>> =
+                            r.rows.iter().map(|row| row.iter().map(norm_clank).collect()).collect();
+                        rows_seen += t.len() as u64;
+                        if sql.contains(" JOIN ") || sql.contains(", u") {
+                            join_queries += 1;
+                            join_rows += t.len() as u64;
+                        }
+                        let (mine, t) = if ordered { (mine, t) } else { (sort(mine), sort(t)) };
+                        assert_eq!(mine, t, "seed {seed} step {step}: {sql}");
+                    },
+                    (Err(e), Err(t)) => {
+                        errors_both += 1;
+                        if std::env::var("CLANK_DIFF_SHOW_ERRORS").is_ok() {
+                            eprintln!("both error: {sql}\n  clank:  {e:?}\n  sqlite: {t:?}");
+                        }
+                    },
+                    (o, t) => panic!("seed {seed} step {step}: {sql}\nclank:  {o:?}\nsqlite: {t:?}"),
+                }
+            }
+        }
+    }
+    eprintln!(
+        "differential: {queries} queries returning {rows_seen} rows ({errors_both} erroring in both), \
+         {join_queries} join queries returning {join_rows} rows, {dmls} DML statements"
+    );
+    assert!(queries > 0);
+}
+
+/// Joins, filters and DISTINCT over inputs large enough to take the
+/// morsel-parallel paths (parallel probe, filter and aggregation).
+#[test]
+fn large_joins_agree_with_sqlite() {
+    const N: u64 = 60_000;
+    let mut rng = SimRng::new(4242);
+    let db = Database::open_with(Arc::new(SimVfs::new()) as Arc<dyn Vfs>, Options::default()).unwrap();
+    let mut c = db.connect();
+    let lite = rusqlite::Connection::open_in_memory().unwrap();
+    for ddl in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, s TEXT)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, tid INTEGER, c INTEGER, s TEXT)",
+    ] {
+        c.execute(ddl).unwrap();
+        lite.execute_batch(ddl).unwrap();
+    }
+    let texts = ["'a'", "'b'", "'ab'", "'zz'", "NULL"];
+    let small = |rng: &mut SimRng| {
+        if rng.below(10) == 0 {
+            "NULL".to_string()
+        } else {
+            format!("{}", rng.below(101) as i64 - 50)
+        }
+    };
+    for tbl in ["t", "u"] {
+        for chunk in 0..N / 500 {
+            let rows: Vec<String> = (chunk * 500..(chunk + 1) * 500)
+                .map(|id| {
+                    let s = texts[rng.below(5) as usize];
+                    if tbl == "t" {
+                        format!("({id}, {}, {}, {s})", small(&mut rng), small(&mut rng))
+                    } else {
+                        let tid = if rng.below(8) == 0 { "NULL".into() } else { rng.below(N + 5000).to_string() };
+                        format!("({id}, {tid}, {}, {s})", small(&mut rng))
+                    }
+                })
+                .collect();
+            let sql = format!("INSERT INTO {tbl} VALUES {}", rows.join(", "));
+            c.execute(&sql).unwrap();
+            lite.execute_batch(&sql).unwrap();
+        }
+    }
+    let queries: &[(&str, bool)] = &[
+        ("SELECT t.id, u.id, t.a, u.c FROM t JOIN u ON t.id = u.tid", false),
+        ("SELECT t.id, u.id, u.s FROM t LEFT JOIN u ON t.id = u.tid AND u.c > 0", false),
+        ("SELECT t.id, u.id FROM t JOIN u ON t.id = u.tid AND t.a < u.c", false),
+        ("SELECT t.id, u.id FROM t JOIN u ON t.a = u.c WHERE t.id < 40000 AND u.id < 100", false),
+        ("SELECT t.id, u.id FROM t JOIN u ON t.id = u.tid WHERE t.b + u.c > 10 ORDER BY t.id DESC, u.id LIMIT 50 OFFSET 7", true),
+        ("SELECT t.id, t.s FROM t LEFT JOIN u ON t.id = u.tid WHERE u.id IS NULL", false),
+        ("SELECT t.a, count(*), sum(u.c), min(u.s) FROM t LEFT JOIN u ON t.id = u.tid GROUP BY t.a HAVING count(*) > 500 ORDER BY 1", true),
+        ("SELECT count(*), sum(t.b), max(u.s) FROM t, u WHERE u.tid = t.id AND t.s = u.s", true),
+        ("SELECT DISTINCT t.a % 7, u.s FROM t JOIN u ON t.id = u.tid ORDER BY 1, 2", true),
+        ("SELECT DISTINCT u.s, t.b > 0 FROM u LEFT JOIN t ON u.tid = t.id", false),
+        ("SELECT x.id, y.id, y.s FROM t AS x JOIN t AS y ON y.id = x.b WHERE x.id >= 1000 AND x.b >= 0", false),
+        ("SELECT count(*), sum(t2.a), count(t2.id) FROM t JOIN u ON t.id = u.tid LEFT JOIN t AS t2 ON t2.id = u.c", true),
+        ("SELECT DISTINCT a, s FROM t WHERE b IS NOT NULL", false),
+        ("SELECT a % 4, count(*) FROM t GROUP BY a % 4 HAVING sum(b) > 0 OR count(*) < 15000 ORDER BY 1", true),
+    ];
+    let mut rows_seen = 0;
+    for &(sql, ordered) in queries {
+        let t0 = std::time::Instant::now();
+        let mine: Vec<Vec<Value>> = c
+            .query(sql, &[])
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+            .rows
+            .iter()
+            .map(|r| r.iter().map(norm_clank).collect())
+            .collect();
+        let t1 = std::time::Instant::now();
+        let theirs = sqlite_rows(&lite, sql).unwrap();
+        if std::env::var("CLANK_DIFF_TIMES").is_ok() {
+            eprintln!("{:>8.1?} {:>8.1?}  {sql}", t1 - t0, t1.elapsed());
+        }
+        rows_seen += theirs.len();
+        let (mine, theirs) = if ordered { (mine, theirs) } else { (sort(mine), sort(theirs)) };
+        assert!(mine == theirs, "{sql}: clank {} rows, sqlite {} rows", mine.len(), theirs.len());
+    }
+    eprintln!("large joins: {} queries returning {rows_seen} rows", queries.len());
+}

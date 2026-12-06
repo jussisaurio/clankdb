@@ -1,0 +1,91 @@
+//! SQL front end: parsing, binding and statement dispatch.
+//!
+//! This layer is ordinary (unverified) glue. It turns SQL into calls on the
+//! verified kernels: `select`/`pred_exec`/`eval_list_exec` for evaluation,
+//! `extract_key_range` for pushdown, `ops_valid` + `Tree::apply` for writes.
+pub mod bind;
+pub mod dml;
+pub mod join;
+pub mod query;
+
+use crate::error::{Error, Result};
+use crate::txn::{RowIds, Txn};
+use clank_spec::Value;
+pub use query::QueryResult;
+use sqlparser::ast::{self, Statement};
+use sqlparser::dialect::GenericDialect;
+use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Token, Tokenizer};
+
+/// Parse a SQL string into statements. Anonymous `?` placeholders are
+/// numbered per statement (`?1`, `?2`, ...), continuing after the largest
+/// explicit `?N`/`$N` seen so far in that statement.
+pub fn parse(sql: &str) -> Result<Vec<Statement>> {
+    let dialect = GenericDialect {};
+    let mut tokens =
+        Tokenizer::new(&dialect, sql).tokenize_with_location().map_err(|e| Error::Parse(e.to_string()))?;
+    let mut next = 1usize;
+    for t in &mut tokens {
+        match &mut t.token {
+            Token::SemiColon => next = 1,
+            Token::Placeholder(p) if p == "?" => {
+                *p = format!("?{next}");
+                next += 1;
+            },
+            Token::Placeholder(p) => {
+                if let Ok(n) = p.trim_start_matches(['?', '$']).parse::<usize>() {
+                    next = next.max(n + 1);
+                }
+            },
+            _ => {},
+        }
+    }
+    Parser::new(&dialect)
+        .with_tokens_with_locations(tokens)
+        .parse_statements()
+        .map_err(|e| Error::Parse(e.to_string()))
+}
+
+/// What a statement produced.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Output {
+    Rows(QueryResult),
+    Affected(u64),
+    Ok,
+}
+
+/// Transaction-control statements, handled by the connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Control {
+    Begin,
+    Commit,
+    Rollback,
+}
+
+pub fn control(s: &Statement) -> Result<Option<Control>> {
+    Ok(match s {
+        Statement::StartTransaction { .. } => Some(Control::Begin),
+        Statement::Commit { chain: false, .. } => Some(Control::Commit),
+        Statement::Rollback { chain: false, savepoint: None } => Some(Control::Rollback),
+        Statement::Commit { .. } | Statement::Rollback { .. } => {
+            return Err(Error::Unsupported(format!("{s}")));
+        },
+        _ => None,
+    })
+}
+
+/// Execute one non-control statement inside `txn`.
+pub fn exec_stmt(txn: &mut Txn, rowids: &RowIds, s: &Statement, params: &[Value]) -> Result<Output> {
+    let mut cx = dml::Ctx { txn, params, rowids };
+    match s {
+        Statement::Query(q) => Ok(Output::Rows(query::run_query(cx.txn, q, params)?)),
+        Statement::Insert(i) => Ok(Output::Affected(dml::insert(&mut cx, i)?)),
+        Statement::Update(u) => Ok(Output::Affected(dml::update(&mut cx, u)?)),
+        Statement::Delete(d) => Ok(Output::Affected(dml::delete(&mut cx, d)?)),
+        Statement::CreateTable(ct) => dml::create_table(&mut cx, ct).map(|_| Output::Ok),
+        Statement::Drop { object_type: ast::ObjectType::Table, if_exists, names, cascade: false, .. } => {
+            dml::drop_tables(&mut cx, *if_exists, names).map(|_| Output::Ok)
+        },
+        other => Err(Error::Unsupported(format!("statement: {other}"))),
+    }
+}

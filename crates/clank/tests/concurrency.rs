@@ -1,0 +1,232 @@
+//! Concurrency: invariants that hold only under serializable isolation.
+use clank::vfs::{SimVfs, StdVfs, Vfs};
+use clank::{Database, Error, Options, Value};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Barrier};
+
+fn sim_db() -> Database {
+    Database::open_with(Arc::new(SimVfs::new()) as Arc<dyn Vfs>, Options::default()).unwrap()
+}
+
+fn int(v: &Value) -> i64 {
+    match v {
+        Value::Int(i) => *i,
+        other => panic!("expected integer, got {other:?}"),
+    }
+}
+
+fn one(c: &mut clank::Connection, sql: &str, p: &[Value]) -> i64 {
+    int(&c.query(sql, p).unwrap().rows[0][0])
+}
+
+/// Transfers between random accounts from many threads, plus readers that
+/// check the total in every snapshot. Runs on real files (fsync included).
+#[test]
+fn bank_transfers_preserve_total() {
+    const ACCOUNTS: i64 = 32;
+    const THREADS: usize = 8;
+    const TRANSFERS: usize = 150;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open_with(
+        Arc::new(StdVfs::new(dir.path()).unwrap()) as Arc<dyn Vfs>,
+        Options { checkpoint_bytes: 64 << 10, ..Options::default() },
+    )
+    .unwrap();
+    let mut c = db.connect();
+    c.execute("CREATE TABLE acct (id INTEGER PRIMARY KEY, bal INTEGER NOT NULL)").unwrap();
+    for i in 0..ACCOUNTS {
+        c.execute_with("INSERT INTO acct VALUES (?, 1000)", &[i.into()]).unwrap();
+    }
+    let total = 1000 * ACCOUNTS;
+    let conflicts = Arc::new(AtomicU64::new(0));
+    let done = Arc::new(AtomicU64::new(0));
+    let mut hs = Vec::new();
+    for t in 0..THREADS {
+        let db = db.clone();
+        let conflicts = conflicts.clone();
+        let done = done.clone();
+        hs.push(std::thread::spawn(move || {
+            let mut c = db.connect();
+            let mut x = 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(t as u64 + 1);
+            let mut rnd = |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x % n
+            };
+            for _ in 0..TRANSFERS {
+                let a = rnd(ACCOUNTS as u64) as i64;
+                let b = (a + 1 + rnd(ACCOUNTS as u64 - 1) as i64) % ACCOUNTS;
+                let amt = rnd(50) as i64;
+                loop {
+                    c.execute("BEGIN").unwrap();
+                    // Read-then-write: only serializable validation keeps
+                    // this from losing updates.
+                    let ba = one(&mut c, "SELECT bal FROM acct WHERE id = ?", &[a.into()]);
+                    let bb = one(&mut c, "SELECT bal FROM acct WHERE id = ?", &[b.into()]);
+                    c.execute_with("UPDATE acct SET bal = ? WHERE id = ?", &[(ba - amt).into(), a.into()]).unwrap();
+                    c.execute_with("UPDATE acct SET bal = ? WHERE id = ?", &[(bb + amt).into(), b.into()]).unwrap();
+                    match c.execute("COMMIT") {
+                        Ok(_) => break,
+                        Err(Error::Conflict) => {
+                            conflicts.fetch_add(1, Ordering::Relaxed);
+                        },
+                        Err(e) => panic!("{e}"),
+                    }
+                }
+            }
+            done.fetch_add(1, Ordering::Relaxed);
+        }));
+    }
+    // Reader: every snapshot must show the same total.
+    let mut reads = 0;
+    while done.load(Ordering::Relaxed) < THREADS as u64 {
+        assert_eq!(one(&mut c, "SELECT sum(bal) FROM acct", &[]), total);
+        reads += 1;
+    }
+    for h in hs {
+        h.join().unwrap();
+    }
+    assert_eq!(one(&mut c, "SELECT sum(bal) FROM acct", &[]), total);
+    eprintln!(
+        "bank: {} transfers, {} conflicts retried, {reads} consistent snapshot reads",
+        THREADS * TRANSFERS,
+        conflicts.load(Ordering::Relaxed)
+    );
+    drop(c);
+    drop(db);
+    // And after reopening from disk.
+    let db = Database::open(dir.path()).unwrap();
+    assert_eq!(one(&mut db.connect(), "SELECT sum(bal) FROM acct", &[]), total);
+}
+
+/// Write skew: two doctors on call; each goes off call if the other is still
+/// on call. Snapshot isolation lets both leave; serializability must not.
+#[test]
+fn no_write_skew() {
+    let db = sim_db();
+    let mut c = db.connect();
+    c.execute("CREATE TABLE doc (id INTEGER PRIMARY KEY, on_call INTEGER NOT NULL)").unwrap();
+    let mut both_aborted = 0;
+    for round in 0..200 {
+        c.execute("DELETE FROM doc; INSERT INTO doc VALUES (1, 1), (2, 1)").unwrap();
+        let barrier = Arc::new(Barrier::new(2));
+        let hs: Vec<_> = [1i64, 2]
+            .into_iter()
+            .map(|me| {
+                let db = db.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let mut c = db.connect();
+                    c.execute("BEGIN").unwrap();
+                    let n = one(&mut c, "SELECT count(*) FROM doc WHERE on_call = 1", &[]);
+                    barrier.wait(); // both have read before either writes
+                    if n >= 2 {
+                        c.execute_with("UPDATE doc SET on_call = 0 WHERE id = ?", &[me.into()]).unwrap();
+                    }
+                    match c.execute("COMMIT") {
+                        Ok(_) => true,
+                        Err(Error::Conflict) => false,
+                        Err(e) => panic!("{e}"),
+                    }
+                })
+            })
+            .collect();
+        let committed: Vec<bool> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+        let on = one(&mut c, "SELECT count(*) FROM doc WHERE on_call = 1", &[]);
+        assert!(on >= 1, "round {round}: write skew, nobody on call (commits: {committed:?})");
+        if !committed.iter().any(|&b| b) {
+            both_aborted += 1;
+        }
+    }
+    // Deterministic OCC aborts only the later transaction of a conflicting pair.
+    assert_eq!(both_aborted, 0);
+}
+
+/// Concurrent inserts with automatic keys never collide; concurrent inserts
+/// of one explicit key admit exactly one winner.
+#[test]
+fn concurrent_inserts() {
+    let db = sim_db();
+    let mut c = db.connect();
+    c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, who INTEGER)").unwrap();
+    c.execute("CREATE TABLE u (id INTEGER PRIMARY KEY, who INTEGER)").unwrap();
+    const THREADS: i64 = 8;
+    const N: i64 = 200;
+    let barrier = Arc::new(Barrier::new(THREADS as usize));
+    let hs: Vec<_> = (0..THREADS)
+        .map(|w| {
+            let db = db.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                let mut c = db.connect();
+                let mut wins = 0;
+                for i in 0..N {
+                    c.execute_with("INSERT INTO t (who) VALUES (?)", &[w.into()]).unwrap();
+                    if i % 20 == 0 {
+                        barrier.wait();
+                    }
+                    match c.execute_with("INSERT INTO u VALUES (?, ?)", &[i.into(), w.into()]) {
+                        Ok(_) => wins += 1,
+                        Err(Error::Constraint(_)) => {},
+                        Err(e) => panic!("{e}"),
+                    }
+                }
+                wins
+            })
+        })
+        .collect();
+    let wins: i64 = hs.into_iter().map(|h| h.join().unwrap()).sum();
+    assert_eq!(one(&mut c, "SELECT count(*) FROM t", &[]), THREADS * N);
+    for w in 0..THREADS {
+        assert_eq!(one(&mut c, "SELECT count(*) FROM t WHERE who = ?", &[w.into()]), N);
+    }
+    assert_eq!(wins, N, "each explicit key must be inserted exactly once");
+    assert_eq!(one(&mut c, "SELECT count(*) FROM u", &[]), N);
+}
+
+/// A long-running reader's snapshot is stable while writers proceed, and a
+/// read-only transaction never conflicts.
+#[test]
+fn snapshot_stability() {
+    let db = sim_db();
+    let mut c = db.connect();
+    c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)").unwrap();
+    c.execute("INSERT INTO t VALUES (1, 10), (2, 20)").unwrap();
+    let mut r = db.connect();
+    r.execute("BEGIN").unwrap();
+    assert_eq!(one(&mut r, "SELECT sum(v) FROM t", &[]), 30);
+    for i in 3..100 {
+        c.execute_with("INSERT INTO t VALUES (?, 1)", &[i.into()]).unwrap();
+    }
+    c.execute("UPDATE t SET v = 0").unwrap();
+    assert_eq!(one(&mut r, "SELECT sum(v) FROM t", &[]), 30);
+    assert_eq!(one(&mut r, "SELECT count(*) FROM t", &[]), 2);
+    r.execute("COMMIT").unwrap();
+    assert_eq!(one(&mut r, "SELECT sum(v) FROM t", &[]), 0);
+}
+
+/// Reads are tracked at key-range granularity: disjoint point reads/writes
+/// of concurrent transactions do not conflict; overlapping ones do.
+#[test]
+fn point_reads_do_not_conflict() {
+    let db = sim_db();
+    let mut c = db.connect();
+    c.execute("CREATE TABLE acct (id INTEGER PRIMARY KEY, bal INTEGER NOT NULL)").unwrap();
+    c.execute("INSERT INTO acct VALUES (1, 10), (2, 20), (3, 30)").unwrap();
+    for (q, other_key, expect_conflict) in [
+        ("SELECT bal FROM acct WHERE id = 1", 2, false),
+        ("SELECT bal FROM acct WHERE id = ?1", 2, false),
+        ("SELECT bal FROM acct WHERE id BETWEEN 1 AND 2", 3, false),
+        ("SELECT bal FROM acct WHERE id BETWEEN 1 AND 2", 2, true),
+        ("SELECT bal FROM acct WHERE bal = 10", 2, true),
+    ] {
+        let mut t = db.connect();
+        t.execute("BEGIN").unwrap();
+        t.query(q, &[1.into()]).unwrap();
+        t.execute("UPDATE acct SET bal = bal + 1 WHERE id = 1").unwrap();
+        c.execute_with("UPDATE acct SET bal = bal + 1 WHERE id = ?", &[other_key.into()]).unwrap();
+        let r = t.execute("COMMIT");
+        assert_eq!(matches!(r, Err(Error::Conflict)), expect_conflict, "{q} vs write of {other_key}: {r:?}");
+    }
+}

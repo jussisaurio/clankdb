@@ -1,0 +1,551 @@
+use crate::expr::*;
+use clank_spec::*;
+use clank_store::*;
+use vstd::prelude::*;
+
+verus! {
+
+/// Filter + project + limit over one table scan.
+pub struct SelectPlan {
+    pub pred: Option<Expr>,
+    pub proj: Vec<Expr>,
+    pub limit: Option<u64>,
+}
+
+/// WHERE semantics: only TRUE keeps a row; a non-boolean is a type error.
+pub open spec fn pred_holds(pred: Option<Expr>, row: Seq<Val>) -> Result<bool, EvalError> {
+    match pred {
+        None => Ok(true),
+        Some(p) => match eval(p, row) {
+            Ok(Val::Bool(b)) => Ok(b),
+            Ok(Val::Null) => Ok(false),
+            Ok(_) => Err(EvalError::TypeMismatch),
+            Err(e) => Err(e),
+        },
+    }
+}
+
+/// Evaluate a projection list left to right; first error wins.
+pub open spec fn eval_list(es: Seq<Expr>, row: Seq<Val>) -> Result<Seq<Val>, EvalError>
+    decreases es.len(),
+{
+    if es.len() == 0 {
+        Ok(Seq::empty())
+    } else {
+        match eval_list(es.drop_last(), row) {
+            Err(e) => Err(e),
+            Ok(vs) => match eval(es.last(), row) {
+                Err(e) => Err(e),
+                Ok(v) => Ok(vs.push(v)),
+            },
+        }
+    }
+}
+
+/// THE semantics of a single-table SELECT: a left-to-right fold over the
+/// scanned rows that stops once `limit` rows have been produced; the first
+/// error encountered (in row order) is the result.
+pub open spec fn select_spec(
+    rows: Seq<Entry>,
+    pred: Option<Expr>,
+    proj: Seq<Expr>,
+    limit: Option<nat>,
+) -> Result<Seq<Seq<Val>>, EvalError>
+    decreases rows.len(),
+{
+    if rows.len() == 0 || limit == Some(0nat) {
+        Ok(Seq::empty())
+    } else {
+        match pred_holds(pred, rows[0].1) {
+            Err(e) => Err(e),
+            Ok(false) => select_spec(rows.drop_first(), pred, proj, limit),
+            Ok(true) => match eval_list(proj, rows[0].1) {
+                Err(e) => Err(e),
+                Ok(out) => match select_spec(
+                    rows.drop_first(),
+                    pred,
+                    proj,
+                    match limit {
+                        Some(n) => Some((n - 1) as nat),
+                        None => None,
+                    },
+                ) {
+                    Err(e) => Err(e),
+                    Ok(rest) => Ok(seq![out] + rest),
+                },
+            },
+        }
+    }
+}
+
+pub open spec fn limit_view(l: Option<u64>) -> Option<nat> {
+    match l {
+        Some(n) => Some(n as nat),
+        None => None,
+    }
+}
+
+pub open spec fn rows_view(r: Result<Vec<Vec<Value>>, EvalError>) -> Result<
+    Seq<Seq<Val>>,
+    EvalError,
+> {
+    match r {
+        Ok(v) => Ok(v.deep_view()),
+        Err(e) => Err(e),
+    }
+}
+
+// ===================================================================
+// Row access straight from columnar leaves
+// ===================================================================
+
+/// Row `i` of column `c`, borrowing text from the column's byte heap.
+pub fn column_ref<'a>(c: &'a Column, i: usize) -> (v: ValRef<'a>)
+    requires
+        c.wf(),
+        i < c.spec_len(),
+    ensures
+        v@ == c.val(i as int),
+{
+    match c {
+        Column::Int { vals, valid } => {
+            if valid[i] {
+                ValRef::Int(vals[i])
+            } else {
+                ValRef::Null
+            }
+        },
+        Column::Text { offsets, data, valid } => {
+            if valid[i] {
+                assert(offsets[i as int] <= offsets[i + 1]);
+                assert(offsets[i + 1] <= offsets[valid.len() as int]);
+                let s = offsets[i];
+                let e = offsets[i + 1];
+                ValRef::Bytes(vstd::slice::slice_subrange(data.as_slice(), s, e))
+            } else {
+                ValRef::Null
+            }
+        },
+    }
+}
+
+/// Row `i` of a leaf, read column by column without materializing it.
+pub struct LeafRow<'a> {
+    pub leaf: &'a Leaf,
+    pub i: usize,
+}
+
+proof fn lemma_leaf_row_len(l: &Leaf, i: int)
+    requires
+        0 <= i < l.entries().len(),
+    ensures
+        l.entries()[i].1.len() == l.schema().len(),
+{
+    l.lemma_wf();
+    assert(row_fits(l.entries()[i].1, l.schema()));
+}
+
+impl<'a> RowView for LeafRow<'a> {
+    open spec fn wf(&self) -> bool {
+        self.i < self.leaf.entries().len()
+    }
+
+    open spec fn row(&self) -> Seq<Val> {
+        self.leaf.entries()[self.i as int].1
+    }
+
+    fn ncols(&self) -> (n: usize) {
+        proof {
+            lemma_leaf_row_len(self.leaf, self.i as int);
+        }
+        self.leaf.ncols()
+    }
+
+    fn col(&self, c: usize) -> (v: ValRef<'_>) {
+        proof {
+            lemma_leaf_row_len(self.leaf, self.i as int);
+        }
+        let column = self.leaf.column(c);
+        column_ref(column, self.i)
+    }
+}
+
+// ===================================================================
+// WHERE and the projection list over a RowView
+// ===================================================================
+
+pub fn pred_exec<R: RowView>(pred: &Option<Expr>, r: &R) -> (res: Result<bool, EvalError>)
+    requires
+        r.wf(),
+    ensures
+        res == pred_holds(*pred, r.row()),
+{
+    match pred {
+        None => Ok(true),
+        Some(p) => match eval_in(p, r) {
+            Ok(ValRef::Bool(b)) => Ok(b),
+            Ok(ValRef::Null) => Ok(false),
+            Ok(_) => Err(EvalError::TypeMismatch),
+            Err(e) => Err(e),
+        },
+    }
+}
+
+proof fn lemma_eval_list_err_extends(es: Seq<Expr>, k: int, row: Seq<Val>)
+    requires
+        0 <= k <= es.len(),
+        eval_list(es.take(k), row) is Err,
+    ensures
+        eval_list(es, row) == eval_list(es.take(k), row),
+    decreases es.len() - k,
+{
+    if k == es.len() {
+        assert(es.take(k) =~= es);
+    } else {
+        assert(es.drop_last().take(k) =~= es.take(k));
+        lemma_eval_list_err_extends(es.drop_last(), k, row);
+    }
+}
+
+pub open spec fn row_result_view(r: Result<Vec<Value>, EvalError>) -> Result<Seq<Val>, EvalError> {
+    match r {
+        Ok(v) => Ok(v.deep_view()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Evaluate the projection list, left to right, materializing the output row.
+pub fn eval_list_exec<R: RowView>(es: &Vec<Expr>, r: &R) -> (res: Result<Vec<Value>, EvalError>)
+    requires
+        r.wf(),
+    ensures
+        row_result_view(res) == eval_list(es@, r.row()),
+{
+    let mut out: Vec<Value> = Vec::with_capacity(es.len());
+    let mut k: usize = 0;
+    assert(es@.take(0) =~= Seq::<Expr>::empty());
+    assert(out.deep_view() =~= Seq::<Val>::empty());
+    while k < es.len()
+        invariant
+            k <= es@.len(),
+            r.wf(),
+            eval_list(es@.take(k as int), r.row()) == Ok::<Seq<Val>, EvalError>(out.deep_view()),
+        decreases es.len() - k,
+    {
+        assert(es@.take(k + 1).drop_last() =~= es@.take(k as int));
+        assert(es@.take(k + 1).last() == es@[k as int]);
+        match eval_in(&es[k], r) {
+            Ok(v) => {
+                let ghost old_out = out.deep_view();
+                out.push(to_value(v));
+                assert(out.deep_view() =~= old_out.push(v@));
+            },
+            Err(x) => {
+                proof {
+                    lemma_eval_list_err_extends(es@, k + 1, r.row());
+                }
+                return Err(x);
+            },
+        }
+        k += 1;
+    }
+    assert(es@.take(k as int) =~= es@);
+    Ok(out)
+}
+
+// ===================================================================
+// The scan
+// ===================================================================
+
+/// The result of the whole SELECT, given the rows already produced (`out`),
+/// the rows still to scan (`rest`) and the remaining limit.
+pub open spec fn select_cont(
+    out: Seq<Seq<Val>>,
+    rest: Seq<Entry>,
+    pred: Option<Expr>,
+    proj: Seq<Expr>,
+    limit: Option<nat>,
+) -> Result<Seq<Seq<Val>>, EvalError> {
+    match select_spec(rest, pred, proj, limit) {
+        Err(e) => Err(e),
+        Ok(r) => Ok(out + r),
+    }
+}
+
+pub open spec fn dec_limit(limit: Option<nat>) -> Option<nat> {
+    match limit {
+        Some(n) => Some((n - 1) as nat),
+        None => None,
+    }
+}
+
+/// One scan step: the continuation of a non-empty rest, before the limit is
+/// exhausted.
+proof fn lemma_cont_step(
+    out: Seq<Seq<Val>>,
+    rest: Seq<Entry>,
+    pred: Option<Expr>,
+    proj: Seq<Expr>,
+    limit: Option<nat>,
+)
+    requires
+        rest.len() > 0,
+        limit != Some(0nat),
+    ensures
+        pred_holds(pred, rest[0].1) is Err ==> select_cont(out, rest, pred, proj, limit) == Err::<
+            Seq<Seq<Val>>,
+            EvalError,
+        >(pred_holds(pred, rest[0].1)->Err_0),
+        pred_holds(pred, rest[0].1) == Ok::<bool, EvalError>(false) ==> select_cont(
+            out,
+            rest,
+            pred,
+            proj,
+            limit,
+        ) == select_cont(out, rest.drop_first(), pred, proj, limit),
+        pred_holds(pred, rest[0].1) == Ok::<bool, EvalError>(true) ==> (eval_list(proj, rest[0].1) is Err ==> select_cont(
+            out,
+            rest,
+            pred,
+            proj,
+            limit,
+        ) == Err::<Seq<Seq<Val>>, EvalError>(eval_list(proj, rest[0].1)->Err_0)),
+        pred_holds(pred, rest[0].1) == Ok::<bool, EvalError>(true) ==> (eval_list(proj, rest[0].1) is Ok ==> select_cont(
+            out,
+            rest,
+            pred,
+            proj,
+            limit,
+        ) == select_cont(
+            out.push(eval_list(proj, rest[0].1)->Ok_0),
+            rest.drop_first(),
+            pred,
+            proj,
+            dec_limit(limit),
+        )),
+{
+    if pred_holds(pred, rest[0].1) == Ok::<bool, EvalError>(true) {
+        if let Ok(o) = eval_list(proj, rest[0].1) {
+            if let Ok(r) = select_spec(rest.drop_first(), pred, proj, dec_limit(limit)) {
+                assert(out + (seq![o] + r) =~= out.push(o) + r);
+            }
+        }
+    }
+}
+
+proof fn lemma_cont_exhausted(
+    out: Seq<Seq<Val>>,
+    rest: Seq<Entry>,
+    pred: Option<Expr>,
+    proj: Seq<Expr>,
+    limit: Option<nat>,
+)
+    requires
+        rest.len() == 0 || limit == Some(0nat),
+    ensures
+        select_cont(out, rest, pred, proj, limit) == Ok::<Seq<Seq<Val>>, EvalError>(out),
+{
+    assert(out + Seq::<Seq<Val>>::empty() =~= out);
+}
+
+proof fn lemma_cont_empty(
+    rest: Seq<Entry>,
+    pred: Option<Expr>,
+    proj: Seq<Expr>,
+    limit: Option<nat>,
+)
+    ensures
+        select_cont(Seq::empty(), rest, pred, proj, limit) == select_spec(rest, pred, proj, limit),
+{
+    if let Ok(r) = select_spec(rest, pred, proj, limit) {
+        assert(Seq::<Seq<Val>>::empty() + r =~= r);
+    }
+}
+
+proof fn lemma_slices_entries_concat(a: Seq<LeafSlice>, b: Seq<LeafSlice>)
+    ensures
+        slices_entries(a + b) == slices_entries(a) + slices_entries(b),
+    decreases b.len(),
+{
+    if b.len() == 0 {
+        assert(a + b =~= a);
+        assert(slices_entries(a) + slices_entries(b) =~= slices_entries(a));
+    } else {
+        assert((a + b).drop_last() =~= a + b.drop_last());
+        assert((a + b).last() == b.last());
+        lemma_slices_entries_concat(a, b.drop_last());
+        assert(slices_entries(a + b) =~= slices_entries(a) + slices_entries(b));
+    }
+}
+
+/// Unfolding the scan from the front: slices `i..` = slice `i` ++ slices `i+1..`.
+proof fn lemma_slices_entries_skip(s: Seq<LeafSlice>, i: int)
+    requires
+        0 <= i < s.len(),
+    ensures
+        slices_entries(s.skip(i)) == s[i].entries() + slices_entries(s.skip(i + 1)),
+{
+    let one = seq![s[i]];
+    assert(s.skip(i) =~= one + s.skip(i + 1));
+    lemma_slices_entries_concat(one, s.skip(i + 1));
+    assert(one.drop_last() =~= Seq::<LeafSlice>::empty());
+    assert(slices_entries(one.drop_last()) == Seq::<Entry>::empty());
+    assert(slices_entries(one) =~= s[i].entries());
+}
+
+fn limit_exhausted(l: Option<u64>) -> (b: bool)
+    ensures
+        b == (limit_view(l) == Some(0nat)),
+{
+    match l {
+        Some(n) => n == 0,
+        None => false,
+    }
+}
+
+/// Execute a SELECT over a scan.
+///
+/// Rows are read straight from the leaves' column vectors: the predicate
+/// reads only the columns it references (text is borrowed, not copied), the
+/// projection is materialized only for rows that pass, and the scan stops as
+/// soon as the limit is reached or an error occurs.
+pub fn select(slices: &[LeafSlice], plan: &SelectPlan) -> (r: Result<Vec<Vec<Value>>, EvalError>)
+    requires
+        forall|i: int| 0 <= i < slices@.len() ==> (#[trigger] slices@[i]).wf(),
+    ensures
+        rows_view(r) == select_spec(
+            slices_entries(slices@),
+            plan.pred,
+            plan.proj@,
+            limit_view(plan.limit),
+        ),
+{
+    let ghost goal = select_spec(
+        slices_entries(slices@),
+        plan.pred,
+        plan.proj@,
+        limit_view(plan.limit),
+    );
+    let mut out: Vec<Vec<Value>> = Vec::new();
+    let mut left: Option<u64> = plan.limit;
+    assert(slices@.skip(0) =~= slices@);
+    assert(out.deep_view() =~= Seq::<Seq<Val>>::empty());
+    proof {
+        lemma_cont_empty(slices_entries(slices@), plan.pred, plan.proj@, limit_view(plan.limit));
+    }
+    if limit_exhausted(left) {
+        return Ok(out);
+    }
+    let mut si: usize = 0;
+    while si < slices.len()
+        invariant
+            si <= slices@.len(),
+            forall|i: int| 0 <= i < slices@.len() ==> (#[trigger] slices@[i]).wf(),
+            goal == select_spec(
+                slices_entries(slices@),
+                plan.pred,
+                plan.proj@,
+                limit_view(plan.limit),
+            ),
+            limit_view(left) != Some(0nat),
+            goal == select_cont(
+                out.deep_view(),
+                slices_entries(slices@.skip(si as int)),
+                plan.pred,
+                plan.proj@,
+                limit_view(left),
+            ),
+        decreases slices.len() - si,
+    {
+        let s = &slices[si];
+        let leaf: &Leaf = &s.leaf;
+        let end = s.end;
+        let mut j = s.start;
+        let ghost tail = slices_entries(slices@.skip(si + 1));
+        proof {
+            lemma_slices_entries_skip(slices@, si as int);
+        }
+        while j < end
+            invariant
+                si < slices@.len(),
+                forall|i: int| 0 <= i < slices@.len() ==> (#[trigger] slices@[i]).wf(),
+                goal == select_spec(
+                    slices_entries(slices@),
+                    plan.pred,
+                    plan.proj@,
+                    limit_view(plan.limit),
+                ),
+                s == slices@[si as int],
+                leaf == &*s.leaf,
+                end == s.end,
+                s.start <= j <= end <= leaf.entries().len(),
+                tail == slices_entries(slices@.skip(si + 1)),
+                limit_view(left) != Some(0nat),
+                goal == select_cont(
+                    out.deep_view(),
+                    leaf.entries().subrange(j as int, end as int) + tail,
+                    plan.pred,
+                    plan.proj@,
+                    limit_view(left),
+                ),
+            decreases end - j,
+        {
+            let ghost rest = leaf.entries().subrange(j as int, end as int) + tail;
+            assert(rest[0] == leaf.entries()[j as int]);
+            assert(rest.drop_first() =~= leaf.entries().subrange(j + 1, end as int) + tail);
+            proof {
+                lemma_cont_step(out.deep_view(), rest, plan.pred, plan.proj@, limit_view(left));
+            }
+            let row = LeafRow { leaf, i: j };
+            match pred_exec(&plan.pred, &row) {
+                Err(x) => {
+                    return Err(x);
+                },
+                Ok(false) => {},
+                Ok(true) => {
+                    match eval_list_exec(&plan.proj, &row) {
+                        Err(x) => {
+                            return Err(x);
+                        },
+                        Ok(o) => {
+                            let ghost old_out = out.deep_view();
+                            out.push(o);
+                            assert(out.deep_view() =~= old_out.push(o.deep_view()));
+                            if let Some(n) = left {
+                                left = Some(n - 1);
+                                if n == 1 {
+                                    proof {
+                                        lemma_cont_exhausted(
+                                            out.deep_view(),
+                                            rest.drop_first(),
+                                            plan.pred,
+                                            plan.proj@,
+                                            limit_view(left),
+                                        );
+                                    }
+                                    return Ok(out);
+                                }
+                            }
+                        },
+                    }
+                },
+            }
+            j += 1;
+        }
+        assert(leaf.entries().subrange(j as int, end as int) + tail =~= tail);
+        si += 1;
+    }
+    assert(slices@.skip(si as int) =~= Seq::<LeafSlice>::empty());
+    proof {
+        lemma_cont_exhausted(
+            out.deep_view(),
+            slices_entries(slices@.skip(si as int)),
+            plan.pred,
+            plan.proj@,
+            limit_view(left),
+        );
+    }
+    Ok(out)
+}
+
+} // verus!

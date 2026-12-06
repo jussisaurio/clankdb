@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/spec",
+    "crates/store",
+    "crates/txn",
+    "crates/wal",
+    "crates/exec",
+    "crates/clank",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+vstd = "=0.0.0-2026-11-29-0413"
+clank-spec = { path = "crates/spec" }
+clank-store = { path = "crates/store" }
+clank-txn = { path = "crates/txn" }
+clank-wal = { path = "crates/wal" }
+clank-exec = { path = "crates/exec" }
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)', 'cfg(verus_keep_ghost)', 'cfg(verus_keep_ghost_body)'] }
+
+[profile.release]
+debug = 1
+lto = "thin"
+codegen-units = 1

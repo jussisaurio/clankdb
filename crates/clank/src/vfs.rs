@@ -1,0 +1,363 @@
+//! File-system abstraction. All durable state goes through a [`Vfs`] so that
+//! the same engine runs on real files ([`StdVfs`]) and on a deterministic,
+//! crash-simulating in-memory file system ([`SimVfs`]).
+//!
+//! Durability contract (what the engine relies on, and what `SimVfs` models):
+//! * `VFile::sync` makes all previous writes to that file durable.
+//! * `Vfs::sync_dir` makes previous creations and removals durable.
+//! * Anything not yet synced may, at a crash, be lost, applied, or torn at
+//!   sector (512 B) granularity, independently per write.
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::sync::{Arc, Mutex};
+
+pub trait VFile: Send + Sync {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize>;
+    fn write_at(&self, off: u64, data: &[u8]) -> io::Result<()>;
+    /// Make every completed write durable (F_FULLFSYNC on macOS, fdatasync on Linux).
+    fn sync(&self) -> io::Result<()>;
+    fn len(&self) -> io::Result<u64>;
+
+    fn read_all(&self) -> io::Result<Vec<u8>> {
+        let n = self.len()? as usize;
+        let mut buf = vec![0u8; n];
+        let mut off = 0;
+        while off < n {
+            let k = self.read_at(off as u64, &mut buf[off..])?;
+            if k == 0 {
+                buf.truncate(off);
+                break;
+            }
+            off += k;
+        }
+        Ok(buf)
+    }
+}
+
+pub trait Vfs: Send + Sync {
+    /// Open an existing file for reading and writing.
+    fn open(&self, name: &str) -> io::Result<Arc<dyn VFile>>;
+    /// Create (or truncate) a file.
+    fn create(&self, name: &str) -> io::Result<Arc<dyn VFile>>;
+    fn exists(&self, name: &str) -> bool;
+    fn remove(&self, name: &str) -> io::Result<()>;
+    fn list(&self) -> io::Result<Vec<String>>;
+    /// Make directory-entry changes durable.
+    fn sync_dir(&self) -> io::Result<()>;
+}
+
+// ---------------------------------------------------------------- StdVfs
+
+/// Real files in one directory.
+pub struct StdVfs {
+    dir: std::path::PathBuf,
+}
+
+impl StdVfs {
+    pub fn new(dir: impl Into<std::path::PathBuf>) -> io::Result<StdVfs> {
+        let dir = dir.into();
+        std::fs::create_dir_all(&dir)?;
+        Ok(StdVfs { dir })
+    }
+}
+
+struct StdFile(std::fs::File);
+
+#[cfg(unix)]
+impl VFile for StdFile {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
+        std::os::unix::fs::FileExt::read_at(&self.0, buf, off)
+    }
+
+    fn write_at(&self, off: u64, data: &[u8]) -> io::Result<()> {
+        std::os::unix::fs::FileExt::write_all_at(&self.0, data, off)
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        // std uses F_FULLFSYNC on Apple platforms and fdatasync on Linux.
+        self.0.sync_data()
+    }
+
+    fn len(&self) -> io::Result<u64> {
+        Ok(self.0.metadata()?.len())
+    }
+}
+
+#[cfg(unix)]
+impl Vfs for StdVfs {
+    fn open(&self, name: &str) -> io::Result<Arc<dyn VFile>> {
+        let f = std::fs::OpenOptions::new().read(true).write(true).open(self.dir.join(name))?;
+        Ok(Arc::new(StdFile(f)))
+    }
+
+    fn create(&self, name: &str) -> io::Result<Arc<dyn VFile>> {
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(self.dir.join(name))?;
+        Ok(Arc::new(StdFile(f)))
+    }
+
+    fn exists(&self, name: &str) -> bool {
+        self.dir.join(name).exists()
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        std::fs::remove_file(self.dir.join(name))
+    }
+
+    fn list(&self) -> io::Result<Vec<String>> {
+        let mut v = Vec::new();
+        for e in std::fs::read_dir(&self.dir)? {
+            if let Some(n) = e?.file_name().to_str() {
+                v.push(n.to_string());
+            }
+        }
+        Ok(v)
+    }
+
+    fn sync_dir(&self) -> io::Result<()> {
+        std::fs::File::open(&self.dir)?.sync_all()
+    }
+}
+
+// ---------------------------------------------------------------- SimVfs
+
+const SECTOR: usize = 512;
+
+#[derive(Clone, Default)]
+struct SimFile {
+    /// What reads observe (the "page cache").
+    data: Vec<u8>,
+    /// What survives a crash for sure.
+    durable: Vec<u8>,
+    /// Writes since the last sync, in order.
+    unsynced: Vec<(u64, Vec<u8>)>,
+}
+
+#[derive(Default)]
+struct SimState {
+    files: HashMap<String, SimFile>,
+    /// Names whose existence is durable.
+    durable_names: HashSet<String>,
+    /// Durable files removed since the last directory sync (may reappear).
+    graveyard: HashMap<String, SimFile>,
+    ops: u64,
+    fail_after: Option<u64>,
+}
+
+impl SimState {
+    fn tick(&mut self) -> io::Result<()> {
+        if let Some(n) = self.fail_after {
+            if self.ops >= n {
+                return Err(io::Error::other("simulated power failure"));
+            }
+        }
+        self.ops += 1;
+        Ok(())
+    }
+}
+
+/// Deterministic in-memory file system with crash simulation.
+#[derive(Clone, Default)]
+pub struct SimVfs {
+    st: Arc<Mutex<SimState>>,
+}
+
+struct SimHandle {
+    st: Arc<Mutex<SimState>>,
+    name: String,
+}
+
+fn write_into(buf: &mut Vec<u8>, off: u64, data: &[u8]) {
+    let off = off as usize;
+    if buf.len() < off + data.len() {
+        buf.resize(off + data.len(), 0);
+    }
+    buf[off..off + data.len()].copy_from_slice(data);
+}
+
+/// Small deterministic PRNG (splitmix64) so crash images are reproducible.
+pub struct SimRng(u64);
+
+impl SimRng {
+    pub fn new(seed: u64) -> SimRng {
+        SimRng(seed)
+    }
+
+    pub fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E3779B97F4A7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+        z ^ (z >> 31)
+    }
+
+    pub fn below(&mut self, n: u64) -> u64 {
+        self.next() % n.max(1)
+    }
+}
+
+impl SimVfs {
+    pub fn new() -> SimVfs {
+        SimVfs::default()
+    }
+
+    /// After `n` further mutating operations every operation fails, freezing
+    /// the state as if power was cut at that instant.
+    pub fn fail_after(&self, n: u64) {
+        let mut st = self.st.lock().unwrap();
+        st.fail_after = Some(st.ops + n);
+    }
+
+    pub fn ops(&self) -> u64 {
+        self.st.lock().unwrap().ops
+    }
+
+    /// The file system as it could look after a power failure right now:
+    /// durable contents plus an arbitrary (seeded) subset of unsynced writes,
+    /// some torn at sector granularity; non-durable creations may vanish and
+    /// non-durable removals may be undone.
+    pub fn crash_image(&self, seed: u64) -> SimVfs {
+        let st = self.st.lock().unwrap();
+        let mut rng = SimRng::new(seed);
+        let mut out = SimState::default();
+        let mut names: Vec<&String> = st.files.keys().collect();
+        names.sort();
+        for name in names {
+            let f = &st.files[name];
+            if !st.durable_names.contains(name) && rng.below(2) == 0 {
+                continue;
+            }
+            let mut data = f.durable.clone();
+            for (off, w) in &f.unsynced {
+                match rng.below(3) {
+                    0 => {},
+                    1 => write_into(&mut data, *off, w),
+                    _ => {
+                        // Torn: a random subset of the write's sectors lands.
+                        let mut s = 0;
+                        while s < w.len() {
+                            let e = (s + SECTOR).min(w.len());
+                            if rng.below(2) == 0 {
+                                write_into(&mut data, *off + s as u64, &w[s..e]);
+                            }
+                            s = e;
+                        }
+                    },
+                }
+            }
+            out.durable_names.insert(name.clone());
+            out.files.insert(name.clone(), SimFile { data: data.clone(), durable: data, unsynced: vec![] });
+        }
+        let mut dead: Vec<&String> = st.graveyard.keys().collect();
+        dead.sort();
+        for name in dead {
+            if !out.files.contains_key(name) && rng.below(2) == 0 {
+                let f = &st.graveyard[name];
+                out.durable_names.insert(name.clone());
+                out.files.insert(
+                    name.clone(),
+                    SimFile { data: f.durable.clone(), durable: f.durable.clone(), unsynced: vec![] },
+                );
+            }
+        }
+        SimVfs { st: Arc::new(Mutex::new(out)) }
+    }
+}
+
+impl VFile for SimHandle {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let st = self.st.lock().unwrap();
+        let f = st.files.get(&self.name).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        let off = off as usize;
+        if off >= f.data.len() {
+            return Ok(0);
+        }
+        let n = buf.len().min(f.data.len() - off);
+        buf[..n].copy_from_slice(&f.data[off..off + n]);
+        Ok(n)
+    }
+
+    fn write_at(&self, off: u64, data: &[u8]) -> io::Result<()> {
+        let mut st = self.st.lock().unwrap();
+        st.tick()?;
+        let f = st.files.get_mut(&self.name).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        write_into(&mut f.data, off, data);
+        f.unsynced.push((off, data.to_vec()));
+        Ok(())
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        let mut st = self.st.lock().unwrap();
+        st.tick()?;
+        let f = st.files.get_mut(&self.name).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        f.durable = f.data.clone();
+        f.unsynced.clear();
+        Ok(())
+    }
+
+    fn len(&self) -> io::Result<u64> {
+        let st = self.st.lock().unwrap();
+        let f = st.files.get(&self.name).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        Ok(f.data.len() as u64)
+    }
+}
+
+impl Vfs for SimVfs {
+    fn open(&self, name: &str) -> io::Result<Arc<dyn VFile>> {
+        let st = self.st.lock().unwrap();
+        if !st.files.contains_key(name) {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        }
+        Ok(Arc::new(SimHandle { st: self.st.clone(), name: name.to_string() }))
+    }
+
+    fn create(&self, name: &str) -> io::Result<Arc<dyn VFile>> {
+        let mut st = self.st.lock().unwrap();
+        st.tick()?;
+        let durable_named = st.durable_names.contains(name);
+        let f = st.files.entry(name.to_string()).or_default();
+        // Truncation is a metadata change: model it as an unsynced write of nothing
+        // over a durable image that keeps the old bytes until sync.
+        f.data.clear();
+        if !durable_named {
+            f.durable.clear();
+        }
+        f.unsynced.clear();
+        if durable_named {
+            // Old contents remain durable until the next sync of this file.
+        }
+        Ok(Arc::new(SimHandle { st: self.st.clone(), name: name.to_string() }))
+    }
+
+    fn exists(&self, name: &str) -> bool {
+        self.st.lock().unwrap().files.contains_key(name)
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        let mut st = self.st.lock().unwrap();
+        st.tick()?;
+        let f = st.files.remove(name).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        if st.durable_names.contains(name) {
+            st.graveyard.insert(name.to_string(), f);
+        }
+        Ok(())
+    }
+
+    fn list(&self) -> io::Result<Vec<String>> {
+        let mut v: Vec<String> = self.st.lock().unwrap().files.keys().cloned().collect();
+        v.sort();
+        Ok(v)
+    }
+
+    fn sync_dir(&self) -> io::Result<()> {
+        let mut st = self.st.lock().unwrap();
+        st.tick()?;
+        st.durable_names = st.files.keys().cloned().collect();
+        st.graveyard.clear();
+        Ok(())
+    }
+}
