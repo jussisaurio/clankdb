@@ -16,15 +16,6 @@ unverified; this file lists what to do about it.
 
 ## Now
 
-- **Engine machine and deterministic simulator.** Make the committer a
-  sans-I/O machine (proven: a rotation seals every earlier commit into the
-  old generation). Compose committer, writer and checkpointer into one
-  machine that owns the checkpoint/rotation boundary and the trigger
-  policy. Time becomes an input event (`EpochSignal::wait_published`).
-  Owner: engine agent.
-  Done when: `commit.rs` and the checkpoint code in `lib.rs` only pump
-  events, and a single-thread simulator runs the whole engine, crashes
-  included, from one seed.
 - **Paged tree.** The COW B+tree with nodes in pages, behind the
   `Storage` interface: a page codec and a sans-I/O buffer pool, verified
   (stays within capacity, never evicts a pinned frame, a read returns the
@@ -39,25 +30,27 @@ unverified; this file lists what to do about it.
 ## Next
 
 - **End-to-end durability theorem (P6).** Over `DiskM`: in every crash
-  image of every trace of the composed engine machine, recovery returns a
-  prefix of the commit history that holds every acknowledged epoch. This
-  includes the proof that writer and checkpointer keep each other's start
-  conditions (prose today).
-  After: Engine machine and deterministic simulator.
+  image of every trace of `engine::Engine`, recovery returns a prefix of
+  the commit history that holds every acknowledged epoch. The step is
+  proven (`compose.rs`: each machine's IO keeps the other's start
+  condition and files; `sim_file` lifts one command). Open: the induction
+  over the interleaved trace, the writer's `adds` side condition (no log
+  generation above the writer's), log GC through checkpoint plus
+  recovery, crash images of the merged disk, and that frames carry the
+  committer's payloads.
   Done when: Theorem 1 in DESIGN.md has no open part except the stated
   environment assumptions.
 - **Shadow-paging checkpoints.** A checkpoint writes the paged tree's
   dirty pages, then a superblock that names the root. Open reads the root
   and does not load or replay the data. A page is reused only after a newer
   checkpoint is durable and no open snapshot reads it.
-  After: Paged tree; Engine machine and deterministic simulator.
+  After: Paged tree.
   Done when: reopen time does not grow with the data (a test), and the
   crash tests pass with a buffer pool smaller than the data.
 - **Machine size bounds.** The engine machine buffers at most a configured
   number of bytes (the writer applies backpressure to commits), and
   recovery replays a log of any size in bounded memory (a chunked
   `recover`).
-  After: Engine machine and deterministic simulator.
   Done when: both bounds are proven, and a test recovers a log larger than
   the bound.
 - **One value order.** Derive the ORDER BY and group-output comparator from
@@ -122,3 +115,13 @@ unverified; this file lists what to do about it.
 - **Fallible growth, as a check.** A `checks/` rule that verified crates
   grow vectors on query paths only through `try_push`/`try_reserve`, so a
   new kernel cannot bring back an aborting `push`.
+- **Concurrent clients in the simulator.** Each simulated connection
+  waits for its own commit, so an epoch holds one transaction. Let a
+  commit return a pending handle, so the simulator also covers batches of
+  several transactions and conflicts within one batch.
+- **I/O errors without a crash in the simulator.** Inject single failed
+  writes, syncs and creates on a live database (not only power cuts), and
+  check that the database stops cleanly and recovers.
+- **Engine bookkeeping in the proof.** Move the pending epoch states and
+  replies, and which checkpoint run serves an explicit request, into
+  `engine::Engine` with ensures, so `commit.rs` keeps no protocol state.

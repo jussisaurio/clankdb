@@ -1,8 +1,8 @@
 //! The durability protocol as sans-io state machines, verified with Verus.
 //!
-//! Three machines, each a plain value that takes events (IO completions,
-//! read data, commit epochs, requests) and returns one command at a time as
-//! plain data. None of them touches files, threads or clocks; the drivers in
+//! Each machine is a plain value that takes events (IO completions, read
+//! data, commit epochs, requests) and returns one command at a time as plain
+//! data. None of them touches files, threads or clocks; the drivers in
 //! `crates/clank` execute the commands against a `Vfs` and feed back the
 //! results.
 //!
@@ -12,6 +12,13 @@
 //!   collection.
 //! * [`recovery::Recovery`]: manifest choice, checkpoint and log replay,
 //!   fresh log generation, garbage collection.
+//! * [`committer::Committer`]: the epoch queue between the commit lane and
+//!   the log writer; seals the rotation boundary.
+//! * [`engine::Engine`]: committer, log writer and checkpointer as one
+//!   machine with two command lanes (log and checkpoint). It owns the
+//!   checkpoint trigger and the rotation boundary.
+//! * [`compose`]: the log writer's and the checkpointer's IO touch disjoint
+//!   files, so each keeps the other's start condition on one disk.
 //!
 //! Every machine keeps a ghost trace of what it emitted and what it was told
 //! (`model::Fact`). The safety properties are stated over that trace and
@@ -19,6 +26,9 @@
 //! machine proves them as an invariant of every step.
 
 pub mod ckpt;
+pub mod committer;
+pub mod compose;
+pub mod engine;
 pub mod model;
 pub mod recovery;
 pub mod writer;

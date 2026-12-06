@@ -17,7 +17,7 @@
 use crate::error::{Error, Result};
 use crate::state::{apply_log_ops, DbState};
 use crate::vfs::{VFile, Vfs};
-use clank_durable::ckpt::{CCmd, CFail, Checkpointer};
+use clank_durable::ckpt::Checkpointer;
 use clank_durable::model::Res;
 use clank_durable::recovery::{RCmd, RFail, Recovery};
 use clank_durable::writer::LogWriter;
@@ -232,35 +232,6 @@ pub fn open_and_recover(vfs: &Arc<dyn Vfs>) -> Result<Recovered> {
     let log = files.split(FileId::Log(gen));
     let ckpt_files = files.split(FileId::Manifest);
     Ok(Recovered { state, writer, log, ckpt, ckpt_files, replayed_records: replayed })
-}
-
-/// Write checkpoint `id` (the state at `epoch`, serialized as `image` of
-/// `blocks` blocks; log generations `>= log_gen` hold everything after it),
-/// switch the manifest to it and remove what the manifest no longer names.
-pub fn run_checkpoint(
-    m: &mut Checkpointer,
-    files: &mut Files,
-    id: u64,
-    epoch: u64,
-    log_gen: u64,
-    image: Vec<u8>,
-    blocks: u64,
-) -> Result<()> {
-    let mut c = m.start(id, epoch, log_gen, image, blocks);
-    loop {
-        c = match c {
-            CCmd::Io(io) => {
-                let r = files.run(io);
-                files.spare = None;
-                m.io_done(r)
-            },
-            CCmd::Done(_) => return Ok(()),
-            CCmd::Fail(CFail::Io) => return Err(files.take_err()),
-            CCmd::Fail(CFail::Protocol) | CCmd::Idle => {
-                return Err(Error::Io("internal: checkpoint request refused".into()));
-            },
-        }
-    }
 }
 
 /// Rows per checkpoint record.

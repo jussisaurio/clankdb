@@ -154,7 +154,8 @@ pub open spec fn ckpt_start(d: DiskM, s: Superblock) -> bool {
 ///   at least `cur.ckpt_epoch`.
 /// * IO happens only during a run in which nothing failed yet.
 /// * Only the request's checkpoint file is created (never the current
-///   one), and written once, whole, at offset 0, while empty.
+///   one), and written once, whole, at offset 0, while empty. Only it and
+///   the manifest are synced.
 /// * The manifest is written only when the checkpoint file is durable with
 ///   exactly the image (its write, sync and directory sync completed) and
 ///   the manifest durably names `cur`; the write is the slot image of the
@@ -199,7 +200,7 @@ pub open spec fn ckpt_ok(sb0: Superblock, d0: DiskM, t: Seq<Fact>, x: Fact) -> b
                     &&& b == slot_bytes(next_sb(cur, r))
                 }
             },
-            IoV::Sync(_) => true,
+            IoV::Sync(f) => f == FileId::Ckpt(r.id) || f == FileId::Manifest,
             IoV::SyncDir => true,
             IoV::List => true,
             IoV::Remove(f) => {
@@ -523,6 +524,7 @@ impl Checkpointer {
             final(self).d0() == old(self).d0(),
             final(self).sb0() == old(self).sb0(),
             c_cmd_ok(final(self).trace(), c),
+            c == CCmd::Fail(why),
     {
         self.push(Ghost(Fact::Fail));
         self.phase = CPhase::Idle;
@@ -544,6 +546,9 @@ impl Checkpointer {
             final(self).d0() == old(self).d0(),
             final(self).sb0() == old(self).sb0(),
             c_cmd_ok(final(self).trace(), c),
+            c is Io ==> last_req(final(self).trace()) == Some(
+                ReqV { id, epoch, log_gen, image: image@, blocks },
+            ),
     {
         let idle = matches!(self.phase, CPhase::Idle);
         if !idle || id <= self.max_id || self.cur.seq == u64::MAX || log_gen < self.cur.log_gen || epoch

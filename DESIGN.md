@@ -47,10 +47,14 @@ drive them. The status is in brackets; BACKLOG.md has the work.
 
 1. **Durability.** After any crash that `crash_ok` allows, recovery yields
    a prefix of the commit history that contains every acknowledged commit.
-   [Proven for the kernels (`recover`, the superblock codec, framing) and
-   for each durability machine on its own (P1–P5 below). Open: the
-   composition of writer and checkpointer, and the end-to-end theorem over
-   the disk model (P6).]
+   [Proven for the kernels (`recover`, the superblock codec, framing), for
+   each durability machine on its own (P1–P5 below), for the committer
+   (P7) and for the engine machine that composes committer, writer and
+   checkpointer (P8). Proven for the composition step: the writer's and
+   the checkpointer's IO touch disjoint files, so each keeps the other's
+   start condition. Open: the end-to-end theorem over the disk model (P6),
+   which lifts each machine's ghost disk to the one real disk by induction
+   over the interleaved trace.]
 2. **Serializability.** The committed history equals `decisions` over the
    arrival order, and `theorem_serializable` holds for it. [Proven for the
    kernel. The read-set hypothesis is established by the glue.]
@@ -73,13 +77,13 @@ drive them. The status is in brackets; BACKLOG.md has the work.
             ┌──────────────────────── clank (unverified glue) ─────────────────────────┐
  SQL ──▶    │ sqlparser ─▶ bind ─▶ plan (query.rs, join.rs) ─▶ kernels                 │
             │ Txn: snapshot reads, buffered writes, read-range recording               │
-            │ commit pipeline: committer thread ─▶ log thread (group commit) ─▶ publish │
+            │ commit lanes (commit, log, checkpoint) pump the engine machine, publish  │
             │ durability: MANIFEST, log.<g>, ckpt.<i>, recovery, checkpoints, Vfs      │
             └──────────────────────────────────────────────────────────────────────────┘
   verified:   clank-exec     eval, select, split_key_range, aggregation, join, DISTINCT
               clank-store    Storage interface, PAX leaves, COW B+tree (memory backend)
               clank-txn      validate_batch, coalesce, theorem_serializable
-              clank-durable  log writer, checkpointer, recovery (sans-I/O machines)
+              clank-durable  log writer, checkpointer, recovery, committer, engine (sans-I/O)
               clank-wal      record codec, block framing, recover, superblock
               clank-spec     Val/Value, entries + apply_ops, catalog, keys, try_push
 ```
@@ -156,7 +160,7 @@ bytes).
 
 Optimistic, serializable. A transaction reads one published snapshot plus its
 own writes and records every key range it scans. At commit it submits
-`(snapshot epoch, read ranges, written keys, writes)`. One committer thread
+`(snapshot epoch, read ranges, written keys, writes)`. One commit lane
 collects requests into epoch batches and decides them with the verified
 `validate_batch`: a transaction commits iff no transaction committed after its
 snapshot wrote into a range it read. `theorem_serializable` proves that
@@ -172,20 +176,21 @@ with the higher sequence wins: `recovery::pick`), log generations `log.<g>`
 (4 KiB blocks, append-only, each epoch record framed with CRC32C, generation
 and position), and checkpoints `ckpt.<i>` (full state, framed like a log).
 
-The log thread writes each epoch batch and makes it durable with one fsync
+The log lane writes each epoch batch and makes it durable with one fsync
 (group commit); only then is the new snapshot published and the
 transactions acknowledged, so no reader observes state a crash could lose.
 Recovery is a pure function of the directory: `recover` is proven to return a
 prefix of the logged records that contains every durable record, under
 `crash_ok`.
 
-The protocol is three sans-I/O machines in `clank-durable`: the log
-writer, the checkpointer and recovery. Each takes events (I/O results,
-epochs, requests) and returns one command at a time (`Io`, publish, ack,
-replay). The drivers in `crates/clank` only execute the commands against
-the `Vfs` (`durability::Files`). Each machine records a ghost trace of what
-it emitted and what it was told, and proves that every step keeps a safety
-predicate over that trace and over the abstract disk the trace produces
+The protocol is sans-I/O machines in `clank-durable`: the log writer, the
+checkpointer and recovery, and the committer and the engine (below). Each
+takes events (I/O results, epochs, requests) and returns one command at a
+time (`Io`, publish, ack, replay). The drivers in `crates/clank` only
+execute the commands against the `Vfs` (`durability::Files`). Each machine
+records a ghost trace of what it emitted and what it was told, and proves
+that every step keeps a safety predicate over that trace and over the
+abstract disk the trace produces
 (`DiskM`: per file, the data, the durable contents and the pending writes;
 the directory entries, the durable entries, and removed entries a crash
 can bring back):
@@ -208,11 +213,56 @@ can bring back):
   contiguous epochs; anything else is corruption. The new generation is
   past every listed one, so recovery never appends to a generation that
   existed. Nothing is assumed about the directory before recovery.
+* **P7, committer** (`committer.rs`; `lemma_seals` gives `co_props`).
+  Epochs are numbered contiguously. Each is sent to the writer exactly
+  once, in increasing order, with the payload submitted for it, to
+  non-decreasing generations. A rotation `Rotate(g, b)` comes after every
+  epoch ≤ b was sent, each to a generation below g, and before any later
+  epoch is sent, each to g or later.
+* **P8, engine** (`engine.rs`; `Engine::lemma_safe`). Every step keeps
+  P1–P4 and P7 for the three machines' traces. While nothing failed, the
+  writer has framed exactly the epochs the committer sent, on the
+  committer's generation, and the checkpoint names no newer log generation
+  (`aligned`). A checkpoint run's cut `(g, b)` is the newest rotation and
+  separates the sent epochs: an epoch is ≤ b exactly when it went to a
+  generation below g (`cut_ok`). The checkpointer then runs exactly the
+  request `(id g, epoch b, log_gen g)`.
+* **Composition** (`compose.rs`). The checkpointer never touches a log
+  generation that its current superblock names (`lemma_ckpt_io`); the
+  writer touches only log generations (`lemma_writer_io`). So the IO of
+  each keeps the other's start condition and the files the other depends
+  on (`lemma_ckpt_keeps_writer`: `writer_start`, `log_durable`;
+  `lemma_writer_keeps_ckpt`: `ckpt_start`, `mf_names`, `ckpt_ready`).
+  `sim_file`, `lemma_sim_other` and `lemma_sim_own` are the step that
+  lifts a machine's ghost disk to the real disk; the induction over an
+  interleaved trace that uses them is P6 (open).
 
 Writing these proofs found a crash bug in the old driver: a process crash
 during init or rotation, then a power loss after the restart, could leave a
 durable log name and no durable manifest. Recovery now syncs the directory
 right after it lists it.
+
+**The engine machine.** `engine::Engine` holds the committer, the log
+writer and the checkpointer, and has three lanes. The commit lane decides a
+batch (`epoch.rs`: `validate_batch`, apply, encode) and `submit`s its
+record. The log lane takes `LCmd`s: IO, publish, ack, rotated. The
+checkpoint lane takes `KCmd`s: sealed, image, IO, done. The engine owns the
+trigger and the boundary. A run starts when the log has grown by
+`checkpoint_bytes` since the last rotation, or on an explicit request (a
+run in progress whose boundary is the newest submitted epoch serves the
+request). The run seals the committer at the newest submitted epoch `b`.
+The log lane rotates to generation `g` once every epoch ≤ b is
+acknowledged; the driver keeps the published state at `b` and builds the
+image from it; the checkpointer writes `ckpt.<g>` with `log_gen = g`.
+Nothing reads a clock: a waiting caller sleeps on a condition variable
+until its epoch is published or the database is poisoned.
+
+`commit.rs` runs the lanes in one of two drivers, with the same step
+functions. Normally each lane is one thread that sleeps while its lane is
+idle. With `Options::sim` (a seed) there are no threads: a caller that
+would block steps lanes in an order drawn from the seed until it can go
+on, and a state in which no lane can move is reported as a bug
+(`tests/sim.rs`).
 
 ### Memory limits
 
@@ -353,9 +403,9 @@ evaluating it as a residual on all pairs.
 | `clank-store` | 128 | `Storage` interface; PAX leaf and COW B+tree (memory backend) refine `entries`/`apply_ops`/`entries_in_range` |
 | `clank-txn`   |  73 | `validate_batch`, `coalesce`, `theorem_serializable`                          |
 | `clank-wal`   | 125 | codec round-trip, block framing, `recover` under `crash_ok`, superblock codec |
-| `clank-durable` | 117 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model |
+| `clank-durable` | 183 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model; committer (P7, `lemma_seals`); engine machine (P8, `Engine::lemma_safe`, `cut_ok`); writer/checkpointer IO disjointness (`lemma_ckpt_keeps_writer`, `lemma_writer_keeps_ckpt`) |
 | `clank-exec`  | 326 | `eval`, `select`, `pred_exec`, `split_key_range`, `lemma_split_restrict`, aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound` |
-| **total**     | **804** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
+| **total**     | **870** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
 
 Run `cargo verus verify` in a crate directory (Verus at
 `~/.local/verus/verus-arm64-macos`, vstd pinned in the workspace manifest).
@@ -372,6 +422,18 @@ Run `cargo verus verify` in a crate directory (Verus at
   hold exactly the last acknowledged state (or, if a commit was in flight,
   possibly that commit's state), compared with a model. Default 200 seeds;
   `CLANK_CRASH_SEEDS=2000` runs 8000 crashes.
+* **Whole-engine simulation** (`tests/sim.rs`): `Options::sim`, one thread,
+  one seed for everything: SQL on several connections (interleaved
+  transactions, autocommit statements, reads), the order in which the
+  commit, log and checkpoint lanes step, explicit and size-triggered
+  checkpoints, power cuts at a random I/O, crash images, clean shutdowns
+  and recovery, over five open/crash cycles per seed. Checked against a
+  model: every statement's outcome and every read, serializability (a
+  committed transaction replayed in commit order makes the same
+  statements fail), recovery to exactly the acknowledged state (or the
+  in-flight commit's), no internal error, and the same seed gives the
+  same run. Default 300 seeds; `CLANK_SIM_SEEDS=20000` runs about 67K
+  crashes, 1M commits and 79K size-triggered rotations in 20 s.
 * **Concurrency** (`tests/concurrency.rs`): threads running conflicting
   transactions; checks serializability-visible invariants (e.g. conserved
   totals) and that aborted transactions leave no trace.
@@ -500,13 +562,22 @@ operation has no effect).
 * read-set recording in `Txn` — the well-formedness hypothesis of
   `theorem_serializable` (every key a transaction's writes depend on lies in
   a recorded read range);
-* the commit pipeline (the committer is not a machine yet);
+* the commit drivers (`commit.rs`, `epoch.rs`): that each published or
+  acknowledged epoch's state and replies are the ones submitted with it,
+  that the state kept at a rotation is the state at the boundary (checked
+  at run time), and the explicit-request bookkeeping (which run serves a
+  request);
 * the durability drivers: the `FileId` ↔ file name mapping, and that each
   `Io` command is executed as issued and its result reported truthfully (a
   complete listing; a read returns the page-cache contents);
 * `checkpoint_image` and `apply_log_ops`;
-* that the log writer and the checkpointer together keep each other's
-  start conditions (prose; P6);
+* the end-to-end lift from the machines' ghost disks to the one real disk
+  (P6). Proven: each step of one machine keeps the other's start condition
+  and files (`compose.rs`). Open: the induction over the interleaved
+  trace; the writer's `adds` side condition (recovery leaves no log
+  generation above the writer's); garbage collection of old logs, which
+  relies on checkpoint plus recovery; crash images of the merged disk; and
+  that the frames the writer writes carry the payloads the committer sent;
 * `Vfs` implementations.
 
 **Verified kernels with open obligations:**

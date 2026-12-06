@@ -1,32 +1,43 @@
-//! The commit pipeline: one committer thread (deterministic validation and
-//! state construction) feeding one log-writer thread (group commit).
+//! The commit pipeline: the driver of the verified engine machine
+//! (`clank_durable::engine`).
 //!
 //! ```text
-//!  txns ──CMsg──▶ committer ──WMsg──▶ writer ──▶ publish snapshot + ack
-//!                 validate_batch       LogWriter (verified machine):
-//!                 coalesce, apply      frame_record, write, fsync
+//!  txns ─CMsg─▶ commit lane ──submit──▶ Engine ──LCmd──▶ log lane: write, fsync,
+//!               (epoch.rs: validate,    committer,               publish, ack
+//!                apply, encode)         log writer,  ──KCmd──▶ checkpoint lane:
+//!                                       checkpointer             image, write
 //! ```
 //!
-//! The committer is the only writer of the history and of the head state, so
-//! commit order is a pure function of the order in which requests arrive.
-//! Snapshots are published only after their epoch is durable, so no reader
-//! ever observes state that could be lost in a crash.
+//! The engine decides everything durable: epoch order, group commit, when a
+//! checkpoint starts and where its boundary is, every write and fsync, when
+//! an epoch is published and acknowledged. Each lane asks the engine for its
+//! next command, executes it (I/O and image building outside the lock) and
+//! reports the result. Snapshots are published only after their epoch is
+//! durable, so no reader ever observes state that a crash could lose.
+//!
+//! Two drivers run the same lane steps: one thread per lane, each sleeping
+//! on a condition variable while its lane is idle; or, with
+//! [`crate::Options::sim`], no threads at all: a caller that would block
+//! steps a lane chosen by a seeded random generator until it can go on.
+//! Nothing reads a clock.
 #![expect(clippy::disallowed_methods, clippy::disallowed_types, reason = "driver: listed in checks/effects.txt")]
-use crate::durability::Files;
+use crate::durability::{checkpoint_image, Files, Recovered};
+use crate::epoch::{Built, EpochBuilder};
 use crate::error::{Error, Result};
-use crate::state::{apply_log_ops, DbState};
+use crate::state::DbState;
+use crate::txn::{self, Txn};
+use crate::vfs::SimRng;
 use arc_swap::ArcSwap;
-use clank_durable::model::Res;
-use clank_durable::writer::{LogWriter, WCmd, WFail};
-use clank_durable::FileId;
+use clank_durable::engine::{Engine, KCmd, KFail, LCmd};
+use clank_durable::writer::WFail;
+use clank_durable::{FileId, Io};
 use clank_spec::{KeyOp, TableDef};
-use clank_txn::{coalesce, validate_batch, CommitRequest, History};
-use clank_wal::{encode_record, EpochRecord, LogOp};
+use clank_txn::CommitRequest;
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 
 pub enum Ddl {
     Create(TableDef),
@@ -45,42 +56,51 @@ pub struct CommitJob {
 
 pub enum CMsg {
     Commit(CommitJob),
-    /// Seal the current log generation at an epoch boundary and start the
-    /// next one. Replies with the (durable) state at that boundary and the
-    /// new generation number.
-    Rotate(SyncSender<Result<(Arc<DbState>, u64)>>),
     Shutdown,
 }
 
-enum WMsg {
-    Epoch { payload: Vec<u8>, state: Arc<DbState>, acks: Vec<Ack> },
-    Rotate { gen: u64, reply: SyncSender<Result<()>> },
-    Shutdown,
+/// A panic elsewhere does not stop the pipeline from reporting.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Set once on the first failed log write; every later commit fails.
-/// `set` flag checked lock-free on every statement; the message behind a
-/// mutex only on the failure path.
+fn wait<'a, T>(cv: &Condvar, g: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
+    cv.wait(g).unwrap_or_else(PoisonError::into_inner)
+}
+
+fn reply_all(acks: Vec<Ack>, e: &Error) {
+    for a in acks {
+        let _ = a.send(Err(e.clone()));
+    }
+}
+
+/// Set once on the first failure; every later commit fails. The flag is
+/// checked lock-free on every statement; the message is behind a mutex,
+/// read only on the failure path.
 #[derive(Default)]
-pub struct Poison {
-    set: std::sync::atomic::AtomicBool,
+struct Poison {
+    set: AtomicBool,
     msg: Mutex<Option<String>>,
 }
 
 impl Poison {
-    pub fn set(&self, msg: String) {
-        let mut g = self.msg.lock().unwrap();
+    fn set(&self, msg: String) {
+        let mut g = lock(&self.msg);
         if g.is_none() {
             *g = Some(msg);
         }
         self.set.store(true, Ordering::Release);
     }
 
-    pub fn check(&self) -> Result<()> {
-        if !self.set.load(Ordering::Acquire) {
+    fn is_set(&self) -> bool {
+        self.set.load(Ordering::Acquire)
+    }
+
+    fn check(&self) -> Result<()> {
+        if !self.is_set() {
             return Ok(());
         }
-        match &*self.msg.lock().unwrap() {
+        match &*lock(&self.msg) {
             None => Ok(()),
             Some(m) => Err(Error::Io(format!("database poisoned by earlier failure: {m}"))),
         }
@@ -91,35 +111,32 @@ impl Poison {
 /// that starts from a snapshot older than the conflicting commit is certain
 /// to conflict again, so it first waits for that commit to be published.
 #[derive(Default)]
-pub struct EpochSignal {
+struct EpochSignal {
+    /// Latest epoch decided by the commit lane (possibly not yet durable).
     validated: AtomicU64,
     published: Mutex<u64>,
     cv: Condvar,
 }
 
 impl EpochSignal {
-    /// Latest epoch decided by the committer (possibly not yet durable).
-    pub fn validated(&self) -> u64 {
-        self.validated.load(Ordering::Acquire)
-    }
-
     fn publish(&self, epoch: u64) {
-        let mut g = self.published.lock().unwrap();
+        let mut g = lock(&self.published);
         *g = (*g).max(epoch);
         self.cv.notify_all();
     }
 
-    /// Block until `epoch` is published, or `limit` elapses (a poisoned
-    /// pipeline never publishes again).
-    pub fn wait_published(&self, epoch: u64, limit: Duration) {
-        let deadline = Instant::now() + limit;
-        let mut g = self.published.lock().unwrap();
-        while *g < epoch {
-            let now = Instant::now();
-            if now >= deadline {
-                return;
-            }
-            g = self.cv.wait_timeout(g, deadline - now).unwrap().0;
+    /// Wake every waiter (after the pipeline is poisoned).
+    fn wake(&self) {
+        let _g = lock(&self.published);
+        self.cv.notify_all();
+    }
+
+    /// Block until `epoch` is published or the pipeline is poisoned (a
+    /// poisoned pipeline never publishes again).
+    fn wait(&self, epoch: u64, poison: &Poison) {
+        let mut g = lock(&self.published);
+        while *g < epoch && !poison.is_set() {
+            g = wait(&self.cv, g);
         }
     }
 }
@@ -130,371 +147,504 @@ pub struct Tunables {
     pub history_epochs: usize,
     /// ...and at most this many keys in total.
     pub history_keys: usize,
+    /// Start a checkpoint once the log has grown by this many bytes.
+    pub checkpoint_bytes: u64,
 }
 
-pub struct Committer {
-    rx: Receiver<CMsg>,
-    head: Arc<DbState>,
-    history: History,
-    hist_sizes: VecDeque<usize>,
-    hist_keys: usize,
-    gen: u64,
-    wtx: Sender<WMsg>,
-    poison: Arc<Poison>,
-    signal: Arc<EpochSignal>,
-    tun: Tunables,
+/// A checkpoint run some `checkpoint` call waits for.
+struct Waiting {
+    callers: usize,
+    result: Option<Result<()>>,
 }
 
-/// Spawn both pipeline threads. Returns their join handles.
-#[allow(clippy::too_many_arguments)]
-pub fn spawn(
-    rx: Receiver<CMsg>,
-    head: DbState,
-    machine: LogWriter,
+/// Everything the lanes share, behind one lock.
+struct Shared {
+    eng: Engine,
+    /// Submitted epochs not yet acknowledged, oldest first.
+    pending: VecDeque<(Arc<DbState>, Vec<Ack>)>,
+    /// The state at the boundary of the last rotation, until its
+    /// checkpoint image is built.
+    cut: Option<Arc<DbState>>,
+    /// Checkpoint runs that callers wait for, by run number.
+    waiting: BTreeMap<u64, Waiting>,
+    closing: bool,
+}
+
+/// The log lane: the log file and the outstanding command.
+struct LogLane {
     files: Files,
-    published: Arc<ArcSwap<DbState>>,
-    poison: Arc<Poison>,
-    log_bytes: Arc<AtomicU64>,
-    signal: Arc<EpochSignal>,
-    tun: Tunables,
-) -> Vec<std::thread::JoinHandle<()>> {
-    let (wtx, wrx) = std::sync::mpsc::channel();
-    let history = History::new(head.epoch);
-    let gen = machine.gen();
+    io: Option<Io>,
+}
+
+/// The checkpoint lane: the manifest and checkpoint files and the
+/// outstanding command.
+struct CkLane {
+    files: Files,
+    io: Option<Io>,
+}
+
+/// The simulator: every lane, stepped by one thread.
+struct Sim {
+    rng: SimRng,
+    jobs: VecDeque<CommitJob>,
+    builder: EpochBuilder,
+    log: LogLane,
+    ck: CkLane,
+}
+
+#[derive(Clone, Copy)]
+enum LaneId {
+    Commit,
+    Log,
+    Ckpt,
+}
+
+/// The running pipeline.
+pub struct Pipeline {
+    sh: Mutex<Shared>,
+    log_cv: Condvar,
+    ck_cv: Condvar,
+    done_cv: Condvar,
+    state: ArcSwap<DbState>,
+    poison: Poison,
+    signal: EpochSignal,
+    max_batch: usize,
+    sim: Option<Mutex<Sim>>,
+}
+
+/// A started pipeline: commit requests go to `tx`.
+pub struct Started {
+    pub pipe: Arc<Pipeline>,
+    pub tx: Sender<CMsg>,
+    pub threads: Vec<JoinHandle<()>>,
+}
+
+/// Start the pipeline on what recovery left: one thread per lane, or with
+/// `sim` (a seed) none.
+pub fn start(rec: Recovered, tun: Tunables, sim: Option<u64>) -> Result<Started> {
+    let Recovered { state, writer, log, ckpt, ckpt_files, .. } = rec;
+    let head = Arc::new(state);
+    let eng = Engine::new(writer, ckpt, tun.checkpoint_bytes);
+    let builder = EpochBuilder::new(head.clone(), tun.history_epochs, tun.history_keys);
+    let signal = EpochSignal::default();
     signal.validated.store(head.epoch, Ordering::Release);
     signal.publish(head.epoch);
-    let committer = Committer {
-        rx,
-        head: Arc::new(head),
-        history,
-        hist_sizes: VecDeque::new(),
-        hist_keys: 0,
-        gen,
-        wtx,
-        poison: poison.clone(),
-        signal: signal.clone(),
-        tun,
+    let log = LogLane { files: log, io: None };
+    let ck = CkLane { files: ckpt_files, io: None };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let shared = Shared { eng, pending: VecDeque::new(), cut: None, waiting: BTreeMap::new(), closing: false };
+    let mut pipe = Pipeline {
+        sh: Mutex::new(shared),
+        log_cv: Condvar::new(),
+        ck_cv: Condvar::new(),
+        done_cv: Condvar::new(),
+        state: ArcSwap::new(head),
+        poison: Poison::default(),
+        signal,
+        max_batch: tun.max_batch.max(1),
+        sim: None,
     };
-    let writer = Writer { rx: wrx, m: machine, files, published, poison, log_bytes, signal, pending: VecDeque::new() };
-    vec![
-        std::thread::Builder::new().name("clank-commit".into()).spawn(move || committer.run()).unwrap(),
-        std::thread::Builder::new().name("clank-log".into()).spawn(move || writer.run()).unwrap(),
-    ]
+    if let Some(seed) = sim {
+        let s = Sim { rng: SimRng::new(seed), jobs: VecDeque::new(), builder, log, ck };
+        pipe.sim = Some(Mutex::new(s));
+        return Ok(Started { pipe: Arc::new(pipe), tx, threads: Vec::new() });
+    }
+    let pipe = Arc::new(pipe);
+    let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| {
+        std::thread::Builder::new().name(name.into()).spawn(f).map_err(Error::from)
+    };
+    let (p1, p2, p3) = (pipe.clone(), pipe.clone(), pipe.clone());
+    let threads = vec![
+        spawn("clank-commit", Box::new(move || p1.commit_loop(rx, builder)))?,
+        spawn("clank-log", Box::new(move || p2.log_loop(log)))?,
+        spawn("clank-ckpt", Box::new(move || p3.ck_loop(ck)))?,
+    ];
+    Ok(Started { pipe, tx, threads })
 }
 
-impl Committer {
-    fn run(mut self) {
-        let mut jobs: Vec<CommitJob> = Vec::new();
-        loop {
-            let Ok(first) = self.rx.recv() else { break };
-            let mut next = Some(first);
-            // Gather everything already queued into one epoch (group commit).
-            while let Some(msg) = next.take() {
-                match msg {
-                    CMsg::Commit(j) => jobs.push(j),
-                    CMsg::Rotate(reply) => {
-                        self.epoch(std::mem::take(&mut jobs));
-                        self.rotate(reply);
-                    },
-                    CMsg::Shutdown => {
-                        self.epoch(std::mem::take(&mut jobs));
-                        let _ = self.wtx.send(WMsg::Shutdown);
-                        return;
-                    },
-                }
-                if jobs.len() < self.tun.max_batch {
-                    match self.rx.try_recv() {
-                        Ok(m) => next = Some(m),
-                        Err(TryRecvError::Empty) => {},
-                        Err(TryRecvError::Disconnected) => {},
+impl Pipeline {
+    /// The latest durable, published state.
+    pub fn state(&self) -> &ArcSwap<DbState> {
+        &self.state
+    }
+
+    /// Fails once the database is poisoned.
+    pub fn check(&self) -> Result<()> {
+        self.poison.check()
+    }
+
+    /// Latest epoch decided by the commit lane (possibly not yet durable).
+    pub fn validated(&self) -> u64 {
+        self.signal.validated.load(Ordering::Acquire)
+    }
+
+    /// Bytes written to the log since the last rotation.
+    pub fn log_bytes(&self) -> u64 {
+        lock(&self.sh).eng.log_bytes()
+    }
+
+    /// Commit a transaction; returns once it is durable (or failed).
+    pub fn commit(&self, t: Txn, tx: &Sender<CMsg>) -> Result<u64> {
+        let Some(sim) = &self.sim else { return txn::commit(t, tx) };
+        let epoch = t.snap.epoch;
+        let (rtx, rrx) = std::sync::mpsc::sync_channel(1);
+        let Some(job) = t.into_job(rtx) else { return Ok(epoch) };
+        let mut s = lock(sim);
+        s.jobs.push_back(job);
+        self.pump(&mut s, |_| match rrx.try_recv() {
+            Ok(r) => Some(r),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err(Error::Closed)),
+        })?
+    }
+
+    /// Wait until `epoch` is published or the database is poisoned.
+    pub fn wait_published(&self, epoch: u64) {
+        match &self.sim {
+            None => self.signal.wait(epoch, &self.poison),
+            Some(sim) => {
+                let mut s = lock(sim);
+                let _ = self.pump(&mut s, |_| (self.state.load().epoch >= epoch || self.poison.is_set()).then_some(()));
+            },
+        }
+    }
+
+    /// Write a checkpoint now (a new run of the checkpoint lane) and
+    /// garbage-collect old log generations.
+    pub fn checkpoint(&self) -> Result<()> {
+        self.poison.check()?;
+        let n = {
+            let mut g = lock(&self.sh);
+            let n = g.eng.request();
+            let w = g.waiting.entry(n).or_insert(Waiting { callers: 0, result: None });
+            w.callers = w.callers.saturating_add(1);
+            n
+        };
+        self.ck_cv.notify_one();
+        let take = |g: &mut Shared| g.waiting.get(&n).and_then(|w| w.result.clone());
+        let r = match &self.sim {
+            Some(sim) => {
+                let mut s = lock(sim);
+                self.pump(&mut s, take).and_then(|r| r)
+            },
+            None => {
+                let mut g = lock(&self.sh);
+                loop {
+                    if let Some(r) = take(&mut g) {
+                        break r;
                     }
+                    g = wait(&self.done_cv, g);
                 }
+            },
+        };
+        let mut g = lock(&self.sh);
+        if let Some(w) = g.waiting.get_mut(&n) {
+            w.callers = w.callers.saturating_sub(1);
+            if w.callers == 0 {
+                g.waiting.remove(&n);
             }
-            self.epoch(std::mem::take(&mut jobs));
         }
-        let _ = self.wtx.send(WMsg::Shutdown);
+        r
     }
 
-    fn rotate(&mut self, reply: SyncSender<Result<(Arc<DbState>, u64)>>) {
-        if let Err(e) = self.poison.check() {
-            let _ = reply.send(Err(e));
-            return;
-        }
-        let gen = self.gen + 1;
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        if self.wtx.send(WMsg::Rotate { gen, reply: tx }).is_err() {
-            let _ = reply.send(Err(Error::Closed));
-            return;
-        }
-        match rx.recv() {
-            Ok(Ok(())) => {
-                self.gen = gen;
-                let _ = reply.send(Ok((self.head.clone(), gen)));
+    /// Stop: no new checkpoint runs; the lanes finish what is queued and
+    /// end.
+    pub fn shutdown(&self, tx: &Sender<CMsg>, threads: Vec<JoinHandle<()>>) {
+        match &self.sim {
+            None => {
+                let _ = tx.send(CMsg::Shutdown);
+                for h in threads {
+                    let _ = h.join();
+                }
             },
-            Ok(Err(e)) => {
-                let _ = reply.send(Err(e));
-            },
-            Err(_) => {
-                let _ = reply.send(Err(Error::Closed));
+            Some(sim) => {
+                self.close();
+                let mut s = lock(sim);
+                let _ = self.pump(&mut s, |g| (g.eng.log_idle() && !g.eng.ck_busy()).then_some(()));
             },
         }
     }
 
-    /// Decide a batch, build its epoch record, advance the head state.
-    fn epoch(&mut self, jobs: Vec<CommitJob>) {
+    fn close(&self) {
+        let mut g = lock(&self.sh);
+        g.eng.close();
+        g.closing = true;
+        drop(g);
+        self.log_cv.notify_all();
+        self.ck_cv.notify_all();
+    }
+
+    /// The error behind a stopped engine.
+    fn stopped(&self) -> Error {
+        self.poison.check().err().unwrap_or_else(|| Error::Io("the database has failed".into()))
+    }
+
+    /// Poison the pipeline with `e` and fail every unacknowledged epoch.
+    fn fail(&self, g: &mut Shared, e: Error) {
+        self.poison.set(e.to_string());
+        for (_, acks) in g.pending.drain(..) {
+            reply_all(acks, &e);
+        }
+        self.signal.wake();
+        self.log_cv.notify_all();
+        self.ck_cv.notify_all();
+        self.done_cv.notify_all();
+    }
+
+    // ---------------------------------------------------------- lane steps
+
+    /// Commit lane: decide a batch and submit its epoch to the engine.
+    fn commit_batch(&self, b: &mut EpochBuilder, jobs: Vec<CommitJob>) {
         if jobs.is_empty() {
             return;
         }
         if let Err(e) = self.poison.check() {
-            for j in jobs {
-                let _ = j.reply.send(Err(e.clone()));
-            }
+            reply_all(jobs.into_iter().map(|j| j.reply).collect(), &e);
             return;
         }
-        let mut reqs = Vec::with_capacity(jobs.len());
-        let mut rest = Vec::with_capacity(jobs.len());
-        for j in jobs {
-            reqs.push(j.req);
-            rest.push((j.ddl, j.ops, j.reply));
-        }
-        // Verified: decisions are exactly `decisions(history, reqs)` and
-        // `union` is the sorted union of the committed write sets.
-        let (decided, union) = validate_batch(&self.history, &reqs);
-
-        // Serial order = batch order. DML of consecutive committed txns is
-        // merged per table (verified `coalesce`: later wins); a txn with DDL
-        // is a barrier, so the record replays in true serial order.
-        let mut ops: Vec<LogOp> = Vec::new();
-        let mut acc: BTreeMap<u32, Vec<KeyOp>> = BTreeMap::new();
-        let mut acks = Vec::new();
-        let mut conflicted = Vec::new();
-        for ((ddl, tops, reply), ok) in rest.into_iter().zip(decided) {
-            if !ok {
-                conflicted.push(reply);
-                continue;
-            }
-            if !ddl.is_empty() {
-                flush(&mut acc, &mut ops);
-                for d in ddl {
-                    ops.push(match d {
-                        Ddl::Create(def) => LogOp::CreateTable(def),
-                        Ddl::Drop(table) => LogOp::DropTable { table },
-                    });
+        let Built { epoch, conflicts, failed } = b.build(jobs);
+        {
+            let mut g = lock(&self.sh);
+            if let Some(ep) = epoch {
+                if g.eng.submit(ep.epoch, ep.payload) {
+                    g.pending.push_back((ep.state, ep.acks));
+                    self.log_cv.notify_one();
+                } else {
+                    reply_all(ep.acks, &self.stopped());
                 }
             }
-            for (t, v) in tops {
-                match acc.get_mut(&t) {
-                    Some(prev) => *prev = coalesce(prev, &v),
-                    None => {
-                        acc.insert(t, v);
-                    },
-                }
+            if let Some((e, acks)) = failed {
+                // Unreachable if validation is sound; never let it go silent.
+                reply_all(acks, &e);
+                let _ = g.eng.poison();
+                self.fail(&mut g, Error::Io(format!("internal: commit apply failed: {e}")));
             }
-            acks.push(reply);
         }
-        flush(&mut acc, &mut ops);
         // Conflicts are reported after the head advances, so a conflicted
         // client can wait for everything it conflicted with to be published.
-        let reply_conflicts = |s: &Self, v: Vec<Ack>| {
-            s.signal.validated.store(s.head.epoch, Ordering::Release);
-            for r in v {
-                let _ = r.send(Err(Error::Conflict));
-            }
+        self.signal.validated.store(b.head_epoch(), Ordering::Release);
+        for r in conflicts {
+            let _ = r.send(Err(Error::Conflict));
+        }
+    }
+
+    /// Log lane: run the outstanding command, or take the next one. Returns
+    /// whether the lane did anything.
+    fn log_step<'a>(&'a self, lane: &mut LogLane, mut g: MutexGuard<'a, Shared>) -> (MutexGuard<'a, Shared>, bool) {
+        let c = match lane.io.take() {
+            Some(io) => {
+                drop(g);
+                let r = lane.files.run(io);
+                let spare = lane.files.spare.take();
+                g = lock(&self.sh);
+                if let Some(v) = spare {
+                    g.eng.recycle(v);
+                }
+                let c = g.eng.log_done(r);
+                if g.eng.ck_wanted() {
+                    self.ck_cv.notify_one();
+                }
+                c
+            },
+            None => g.eng.log_next(),
         };
-        if acks.is_empty() {
-            reply_conflicts(self, conflicted);
-            return;
+        let busy = !matches!(c, LCmd::Idle);
+        match c {
+            LCmd::Idle => {},
+            LCmd::Io(io) => lane.io = Some(io),
+            LCmd::Publish(e) => match g.pending.iter().find(|(s, _)| s.epoch == e) {
+                Some((s, _)) => {
+                    self.state.store(s.clone());
+                    self.signal.publish(e);
+                },
+                None => {
+                    let _ = g.eng.poison();
+                    self.fail(&mut g, Error::Io(format!("internal: published epoch {e} is not pending")));
+                },
+            },
+            LCmd::Ack(e) => {
+                while let Some((s, _)) = g.pending.front() {
+                    if s.epoch > e {
+                        break;
+                    }
+                    if let Some((s, acks)) = g.pending.pop_front() {
+                        for a in acks {
+                            let _ = a.send(Ok(s.epoch));
+                        }
+                    }
+                }
+            },
+            LCmd::Rotated(gen, _) => {
+                lane.files.close(FileId::Log(gen.saturating_sub(1)));
+                // Every epoch up to the boundary is published, no later one.
+                g.cut = Some(self.state.load_full());
+                self.ck_cv.notify_one();
+            },
+            LCmd::Fail(why) => {
+                let e = match why {
+                    WFail::Io => lane.files.take_err(),
+                    WFail::Poisoned => self.stopped(),
+                    WFail::Protocol => Error::Io("internal: log writer protocol violation".into()),
+                };
+                self.fail(&mut g, e);
+            },
         }
+        (g, busy)
+    }
 
-        let epoch = self.head.epoch + 1;
-        let rec = EpochRecord { epoch, ops };
-        let mut payload = Vec::new();
-        encode_record(&rec, &mut payload);
-        let mut next = (*self.head).clone();
-        if let Err(e) = apply_log_ops(&mut next, rec.ops) {
-            // Unreachable if validation is sound; never let it go silent.
-            self.poison.set(format!("internal: commit apply failed: {e}"));
-            for a in acks {
-                let _ = a.send(Err(e.clone()));
-            }
-            return;
+    /// Checkpoint lane: run the outstanding command, or take the next one.
+    /// Returns whether the lane did anything.
+    fn ck_step<'a>(&'a self, lane: &mut CkLane, mut g: MutexGuard<'a, Shared>) -> (MutexGuard<'a, Shared>, bool) {
+        let mut c = match lane.io.take() {
+            Some(io) => {
+                drop(g);
+                let r = lane.files.run(io);
+                lane.files.spare = None;
+                g = lock(&self.sh);
+                g.eng.ck_done(r)
+            },
+            None => g.eng.ck_next(),
+        };
+        if let KCmd::Image(id, b) = c {
+            // The state at the boundary, serialized outside the lock.
+            let cut = g.cut.take();
+            drop(g);
+            let img = match cut {
+                Some(s) if s.epoch == b => checkpoint_image(&s, id),
+                _ => Err(Error::Io("internal: no state at the checkpoint boundary".into())),
+            };
+            g = lock(&self.sh);
+            c = match img {
+                Ok((image, blocks)) => g.eng.ck_image(image, blocks),
+                Err(e) => {
+                    let n = g.eng.ck_fail();
+                    self.finish(&mut g, n, Err(e));
+                    return (g, true);
+                },
+            };
         }
-        next.epoch = epoch;
-        self.head = Arc::new(next);
-        reply_conflicts(self, conflicted);
+        let busy = !matches!(c, KCmd::Idle);
+        match c {
+            KCmd::Idle | KCmd::Image(..) => {},
+            KCmd::Sealed(_) => self.log_cv.notify_one(),
+            KCmd::Io(io) => lane.io = Some(io),
+            KCmd::Done(n, _) => self.finish(&mut g, n, Ok(())),
+            KCmd::Fail(n, why) => {
+                let e = match why {
+                    KFail::Io => lane.files.take_err(),
+                    KFail::Stopped => self.stopped(),
+                    KFail::Protocol => Error::Io("internal: checkpoint protocol violation".into()),
+                };
+                self.finish(&mut g, n, Err(e));
+            },
+        }
+        (g, busy)
+    }
 
-        let n = union.len();
-        self.history.push(union);
-        self.hist_sizes.push_back(n);
-        self.hist_keys += n;
-        self.prune();
-
-        let msg = WMsg::Epoch { payload, state: self.head.clone(), acks };
-        if let Err(std::sync::mpsc::SendError(WMsg::Epoch { acks, .. })) = self.wtx.send(msg) {
-            for a in acks {
-                let _ = a.send(Err(Error::Closed));
-            }
+    /// Checkpoint run `n` ended with `r`.
+    fn finish(&self, g: &mut Shared, n: u64, r: Result<()>) {
+        match g.waiting.get_mut(&n) {
+            Some(w) => {
+                w.result = Some(r);
+                self.done_cv.notify_all();
+            },
+            None => {
+                if let Err(e) = r {
+                    // A failed checkpoint loses nothing: the manifest still
+                    // names the previous checkpoint and logs.
+                    eprintln!("clank: checkpoint failed: {e}");
+                }
+            },
         }
     }
 
-    fn prune(&mut self) {
-        let over = |s: &Self| s.hist_sizes.len() > s.tun.history_epochs || s.hist_keys > s.tun.history_keys;
-        if !over(self) {
-            return;
-        }
-        // Prune in bulk (down to half the budget) to amortize.
-        let mut drop = 0usize;
-        while self.hist_sizes.len() > 1
-            && (self.hist_sizes.len() > self.tun.history_epochs / 2 || self.hist_keys > self.tun.history_keys / 2)
-        {
-            self.hist_keys -= self.hist_sizes.pop_front().unwrap();
-            drop += 1;
-        }
-        let upto = self.history.base() + drop as u64;
-        self.history.prune(upto);
-    }
-}
+    // ---------------------------------------------------------- threads
 
-fn flush(acc: &mut BTreeMap<u32, Vec<KeyOp>>, ops: &mut Vec<LogOp>) {
-    for (table, v) in std::mem::take(acc) {
-        for op in v {
-            ops.push(match op.row {
-                Some(row) => LogOp::Put { table, key: op.key, row },
-                None => LogOp::Del { table, key: op.key },
-            });
-        }
-    }
-}
-
-/// Drives the verified log writer (`clank_durable::writer`): it frames each
-/// epoch's payload and decides every write, fsync, publication and
-/// acknowledgement; this thread executes its commands.
-struct Writer {
-    rx: Receiver<WMsg>,
-    m: LogWriter,
-    files: Files,
-    published: Arc<ArcSwap<DbState>>,
-    poison: Arc<Poison>,
-    log_bytes: Arc<AtomicU64>,
-    signal: Arc<EpochSignal>,
-    /// Framed epochs not yet acknowledged, oldest first.
-    pending: VecDeque<(Arc<DbState>, Vec<Ack>)>,
-}
-
-impl Writer {
-    fn run(mut self) {
-        loop {
-            let Ok(first) = self.rx.recv() else { return };
+    fn commit_loop(&self, rx: Receiver<CMsg>, mut b: EpochBuilder) {
+        let mut stop = false;
+        while !stop {
+            let Ok(first) = rx.recv() else { break };
+            // Gather everything already queued into one epoch (group commit).
+            let mut jobs = Vec::new();
             let mut next = Some(first);
             while let Some(msg) = next.take() {
                 match msg {
-                    WMsg::Epoch { payload, state, acks } => {
-                        let e = state.epoch;
-                        self.pending.push_back((state, acks));
-                        let c = match self.poison.check() {
-                            Ok(()) => self.m.commit(e, &payload),
-                            Err(_) => self.m.poison(),
-                        };
-                        // `Idle`: framed and buffered; anything else started
-                        // a batch (the buffer is full) or failed.
-                        let more = matches!(c, WCmd::Idle);
-                        let _ = self.drive(c);
-                        if more {
-                            if let Ok(m) = self.rx.try_recv() {
-                                next = Some(m);
-                            }
-                        }
-                    },
-                    WMsg::Rotate { gen, reply } => {
-                        self.flush();
-                        let _ = reply.send(self.rotate(gen));
-                    },
-                    WMsg::Shutdown => {
-                        self.flush();
-                        return;
-                    },
+                    CMsg::Commit(j) => jobs.push(j),
+                    CMsg::Shutdown => stop = true,
+                }
+                if !stop && jobs.len() < self.max_batch {
+                    next = rx.try_recv().ok();
                 }
             }
-            self.flush();
+            self.commit_batch(&mut b, jobs);
         }
+        self.close();
     }
 
-    /// One write + one fsync for everything framed so far, then publish the
-    /// newest state and acknowledge (in epoch order).
-    fn flush(&mut self) {
-        let c = match self.poison.check() {
-            Ok(()) => self.m.flush(),
-            Err(_) if self.pending.is_empty() => return,
-            Err(_) => self.m.poison(),
-        };
-        let _ = self.drive(c);
-    }
-
-    fn rotate(&mut self, gen: u64) -> Result<()> {
-        if let Err(e) = self.poison.check() {
-            let c = self.m.poison();
-            let _ = self.drive(c);
-            return Err(e);
-        }
-        let c = self.m.rotate(gen);
-        self.drive(c)
-    }
-
-    /// Carry out the machine's commands until it is idle or fails.
-    fn drive(&mut self, mut c: WCmd) -> Result<()> {
+    fn log_loop(&self, mut lane: LogLane) {
+        let mut g = lock(&self.sh);
         loop {
-            c = match c {
-                WCmd::Idle => return Ok(()),
-                WCmd::Io(io) => {
-                    let r = self.files.run(io);
-                    if let Some(v) = self.files.spare.take() {
-                        if matches!(r, Res::Ok) {
-                            self.log_bytes.fetch_add(v.len() as u64, Ordering::Relaxed);
-                        }
-                        self.m.recycle(v);
-                    }
-                    self.m.io_done(r)
-                },
-                WCmd::Publish(e) => {
-                    // Every framed epoch up to `e` is durable.
-                    if let Some((state, _)) = self.pending.iter().rev().find(|(s, _)| s.epoch == e) {
-                        self.published.store(state.clone());
-                    }
-                    self.signal.publish(e);
-                    self.m.step()
-                },
-                WCmd::Ack(e) => {
-                    while self.pending.front().is_some_and(|(s, _)| s.epoch <= e) {
-                        let (state, acks) = self.pending.pop_front().unwrap();
-                        for a in acks {
-                            let _ = a.send(Ok(state.epoch));
-                        }
-                    }
-                    self.m.step()
-                },
-                WCmd::Rotated(g) => {
-                    self.files.close(FileId::Log(g.saturating_sub(1)));
-                    self.log_bytes.store(0, Ordering::Relaxed);
-                    self.m.step()
-                },
-                WCmd::Fail(why) => {
-                    let e = match why {
-                        WFail::Io => self.files.take_err(),
-                        WFail::Poisoned => match self.poison.check() {
-                            Err(e) => e,
-                            Ok(()) => Error::Io("log writer failed".into()),
-                        },
-                        WFail::Protocol => Error::Io("internal: log writer protocol violation".into()),
-                    };
-                    self.poison.set(e.to_string());
-                    for (_, acks) in self.pending.drain(..) {
-                        for a in acks {
-                            let _ = a.send(Err(e.clone()));
-                        }
-                    }
-                    return Err(e);
-                },
+            let (g2, busy) = self.log_step(&mut lane, g);
+            g = g2;
+            if !busy {
+                if g.closing && g.eng.log_idle() {
+                    break;
+                }
+                g = wait(&self.log_cv, g);
             }
+        }
+    }
+
+    fn ck_loop(&self, mut lane: CkLane) {
+        let mut g = lock(&self.sh);
+        loop {
+            let (g2, busy) = self.ck_step(&mut lane, g);
+            g = g2;
+            if !busy {
+                if g.closing && !g.eng.ck_busy() {
+                    break;
+                }
+                g = wait(&self.ck_cv, g);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------- simulator
+
+    /// Step lanes chosen by the seed until `done` holds. A state where no
+    /// lane can move and `done` does not hold is a liveness bug.
+    fn pump<T>(&self, s: &mut Sim, mut done: impl FnMut(&mut Shared) -> Option<T>) -> Result<T> {
+        use LaneId::{Ckpt, Commit, Log};
+        loop {
+            if let Some(t) = done(&mut lock(&self.sh)) {
+                return Ok(t);
+            }
+            let order = match s.rng.below(6) {
+                0 => [Commit, Log, Ckpt],
+                1 => [Commit, Ckpt, Log],
+                2 => [Log, Commit, Ckpt],
+                3 => [Log, Ckpt, Commit],
+                4 => [Ckpt, Commit, Log],
+                _ => [Ckpt, Log, Commit],
+            };
+            let moved = order.into_iter().any(|l| self.sim_step(s, l));
+            if !moved {
+                return Err(Error::Io("internal: simulation stalled".into()));
+            }
+        }
+    }
+
+    fn sim_step(&self, s: &mut Sim, lane: LaneId) -> bool {
+        match lane {
+            LaneId::Commit => {
+                let n = s.jobs.len().min(self.max_batch);
+                let jobs: Vec<CommitJob> = s.jobs.drain(..n).collect();
+                let moved = !jobs.is_empty();
+                self.commit_batch(&mut s.builder, jobs);
+                moved
+            },
+            LaneId::Log => self.log_step(&mut s.log, lock(&self.sh)).1,
+            LaneId::Ckpt => self.ck_step(&mut s.ck, lock(&self.sh)).1,
         }
     }
 }

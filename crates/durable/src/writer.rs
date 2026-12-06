@@ -795,6 +795,7 @@ impl LogWriter {
             final(self).g0() == old(self).g0(),
             final(self).e0() == old(self).e0(),
             w_cmd_ok(final(self).trace(), c),
+            c == WCmd::Fail(WFail::Poisoned),
     {
         if !self.failed {
             self.push(Ghost(Fact::Poisoned), true);

@@ -12,13 +12,15 @@
 //! Architecture (see DESIGN.md): verified kernels (`clank-spec`,
 //! `clank-store`, `clank-txn`, `clank-wal`, `clank-exec`) wired together by
 //! this crate. Writers run optimistic transactions against immutable
-//! snapshots; one committer thread validates them in deterministic epoch
-//! batches (proved serializable), a log thread makes each epoch durable with
-//! one fsync, and only then is the new snapshot published.
+//! snapshots; a commit lane validates them in deterministic epoch batches
+//! (proved serializable), and the verified engine machine
+//! (`clank-durable`) makes each epoch durable with one fsync, publishes the
+//! new snapshot only then, and decides when to checkpoint.
 #![forbid(unsafe_code)]
 pub mod catalog;
 pub mod commit;
 pub mod durability;
+pub mod epoch;
 pub mod error;
 pub mod mem;
 pub mod sql;
@@ -31,17 +33,14 @@ pub use error::{Error, Result};
 pub use mem::MemLimits;
 pub use sql::{Output, QueryResult};
 
-use arc_swap::ArcSwap;
-use clank_durable::ckpt::Checkpointer;
-use commit::{CMsg, EpochSignal, Poison, Tunables};
+use commit::{CMsg, Pipeline, Started, Tunables};
 use mem::Budget;
 use sqlparser::ast::Statement;
 use state::DbState;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Sender, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use txn::{RowIds, Txn};
 use vfs::{StdVfs, Vfs};
@@ -62,6 +61,10 @@ pub struct Options {
     /// Memory limits for statements (see `mem`). A statement that would
     /// exceed one fails with `Error::OutOfMemory`.
     pub memory: MemLimits,
+    /// Deterministic simulation: no background threads; a connection that
+    /// would wait steps the engine itself, in an order drawn from this
+    /// seed. Use one thread per database.
+    pub sim: Option<u64>,
 }
 
 impl Default for Options {
@@ -73,77 +76,26 @@ impl Default for Options {
             history_keys: 1 << 22,
             autocommit_retries: 64,
             memory: MemLimits::default(),
+            sim: None,
         }
     }
 }
 
-/// The verified checkpointer (`clank_durable::ckpt`) and its files.
-struct CkptState {
-    m: Checkpointer,
-    files: durability::Files,
-}
-
-/// State shared by connections and the background checkpointer.
-struct Core {
-    state: Arc<ArcSwap<DbState>>,
-    tx: Sender<CMsg>,
-    poison: Arc<Poison>,
-    log_bytes: Arc<AtomicU64>,
-    signal: Arc<EpochSignal>,
-    ckpt: Mutex<CkptState>,
-    rowids: RowIds,
-}
-
-impl Core {
-    #[expect(clippy::disallowed_methods, reason = "driver: listed in checks/effects.txt")]
-    fn checkpoint(&self) -> Result<()> {
-        let mut ck = self.ckpt.lock().unwrap();
-        self.poison.check()?;
-        let (rtx, rrx) = sync_channel(1);
-        self.tx.send(CMsg::Rotate(rtx)).map_err(|_| Error::Closed)?;
-        let (state, gen) = rrx.recv().map_err(|_| Error::Closed)??;
-        // Checkpoint `gen` holds the state at the rotation boundary; log
-        // generations >= `gen` hold everything after it.
-        let (image, blocks) = durability::checkpoint_image(&state, gen)?;
-        let CkptState { m, files } = &mut *ck;
-        durability::run_checkpoint(m, files, gen, state.epoch, gen, image, blocks)?;
-        Ok(())
-    }
-}
-
 struct Inner {
-    core: Arc<Core>,
+    pipe: Arc<Pipeline>,
+    tx: Sender<CMsg>,
+    rowids: RowIds,
     /// The database memory budget: the parent of every transaction's (none
     /// without a database limit).
     mem: Option<Arc<Budget>>,
     opts: Options,
     threads: Mutex<Vec<JoinHandle<()>>>,
-    nudge: Mutex<Option<SyncSender<()>>>,
-    ckpt_thread: Mutex<Option<JoinHandle<()>>>,
-}
-
-impl Inner {
-    fn nudge(&self) {
-        if self.core.log_bytes.load(Ordering::Relaxed) >= self.opts.checkpoint_bytes {
-            if let Some(n) = &*self.nudge.lock().unwrap() {
-                match n.try_send(()) {
-                    Ok(()) | Err(TrySendError::Full(())) | Err(TrySendError::Disconnected(())) => {},
-                }
-            }
-        }
-    }
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        drop(self.nudge.lock().unwrap().take());
-        if let Some(h) = self.ckpt_thread.lock().unwrap().take() {
-            let _ = h.join();
-        }
-        let _ = self.core.tx.send(CMsg::Shutdown);
-        for h in self.threads.lock().unwrap().drain(..) {
-            let _ = h.join();
-        }
+        let threads = std::mem::take(&mut *self.threads.lock().unwrap_or_else(PoisonError::into_inner));
+        self.pipe.shutdown(&self.tx, threads);
     }
 }
 
@@ -171,61 +123,23 @@ impl Database {
         Self::open_info(vfs, opts).map(|(db, _)| db)
     }
 
-    #[expect(clippy::disallowed_methods, reason = "driver: listed in checks/effects.txt")]
     pub fn open_info(vfs: Arc<dyn Vfs>, opts: Options) -> Result<(Database, OpenInfo)> {
         let rec = durability::open_and_recover(&vfs)?;
         let info = OpenInfo { replayed_records: rec.replayed_records, epoch: rec.state.epoch };
-        let published = Arc::new(ArcSwap::from_pointee(rec.state.clone()));
-        let poison = Arc::new(Poison::default());
-        let log_bytes = Arc::new(AtomicU64::new(0));
-        let signal = Arc::new(EpochSignal::default());
-        let (tx, rx) = std::sync::mpsc::channel();
         let tun = Tunables {
             max_batch: opts.max_batch,
             history_epochs: opts.history_epochs,
             history_keys: opts.history_keys,
+            checkpoint_bytes: opts.checkpoint_bytes,
         };
-        let threads = commit::spawn(
-            rx,
-            rec.state,
-            rec.writer,
-            rec.log,
-            published.clone(),
-            poison.clone(),
-            log_bytes.clone(),
-            signal.clone(),
-            tun,
-        );
-        let core = Arc::new(Core {
-            state: published,
-            tx,
-            poison,
-            log_bytes,
-            signal,
-            ckpt: Mutex::new(CkptState { m: rec.ckpt, files: rec.ckpt_files }),
-            rowids: RowIds::default(),
-        });
-        let (ntx, nrx) = sync_channel::<()>(1);
-        let c2 = core.clone();
-        let ckpt_thread = std::thread::Builder::new()
-            .name("clank-ckpt".into())
-            .spawn(move || {
-                while nrx.recv().is_ok() {
-                    if let Err(e) = c2.checkpoint() {
-                        // A failed checkpoint loses nothing: the manifest
-                        // still names the previous checkpoint and logs.
-                        eprintln!("clank: checkpoint failed: {e}");
-                    }
-                }
-            })
-            .map_err(Error::from)?;
+        let Started { pipe, tx, threads } = commit::start(rec, tun, opts.sim)?;
         let inner = Inner {
-            core,
+            pipe,
+            tx,
+            rowids: RowIds::default(),
             mem: Budget::nest(None, opts.memory.database),
             opts,
             threads: Mutex::new(threads),
-            nudge: Mutex::new(Some(ntx)),
-            ckpt_thread: Mutex::new(Some(ckpt_thread)),
         };
         Ok((Database { inner: Arc::new(inner) }, info))
     }
@@ -236,22 +150,22 @@ impl Database {
 
     /// Write a checkpoint now and garbage-collect old log generations.
     pub fn checkpoint(&self) -> Result<()> {
-        self.inner.core.checkpoint()
+        self.inner.pipe.checkpoint()
     }
 
     /// The epoch of the latest durable, published snapshot.
     pub fn epoch(&self) -> u64 {
-        self.inner.core.state.load().epoch
+        self.inner.pipe.state().load().epoch
     }
 
     /// Table definitions in the latest snapshot.
     pub fn tables(&self) -> Vec<Arc<TableDef>> {
-        self.inner.core.state.load().catalog.tables().cloned().collect()
+        self.inner.pipe.state().load().catalog.tables().cloned().collect()
     }
 
     /// Bytes appended to the current log generation.
     pub fn log_bytes(&self) -> u64 {
-        self.inner.core.log_bytes.load(Ordering::Relaxed)
+        self.inner.pipe.log_bytes()
     }
 
     /// Bytes charged to the database memory budget now (by running
@@ -338,13 +252,13 @@ impl Connection {
     }
 
     fn snapshot(&mut self) -> Arc<DbState> {
-        let core = &self.inner.core;
+        let pipe = &self.inner.pipe;
         {
             // `load` borrows without touching the shared reference count.
-            let cur = core.state.load();
+            let cur = pipe.state().load();
             if cur.epoch < self.min_epoch {
                 drop(cur);
-                core.signal.wait_published(self.min_epoch, std::time::Duration::from_secs(1));
+                pipe.wait_published(self.min_epoch);
                 self.min_epoch = 0;
             } else if let Some((shared, private)) = &self.snap {
                 if Arc::ptr_eq(shared, &cur) {
@@ -352,18 +266,16 @@ impl Connection {
                 }
             }
         }
-        let shared = core.state.load_full();
+        let shared = pipe.state().load_full();
         let private = Arc::new(shared.private_copy());
         self.snap = Some((shared, private.clone()));
         private
     }
 
     fn commit(&mut self, t: Txn) -> Result<u64> {
-        let r = txn::commit(t, &self.inner.core.tx);
-        match &r {
-            Ok(_) => self.inner.nudge(),
-            Err(Error::Conflict) => self.min_epoch = self.inner.core.signal.validated(),
-            Err(_) => {},
+        let r = self.inner.pipe.commit(t, &self.inner.tx);
+        if let Err(Error::Conflict) = &r {
+            self.min_epoch = self.inner.pipe.validated();
         }
         r
     }
@@ -375,7 +287,7 @@ impl Connection {
                     if self.txn.is_some() {
                         return Err(Error::Txn("cannot start a transaction within a transaction".into()));
                     }
-                    self.inner.core.poison.check()?;
+                    self.inner.pipe.check()?;
                     self.txn = Some(Txn::begin(self.snapshot(), self.inner.mem.as_ref(), self.inner.opts.memory));
                     Ok(Output::Ok)
                 },
@@ -390,15 +302,15 @@ impl Connection {
             };
         }
         if let Some(t) = &mut self.txn {
-            return sql::exec_stmt(t, &self.inner.core.rowids, s, params);
+            return sql::exec_stmt(t, &self.inner.rowids, s, params);
         }
         // Autocommit: a statement is its own transaction, retried on conflict
         // against a fresh snapshot.
         let mut attempt = 0;
         loop {
-            self.inner.core.poison.check()?;
+            self.inner.pipe.check()?;
             let mut t = Txn::begin(self.snapshot(), self.inner.mem.as_ref(), self.inner.opts.memory);
-            let out = sql::exec_stmt(&mut t, &self.inner.core.rowids, s, params)?;
+            let out = sql::exec_stmt(&mut t, &self.inner.rowids, s, params)?;
             match self.commit(t) {
                 Ok(_) => return Ok(out),
                 Err(Error::Conflict) if attempt < self.inner.opts.autocommit_retries => {
