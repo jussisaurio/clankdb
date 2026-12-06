@@ -14,6 +14,7 @@ use crate::leaf::*;
 use crate::lemmas::*;
 use crate::storage::*;
 use clank_spec::*;
+use std::alloc::Allocator;
 use std::sync::Arc;
 use vstd::prelude::*;
 
@@ -413,12 +414,15 @@ fn is_small(n: &Node) -> bool {
 // ---------------------------------------------------------------------------
 // Point lookup and range scan
 // ---------------------------------------------------------------------------
-fn node_get(n: &Node, key: i64, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<nat>) -> (r:
-    Option<Vec<Value>>)
+fn node_get(n: &Node, key: i64, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<nat>) -> (r: Result<
+    Option<Vec<Value>>,
+    StorageError,
+>)
     requires
         node_good(*n, sch, h),
     ensures
-        opt_row_view(r) == lookup(node_ents(*n), key),
+        r matches Ok(v) ==> opt_row_view(v) == lookup(node_ents(*n), key),
+        r is Err ==> r matches Err(StorageError::OutOfMemory),
     decreases h,
 {
     match n {
@@ -437,7 +441,10 @@ fn node_get(n: &Node, key: i64, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost
                 proof {
                     lemma_lookup_sorted(e, i as int);
                 }
-                Some(l.row(i))
+                match l.row(i) {
+                    Ok(row) => Ok(Some(row)),
+                    Err(_) => Err(StorageError::OutOfMemory),
+                }
             } else {
                 proof {
                     assert forall|t: int| 0 <= t < e.len() implies (#[trigger] e[t]).0 != key by {
@@ -448,7 +455,7 @@ fn node_get(n: &Node, key: i64, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost
                     }
                     lemma_lookup_none(e, key);
                 }
-                None
+                Ok(None)
             }
         },
         Node::Inner(x) => {
@@ -476,7 +483,7 @@ fn node_get(n: &Node, key: i64, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost
                     }
                     lemma_lookup_none(x.ents@, key);
                 }
-                return None;
+                return Ok(None);
             }
             let c = u - 1;
             proof {
@@ -520,29 +527,33 @@ fn node_get(n: &Node, key: i64, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost
     }
 }
 
-/// Append to `out` the slices of `n` that hold keys in `[lo, hi]`.
-fn scan_node(
+/// Append to `out` the slices of `n` that hold keys in `[lo, hi]`. Fails
+/// only when `out` cannot grow.
+fn scan_node<A: Allocator>(
     n: &Node,
     lo: i64,
     hi: i64,
-    out: &mut Vec<LeafSlice>,
+    out: &mut Vec<LeafSlice, A>,
     Ghost(sch): Ghost<Seq<ColType>>,
     Ghost(h): Ghost<nat>,
-)
+) -> (r: Result<(), StorageError>)
     requires
         node_good(*n, sch, h),
         lo <= hi,
         forall|i: int| 0 <= i < old(out)@.len() ==> (#[trigger] old(out)@[i]).wf(),
         forall|i: int| 0 <= i < old(out)@.len() ==> (#[trigger] old(out)@[i]).leaf.schema() == sch,
     ensures
-        forall|i: int| 0 <= i < final(out)@.len() ==> (#[trigger] final(out)@[i]).wf(),
-        forall|i: int|
-            0 <= i < final(out)@.len() ==> (#[trigger] final(out)@[i]).leaf.schema() == sch,
-        slices_entries(final(out)@) == slices_entries(old(out)@) + entries_in_range(
-            node_ents(*n),
-            lo,
-            hi,
-        ),
+        r is Err ==> r == Err::<(), StorageError>(StorageError::OutOfMemory),
+        r is Ok ==> {
+            &&& forall|i: int| 0 <= i < final(out)@.len() ==> (#[trigger] final(out)@[i]).wf()
+            &&& forall|i: int|
+                0 <= i < final(out)@.len() ==> (#[trigger] final(out)@[i]).leaf.schema() == sch
+            &&& slices_entries(final(out)@) == slices_entries(old(out)@) + entries_in_range(
+                node_ents(*n),
+                lo,
+                hi,
+            )
+        },
     decreases h,
 {
     match n {
@@ -572,7 +583,9 @@ fn scan_node(
             }
             if s < t {
                 let ghost old_out = out@;
-                out.push(LeafSlice { leaf: l.clone(), start: s, end: t });
+                if try_push(out, LeafSlice { leaf: l.clone(), start: s, end: t }).is_err() {
+                    return Err(StorageError::OutOfMemory);
+                }
                 proof {
                     assert(out@.drop_last() =~= old_out);
                 }
@@ -651,7 +664,9 @@ fn scan_node(
                 decreases c1 - c,
             {
                 let ghost before = out@;
-                scan_node(&x.kids[c], lo, hi, out, Ghost(sch), Ghost(hk));
+                if scan_node(&x.kids[c], lo, hi, out, Ghost(sch), Ghost(hk)).is_err() {
+                    return Err(StorageError::OutOfMemory);
+                }
                 proof {
                     lemma_cat_range_step(kids, c0 as int, c as int, node_fn());
                     lemma_range_add(
@@ -670,6 +685,7 @@ fn scan_node(
             }
         },
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1861,13 +1877,13 @@ impl Storage for Tree {
     /// Point lookup.
     fn get(&self, key: i64) -> (r: Result<Option<Vec<Value>>, StorageError>)
         ensures
-            r is Ok,
+            r is Err ==> r matches Err(StorageError::OutOfMemory),
     {
         proof {
             use_type_invariant(self);
         }
         match &self.root {
-            Some(n) => Ok(node_get(n, key, Ghost(self.schema@), Ghost(node_height(*n)))),
+            Some(n) => node_get(n, key, Ghost(self.schema@), Ghost(node_height(*n))),
             None => Ok(None),
         }
     }
@@ -1927,15 +1943,19 @@ impl Storage for Tree {
         }
     }
 
-    /// Range scan over the inclusive key range `[lo, hi]`.
-    fn scan(&self, lo: i64, hi: i64) -> (r: Result<Vec<LeafSlice>, StorageError>)
+    /// Range scan over the inclusive key range `[lo, hi]`. Fails only when
+    /// the morsel vector cannot grow.
+    fn scan<A: Allocator>(&self, lo: i64, hi: i64, alloc: A) -> (r: Result<
+        Vec<LeafSlice, A>,
+        StorageError,
+    >)
         ensures
-            r is Ok,
+            r is Err ==> r matches Err(StorageError::OutOfMemory),
     {
         proof {
             use_type_invariant(self);
         }
-        let mut out: Vec<LeafSlice> = Vec::new();
+        let mut out: Vec<LeafSlice, A> = Vec::new_in(alloc);
         if lo > hi {
             proof {
                 lemma_range_empty_when_inverted(self.entries(), lo, hi);
@@ -1949,7 +1969,9 @@ impl Storage for Tree {
                     assert(Seq::<Entry>::empty() + entries_in_range(node_ents(*n), lo, hi)
                         =~= entries_in_range(node_ents(*n), lo, hi));
                 }
-                scan_node(n, lo, hi, &mut out, Ghost(self.schema@), Ghost(node_height(*n)));
+                if scan_node(n, lo, hi, &mut out, Ghost(self.schema@), Ghost(node_height(*n))).is_err() {
+                    return Err(StorageError::OutOfMemory);
+                }
             },
             None => {
                 proof {
@@ -2132,10 +2154,10 @@ mod tests {
 
     fn scan_rows(t: &Tree, lo: i64, hi: i64) -> Vec<(i64, Vec<Value>)> {
         let mut out = Vec::new();
-        for s in t.scan(lo, hi).unwrap() {
+        for s in t.scan(lo, hi, std::alloc::Global).unwrap() {
             assert!(s.start < s.end && s.end <= s.leaf.len(), "empty or bad slice");
             for i in s.start..s.end {
-                out.push((s.leaf.key(i), s.leaf.row(i)));
+                out.push((s.leaf.key(i), s.leaf.row(i).unwrap()));
             }
         }
         out
@@ -2249,7 +2271,7 @@ mod tests {
         assert!(t.root.is_none());
         assert_eq!(leaf_count(&t), 0);
         assert_eq!(t.max_key().unwrap(), None);
-        assert!(t.scan(i64::MIN, i64::MAX).unwrap().is_empty());
+        assert!(t.scan(i64::MIN, i64::MAX, std::alloc::Global).unwrap().is_empty());
         assert_eq!(t.get(5).unwrap(), None);
         // Delete everything in one batch.
         let mut b = Batch::new();

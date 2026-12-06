@@ -22,13 +22,6 @@ unverified; this file lists what to do about it.
   `get_mut`.
   Owner: aggregation agent.
   Done when: all aggregation runs through the verified driver.
-- **Memory limits.** A budget allocator (`std::alloc::Allocator` is stable)
-  counts bytes against nested limits (query, transaction, database) and
-  fails an allocation instead of exceeding a limit.
-  Owner: memory agent.
-  Done when: a query over its budget returns an error and leaves the
-  database usable (a test), and the verified collections a query fills in
-  `clank-store` and `clank-exec` use fallible reservation only.
 - **Engine machine and deterministic simulator.** Make the committer a
   sans-I/O machine (proven: a rotation seals every earlier commit into the
   old generation). Compose committer, writer and checkpointer into one
@@ -107,5 +100,21 @@ unverified; this file lists what to do about it.
   `clank_store::Tree` only in the alias `state::Table`. Today this is a
   convention; the type system already keeps every table operation on the
   `Storage` trait.
-- **Arc control blocks under the budget.** `Arc::new_in` is unstable
-  (`allocator_ext`), so `Arc` allocations stay on the global allocator.
+- **Query state under the budget.** Rows (`Vec<Value>`), text payloads
+  and the grouped aggregation tables come from the global allocator, so the
+  budget counts collection spines, not row contents. Give rows and the
+  aggregation driver the statement's allocator, and make `Column::get` and
+  `concat_bytes` fallible. `Arc` control blocks stay global until
+  `Arc::new_in` is stable.
+- **Chunked database charges.** A transaction takes database budget in
+  chunks and keeps the rest locally, so a database limit does not make
+  concurrent statements contend on one counter (see Memory limits, Cost,
+  in DESIGN.md).
+- **Writes under the budget.** Charge the UPDATE change list and the
+  transaction write buffer to the transaction budget.
+- **Top-k for ORDER BY with LIMIT.** Keep the best `LIMIT + OFFSET` rows in
+  a bounded heap instead of sorting all rows. Today such a query sorts every
+  row and can exceed a small statement budget.
+- **Fallible growth, as a check.** A `checks/` rule that verified crates
+  grow vectors on query paths only through `try_push`/`try_reserve`, so a
+  new kernel cannot bring back an aborting `push`.

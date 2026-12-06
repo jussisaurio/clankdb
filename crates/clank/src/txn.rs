@@ -9,10 +9,12 @@
 use crate::catalog::Catalog;
 use crate::commit::{CMsg, CommitJob, Ddl};
 use crate::error::{Error, Result};
+use crate::mem::{Budget, MemLimits};
 use crate::state::{DbState, Table};
 use clank_spec::{ops_valid, GKey, KeyOp, KeyRange, TableDef, Value, CATALOG_KEY, CATALOG_TABLE};
 use clank_store::{LeafSlice, Storage};
 use clank_txn::CommitRequest;
+use std::alloc::Allocator;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -31,6 +33,11 @@ pub struct Txn {
     pub ddl: Vec<Ddl>,
     pub tables: BTreeMap<u32, TxnTable>,
     pub reads: Vec<KeyRange>,
+    /// The budget this transaction's statements are counted in: its own,
+    /// or the database's if it has no limit (none: no limit at all).
+    pub mem: Option<Arc<Budget>>,
+    /// The limit of each statement's budget (inside `mem`).
+    pub query_mem: usize,
 }
 
 /// Statement-level write buffer (statements are atomic).
@@ -54,9 +61,16 @@ impl StmtWrites {
 }
 
 impl Txn {
-    pub fn begin(snap: Arc<DbState>) -> Txn {
+    /// Start a transaction on `snap`, with a budget inside `db_mem`.
+    pub fn begin(snap: Arc<DbState>, db_mem: Option<&Arc<Budget>>, limits: MemLimits) -> Txn {
         let catalog = snap.catalog.clone();
-        Txn { snap, catalog, ddl: Vec::new(), tables: BTreeMap::new(), reads: Vec::new() }
+        let mem = Budget::nest(db_mem, limits.transaction);
+        Txn { snap, catalog, ddl: Vec::new(), tables: BTreeMap::new(), reads: Vec::new(), mem, query_mem: limits.query }
+    }
+
+    /// A fresh budget for one statement, inside this transaction's.
+    pub fn query_budget(&self) -> Budget {
+        Budget::new(self.query_mem, self.mem.clone())
     }
 
     pub fn table(&self, name: &str) -> Result<Arc<TableDef>> {
@@ -83,13 +97,14 @@ impl Txn {
         }
     }
 
-    /// Scan `[lo, hi]` of a table and record the read.
-    pub fn scan(&mut self, table: u32, lo: i64, hi: i64) -> Result<Vec<LeafSlice>> {
+    /// Scan `[lo, hi]` of a table and record the read. The slice vector is
+    /// allocated with `alloc`.
+    pub fn scan<A: Allocator>(&mut self, table: u32, lo: i64, hi: i64, alloc: A) -> Result<Vec<LeafSlice, A>> {
         self.note_read(table, lo, hi);
         if lo > hi {
-            return Ok(Vec::new());
+            return Ok(Vec::new_in(alloc));
         }
-        Ok(self.tree_ref(table).scan(lo, hi)?)
+        Ok(self.tree_ref(table).scan(lo, hi, alloc)?)
     }
 
     /// Point read (recorded).

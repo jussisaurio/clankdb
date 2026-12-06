@@ -159,17 +159,20 @@ impl Leaf {
         &self.cols[c]
     }
 
-    /// Materialize row `i`.
-    pub fn row(&self, i: usize) -> (r: Vec<Value>)
+    /// Materialize row `i`; `Err` if the row cannot be allocated.
+    pub fn row(&self, i: usize) -> (res: Result<Vec<Value>, OutOfMemory>)
         requires
             i < self.entries().len(),
         ensures
-            r.deep_view() == self.entries()[i as int].1,
+            res matches Ok(r) ==> r.deep_view() == self.entries()[i as int].1,
     {
         proof {
             use_type_invariant(self);
         }
-        let mut r: Vec<Value> = Vec::with_capacity(self.cols.len());
+        let mut r: Vec<Value> = Vec::new();
+        if r.try_reserve_exact(self.cols.len()).is_err() {
+            return Err(OutOfMemory);
+        }
         let mut c: usize = 0;
         while c < self.cols.len()
             invariant
@@ -181,11 +184,13 @@ impl Leaf {
             decreases self.cols@.len() - c,
         {
             assert(self.cols@[c as int].wf());
-            r.push(self.cols[c].get(i));
+            if try_push(&mut r, self.cols[c].get(i)).is_err() {
+                return Err(OutOfMemory);
+            }
             c += 1;
         }
         assert(r.deep_view() =~= self.entries()[i as int].1);
-        r
+        Ok(r)
     }
 
     /// Build a leaf from sorted keys and conforming rows.
@@ -838,7 +843,7 @@ mod tests {
         assert_eq!(l.keys(), keys.as_slice());
         for i in 0..300 {
             assert_eq!(l.key(i), keys[i]);
-            assert_eq!(l.row(i), rs[i]);
+            assert_eq!(l.row(i).unwrap(), rs[i]);
             for c in 0..2 {
                 assert_eq!(l.column(c).get(i), rs[i][c]);
             }
@@ -859,13 +864,13 @@ mod tests {
         assert_eq!(m.len(), 100);
         for i in 0..40 {
             assert_eq!(m.key(i), keys[i]);
-            assert_eq!(m.row(i), rs[i]);
+            assert_eq!(m.row(i).unwrap(), rs[i]);
         }
         assert_eq!(m.key(40), keys[40] + 1);
-        assert_eq!(m.row(40), put_row);
+        assert_eq!(m.row(40).unwrap(), put_row);
         for i in 41..100 {
             assert_eq!(m.key(i), keys[i]);
-            assert_eq!(m.row(i), rs[i]);
+            assert_eq!(m.row(i).unwrap(), rs[i]);
         }
     }
 

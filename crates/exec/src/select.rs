@@ -1,6 +1,7 @@
 use crate::expr::*;
 use clank_spec::*;
 use clank_store::*;
+use std::alloc::Allocator;
 use vstd::prelude::*;
 
 verus! {
@@ -85,7 +86,13 @@ pub open spec fn limit_view(l: Option<u64>) -> Option<nat> {
     }
 }
 
-pub open spec fn rows_view(r: Result<Vec<Vec<Value>>, EvalError>) -> Result<
+/// An executor's result `r` against the spec's `s`: equal, or the memory
+/// budget refused an allocation (the spec never fails that way).
+pub open spec fn or_oom<T>(r: Result<T, EvalError>, s: Result<T, EvalError>) -> bool {
+    r == s || r == Err::<T, EvalError>(EvalError::OutOfMemory)
+}
+
+pub open spec fn rows_view<A: Allocator>(r: Result<Vec<Vec<Value>, A>, EvalError>) -> Result<
     Seq<Seq<Val>>,
     EvalError,
 > {
@@ -219,9 +226,12 @@ pub fn eval_list_exec<R: RowView>(es: &Vec<Expr>, r: &R) -> (res: Result<Vec<Val
     requires
         r.wf(),
     ensures
-        row_result_view(res) == eval_list(es@, r.row()),
+        or_oom(row_result_view(res), eval_list(es@, r.row())),
 {
-    let mut out: Vec<Value> = Vec::with_capacity(es.len());
+    let mut out: Vec<Value> = Vec::new();
+    if out.try_reserve_exact(es.len()).is_err() {
+        return Err(EvalError::OutOfMemory);
+    }
     let mut k: usize = 0;
     assert(es@.take(0) =~= Seq::<Expr>::empty());
     assert(out.deep_view() =~= Seq::<Val>::empty());
@@ -237,7 +247,9 @@ pub fn eval_list_exec<R: RowView>(es: &Vec<Expr>, r: &R) -> (res: Result<Vec<Val
         match eval_in(&es[k], r) {
             Ok(v) => {
                 let ghost old_out = out.deep_view();
-                out.push(to_value(v));
+                if try_push(&mut out, to_value(v)).is_err() {
+                    return Err(EvalError::OutOfMemory);
+                }
                 assert(out.deep_view() =~= old_out.push(v@));
             },
             Err(x) => {
@@ -408,16 +420,18 @@ fn limit_exhausted(l: Option<u64>) -> (b: bool)
 /// Rows are read straight from the leaves' column vectors: the predicate
 /// reads only the columns it references (text is borrowed, not copied), the
 /// projection is materialized only for rows that pass, and the scan stops as
-/// soon as the limit is reached or an error occurs.
-pub fn select(slices: &[LeafSlice], plan: &SelectPlan) -> (r: Result<Vec<Vec<Value>>, EvalError>)
+/// soon as the limit is reached or an error occurs. The output vector is
+/// drawn from `alloc`.
+pub fn select<A: Allocator>(slices: &[LeafSlice], plan: &SelectPlan, alloc: A) -> (r: Result<
+    Vec<Vec<Value>, A>,
+    EvalError,
+>)
     requires
         forall|i: int| 0 <= i < slices@.len() ==> (#[trigger] slices@[i]).wf(),
     ensures
-        rows_view(r) == select_spec(
-            slices_entries(slices@),
-            plan.pred,
-            plan.proj@,
-            limit_view(plan.limit),
+        or_oom(
+            rows_view(r),
+            select_spec(slices_entries(slices@), plan.pred, plan.proj@, limit_view(plan.limit)),
         ),
 {
     let ghost goal = select_spec(
@@ -426,7 +440,7 @@ pub fn select(slices: &[LeafSlice], plan: &SelectPlan) -> (r: Result<Vec<Vec<Val
         plan.proj@,
         limit_view(plan.limit),
     );
-    let mut out: Vec<Vec<Value>> = Vec::new();
+    let mut out: Vec<Vec<Value>, A> = Vec::new_in(alloc);
     let mut left: Option<u64> = plan.limit;
     assert(slices@.skip(0) =~= slices@);
     assert(out.deep_view() =~= Seq::<Seq<Val>>::empty());
@@ -509,8 +523,11 @@ pub fn select(slices: &[LeafSlice], plan: &SelectPlan) -> (r: Result<Vec<Vec<Val
                         },
                         Ok(o) => {
                             let ghost old_out = out.deep_view();
-                            out.push(o);
-                            assert(out.deep_view() =~= old_out.push(o.deep_view()));
+                            let ghost ov = o.deep_view();
+                            if try_push(&mut out, o).is_err() {
+                                return Err(EvalError::OutOfMemory);
+                            }
+                            assert(out.deep_view() =~= old_out.push(ov));
                             if let Some(n) = left {
                                 left = Some(n - 1);
                                 if n == 1 {

@@ -3,7 +3,8 @@
 //! Every verified crate states its contracts in terms of the definitions in
 //! this crate. Nothing here is "implementation": the exec types are the
 //! narrowest possible carriers of the spec types, and every exec function in
-//! this crate is verified.
+//! this crate is verified except the `Metered` allocator shim in `mem`
+//! (listed in `checks/trust.txt`).
 //!
 //! Layering (see DESIGN.md):
 //!   value    — SQL values (`Val` spec / `Value` exec), column types, rows
@@ -12,6 +13,7 @@
 //!              semantics every storage structure must refine
 //!   catalog  — table definitions
 //!   keys     — global keys and key ranges (the vocabulary of isolation)
+//!   mem      — fallible growth and the metered allocator (memory budgets)
 // Verified code is written in the Rust subset Verus accepts, in the shape its
 // proofs follow. Clippy's style rewrites (`matches!`, `if let` chains,
 // `RangeInclusive::contains`, `is_multiple_of`, slices for `&Vec` in
@@ -37,10 +39,12 @@ pub mod catalog;
 pub mod column;
 pub mod entries;
 pub mod keys;
+pub mod mem;
 pub mod value;
 
 pub use catalog::*;
 pub use column::*;
 pub use entries::*;
 pub use keys::*;
+pub use mem::*;
 pub use value::*;

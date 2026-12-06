@@ -40,6 +40,7 @@ use crate::expr::*;
 use crate::select::*;
 #[allow(unused_imports)]
 use clank_spec::*;
+use std::alloc::Allocator;
 use vstd::prelude::*;
 
 verus! {
@@ -624,11 +625,17 @@ proof fn lemma_vv_deep(v: Vec<Value>)
 }
 
 /// `l ++ r`, copied.
-fn concat_row(l: &[Value], r: &[Value]) -> (o: Vec<Value>)
+fn concat_row(l: &[Value], r: &[Value]) -> (o: Result<Vec<Value>, EvalError>)
     ensures
-        o.deep_view() == values_view(l@) + values_view(r@),
+        match o {
+            Ok(v) => v.deep_view() == values_view(l@) + values_view(r@),
+            Err(e) => e == EvalError::OutOfMemory,
+        },
 {
-    let mut o: Vec<Value> = Vec::with_capacity(l.len().saturating_add(r.len()));
+    let mut o: Vec<Value> = Vec::new();
+    if o.try_reserve_exact(l.len().saturating_add(r.len())).is_err() {
+        return Err(EvalError::OutOfMemory);
+    }
     let mut k: usize = 0;
     while k < l.len()
         invariant
@@ -637,7 +644,9 @@ fn concat_row(l: &[Value], r: &[Value]) -> (o: Vec<Value>)
             forall|q: int| 0 <= q < k ==> #[trigger] o@[q]@ == l@[q]@,
         decreases l@.len() - k,
     {
-        o.push(l[k].clone_value());
+        if try_push(&mut o, l[k].clone_value()).is_err() {
+            return Err(EvalError::OutOfMemory);
+        }
         k += 1;
     }
     let mut k: usize = 0;
@@ -649,7 +658,9 @@ fn concat_row(l: &[Value], r: &[Value]) -> (o: Vec<Value>)
             forall|q: int| 0 <= q < k ==> #[trigger] o@[l@.len() + q]@ == r@[q]@,
         decreases r@.len() - k,
     {
-        o.push(r[k].clone_value());
+        if try_push(&mut o, r[k].clone_value()).is_err() {
+            return Err(EvalError::OutOfMemory);
+        }
         k += 1;
     }
     proof {
@@ -661,15 +672,21 @@ fn concat_row(l: &[Value], r: &[Value]) -> (o: Vec<Value>)
         }
         assert(o.deep_view() =~= want);
     }
-    o
+    Ok(o)
 }
 
 /// `l ++ NULL^w`.
-fn pad_row(l: &[Value], w: usize) -> (o: Vec<Value>)
+fn pad_row(l: &[Value], w: usize) -> (o: Result<Vec<Value>, EvalError>)
     ensures
-        o.deep_view() == values_view(l@) + nulls(w as nat),
+        match o {
+            Ok(v) => v.deep_view() == values_view(l@) + nulls(w as nat),
+            Err(e) => e == EvalError::OutOfMemory,
+        },
 {
-    let mut o: Vec<Value> = Vec::with_capacity(l.len().saturating_add(w));
+    let mut o: Vec<Value> = Vec::new();
+    if o.try_reserve_exact(l.len().saturating_add(w)).is_err() {
+        return Err(EvalError::OutOfMemory);
+    }
     let mut k: usize = 0;
     while k < l.len()
         invariant
@@ -678,7 +695,9 @@ fn pad_row(l: &[Value], w: usize) -> (o: Vec<Value>)
             forall|q: int| 0 <= q < k ==> #[trigger] o@[q]@ == l@[q]@,
         decreases l@.len() - k,
     {
-        o.push(l[k].clone_value());
+        if try_push(&mut o, l[k].clone_value()).is_err() {
+            return Err(EvalError::OutOfMemory);
+        }
         k += 1;
     }
     let mut k: usize = 0;
@@ -690,25 +709,27 @@ fn pad_row(l: &[Value], w: usize) -> (o: Vec<Value>)
             forall|q: int| l@.len() <= q < o@.len() ==> #[trigger] o@[q]@ == Val::Null,
         decreases w - k,
     {
-        o.push(Value::Null);
+        if try_push(&mut o, Value::Null).is_err() {
+            return Err(EvalError::OutOfMemory);
+        }
         k += 1;
     }
     proof {
         assert(o.deep_view() =~= values_view(l@) + nulls(w as nat));
     }
-    o
+    Ok(o)
 }
 
 /// `pred_holds(residual, l ++ r)` without materializing `l ++ r`.
 fn pair_pred(res: &Option<Expr>, l: &[Value], r: &[Value]) -> (p: Result<bool, EvalError>)
     ensures
-        p == pred_holds(*res, values_view(l@) + values_view(r@)),
+        or_oom(p, pred_holds(*res, values_view(l@) + values_view(r@))),
 {
     if l.len() <= usize::MAX - r.len() {
         pred_exec(res, &PairRow { left: l, right: r })
     } else {
         // Unreachable in practice (two slices cannot cover the address space).
-        let row = concat_row(l, r);
+        let row = concat_row(l, r)?;
         proof {
             lemma_vv_deep(row);
         }
@@ -799,15 +820,16 @@ impl<'a> RowView for PairRow<'a> {
 /// form the chain `heads[b]`, `next[heads[b]]`, ... (ascending, ended by
 /// `right.len()`). Rows with a missing or NULL key value can never match
 /// and are left out.
-pub struct JoinTable<'a> {
+#[verifier::reject_recursive_types(A)]
+pub struct JoinTable<'a, A: Allocator> {
     right: &'a [Vec<Value>],
-    keys: Vec<usize>,
+    keys: &'a [usize],
     mask: usize,
-    heads: Vec<usize>,
-    next: Vec<usize>,
+    heads: Vec<usize, A>,
+    next: Vec<usize, A>,
 }
 
-impl<'a> JoinTable<'a> {
+impl<'a, A: Allocator> JoinTable<'a, A> {
     pub closed spec fn right_view(&self) -> Seq<Seq<Val>> {
         rows_of(self.right@)
     }
@@ -828,18 +850,30 @@ impl<'a> JoinTable<'a> {
         )
     }
 
-    pub fn build(right: &'a [Vec<Value>], right_keys: &[usize]) -> (t: JoinTable<'a>)
+    /// The index arrays are drawn from `alloc`.
+    pub fn build(right: &'a [Vec<Value>], right_keys: &'a [usize], alloc: A) -> (r: Result<
+        JoinTable<'a, A>,
+        EvalError,
+    >) where A: Copy
         ensures
-            t.right_view() == rows_of(right@),
-            t.keys_view() == right_keys@,
+            match r {
+                Ok(t) => t.right_view() == rows_of(right@) && t.keys_view() == right_keys@,
+                Err(e) => e == EvalError::OutOfMemory,
+            },
     {
         let n = right.len();
         let nb = buckets_for(n);
         let mask = nb - 1;
         let ghost rs = rows_of(right@);
         let ghost bk = bks(rs, right_keys@, mask);
-        let mut heads: Vec<usize> = vec![n; nb];
-        let mut next: Vec<usize> = vec![n; n];
+        let mut heads: Vec<usize, A> = match try_filled(nb, n, alloc) {
+            Ok(v) => v,
+            Err(_) => return Err(EvalError::OutOfMemory),
+        };
+        let mut next: Vec<usize, A> = match try_filled(n, n, alloc) {
+            Ok(v) => v,
+            Err(_) => return Err(EvalError::OutOfMemory),
+        };
         // Back to front, so that every chain is ascending.
         let mut i: usize = n;
         while i > 0
@@ -874,8 +908,8 @@ impl<'a> JoinTable<'a> {
                     assert(bk[i as int] == b);
                 }
                 let hb = heads[b];
-                next.set(i, hb);
-                heads.set(b, i);
+                next[i] = hb;
+                heads[b] = i;
             } else {
                 proof {
                     assert(bk[i as int] == nb);
@@ -897,7 +931,7 @@ impl<'a> JoinTable<'a> {
                 }
             }
         }
-        JoinTable { right, keys: vstd::slice::slice_to_vec(right_keys), mask, heads, next }
+        Ok(JoinTable { right, keys: right_keys, mask, heads, next })
     }
 }
 
@@ -976,13 +1010,17 @@ proof fn lemma_js_err(
 }
 
 /// Append the joined rows of left row `l` to `out`.
-fn probe_row(t: &JoinTable<'_>, l: &[Value], plan: &JoinPlan, out: &mut Vec<Vec<Value>>) -> (r:
-    Result<(), EvalError>)
+fn probe_row<A: Allocator, B: Allocator>(
+    t: &JoinTable<'_, A>,
+    l: &[Value],
+    plan: &JoinPlan,
+    out: &mut Vec<Vec<Value>, B>,
+) -> (r: Result<(), EvalError>)
     requires
         t.wf(),
         t.keys_view() == plan.right_keys@,
     ensures
-        match row_matches(
+        r == Err::<(), EvalError>(EvalError::OutOfMemory) || match row_matches(
             values_view(l@),
             t.right_view(),
             plan.left_keys@,
@@ -1101,15 +1139,21 @@ fn probe_row(t: &JoinTable<'_>, l: &[Value], plan: &JoinPlan, out: &mut Vec<Vec<
             match pair_pred(&plan.residual, l, r) {
                 Err(e) => {
                     proof {
-                        lemma_rm_err(lv, rs, lk, rk, res, j + 1);
+                        if e != EvalError::OutOfMemory {
+                            lemma_rm_err(lv, rs, lk, rk, res, j + 1);
+                        }
                     }
                     return Err(e);
                 },
                 Ok(true) => {
-                    let row = concat_row(l, r);
+                    let row = concat_row(l, r)?;
                     let ghost old_out = out.deep_view();
-                    out.push(row);
+                    let ghost rv = row.deep_view();
+                    if try_push(out, row).is_err() {
+                        return Err(EvalError::OutOfMemory);
+                    }
                     proof {
+                        assert(rv == lv + rs[j as int]);
                         assert(out.deep_view() =~= old_out.push(lv + rs[j as int]));
                         mv = mv.push(lv + rs[j as int]);
                         assert(out0 + mv =~= old_out.push(lv + rs[j as int]));
@@ -1134,22 +1178,27 @@ fn probe_row(t: &JoinTable<'_>, l: &[Value], plan: &JoinPlan, out: &mut Vec<Vec<
 }
 
 /// `probe` for a table built on `plan.right_keys`.
-fn probe_with(t: &JoinTable<'_>, left: &[Vec<Value>], plan: &JoinPlan) -> (r: Result<
-    Vec<Vec<Value>>,
-    EvalError,
->)
+fn probe_with<A: Allocator>(
+    t: &JoinTable<'_, A>,
+    left: &[Vec<Value>],
+    plan: &JoinPlan,
+    alloc: A,
+) -> (r: Result<Vec<Vec<Value>, A>, EvalError>)
     requires
         t.wf(),
         t.keys_view() == plan.right_keys@,
     ensures
-        rows_view(r) == join_spec(
-            rows_of(left@),
-            t.right_view(),
-            plan.left_keys@,
-            plan.right_keys@,
-            plan.residual,
-            plan.left_outer,
-            plan.right_width as nat,
+        or_oom(
+            rows_view(r),
+            join_spec(
+                rows_of(left@),
+                t.right_view(),
+                plan.left_keys@,
+                plan.right_keys@,
+                plan.residual,
+                plan.left_outer,
+                plan.right_width as nat,
+            ),
         ),
 {
     let ghost ls = rows_of(left@);
@@ -1159,7 +1208,7 @@ fn probe_with(t: &JoinTable<'_>, left: &[Vec<Value>], plan: &JoinPlan) -> (r: Re
     let ghost res = plan.residual;
     let ghost lo = plan.left_outer;
     let ghost w = plan.right_width as nat;
-    let mut out: Vec<Vec<Value>> = Vec::new();
+    let mut out: Vec<Vec<Value>, A> = Vec::new_in(alloc);
     proof {
         assert(ls.take(0) =~= Seq::<Seq<Val>>::empty());
         assert(out.deep_view() =~= Seq::<Seq<Val>>::empty());
@@ -1194,7 +1243,9 @@ fn probe_with(t: &JoinTable<'_>, left: &[Vec<Value>], plan: &JoinPlan) -> (r: Re
         }
         if let Err(e) = probe_row(t, l, plan, &mut out) {
             proof {
-                lemma_js_err(ls, rs, lk, rk, res, lo, w, i + 1);
+                if e != EvalError::OutOfMemory {
+                    lemma_js_err(ls, rs, lk, rk, res, lo, w, i + 1);
+                }
             }
             return Err(e);
         }
@@ -1206,10 +1257,14 @@ fn probe_with(t: &JoinTable<'_>, left: &[Vec<Value>], plan: &JoinPlan) -> (r: Re
             assert(m =~= rm->Ok_0);
         }
         if plan.left_outer && out.len() == len0 {
-            let row = pad_row(l, plan.right_width);
+            let row = pad_row(l, plan.right_width)?;
             let ghost before = out.deep_view();
-            out.push(row);
+            let ghost rv = row.deep_view();
+            if try_push(&mut out, row).is_err() {
+                return Err(EvalError::OutOfMemory);
+            }
             proof {
+                assert(rv == ls[i as int] + nulls(w));
                 assert(m.len() == 0);
                 assert(out.deep_view() =~= before.push(ls[i as int] + nulls(w)));
                 assert(out.deep_view() =~= out0 + emit(ls[i as int], m, lo, w));
@@ -1257,56 +1312,66 @@ fn usizes_eq(a: &[usize], b: &[usize]) -> (r: bool)
 /// `join_spec(left, table.right, plan)`. (A table built on other keys than
 /// `plan.right_keys` is rebuilt; the planner always builds it on
 /// `plan.right_keys`.)
-pub fn probe(t: &JoinTable<'_>, left: &[Vec<Value>], plan: &JoinPlan) -> (r: Result<
-    Vec<Vec<Value>>,
-    EvalError,
->)
+pub fn probe<A: Allocator + Copy>(
+    t: &JoinTable<'_, A>,
+    left: &[Vec<Value>],
+    plan: &JoinPlan,
+    alloc: A,
+) -> (r: Result<Vec<Vec<Value>, A>, EvalError>)
     ensures
-        rows_view(r) == join_spec(
-            rows_of(left@),
-            t.right_view(),
-            plan.left_keys@,
-            plan.right_keys@,
-            plan.residual,
-            plan.left_outer,
-            plan.right_width as nat,
+        or_oom(
+            rows_view(r),
+            join_spec(
+                rows_of(left@),
+                t.right_view(),
+                plan.left_keys@,
+                plan.right_keys@,
+                plan.residual,
+                plan.left_outer,
+                plan.right_width as nat,
+            ),
         ),
 {
     proof {
         use_type_invariant(t);
     }
-    if usizes_eq(t.keys.as_slice(), plan.right_keys.as_slice()) {
-        probe_with(t, left, plan)
+    if usizes_eq(t.keys, plan.right_keys.as_slice()) {
+        probe_with(t, left, plan, alloc)
     } else {
-        let t2 = JoinTable::build(t.right, plan.right_keys.as_slice());
+        let t2 = JoinTable::build(t.right, plan.right_keys.as_slice(), alloc)?;
         proof {
             use_type_invariant(&t2);
         }
-        probe_with(&t2, left, plan)
+        probe_with(&t2, left, plan, alloc)
     }
 }
 
 /// `join_spec(left, right, plan)`.
-pub fn hash_join(left: &[Vec<Value>], right: &[Vec<Value>], plan: &JoinPlan) -> (r: Result<
-    Vec<Vec<Value>>,
-    EvalError,
->)
+pub fn hash_join<A: Allocator + Copy>(
+    left: &[Vec<Value>],
+    right: &[Vec<Value>],
+    plan: &JoinPlan,
+    alloc: A,
+) -> (r: Result<Vec<Vec<Value>, A>, EvalError>)
     ensures
-        rows_view(r) == join_spec(
-            rows_of(left@),
-            rows_of(right@),
-            plan.left_keys@,
-            plan.right_keys@,
-            plan.residual,
-            plan.left_outer,
-            plan.right_width as nat,
+        or_oom(
+            rows_view(r),
+            join_spec(
+                rows_of(left@),
+                rows_of(right@),
+                plan.left_keys@,
+                plan.right_keys@,
+                plan.residual,
+                plan.left_outer,
+                plan.right_width as nat,
+            ),
         ),
 {
-    let t = JoinTable::build(right, plan.right_keys.as_slice());
+    let t = JoinTable::build(right, plan.right_keys.as_slice(), alloc)?;
     proof {
         use_type_invariant(&t);
     }
-    probe_with(&t, left, plan)
+    probe_with(&t, left, plan, alloc)
 }
 
 // ===================================================================
@@ -1452,9 +1517,13 @@ proof fn lemma_no_dup(s: Seq<Seq<Val>>, mask: usize, i: int, b: usize)
 }
 
 /// `distinct_spec(rows)`: first occurrences, in order (NULLs compare equal).
-pub fn distinct_rows(rows: Vec<Vec<Value>>) -> (r: Vec<Vec<Value>>)
+/// The index arrays are drawn from `alloc`.
+pub fn distinct_rows<A: Allocator + Copy>(rows: Vec<Vec<Value>, A>, alloc: A) -> (r: Result<
+    Vec<Vec<Value>, A>,
+    EvalError,
+>)
     ensures
-        r.deep_view() == distinct_spec(rows.deep_view()),
+        or_oom(rows_view(r), Ok(distinct_spec(rows.deep_view()))),
 {
     let ghost dv = rows.deep_view();
     let mut rows = rows;
@@ -1464,9 +1533,18 @@ pub fn distinct_rows(rows: Vec<Vec<Value>>) -> (r: Vec<Vec<Value>>)
     let ghost kb = kept_bks(dv, mask);
     // One chain per bucket over the kept rows, last row first; a link is a
     // row index plus one, 0 ends a chain.
-    let mut heads: Vec<usize> = vec![0usize; nb];
-    let mut next: Vec<usize> = vec![0usize; n];
-    let mut keep: Vec<bool> = vec![false; n];
+    let mut heads: Vec<usize, A> = match try_filled(nb, 0usize, alloc) {
+        Ok(v) => v,
+        Err(_) => return Err(EvalError::OutOfMemory),
+    };
+    let mut next: Vec<usize, A> = match try_filled(n, 0usize, alloc) {
+        Ok(v) => v,
+        Err(_) => return Err(EvalError::OutOfMemory),
+    };
+    let mut keep: Vec<bool, A> = match try_filled(n, false, alloc) {
+        Ok(v) => v,
+        Err(_) => return Err(EvalError::OutOfMemory),
+    };
     let mut i: usize = 0;
     while i < n
         invariant
@@ -1556,11 +1634,11 @@ pub fn distinct_rows(rows: Vec<Vec<Value>>) -> (r: Vec<Vec<Value>>)
         let ghost h0 = heads@;
         let ghost n0 = next@;
         let ghost k0 = keep@;
-        keep.set(i, !dup);
+        keep[i] = !dup;
         if !dup {
             let hb = heads[b];
-            next.set(i, hb);
-            heads.set(b, i + 1);
+            next[i] = hb;
+            heads[b] = i + 1;
         }
         proof {
             assert(kb[i as int] == if dup {
@@ -1625,7 +1703,7 @@ pub fn distinct_rows(rows: Vec<Vec<Value>>) -> (r: Vec<Vec<Value>>)
         assert(dv.take(n as int) =~= dv);
         assert(rows.deep_view() =~= distinct_spec(dv));
     }
-    rows
+    Ok(rows)
 }
 
 // ===================================================================

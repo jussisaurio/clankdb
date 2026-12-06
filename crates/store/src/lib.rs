@@ -7,10 +7,11 @@
 //!   `i`, column `c`.
 //! * `Storage::entries()` — the table, strictly key-sorted;
 //!   `Storage::apply(ops)` has meaning `apply_ops` (see
-//!   `clank_spec::entries`); `Storage::scan(lo, hi)` returns leaf slices
+//!   `clank_spec::entries`); `Storage::scan(lo, hi, alloc)` returns leaf slices
 //!   whose concatenation is exactly `entries_in_range`. The engine reaches
 //!   tables only through this trait.
-//! * `Tree` implements `Storage` and proves that it never fails.
+//! * `Tree` implements `Storage` and proves that it fails only when a scan
+//!   cannot grow its morsel vector (`OutOfMemory`).
 // Verified code is written in the Rust subset Verus accepts, in the shape its
 // proofs follow. Clippy's style rewrites (`matches!`, `if let` chains,
 // `RangeInclusive::contains`, `is_multiple_of`, slices for `&Vec` in

@@ -1,4 +1,5 @@
 use clank_exec::EvalError;
+use clank_spec::OutOfMemory;
 use clank_store::StorageError;
 use std::fmt;
 
@@ -68,8 +69,17 @@ impl From<StorageError> for Error {
     }
 }
 
+impl From<OutOfMemory> for Error {
+    fn from(_: OutOfMemory) -> Self {
+        Error::OutOfMemory
+    }
+}
+
 impl From<EvalError> for Error {
     fn from(e: EvalError) -> Self {
-        Error::Eval(e)
+        match e {
+            EvalError::OutOfMemory => Error::OutOfMemory,
+            e => Error::Eval(e),
+        }
     }
 }

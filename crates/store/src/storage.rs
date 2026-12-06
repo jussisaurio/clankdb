@@ -7,8 +7,9 @@
 //! * `get(k)` is `lookup(entries, k)`; `max_key()` is the last key;
 //! * `apply(ops)` returns a new version whose entries are
 //!   `apply_ops(entries, ops)`;
-//! * `scan(lo, hi)` returns leaf slices (morsels) whose concatenation is
-//!   `entries_in_range(entries, lo, hi)`.
+//! * `scan(lo, hi, alloc)` returns leaf slices (morsels) whose concatenation
+//!   is `entries_in_range(entries, lo, hi)`, in a vector drawn from `alloc`
+//!   (the caller's memory budget).
 //!
 //! Versions are persistent: every method takes `&self`, so `apply` leaves
 //! the old version's `entries()` unchanged, and `snapshot` returns another
@@ -17,14 +18,15 @@
 //! `new`, `get`, `max_key`, `apply` and `scan` can fail with a
 //! [`StorageError`] on a backend that allocates under a memory budget or
 //! reads pages from a file. Their contracts hold when they return `Ok`. A
-//! backend that cannot fail proves `r is Ok` in its impl (the memory
-//! backend, `Tree`, does).
+//! backend proves in its impl which errors it can return (the memory
+//! backend, `Tree`, fails only with `OutOfMemory`, and only in `scan`).
 //!
 //! The scan morsel is [`LeafSlice`], a range of rows of a shared
 //! `Arc<Leaf>`. The verified exec kernels consume it directly. A paged
 //! backend keeps decoded leaves in its buffer pool; a held `Arc` pins one.
 use crate::leaf::*;
 use clank_spec::*;
+use std::alloc::Allocator;
 use vstd::prelude::*;
 
 verus! {
@@ -112,7 +114,10 @@ pub trait Storage: Sized {
     ;
 
     /// The rows with keys in the inclusive range `[lo, hi]`, as morsels.
-    fn scan(&self, lo: i64, hi: i64) -> (r: Result<Vec<LeafSlice>, StorageError>)
+    fn scan<A: Allocator>(&self, lo: i64, hi: i64, alloc: A) -> (r: Result<
+        Vec<LeafSlice, A>,
+        StorageError,
+    >)
         ensures
             r matches Ok(s) ==> {
                 &&& forall|i: int| 0 <= i < s@.len() ==> (#[trigger] s@[i]).wf()

@@ -243,13 +243,14 @@ pub fn update(cx: &mut Ctx, u: &ast::Update) -> Result<u64> {
         exprs.push(b.expr(&a.value)?);
     }
     let pred = where_pred(&b, &u.selection)?;
-    let src = scan_source(cx.txn, &def, pred)?;
+    let budget = cx.txn.query_budget();
+    let src = scan_source(cx.txn, &def, pred, budget.alloc())?;
 
     // Evaluate every new row against the pre-statement state.
     let mut changes: Vec<(i64, i64, Vec<Value>)> = Vec::new();
     for_each_match(&src, |r| {
         let vals = eval_list_exec(&exprs, r)?;
-        let mut row = r.leaf.row(r.i);
+        let mut row = r.leaf.row(r.i)?;
         for (&c, v) in targets.iter().zip(vals) {
             row[c] = coerce(v, &def, c)?;
         }
@@ -323,7 +324,8 @@ pub fn delete(cx: &mut Ctx, d: &ast::Delete) -> Result<u64> {
     let scope = scope_of(cx.txn, &def, alias.as_deref());
     let b = Binder::new(&scope, cx.params);
     let pred = where_pred(&b, &d.selection)?;
-    let src = scan_source(cx.txn, &def, pred)?;
+    let budget = cx.txn.query_budget();
+    let src = scan_source(cx.txn, &def, pred, budget.alloc())?;
     let mut w = StmtWrites::default();
     let mut n = 0u64;
     for_each_match(&src, |r| {

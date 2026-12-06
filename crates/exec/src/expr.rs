@@ -43,6 +43,9 @@ pub enum EvalError {
     DivByZero,
     TypeMismatch,
     BadColumn,
+    /// The memory budget refused an allocation (never produced by the
+    /// spec; an executor may return it in place of any result).
+    OutOfMemory,
 }
 
 pub open spec fn i64_ok(x: int) -> bool {
@@ -945,6 +948,7 @@ impl std::fmt::Display for EvalError {
             EvalError::DivByZero => "division by zero",
             EvalError::TypeMismatch => "type mismatch",
             EvalError::BadColumn => "bad column reference",
+            EvalError::OutOfMemory => "out of memory",
         })
     }
 }

@@ -12,18 +12,26 @@
 //! Aggregates have order-independent semantics (SUM is exact and errors only
 //! if the final result is out of range), so parallel aggregation is
 //! deterministic by construction.
+//!
+//! Every statement gets a memory budget (`crate::mem`). The vectors it
+//! fills (scan slices, filtered and projected rows, join tables, DISTINCT
+//! sets, sort scratch) are charged to it; when a charge is refused the
+//! statement fails with `Error::OutOfMemory`. The result rows are moved
+//! into a vector outside the budget when the statement returns them.
 use super::bind::*;
 use super::join::{filter_rows, parse_from, run_joins};
 use crate::error::{Error, Result};
+use crate::mem::{push, reserve};
 use crate::txn::Txn;
 use clank_exec::{
     distinct_rows, eval_in, eval_list_exec, eval_row, pred_exec, scalar_agg_leaves, scalar_agg_rows, select,
     split_key_range, to_value, Acc, AggCall, EvalError, Expr, LeafRow, RowView, ScalarAgg, SelectPlan, ValuesRow,
 };
-use clank_spec::{TableDef, Value};
+use clank_spec::{Metered, TableDef, Value};
 use clank_store::LeafSlice;
 use rayon::prelude::*;
 use sqlparser::ast;
+use std::alloc::Allocator;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -70,45 +78,70 @@ pub fn rows_cmp(a: &[Value], b: &[Value]) -> Ordering {
     a.len().cmp(&b.len())
 }
 
-/// Rows a query reads from.
-pub enum Source {
+/// Rows charged to a statement's budget.
+pub type Rows<'q> = Vec<Vec<Value>, Metered<'q>>;
+
+/// Rows a query reads from, charged to the statement's budget `'q`.
+pub enum Source<'q> {
     /// One table: the leaf slices of the scanned key range and the predicate
     /// still to apply.
-    Leaves { slices: Vec<LeafSlice>, pred: Option<Expr>, rows: usize },
+    Leaves { slices: Vec<LeafSlice, Metered<'q>>, pred: Option<Expr>, rows: usize },
     /// Materialized rows (already filtered).
-    Rows(Vec<Vec<Value>>),
+    Rows(Rows<'q>),
 }
 
-/// Combine per-morsel results in scan order: the first error wins.
-pub(crate) fn concat_ordered(parts: Vec<std::result::Result<Vec<Vec<Value>>, EvalError>>) -> Result<Vec<Vec<Value>>> {
-    let mut out = Vec::with_capacity(parts.iter().map(|p| p.as_ref().map_or(0, |v| v.len())).sum());
+/// Combine per-morsel results in scan order: the first error wins. The
+/// output is allocated with `alloc`.
+pub(crate) fn concat_ordered<A: Allocator, E>(
+    parts: Vec<std::result::Result<Vec<Vec<Value>, A>, E>>,
+    alloc: A,
+) -> Result<Vec<Vec<Value>, A>>
+where
+    Error: From<E>,
+{
+    let mut out = Vec::new_in(alloc);
+    reserve(&mut out, parts.iter().map(|p| p.as_ref().map_or(0, |v| v.len())).sum())?;
     for p in parts {
         out.extend(p?);
     }
     Ok(out)
 }
 
-/// Filter + project (+ limit) a source.
-pub fn project(src: Source, proj: Vec<Expr>, limit: Option<u64>) -> Result<Vec<Vec<Value>>> {
+/// Move rows built outside the budget into a vector allocated with `alloc`.
+fn adopt<A: Allocator>(rows: Vec<Vec<Value>>, alloc: A) -> Result<Vec<Vec<Value>, A>> {
+    let mut out = Vec::new_in(alloc);
+    reserve(&mut out, rows.len())?;
+    out.extend(rows);
+    Ok(out)
+}
+
+/// Filter + project (+ limit) a source. The output is allocated with
+/// `alloc`.
+pub fn project<'q>(src: Source<'q>, proj: Vec<Expr>, limit: Option<u64>, alloc: Metered<'q>) -> Result<Rows<'q>> {
     match src {
         Source::Leaves { slices, pred, rows } => {
             let plan = SelectPlan { pred, proj, limit };
             // With a limit the sequential scan stops early; run it as is.
             if limit.is_some() || rows < PAR_MIN_ROWS || slices.len() <= MORSEL_SLICES {
-                return Ok(select(&slices, &plan)?);
+                return Ok(select(&slices, &plan, alloc)?);
             }
-            concat_ordered(slices.par_chunks(MORSEL_SLICES).map(|m| select(m, &plan)).collect())
+            concat_ordered(slices.par_chunks(MORSEL_SLICES).map(|m| select(m, &plan, alloc)).collect(), alloc)
         },
         Source::Rows(rows) => {
             let n = limit.map_or(rows.len(), |l| (l.min(rows.len() as u64)) as usize);
             let rows = &rows[..n];
-            let eval = |chunk: &[Vec<Value>]| -> std::result::Result<Vec<Vec<Value>>, EvalError> {
-                chunk.iter().map(|r| eval_list_exec(&proj, &ValuesRow { vals: r })).collect()
+            let eval = |chunk: &[Vec<Value>]| -> Result<Rows<'q>> {
+                let mut out = Vec::new_in(alloc);
+                reserve(&mut out, chunk.len())?;
+                for r in chunk {
+                    push(&mut out, eval_list_exec(&proj, &ValuesRow { vals: r })?)?;
+                }
+                Ok(out)
             };
             if n < PAR_MIN_ROWS {
-                return Ok(eval(rows)?);
+                return eval(rows);
             }
-            concat_ordered(rows.par_chunks(MORSEL_ROWS).map(eval).collect())
+            concat_ordered(rows.par_chunks(MORSEL_ROWS).map(eval).collect(), alloc)
         },
     }
 }
@@ -371,15 +404,16 @@ pub fn table_scope(def: &TableDef, qual: &str) -> Scope {
 }
 
 /// Scan one table with a predicate, narrowing the key range first. Records
-/// the scanned range as the transaction's read.
-pub fn scan_source(txn: &mut Txn, def: &TableDef, pred: Option<Expr>) -> Result<Source> {
+/// the scanned range as the transaction's read. The slices are allocated
+/// with `alloc`.
+pub fn scan_source<'q>(txn: &mut Txn, def: &TableDef, pred: Option<Expr>, alloc: Metered<'q>) -> Result<Source<'q>> {
     // The residual drops the conjuncts the key range already decides; on
     // in-range rows it filters exactly as `pred` (`lemma_split_restrict`).
     let (lo, hi, pred) = match (pred, def.pk) {
         (Some(p), Some(k)) => split_key_range(p, k as usize),
         (p, _) => (i64::MIN, i64::MAX, p),
     };
-    let slices = txn.scan(def.id, lo, hi)?;
+    let slices = txn.scan(def.id, lo, hi, alloc)?;
     let rows = slices.iter().map(|s| s.end - s.start).sum();
     Ok(Source::Leaves { slices, pred, rows })
 }
@@ -569,6 +603,8 @@ pub fn values_rows(v: &ast::Values, params: &[Value]) -> Result<Vec<Vec<Value>>>
 
 fn run_select(txn: &mut Txn, s: &ast::Select, q: &ast::Query, params: &[Value]) -> Result<QueryResult> {
     reject_select_extras(s)?;
+    let budget = txn.query_budget();
+    let alloc = budget.alloc();
     let distinct = match &s.distinct {
         None | Some(ast::Distinct::All) => false,
         Some(ast::Distinct::Distinct) => true,
@@ -717,14 +753,18 @@ fn run_select(txn: &mut Txn, s: &ast::Select, q: &ast::Query, params: &[Value]) 
 
     // Source.
     let src = match from.len() {
-        1 => scan_source(txn, &from[0].def, pred)?,
-        n if n > 1 => Source::Rows(run_joins(txn, &from, &scopes, pred, params)?),
+        1 => scan_source(txn, &from[0].def, pred, alloc)?,
+        n if n > 1 => Source::Rows(run_joins(txn, &from, &scopes, pred, params, alloc)?),
         _ => {
             let keep = match &pred {
                 None => true,
                 Some(p) => pred_exec(&Some(p.clone()), &ValuesRow { vals: &[] })?,
             };
-            Source::Rows(if keep { vec![Vec::new()] } else { Vec::new() })
+            let mut one = Vec::new_in(alloc);
+            if keep {
+                push(&mut one, Vec::new())?;
+            }
+            Source::Rows(one)
         },
     };
 
@@ -737,17 +777,21 @@ fn run_select(txn: &mut Txn, s: &ast::Select, q: &ast::Query, params: &[Value]) 
 
     let nproj = proj.len();
     let mut rows = if is_agg {
-        let groups = filter_rows(aggregate(&src, &ctx)?, &having)?;
-        project(Source::Rows(groups), proj, None)?
+        let groups = filter_rows(adopt(aggregate(&src, &ctx)?, alloc)?, &having, alloc)?;
+        project(Source::Rows(groups), proj, None, alloc)?
     } else {
         let pushed = if sorted && !distinct { limit.map(|l| l.saturating_add(offset)) } else { None };
-        project(src, proj, pushed)?
+        project(src, proj, pushed, alloc)?
     };
     if distinct {
-        rows = distinct_rows(rows);
+        rows = distinct_rows(rows, alloc)?;
     }
 
     if !sorted {
+        // The sort takes its scratch space (at most one row handle per row)
+        // from the global allocator: hold that much of the budget meanwhile.
+        let scratch = rows.len().checked_mul(size_of::<Vec<Value>>()).ok_or(Error::OutOfMemory)?;
+        let _held = budget.hold(scratch)?;
         let cmp = |a: &Vec<Value>, b: &Vec<Value>| {
             for k in &keys {
                 let c = key_cmp(&a[k.col], &b[k.col], k);
@@ -765,14 +809,16 @@ fn run_select(txn: &mut Txn, s: &ast::Select, q: &ast::Query, params: &[Value]) 
     }
     let start = (offset as usize).min(rows.len());
     let end = limit.map_or(rows.len(), |l| start.saturating_add(l as usize).min(rows.len()));
-    let mut rows: Vec<Vec<Value>> =
-        if start == 0 && end == rows.len() { rows } else { rows.drain(start..end).collect() };
+    // The result belongs to the caller: move it out of the budget.
+    let mut out: Vec<Vec<Value>> = Vec::new();
+    reserve(&mut out, end.saturating_sub(start))?;
+    out.extend(rows.into_iter().skip(start).take(end.saturating_sub(start)));
     if nproj > nout {
-        for r in &mut rows {
+        for r in &mut out {
             r.truncate(nout);
         }
     }
-    Ok(QueryResult { columns, rows })
+    Ok(QueryResult { columns, rows: out })
 }
 
 /// Position of the output column with explicit alias `name`.

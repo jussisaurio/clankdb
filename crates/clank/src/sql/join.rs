@@ -28,11 +28,12 @@
 //! (the hash join keeps nested-loop order). The plan can succeed where the
 //! reference fails, but not the reverse.
 use super::bind::*;
-use super::query::{concat_ordered, object_name, project, scan_source, MORSEL_ROWS, PAR_MIN_ROWS};
+use super::query::{concat_ordered, object_name, project, scan_source, Rows, MORSEL_ROWS, PAR_MIN_ROWS};
 use crate::error::{Error, Result};
+use crate::mem::{push, reserve};
 use crate::txn::Txn;
-use clank_exec::{pred_exec, pred_total, probe, BinOp, EvalError, Expr, JoinPlan, JoinTable, ValuesRow};
-use clank_spec::{ColType, TableDef, Value};
+use clank_exec::{pred_exec, pred_total, probe, BinOp, Expr, JoinPlan, JoinTable, ValuesRow};
+use clank_spec::{ColType, Metered, TableDef, Value};
 use rayon::prelude::*;
 use sqlparser::ast;
 use std::collections::HashSet;
@@ -96,25 +97,34 @@ pub fn parse_from<'a>(txn: &mut Txn, from: &'a [ast::TableWithJoins]) -> Result<
 }
 
 /// Keep the rows satisfying `pred`, in order; the first error (in row
-/// order) wins.
-pub fn filter_rows(rows: Vec<Vec<Value>>, pred: &Option<Expr>) -> Result<Vec<Vec<Value>>> {
+/// order) wins. The flags are allocated with `alloc`.
+pub fn filter_rows<'q>(mut rows: Rows<'q>, pred: &Option<Expr>, alloc: Metered<'q>) -> Result<Rows<'q>> {
     if pred.is_none() {
         return Ok(rows);
     }
-    let flags = |c: &[Vec<Value>]| -> std::result::Result<Vec<bool>, EvalError> {
-        c.iter().map(|r| pred_exec(pred, &ValuesRow { vals: r })).collect()
+    let flags = |c: &[Vec<Value>]| -> Result<Vec<bool, Metered<'q>>> {
+        let mut k = Vec::new_in(alloc);
+        reserve(&mut k, c.len())?;
+        for r in c {
+            push(&mut k, pred_exec(pred, &ValuesRow { vals: r })?)?;
+        }
+        Ok(k)
     };
-    let keep: Vec<bool> = if rows.len() < PAR_MIN_ROWS {
+    let keep = if rows.len() < PAR_MIN_ROWS {
         flags(&rows)?
     } else {
         let parts: Vec<_> = rows.par_chunks(MORSEL_ROWS).map(flags).collect();
-        let mut k = Vec::with_capacity(rows.len());
+        let mut k = Vec::new_in(alloc);
+        reserve(&mut k, rows.len())?;
         for p in parts {
             k.extend(p?);
         }
         k
     };
-    Ok(rows.into_iter().zip(keep).filter_map(|(r, k)| k.then_some(r)).collect())
+    // `retain` visits every row once, in order.
+    let mut keep = keep.into_iter();
+    rows.retain(|_| keep.next() == Some(true));
+    Ok(rows)
 }
 
 /// Where the conjuncts of one join step go.
@@ -186,28 +196,30 @@ fn place_total(c: Expr, from: &[FromTable<'_>], lay: &Layout, steps: &mut [Step]
     }
 }
 
-fn materialize(txn: &mut Txn, def: &TableDef, pred: Option<Expr>) -> Result<Vec<Vec<Value>>> {
+fn materialize<'q>(txn: &mut Txn, def: &TableDef, pred: Option<Expr>, alloc: Metered<'q>) -> Result<Rows<'q>> {
     let all = (0..def.cols.len()).map(Expr::Col).collect();
-    project(scan_source(txn, def, pred)?, all, None)
+    project(scan_source(txn, def, pred, alloc)?, all, None, alloc)
 }
 
-fn join(left: Vec<Vec<Value>>, right: &[Vec<Value>], plan: &JoinPlan) -> Result<Vec<Vec<Value>>> {
-    let t = JoinTable::build(right, &plan.right_keys);
+fn join<'q>(left: Rows<'q>, right: &[Vec<Value>], plan: &JoinPlan, alloc: Metered<'q>) -> Result<Rows<'q>> {
+    let t = JoinTable::build(right, &plan.right_keys, alloc)?;
     if left.len() < PAR_MIN_ROWS {
-        return Ok(probe(&t, &left, plan)?);
+        return Ok(probe(&t, &left, plan, alloc)?);
     }
-    concat_ordered(left.par_chunks(MORSEL_ROWS).map(|c| probe(&t, c, plan)).collect())
+    concat_ordered(left.par_chunks(MORSEL_ROWS).map(|c| probe(&t, c, plan, alloc)).collect(), alloc)
 }
 
 /// Evaluate FROM (two or more tables) with WHERE `pred` (bound over the
-/// combined scope `scopes[0] ++ .. ++ scopes[n-1]`).
-pub fn run_joins(
+/// combined scope `scopes[0] ++ .. ++ scopes[n-1]`). The rows are allocated
+/// with `alloc`.
+pub fn run_joins<'q>(
     txn: &mut Txn,
     from: &[FromTable<'_>],
     scopes: &[Arc<Scope>],
     pred: Option<Expr>,
     params: &[Value],
-) -> Result<Vec<Vec<Value>>> {
+    alloc: Metered<'q>,
+) -> Result<Rows<'q>> {
     let n = from.len();
     let mut offs = vec![0];
     let mut types = Vec::new();
@@ -269,14 +281,14 @@ pub fn run_joins(
 
     let mut steps = steps.into_iter();
     let first = steps.next().expect("two or more tables");
-    let mut rows = materialize(txn, &from[0].def, and_all(first.scan))?;
+    let mut rows = materialize(txn, &from[0].def, and_all(first.scan), alloc)?;
     for (i, st) in steps.enumerate().map(|(i, s)| (i + 1, s)) {
         if rows.is_empty() {
             // Nothing can come out of the remaining joins, whatever those
             // tables hold: the result does not depend on them.
             return Ok(rows);
         }
-        let right = materialize(txn, &from[i].def, and_all(st.scan))?;
+        let right = materialize(txn, &from[i].def, and_all(st.scan), alloc)?;
         let mut residual = st.residual_total;
         residual.extend(st.residual_rest);
         let plan = JoinPlan {
@@ -286,8 +298,8 @@ pub fn run_joins(
             left_outer: from[i].kind == JoinKind::Left,
             right_width: from[i].def.cols.len(),
         };
-        rows = join(rows, &right, &plan)?;
-        rows = filter_rows(rows, &and_all(st.post))?;
+        rows = join(rows, &right, &plan, alloc)?;
+        rows = filter_rows(rows, &and_all(st.post), alloc)?;
     }
-    filter_rows(rows, &and_all(final_filter))
+    filter_rows(rows, &and_all(final_filter), alloc)
 }

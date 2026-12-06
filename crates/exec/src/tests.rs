@@ -4,6 +4,7 @@
 use crate::*;
 use clank_spec::*;
 use clank_store::*;
+use std::alloc::Global;
 use std::sync::Arc;
 
 // ---- expression builders ----
@@ -245,7 +246,7 @@ fn select_ref(slices: &[LeafSlice], p: &SelectPlan) -> Result<Vec<Vec<Value>>, E
     let mut rows = Vec::new();
     for s in slices {
         for i in s.start..s.end {
-            rows.push(s.leaf.row(i));
+            rows.push(s.leaf.row(i).unwrap());
         }
     }
     let mut out = Vec::new();
@@ -283,33 +284,33 @@ fn select_filter_project_limit() {
     let slices = [whole(&l)];
     // c = 1 (k % 4 == 1, k % 5 != 0)
     let p = plan(Some(bin(Eq, col(2), int(1))), vec![col(0), col(1)], None);
-    let r = select(&slices, &p).unwrap();
+    let r = select(&slices, &p, Global).unwrap();
     let ks: Vec<i64> = vec![1, 9, 13, 17];
     assert_eq!(r, ks.iter().map(|&k| vec![Value::Int(k), tv(&format!("r{k}"))]).collect::<Vec<_>>());
     // limit stops early
     let p = plan(Some(bin(Eq, col(2), int(1))), vec![col(0)], Some(2));
-    assert_eq!(select(&slices, &p).unwrap(), vec![vec![Value::Int(1)], vec![Value::Int(9)]]);
+    assert_eq!(select(&slices, &p, Global).unwrap(), vec![vec![Value::Int(1)], vec![Value::Int(9)]]);
     // limit 0: nothing is evaluated
     let p = plan(Some(bin(Div, int(1), int(0))), vec![], Some(0));
-    assert_eq!(select(&slices, &p), Ok(vec![]));
+    assert_eq!(select(&slices, &p, Global), Ok(vec![]));
     // no predicate, empty projection
     let p = plan(None, vec![], Some(3));
-    assert_eq!(select(&slices, &p).unwrap().len(), 3);
+    assert_eq!(select(&slices, &p, Global).unwrap().len(), 3);
     // NULL predicate skips the row: (c IS NULL) rows are exactly k % 5 == 0
     let p = plan(Some(bin(Ge, col(2), int(0))), vec![col(0)], None);
-    assert_eq!(select(&slices, &p).unwrap().len(), 16);
+    assert_eq!(select(&slices, &p, Global).unwrap().len(), 16);
     let p = plan(Some(un(UnOp::IsNull, col(2))), vec![col(0)], None);
     assert_eq!(
-        select(&slices, &p).unwrap(),
+        select(&slices, &p, Global).unwrap(),
         vec![vec![Value::Int(5)], vec![Value::Int(10)], vec![Value::Int(15)], vec![Value::Int(20)]]
     );
     // text predicate read straight from the column
     let p = plan(Some(bin(Eq, col(1), text("r7"))), vec![bin(Concat, col(1), text("!"))], None);
-    assert_eq!(select(&slices, &p).unwrap(), vec![vec![tv("r7!")]]);
+    assert_eq!(select(&slices, &p, Global).unwrap(), vec![vec![tv("r7!")]]);
     // projection computes; NULL projects as NULL
     let p = plan(Some(bin(Le, col(0), int(5))), vec![bin(Mul, col(0), col(2))], None);
     assert_eq!(
-        select(&slices, &p).unwrap(),
+        select(&slices, &p, Global).unwrap(),
         vec![vec![Value::Int(1)], vec![Value::Int(4)], vec![Value::Int(9)], vec![Value::Int(0)], vec![Value::Null]]
     );
 }
@@ -321,26 +322,26 @@ fn select_errors() {
     let slices = [whole(&l)];
     // 10 / c fails at k = 4 (c = 0); first error wins
     let p = plan(Some(bin(Gt, bin(Div, int(10), col(2)), int(0))), vec![col(0)], None);
-    assert_eq!(select(&slices, &p), Err(EvalError::DivByZero));
+    assert_eq!(select(&slices, &p, Global), Err(EvalError::DivByZero));
     // ... unless the limit is reached first (rows 1, 2, 3 pass)
     let p2 = plan(p.pred.clone(), vec![col(0)], Some(3));
-    assert_eq!(select(&slices, &p2), Ok(vec![vec![Value::Int(1)], vec![Value::Int(2)], vec![Value::Int(3)]]));
+    assert_eq!(select(&slices, &p2, Global), Ok(vec![vec![Value::Int(1)], vec![Value::Int(2)], vec![Value::Int(3)]]));
     let p3 = plan(p.pred.clone(), vec![col(0)], Some(4));
-    assert_eq!(select(&slices, &p3), Err(EvalError::DivByZero));
+    assert_eq!(select(&slices, &p3, Global), Err(EvalError::DivByZero));
     // non-boolean predicate
     let p = plan(Some(bin(Add, col(0), int(1))), vec![], None);
-    assert_eq!(select(&slices, &p), Err(EvalError::TypeMismatch));
+    assert_eq!(select(&slices, &p, Global), Err(EvalError::TypeMismatch));
     // predicate on a missing column
     let p = plan(Some(bin(Eq, col(3), int(1))), vec![], None);
-    assert_eq!(select(&slices, &p), Err(EvalError::BadColumn));
+    assert_eq!(select(&slices, &p, Global), Err(EvalError::BadColumn));
     // projection errors only matter for rows that pass
     let p = plan(Some(bin(Eq, col(0), int(5))), vec![bin(Div, int(1), col(2))], None);
-    assert_eq!(select(&slices, &p), Ok(vec![vec![Value::Null]]));
+    assert_eq!(select(&slices, &p, Global), Ok(vec![vec![Value::Null]]));
     let p = plan(Some(bin(Eq, col(0), int(4))), vec![bin(Div, int(1), col(2))], None);
-    assert_eq!(select(&slices, &p), Err(EvalError::DivByZero));
+    assert_eq!(select(&slices, &p, Global), Err(EvalError::DivByZero));
     // projection list: first error (left to right) wins
     let p = plan(Some(bin(Eq, col(0), int(4))), vec![col(0), bin(Add, col(1), int(1)), bin(Div, int(1), col(2))], None);
-    assert_eq!(select(&slices, &p), Err(EvalError::TypeMismatch));
+    assert_eq!(select(&slices, &p, Global), Err(EvalError::TypeMismatch));
 }
 
 #[test]
@@ -371,7 +372,7 @@ fn select_multi_slice_matches_reference() {
         for proj in &projs {
             for limit in [None, Some(0), Some(1), Some(5), Some(1000)] {
                 let p = plan(pred.clone(), proj.clone(), limit);
-                assert_eq!(select(&slices, &p), select_ref(&slices, &p), "{pred:?} {proj:?} {limit:?}");
+                assert_eq!(select(&slices, &p, Global), select_ref(&slices, &p), "{pred:?} {proj:?} {limit:?}");
             }
         }
     }
@@ -481,7 +482,7 @@ fn range_restricted_scan_agrees() {
         let restricted = [LeafSlice { leaf: l.clone(), start, end }];
         for limit in [None, Some(1), Some(3)] {
             let p = plan(Some(pred.clone()), vec![col(0), col(1)], limit);
-            assert_eq!(select(&restricted, &p), select(&full, &p), "{pred:?} {limit:?}");
+            assert_eq!(select(&restricted, &p, Global), select(&full, &p, Global), "{pred:?} {limit:?}");
         }
     }
 }
@@ -507,7 +508,7 @@ fn scalar_agg_morsels_agree() {
         LeafSlice { leaf: a.clone(), start: 40, end: 50 },
         whole(&b),
     ];
-    let rows: Vec<Vec<Value>> = slices.iter().flat_map(|s| (s.start..s.end).map(|i| s.leaf.row(i))).collect();
+    let rows: Vec<Vec<Value>> = slices.iter().flat_map(|s| (s.start..s.end).map(|i| s.leaf.row(i).unwrap())).collect();
     let calls = |fs: &[(AggFn, Option<usize>)]| fs.iter().map(|&(f, arg)| AggCall { f, arg }).collect::<Vec<_>>();
     let all =
         calls(&[(CountStar, None), (Count, Some(2)), (Sum, Some(0)), (Min, Some(1)), (Max, Some(2)), (Sum, Some(2))]);
@@ -542,4 +543,60 @@ fn scalar_agg_morsels_agree() {
     }
     let q = ScalarAgg { pred: None, args: vec![col(0), col(1), col(2)], calls: all };
     assert_eq!(scalar_agg_leaves(&slices, &q, 1).unwrap()[0], Value::Int(64));
+}
+
+/// A meter that refuses charges above `cap` bytes in total.
+struct Cap {
+    cap: usize,
+    used: std::sync::atomic::AtomicUsize,
+}
+
+impl Meter for Cap {
+    fn try_charge(&self, bytes: usize) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.used.try_update(Relaxed, Relaxed, |u| u.checked_add(bytes).filter(|&n| n <= self.cap)).is_ok()
+    }
+
+    fn release(&self, bytes: usize) {
+        self.used.fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Under every budget a kernel returns its exact result or `OutOfMemory`
+/// (`or_oom`), and every byte it charged is returned once its output drops.
+#[test]
+fn metered_kernels_fail_cleanly() {
+    use std::sync::atomic::Ordering::Relaxed;
+    use BinOp::*;
+    let keys: Vec<i64> = (1..=300).collect();
+    let l = leaf(&keys);
+    let slices = [whole(&l)];
+    let rows = sample_rows(&keys);
+    let p = plan(Some(bin(Ne, col(2), int(3))), vec![col(0), col(2)], None);
+    let pd = plan(None, vec![col(2)], None);
+    let jp = JoinPlan { left_keys: vec![2], right_keys: vec![2], residual: None, left_outer: true, right_width: 3 };
+    let want = select(&slices, &p, Global).unwrap();
+    let want_d = distinct_rows(select(&slices, &pd, Global).unwrap(), Global).unwrap();
+    let want_j = hash_join(&rows[..12], &rows, &jp, Global).unwrap();
+    let (mut ok, mut oom) = (0, 0);
+    for cap in (0..40_000).step_by(211) {
+        let m = Cap { cap, used: std::sync::atomic::AtomicUsize::new(0) };
+        let a = Metered(&m);
+        let rs = [
+            select(&slices, &p, a).map(|r| assert_eq!(r[..], want[..])),
+            select(&slices, &pd, a).and_then(|r| distinct_rows(r, a)).map(|r| assert_eq!(r[..], want_d[..])),
+            hash_join(&rows[..12], &rows, &jp, a).map(|r| assert_eq!(r[..], want_j[..])),
+        ];
+        for r in rs {
+            match r {
+                Ok(()) => ok += 1,
+                Err(e) => {
+                    assert_eq!(e, EvalError::OutOfMemory, "cap {cap}");
+                    oom += 1;
+                },
+            }
+        }
+        assert_eq!(m.used.load(Relaxed), 0, "cap {cap}");
+    }
+    assert!(ok > 0 && oom > 0, "ok {ok} oom {oom}");
 }

@@ -1,0 +1,120 @@
+//! Memory limits: a statement over its budget fails with `OutOfMemory`,
+//! returns every byte it charged, changes nothing, and leaves the database
+//! usable.
+use clank::vfs::{SimVfs, Vfs};
+use clank::{Connection, Database, Error, MemLimits, Options, Value};
+use std::sync::Arc;
+
+const ROWS: i64 = 5000;
+/// Room for a few hundred result rows, not for 5000.
+const LIMIT: usize = 64 << 10;
+/// A database limit no statement reaches. Without one the database budget
+/// is not counted, and `memory_used` would be 0 whatever the statements do.
+const HIGH: usize = 1 << 40;
+
+fn db(memory: MemLimits) -> Database {
+    Database::open_with(Arc::new(SimVfs::new()) as Arc<dyn Vfs>, Options { memory, ..Options::default() }).unwrap()
+}
+
+fn fill(c: &mut Connection) {
+    c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, v TEXT)").unwrap();
+    c.execute("BEGIN").unwrap();
+    for i in 0..ROWS {
+        c.execute_with("INSERT INTO t VALUES (?, ?, ?)", &[i.into(), (i % 7).into(), format!("v{i}").into()]).unwrap();
+    }
+    c.execute("COMMIT").unwrap();
+}
+
+fn int(c: &mut Connection, sql: &str) -> i64 {
+    match c.query(sql, &[]).unwrap().rows[0][0] {
+        Value::Int(i) => i,
+        ref other => panic!("expected integer, got {other:?}"),
+    }
+}
+
+/// Statements over the limit fail; small ones, writes and reads after them
+/// work, and the budget is back to zero after each statement.
+fn over_and_after(db: &Database) {
+    let mut c = db.connect();
+    let big = [
+        "SELECT * FROM t",
+        "SELECT v FROM t ORDER BY v DESC",
+        "SELECT DISTINCT g, v FROM t",
+        "SELECT a.id, b.id FROM t a JOIN t b ON a.id = b.id",
+        "SELECT a.id FROM t a JOIN t b ON a.g = b.g WHERE a.id < 10",
+    ];
+    for sql in big {
+        assert_eq!(c.query(sql, &[]).unwrap_err(), Error::OutOfMemory, "{sql}");
+        assert_eq!(db.memory_used(), 0, "{sql}");
+    }
+    // Small statements still run, in autocommit and in a transaction.
+    assert_eq!(c.query("SELECT v FROM t WHERE id = 42", &[]).unwrap().rows, vec![vec![Value::from("v42")]]);
+    assert_eq!(int(&mut c, "SELECT count(*) FROM t"), ROWS);
+    assert_eq!(c.query("SELECT id FROM t ORDER BY id LIMIT 3", &[]).unwrap().rows.len(), 3);
+    assert_eq!(c.query("SELECT DISTINCT g FROM t WHERE id < 100", &[]).unwrap().rows.len(), 7);
+    let groups = "SELECT g, count(*) FROM t GROUP BY g HAVING count(*) > 0 ORDER BY g";
+    assert_eq!(c.query(groups, &[]).unwrap().rows.len(), 7);
+    c.execute("BEGIN").unwrap();
+    assert_eq!(c.query("SELECT * FROM t", &[]).unwrap_err(), Error::OutOfMemory);
+    c.execute("INSERT INTO t VALUES (-1, 0, 'new')").unwrap();
+    c.execute("UPDATE t SET v = 'upd' WHERE id = 0").unwrap();
+    c.execute("COMMIT").unwrap();
+    assert_eq!(int(&mut c, "SELECT count(*) FROM t WHERE v IN ('new', 'upd')"), 2);
+    assert_eq!(int(&mut c, "SELECT count(*) FROM t"), ROWS + 1);
+    assert_eq!(db.memory_used(), 0);
+}
+
+#[test]
+fn query_limit() {
+    let db = db(MemLimits { query: LIMIT, database: HIGH, ..MemLimits::default() });
+    fill(&mut db.connect());
+    over_and_after(&db);
+}
+
+#[test]
+fn transaction_limit() {
+    let db = db(MemLimits { transaction: LIMIT, database: HIGH, ..MemLimits::default() });
+    fill(&mut db.connect());
+    over_and_after(&db);
+}
+
+#[test]
+fn database_limit() {
+    let db = db(MemLimits { database: LIMIT, ..MemLimits::default() });
+    fill(&mut db.connect());
+    over_and_after(&db);
+}
+
+/// A write statement whose scan is refused changes nothing (checked after
+/// reopening without the limit, which every scan here exceeds).
+#[test]
+fn failed_write_changes_nothing() {
+    let vfs = SimVfs::new();
+    let open = |memory| {
+        Database::open_with(Arc::new(vfs.clone()) as Arc<dyn Vfs>, Options { memory, ..Options::default() }).unwrap()
+    };
+    {
+        let db = open(MemLimits { query: 16, database: HIGH, ..MemLimits::default() });
+        fill(&mut db.connect());
+        let mut c = db.connect();
+        assert_eq!(c.execute("UPDATE t SET v = 'x'").unwrap_err(), Error::OutOfMemory);
+        assert_eq!(c.execute("DELETE FROM t WHERE g = 1").unwrap_err(), Error::OutOfMemory);
+        assert_eq!(c.query("SELECT v FROM t WHERE id = 1", &[]).unwrap_err(), Error::OutOfMemory);
+        assert_eq!(db.memory_used(), 0);
+    }
+    let db = open(MemLimits::default());
+    let mut c = db.connect();
+    assert_eq!(int(&mut c, "SELECT count(*) FROM t WHERE v = 'x'"), 0);
+    assert_eq!(int(&mut c, "SELECT count(*) FROM t"), ROWS);
+}
+
+/// Without limits (the default), nothing is refused and nothing stays
+/// charged.
+#[test]
+fn unlimited_by_default() {
+    let db = db(MemLimits::default());
+    fill(&mut db.connect());
+    let mut c = db.connect();
+    assert_eq!(c.query("SELECT * FROM t", &[]).unwrap().rows.len(), ROWS as usize);
+    assert_eq!(db.memory_used(), 0);
+}

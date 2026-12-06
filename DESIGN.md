@@ -60,7 +60,12 @@ drive them. The status is in brackets; BACKLOG.md has the work.
    glue.]
 4. **Resources.** The engine stays within its memory limit and never aborts
    on allocation failure: an over-budget query fails with an error.
-   [Planned.]
+   [Partial. The verified scan, filter, projection, join and DISTINCT
+   kernels grow their collections only fallibly and are proven to return
+   the spec result or `OutOfMemory`; the glue charges them to nested
+   statement, transaction and database budgets (tested). Open: rows, text
+   and aggregation state under the budget, the write path, and the bound
+   itself (see Memory limits).]
 
 ## Architecture
 
@@ -76,7 +81,7 @@ drive them. The status is in brackets; BACKLOG.md has the work.
               clank-txn      validate_batch, coalesce, theorem_serializable
               clank-durable  log writer, checkpointer, recovery (sans-I/O machines)
               clank-wal      record codec, block framing, recover, superblock
-              clank-spec     Val/Value, entries + apply_ops, catalog, keys
+              clank-spec     Val/Value, entries + apply_ops, catalog, keys, try_push
 ```
 
 ### Storage (`clank-store`)
@@ -91,8 +96,9 @@ types every row fits. The exec methods are proven against that meaning:
 * `apply(ops)` returns a new version whose entries are
   `apply_ops(entries, ops)`, under `ops_sorted` and `ops_fit` (the engine
   establishes both with the certifying check `ops_valid`);
-* `scan(lo, hi)` returns well-formed leaf slices (morsels) whose
-  concatenation is exactly `entries_in_range(entries, lo, hi)`;
+* `scan(lo, hi, alloc)` returns well-formed leaf slices (morsels) whose
+  concatenation is exactly `entries_in_range(entries, lo, hi)`, in a
+  vector from the caller's allocator (Memory limits);
 * `new(schema)` is the empty table; `snapshot()` is another handle on the
   same version, in O(1).
 
@@ -104,7 +110,9 @@ state.
 `new`, `get`, `max_key`, `apply` and `scan` return
 `Result<_, StorageError>` (`OutOfMemory`, `Io`, `Corrupt`), with the
 contract on `Ok`. This is for a backend under a memory budget or with pages
-on disk. A backend that cannot fail proves `r is Ok` in its impl. The engine
+on disk. A backend proves what it can: the memory backend fails only with
+`OutOfMemory`, and only in `get` and `scan`, which allocate their results;
+`new`, `max_key` and `apply` prove `r is Ok`. The engine
 converts `StorageError` into its own `Error` (`OutOfMemory`, `Io`,
 `Corrupt`).
 
@@ -203,25 +211,71 @@ during init or rotation, then a power loss after the restart, could leave a
 durable log name and no durable manifest. Recovery now syncs the directory
 right after it lists it.
 
-### Memory limits (planned)
+### Memory limits
 
-`std::alloc::Allocator`, `Vec::new_in` and `Box::new_in` are stable in Rust
-1.100. `Rc::new_in`, `Arc::new_in` and `Vec::try_with_capacity_in` are not
-(`allocator_ext`).
+`Options::memory` (`MemLimits`) sets three byte limits: per statement, per
+transaction and per database (default: none). A statement over a limit
+fails with `Error::OutOfMemory`, changes nothing, and gives back every byte
+it charged; the connection, its transaction and the database stay usable
+(`crates/clank/tests/memory.rs`). Spilling to storage comes later.
 
-* A budget allocator counts the bytes it hands out and fails an allocation
-  that would exceed its limit. Budgets nest: query and transaction budgets
-  draw from the database budget. The buffer pool owns a fixed share.
-* Over budget, a query fails with an error and the database stays usable.
-  Spilling to storage comes later.
-* Verified code reserves with `try_reserve` before it pushes. The vstd
-  specs do not model capacity, so a stronger trusted `Vec` spec bridges the
-  gap (after a successful `try_reserve`, `push` within capacity does not
-  reallocate). It is listed in `checks/trust.txt`.
-* The state machines carry proven size bounds (pending writes, history,
-  buffer frames).
+* **Allocator parameter.** The verified kernels that fill a query's
+  collections are generic over the allocator `A` of those vectors:
+  `Storage::scan` (the leaf slices), `select`, `eval_list_exec`,
+  `JoinTable::build` (bucket heads and chains), `probe`, `hash_join` and
+  `distinct_rows`. They grow a vector only through `try_push`/`try_filled`
+  (`clank_spec::mem`, verified): `try_reserve(1)`, then `push`. Rows
+  (`concat_row`, `pad_row`, `eval_list_exec`, `Leaf::row`) reserve their
+  exact size first. Each kernel's contract allows exactly one extra
+  outcome: `or_oom(r, s)` says the result equals the spec result `s` or is
+  `Err(OutOfMemory)`; the store's `scan` and `get` fail only with
+  `StorageError::OutOfMemory`. A refused allocation is therefore an `Err`,
+  never an abort, whatever allocator is passed.
+* **Metered allocator.** `clank_spec::Metered` implements `Allocator`: it
+  charges each block's size to a `Meter`, takes the block from `Global`,
+  and refunds the meter on free. It is the only unverified code on the path
+  (four lines in `checks/trust.txt`). The kernels never call it directly;
+  it can only make an allocation fail, which their contracts already allow.
+* **Nested budgets** (`crates/clank/src/mem.rs`). A `Budget` is an atomic
+  byte counter with a limit and an optional parent. A charge succeeds only
+  if it fits under every limit on the path to the root, else nothing stays
+  charged. The database budget lives in the shared state, each transaction
+  has a child of it, and each statement has a child of its transaction's
+  on the stack, so all of a statement's vectors are freed (and refunded)
+  when the statement returns. Library sorts that allocate on their own
+  hold their scratch size from the budget (`Budget::hold`) while they run.
+  `Database::memory_used` reports the bytes charged now.
+* **Cost.** A level without a limit is not counted: a budget's parent is
+  the nearest enclosing budget that has a limit (`Budget::nest`). Without
+  limits (the default) statements share no counter and a transaction
+  allocates no budget. With a database limit, every allocation of every
+  statement updates one shared counter. When every statement charged it,
+  point lookups on 8 threads fell from about 6M to 2M per second. Without
+  limits, point lookups are within noise of the unmetered engine, and a
+  range sum is about 4% slower: its aggregate output is copied into the
+  budget and the result is copied out (two small allocations).
+* **Why this design.** Passing the allocator keeps every growth step inside
+  verified code and puts the whole budget logic in safe glue; the trusted
+  part is one 20-line forwarding shim. A trusted fallible `Vec` wrapper or
+  a global allocator would add trusted code to every kernel or affect the
+  application.
+* The result of a SELECT is moved into a vector on the global allocator
+  when it returns (the outer vector only): it belongs to the caller.
 * The library never sets `#[global_allocator]`; an application may.
-* Gap: `Arc` control blocks stay on the global allocator.
+
+Not under a budget yet (BACKLOG.md, Later):
+* the rows themselves (`Vec<Value>` and text payloads) and `Arc` control
+  blocks: rows are reserved fallibly but on the global allocator;
+* hash tables and output of aggregation with GROUP BY or DISTINCT (the
+  output is moved into the budget after it is built), and the list of
+  per-morsel results of a parallel scan (each result is in the budget);
+* the UPDATE change list, the transaction write buffer, the commit pipeline
+  and checkpoints;
+* an ORDER BY that key order does not satisfy sorts all rows, also with
+  LIMIT (no top-k), so `ORDER BY x LIMIT 3` over a large table can exceed a
+  small statement limit;
+* text concatenation (`concat_bytes`) and `Column::get` still allocate
+  infallibly.
 
 ### Query execution
 
@@ -282,13 +336,13 @@ evaluating it as a residual on all pairs.
 
 | crate         | verified items | what is proven                                                     |
 |---------------|---------------:|--------------------------------------------------------------------|
-| `clank-spec`  |  30 | value model, `apply_ops`, catalog and key lemmas                              |
+| `clank-spec`  |  35 | value model, `apply_ops`, catalog and key lemmas, fallible growth (`try_push`, `try_filled`) |
 | `clank-store` | 128 | `Storage` interface; PAX leaf and COW B+tree (memory backend) refine `entries`/`apply_ops`/`entries_in_range` |
 | `clank-txn`   |  73 | `validate_batch`, `coalesce`, `theorem_serializable`                          |
 | `clank-wal`   | 125 | codec round-trip, block framing, `recover` under `crash_ok`, superblock codec |
 | `clank-durable` | 117 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model |
 | `clank-exec`  | 274 | `eval`, `select`, `pred_exec`, `split_key_range`, `lemma_split_restrict`, aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation without GROUP BY (`scalar_agg_*`, `lemma_scalar_merge`, `lemma_scalar_columns`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound` |
-| **total**     | **747** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
+| **total**     | **752** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
 
 Run `cargo verus verify` in a crate directory (Verus at
 `~/.local/verus/verus-arm64-macos`, vstd pinned in the workspace manifest).
@@ -396,6 +450,20 @@ Two `external_body` items:
   on rayon's indexed `collect`, which keeps input order; inputs of length
   ≤ 1 run inline. `scalar_agg_morsels_agree` tests every morsel split
   against the single-morsel result, error cases included.
+
+One allocator shim: `clank_spec::Metered` (`Allocator` is an unsafe trait;
+four lines in `checks/trust.txt`). It charges a `Meter`, then forwards the
+block to `Global`, and refunds on free. The kernels are generic over their
+allocator and do not depend on it; it can only make an allocation fail.
+`metered_kernels_fail_cleanly` runs the kernels under every limit in a
+sweep and checks each result equals the unlimited one or is
+`OutOfMemory`, with every byte refunded.
+
+**Library behavior the memory proofs rely on.** vstd does not model `Vec`
+capacity. `try_push` relies on the documented `Vec` behavior that `push`
+after a successful `try_reserve(1)` does not allocate; without it, a
+refused allocation inside `push` would abort instead of returning `Err`
+(the contracts would still hold, the process would not).
 
 **Environment assumptions** (the `crash_ok` predicate):
 1. blocks written before a completed fsync read back exactly;

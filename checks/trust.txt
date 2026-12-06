@@ -13,6 +13,14 @@
 crates/exec/src/par.rs | verifier::external_body | par_map | rayon is outside Verus; contract is purely functional (one output per input, element i satisfies the closure's ensures for input i); tested by scalar_agg_morsels_agree
 crates/wal/src/crc.rs  | verifier::external_body | crc32c  | hardware CRC32C; uninterpreted spec spec_crc32c, no proof depends on CRC values
 
+# The metered allocator (DESIGN.md, Memory limits). Verified kernels are
+# generic over their allocator and never call this code; it only decides
+# whether an allocation fails, which their contracts already allow.
+crates/spec/src/mem.rs | unsafe        | impl Metered | Allocator is an unsafe trait: every block comes from Global with the caller's layout and goes back to Global
+crates/spec/src/mem.rs | unverified_fn | allocate     | charge the Meter, then Global.allocate; refund the charge if Global fails
+crates/spec/src/mem.rs | unverified_fn | deallocate   | Global.deallocate, then refund the Meter
+crates/spec/src/mem.rs | unsafe        | deallocate   | Allocator::deallocate is an unsafe fn: forwards the caller's block and layout to Global.deallocate
+
 # CRC32C implementations behind the external_body above.
 crates/wal/src/crc.rs | unverified_fn | make_table  | CRC table for the software fallback
 crates/wal/src/crc.rs | unverified_fn | crc32c_sw   | software fallback, tested against known vectors

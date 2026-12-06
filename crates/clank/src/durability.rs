@@ -282,9 +282,9 @@ pub fn checkpoint_image(state: &DbState, id: u64) -> Result<(Vec<u8>, u64)> {
     for def in &defs {
         let tree = &state.trees[&def.id];
         let mut ops = Vec::with_capacity(CKPT_CHUNK);
-        for s in tree.scan(i64::MIN, i64::MAX)? {
+        for s in tree.scan(i64::MIN, i64::MAX, std::alloc::Global)? {
             for i in s.start..s.end {
-                let row: Vec<Value> = s.leaf.row(i);
+                let row: Vec<Value> = s.leaf.row(i)?;
                 ops.push(LogOp::Put { table: def.id, key: s.leaf.key(i), row });
                 if ops.len() == CKPT_CHUNK {
                     emit(std::mem::take(&mut ops), &mut out, &mut blocks);

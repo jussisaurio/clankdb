@@ -20,6 +20,7 @@ pub mod catalog;
 pub mod commit;
 pub mod durability;
 pub mod error;
+pub mod mem;
 pub mod sql;
 pub mod state;
 pub mod txn;
@@ -27,11 +28,13 @@ pub mod vfs;
 
 pub use clank_spec::{ColType, TableDef, Value};
 pub use error::{Error, Result};
+pub use mem::MemLimits;
 pub use sql::{Output, QueryResult};
 
 use arc_swap::ArcSwap;
 use clank_durable::ckpt::Checkpointer;
 use commit::{CMsg, EpochSignal, Poison, Tunables};
+use mem::Budget;
 use sqlparser::ast::Statement;
 use state::DbState;
 use std::collections::HashMap;
@@ -56,6 +59,9 @@ pub struct Options {
     pub history_keys: usize,
     /// Retries of an autocommit statement after a serialization conflict.
     pub autocommit_retries: u32,
+    /// Memory limits for statements (see `mem`). A statement that would
+    /// exceed one fails with `Error::OutOfMemory`.
+    pub memory: MemLimits,
 }
 
 impl Default for Options {
@@ -66,6 +72,7 @@ impl Default for Options {
             history_epochs: 4096,
             history_keys: 1 << 22,
             autocommit_retries: 64,
+            memory: MemLimits::default(),
         }
     }
 }
@@ -106,6 +113,9 @@ impl Core {
 
 struct Inner {
     core: Arc<Core>,
+    /// The database memory budget: the parent of every transaction's (none
+    /// without a database limit).
+    mem: Option<Arc<Budget>>,
     opts: Options,
     threads: Mutex<Vec<JoinHandle<()>>>,
     nudge: Mutex<Option<SyncSender<()>>>,
@@ -211,6 +221,7 @@ impl Database {
             .map_err(Error::from)?;
         let inner = Inner {
             core,
+            mem: Budget::nest(None, opts.memory.database),
             opts,
             threads: Mutex::new(threads),
             nudge: Mutex::new(Some(ntx)),
@@ -241,6 +252,13 @@ impl Database {
     /// Bytes appended to the current log generation.
     pub fn log_bytes(&self) -> u64 {
         self.inner.core.log_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Bytes charged to the database memory budget now (by running
+    /// statements). Always 0 without a database limit: a level without a
+    /// limit is not counted (see `mem::Budget::nest`).
+    pub fn memory_used(&self) -> usize {
+        self.inner.mem.as_ref().map_or(0, |m| m.used())
     }
 }
 
@@ -358,7 +376,7 @@ impl Connection {
                         return Err(Error::Txn("cannot start a transaction within a transaction".into()));
                     }
                     self.inner.core.poison.check()?;
-                    self.txn = Some(Txn::begin(self.snapshot()));
+                    self.txn = Some(Txn::begin(self.snapshot(), self.inner.mem.as_ref(), self.inner.opts.memory));
                     Ok(Output::Ok)
                 },
                 sql::Control::Commit => {
@@ -379,7 +397,7 @@ impl Connection {
         let mut attempt = 0;
         loop {
             self.inner.core.poison.check()?;
-            let mut t = Txn::begin(self.snapshot());
+            let mut t = Txn::begin(self.snapshot(), self.inner.mem.as_ref(), self.inner.opts.memory);
             let out = sql::exec_stmt(&mut t, &self.inner.core.rowids, s, params)?;
             match self.commit(t) {
                 Ok(_) => return Ok(out),
