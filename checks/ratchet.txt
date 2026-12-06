@@ -7,7 +7,7 @@ clippy::cast_possible_wrap | 0
 clippy::cast_sign_loss | 5
 clippy::exit | 0
 clippy::expect_used | 4
-clippy::indexing_slicing | 47
+clippy::indexing_slicing | 45
 clippy::mem_forget | 0
 clippy::panic | 0
 clippy::print_stderr | 1

@@ -16,6 +16,9 @@
 //! * `group`: aggregation with GROUP BY and DISTINCT aggregates (no GROUP BY
 //!   is one group, proven equal to `scalar`), and the morsel-parallel
 //!   driver, proven equal to the sequential fold, errors included.
+//! * `order`: the one value order (`val_lt`), proven a strict total order,
+//!   and the comparators that MIN/MAX, group output and ORDER BY use, each
+//!   proven to match its order.
 //! * `par`: `par_map`, the one trusted scheduling primitive (functional
 //!   contract: result `i` is `f(items[i])`).
 //! * `join`: hash equi-join (proven equal to a nested-loop spec, and key
@@ -36,6 +39,7 @@ pub mod expr;
 pub mod group;
 pub mod join;
 pub mod keyrange;
+pub mod order;
 pub mod par;
 pub mod scalar;
 pub mod select;
@@ -45,6 +49,7 @@ pub use expr::*;
 pub use group::*;
 pub use join::*;
 pub use keyrange::*;
+pub use order::*;
 pub use par::*;
 pub use scalar::*;
 pub use select::*;

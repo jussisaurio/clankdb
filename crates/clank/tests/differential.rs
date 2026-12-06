@@ -428,7 +428,7 @@ fn sqlite_rows(c: &rusqlite::Connection, sql: &str) -> rusqlite::Result<Vec<Vec<
 }
 
 fn sort(mut v: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
-    v.sort_by(|a, b| clank::sql::query::rows_cmp(a, b));
+    v.sort_by(|a, b| clank_exec::row_order(a, b));
     v
 }
 

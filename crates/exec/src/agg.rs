@@ -6,8 +6,8 @@
 //! * COUNT(*) counts every row; the other functions skip NULL.
 //! * SUM of a non-integer is TypeMismatch. The sum is exact. A result that
 //!   does not fit i64 is Overflow (at finish).
-//! * MIN/MAX use `val_lt`, a strict total order (NULL < BOOLEAN < INTEGER <
-//!   TEXT, text bytewise). Over no values they are NULL, as SUM is.
+//! * MIN/MAX use `val_lt`, the strict total order on values (`order`).
+//!   Over no values they are NULL, as SUM is.
 //! * Counting past i64::MAX inputs is Overflow (capacity bound).
 //!
 //! `Acc` computes it (`Acc::update` refines `step`, `Acc::finish` refines
@@ -17,6 +17,7 @@
 //! capacity bound, errors do not depend on the state (`lemma_step_err`), so
 //! each morsel's first error is the sequential fold's error at that row.
 use crate::expr::*;
+use crate::order::*;
 use clank_spec::*;
 use vstd::prelude::*;
 
@@ -36,130 +37,6 @@ pub ghost struct AggAbs {
     pub n: int,
     pub sum: int,
     pub ext: Option<Val>,
-}
-
-// ---------------------------------------------------------------- order
-
-pub open spec fn val_rank(v: Val) -> int {
-    match v {
-        Val::Null => 0,
-        Val::Bool(_) => 1,
-        Val::Int(_) => 2,
-        Val::Text(_) => 3,
-    }
-}
-
-pub open spec fn b01(b: bool) -> int {
-    if b {
-        1
-    } else {
-        0
-    }
-}
-
-/// Strict total order on values (see the module doc).
-pub open spec fn val_lt(a: Val, b: Val) -> bool {
-    match (a, b) {
-        (Val::Bool(x), Val::Bool(y)) => b01(x) < b01(y),
-        (Val::Int(x), Val::Int(y)) => x < y,
-        (Val::Text(x), Val::Text(y)) => bytes_cmp(x, y) < 0,
-        _ => val_rank(a) < val_rank(b),
-    }
-}
-
-proof fn lemma_bytes_cmp_range(a: Seq<u8>, b: Seq<u8>)
-    ensures
-        -1 <= bytes_cmp(a, b) <= 1,
-    decreases a.len(),
-{
-    if a.len() > 0 && b.len() > 0 && a[0] == b[0] {
-        lemma_bytes_cmp_range(a.drop_first(), b.drop_first());
-    }
-}
-
-proof fn lemma_bytes_cmp_antisym(a: Seq<u8>, b: Seq<u8>)
-    ensures
-        bytes_cmp(a, b) == -bytes_cmp(b, a),
-    decreases a.len(),
-{
-    if a.len() > 0 && b.len() > 0 && a[0] == b[0] {
-        lemma_bytes_cmp_antisym(a.drop_first(), b.drop_first());
-    }
-}
-
-proof fn lemma_bytes_cmp_eq(a: Seq<u8>, b: Seq<u8>)
-    requires
-        bytes_cmp(a, b) == 0,
-    ensures
-        a == b,
-    decreases a.len(),
-{
-    if a.len() > 0 {
-        lemma_bytes_cmp_eq(a.drop_first(), b.drop_first());
-        assert(a =~= seq![a[0]] + a.drop_first());
-        assert(b =~= seq![b[0]] + b.drop_first());
-    } else {
-        assert(a =~= b);
-    }
-}
-
-proof fn lemma_bytes_cmp_trans(a: Seq<u8>, b: Seq<u8>, c: Seq<u8>)
-    requires
-        bytes_cmp(a, b) < 0,
-        bytes_cmp(b, c) < 0,
-    ensures
-        bytes_cmp(a, c) < 0,
-    decreases a.len(),
-{
-    if a.len() > 0 && b.len() > 0 && c.len() > 0 && a[0] == b[0] && b[0] == c[0] {
-        lemma_bytes_cmp_trans(a.drop_first(), b.drop_first(), c.drop_first());
-    }
-}
-
-pub proof fn lemma_val_lt_irrefl(a: Val)
-    ensures
-        !val_lt(a, a),
-{
-    if let Val::Text(x) = a {
-        lemma_bytes_cmp_antisym(x, x);
-    }
-}
-
-pub proof fn lemma_val_lt_trans(a: Val, b: Val, c: Val)
-    requires
-        val_lt(a, b),
-        val_lt(b, c),
-    ensures
-        val_lt(a, c),
-{
-    if let (Val::Text(x), Val::Text(y), Val::Text(z)) = (a, b, c) {
-        lemma_bytes_cmp_trans(x, y, z);
-    }
-}
-
-pub proof fn lemma_val_lt_total(a: Val, b: Val)
-    ensures
-        val_lt(a, b) || val_lt(b, a) || a == b,
-{
-    if let (Val::Text(x), Val::Text(y)) = (a, b) {
-        lemma_bytes_cmp_range(x, y);
-        lemma_bytes_cmp_antisym(x, y);
-        if bytes_cmp(x, y) == 0 {
-            lemma_bytes_cmp_eq(x, y);
-        }
-    }
-}
-
-pub proof fn lemma_val_lt_asym(a: Val, b: Val)
-    requires
-        val_lt(a, b),
-    ensures
-        !val_lt(b, a),
-{
-    if val_lt(b, a) {
-        lemma_val_lt_trans(a, b, a);
-        lemma_val_lt_irrefl(a);
-    }
 }
 
 // ---------------------------------------------------------------- spec
@@ -570,30 +447,6 @@ pub proof fn lemma_fold_ext(f: AggFn, vs: Seq<Val>)
 }
 
 // ---------------------------------------------------------------- exec
-
-pub fn val_lt_exec(a: &Value, b: &Value) -> (r: bool)
-    ensures
-        r == val_lt(a@, b@),
-{
-    match (a, b) {
-        (Value::Bool(x), Value::Bool(y)) => !*x && *y,
-        (Value::Int(x), Value::Int(y)) => *x < *y,
-        (Value::Text(x), Value::Text(y)) => bytes_cmp_exec(x.as_slice(), y.as_slice()) < 0,
-        _ => rank_exec(a) < rank_exec(b),
-    }
-}
-
-fn rank_exec(v: &Value) -> (r: u8)
-    ensures
-        r as int == val_rank(v@),
-{
-    match v {
-        Value::Null => 0,
-        Value::Bool(_) => 1,
-        Value::Int(_) => 2,
-        Value::Text(_) => 3,
-    }
-}
 
 fn is_min(f: AggFn) -> (b: bool)
     ensures

@@ -439,7 +439,120 @@ proof fn lemma_bytes_cmp_skip(a: Seq<u8>, b: Seq<u8>, k: int)
     assert(b.skip(k).drop_first() =~= b.skip(k + 1));
 }
 
-/// Lexicographic byte comparison, proven equal to `bytes_cmp`.
+/// The bytes of `s` as a big-endian number.
+pub open spec fn be(s: Seq<u8>) -> int
+    decreases s.len(),
+{
+    if s.len() == 0 {
+        0
+    } else {
+        be(s.drop_last()) * 256 + s.last()
+    }
+}
+
+/// The first `m` bytes decide, unless they are equal.
+proof fn lemma_bytes_cmp_split(s: Seq<u8>, t: Seq<u8>, m: int)
+    requires
+        0 <= m <= s.len(),
+        m <= t.len(),
+    ensures
+        bytes_cmp(s, t) == if bytes_cmp(s.take(m), t.take(m)) != 0 {
+            bytes_cmp(s.take(m), t.take(m))
+        } else {
+            bytes_cmp(s.skip(m), t.skip(m))
+        },
+    decreases m,
+{
+    if m == 0 {
+        assert(s.skip(0) =~= s);
+        assert(t.skip(0) =~= t);
+    } else {
+        assert(s.take(m)[0] == s[0] && t.take(m)[0] == t[0]);
+        if s[0] == t[0] {
+            lemma_bytes_cmp_split(s.drop_first(), t.drop_first(), m - 1);
+            assert(s.drop_first().take(m - 1) =~= s.take(m).drop_first());
+            assert(t.drop_first().take(m - 1) =~= t.take(m).drop_first());
+            assert(s.drop_first().skip(m - 1) =~= s.skip(m));
+            assert(t.drop_first().skip(m - 1) =~= t.skip(m));
+        }
+    }
+}
+
+/// On byte strings of one length, the big-endian numbers compare as the
+/// strings do.
+proof fn lemma_be_cmp(s: Seq<u8>, t: Seq<u8>)
+    requires
+        s.len() == t.len(),
+    ensures
+        int_cmp(be(s), be(t)) == bytes_cmp(s, t),
+    decreases s.len(),
+{
+    let n = s.len();
+    if n > 0 {
+        lemma_be_cmp(s.drop_last(), t.drop_last());
+        lemma_bytes_cmp_split(s, t, n - 1);
+        assert(s.take(n - 1) =~= s.drop_last());
+        assert(t.take(n - 1) =~= t.drop_last());
+        let x = s.skip(n - 1);
+        let y = t.skip(n - 1);
+        let e = Seq::<u8>::empty();
+        assert(x.len() == 1 && x[0] == s.last());
+        assert(y.len() == 1 && y[0] == t.last());
+        assert(x.drop_first() =~= e);
+        assert(y.drop_first() =~= e);
+        assert(bytes_cmp(e, e) == 0);
+        assert(bytes_cmp(x, y) == int_cmp(s.last() as int, t.last() as int));
+    }
+}
+
+proof fn lemma_be_take(s: Seq<u8>, k: int)
+    requires
+        0 <= k < s.len(),
+    ensures
+        be(s.take(k + 1)) == be(s.take(k)) * 256 + s[k],
+{
+    assert(s.take(k + 1).drop_last() =~= s.take(k));
+}
+
+/// Eight bytes as a big-endian word.
+#[inline(always)]
+fn word8(c: &[u8]) -> (w: u64)
+    requires
+        c@.len() == 8,
+    ensures
+        w as int == be(c@),
+{
+    proof {
+        assert(c@.take(0) =~= Seq::<u8>::empty());
+        assert(c@.take(8) =~= c@);
+        lemma_be_take(c@, 0);
+        lemma_be_take(c@, 1);
+        lemma_be_take(c@, 2);
+        lemma_be_take(c@, 3);
+        lemma_be_take(c@, 4);
+        lemma_be_take(c@, 5);
+        lemma_be_take(c@, 6);
+        lemma_be_take(c@, 7);
+    }
+    let w = c[0] as u64;
+    assert(w < 0x100);
+    let w = w * 256 + c[1] as u64;
+    assert(w < 0x1_0000);
+    let w = w * 256 + c[2] as u64;
+    assert(w < 0x100_0000);
+    let w = w * 256 + c[3] as u64;
+    assert(w < 0x1_0000_0000);
+    let w = w * 256 + c[4] as u64;
+    assert(w < 0x100_0000_0000);
+    let w = w * 256 + c[5] as u64;
+    assert(w < 0x1_0000_0000_0000);
+    let w = w * 256 + c[6] as u64;
+    assert(w < 0x100_0000_0000_0000);
+    w * 256 + c[7] as u64
+}
+
+/// Lexicographic byte comparison, proven equal to `bytes_cmp`. It compares
+/// eight bytes at a time as big-endian words, then the rest byte by byte.
 pub fn bytes_cmp_exec(a: &[u8], b: &[u8]) -> (c: i8)
     ensures
         c as int == bytes_cmp(a@, b@),
@@ -453,6 +566,35 @@ pub fn bytes_cmp_exec(a: &[u8], b: &[u8]) -> (c: i8)
     proof {
         assert(a@.skip(0) =~= a@);
         assert(b@.skip(0) =~= b@);
+    }
+    while n - k >= 8
+        invariant
+            k <= n,
+            n <= a@.len(),
+            n <= b@.len(),
+            n == a@.len() || n == b@.len(),
+            bytes_cmp(a@, b@) == bytes_cmp(a@.skip(k as int), b@.skip(k as int)),
+        decreases n - k,
+    {
+        let wa = word8(&a[k..k + 8]);
+        let wb = word8(&b[k..k + 8]);
+        proof {
+            let s = a@.skip(k as int);
+            let t = b@.skip(k as int);
+            lemma_bytes_cmp_split(s, t, 8);
+            assert(s.take(8) =~= a@.subrange(k as int, k + 8));
+            assert(t.take(8) =~= b@.subrange(k as int, k + 8));
+            assert(s.skip(8) =~= a@.skip(k + 8));
+            assert(t.skip(8) =~= b@.skip(k + 8));
+            lemma_be_cmp(a@.subrange(k as int, k + 8), b@.subrange(k as int, k + 8));
+        }
+        if wa < wb {
+            return -1;
+        }
+        if wa > wb {
+            return 1;
+        }
+        k += 8;
     }
     while k < n
         invariant

@@ -31,11 +31,6 @@ unverified; this file lists what to do about it.
   Owner: durability agent.
   Done when: Theorem 1 in DESIGN.md has no open part except the stated
   environment assumptions.
-- **One value order.** Derive the ORDER BY and group-output comparator from
-  `val_lt_exec`, with a proven `Ordering`, in place of `total_cmp` and
-  `rows_cmp`.
-  Owner: ordering agent.
-  Done when: `query.rs` has no comparator of its own.
 
 ## Next
 

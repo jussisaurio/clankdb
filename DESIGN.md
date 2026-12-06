@@ -63,7 +63,9 @@ drive them. The status is in brackets; BACKLOG.md has the work.
 3. **Query results.** A result equals the spec evaluation of its plan over
    the snapshot that the query reads. [Proven for scans, filters,
    projection and aggregation, GROUP BY and DISTINCT aggregates included.
-   Binding, planning and the sort of groups into key order are glue.]
+   ORDER BY and the sort of groups into key order use verified
+   comparators, each proven to match a total order; the sort algorithm is
+   std's (trusted). Binding and planning are glue.]
 4. **Resources.** The engine stays within its memory limit and never aborts
    on allocation failure: an over-budget query fails with an error.
    [Partial. The verified scan, filter, projection, join and DISTINCT
@@ -83,7 +85,7 @@ drive them. The status is in brackets; BACKLOG.md has the work.
             │ durability: MANIFEST, log.<g>, ckpt.<i>, recovery, checkpoints, Vfs      │
             │ page cache: buffer pool shards over the page file (a cache only)         │
             └──────────────────────────────────────────────────────────────────────────┘
-  verified:   clank-exec     eval, select, split_key_range, aggregation, join, DISTINCT
+  verified:   clank-exec     eval, select, split_key_range, aggregation, join, DISTINCT, order
               clank-store    Storage interface, PAX leaves, leaf codec, COW B+tree, buffer pool
               clank-txn      validate_batch, coalesce, theorem_serializable
               clank-durable  log writer, checkpointer, recovery, committer, engine (sans-I/O)
@@ -414,17 +416,18 @@ Not under a budget yet (BACKLOG.md, Later):
   refines one step of a left fold over the argument values, `finish` refines
   the SQL result, and `merge` refines the combination of two folds.
   `lemma_fold_merge` proves that merging the folds of `a` and `b` equals the
-  fold of `a ++ b`. MIN/MAX use a total order on values that is proven to be
-  strict and total (bytewise text order included).
+  fold of `a ++ b`. MIN/MAX use `val_lt`, the order on values (see
+  Order).
   All aggregation runs in verified code (`clank_exec::group`).
   `group_agg_spec` is a left fold over the scanned rows. Per row: WHERE,
   the argument list (its first values are the group key), then each
   aggregate of that row's group in order; the first error in row order
-  wins. Groups come out in first-occurrence order; the glue sorts them into
-  key order (`rows_cmp`). A DISTINCT aggregate keeps the values it has
-  taken: it skips NULL and values already taken, and passes every other
-  value to the accumulator. Without GROUP BY there is one group:
-  `lemma_group_scalar` proves the result equal to `scalar_agg_spec`, and
+  wins. Groups come out in first-occurrence order; std's sort puts them
+  into key order with `row_order` (see Order). A DISTINCT aggregate keeps
+  the values it has taken: it skips NULL and values already taken, and
+  passes every other value to the accumulator. Without GROUP BY there is
+  one group: `lemma_group_scalar` proves the result equal to
+  `scalar_agg_spec`, and
   `lemma_scalar_columns` shows that each output is `agg_spec` of its own
   input column. `group_agg_leaves`/`group_agg_rows` cut the input into
   morsels, run them through `par_map`, merge the morsel tables in scan
@@ -437,6 +440,28 @@ Not under a budget yet (BACKLOG.md, Later):
   only when the group is new.
 * **DISTINCT**: first occurrences in order, NULLs equal; applied before
   ORDER BY, which must use output columns only.
+* **Order** (`clank_exec::order`): there is one order on values, `val_lt`.
+  NULL < BOOLEAN < INTEGER < TEXT, false < true, integers by value, and
+  text bytewise. MIN/MAX, the order of groups and ORDER BY all use it. Three
+  comparators return `Ordering`:
+  * `val_order` compares two values in `val_lt`;
+  * `row_order` compares two rows in `row_lt`: the first position where
+    they differ decides, and a proper prefix comes first. Groups are sorted
+    with it; their keys lead each row and differ, so this is key order;
+  * `sort_order` compares two rows in `sort_lt`, the order of ORDER BY. The
+    first key on which the rows differ decides. Under one key, NULLs come
+    first or last (`nulls_first`), and other values follow `val_lt`,
+    reversed for DESC.
+
+  Each comparator is proven to match its relation: `Less` exactly when the
+  first argument comes first, `Greater` exactly when the second comes
+  first, and `Equal` exactly when they are equal. For `sort_order`, equal
+  means equal on every key (`sort_eq`). Each relation is proven
+  irreflexive, transitive and total, and `sort_lt` gives the same result
+  for rows that are `sort_eq` (`lemma_sort_eq_congr`). std's sorts need
+  this: since Rust 1.81 a sort may panic when its comparator is not a total
+  order. Text compares eight bytes at a time as big-endian words
+  (`bytes_cmp_exec`, proven equal to the bytewise `bytes_cmp`).
 * **Joins**: left-deep chains of inner, LEFT and comma/CROSS joins. Each step
   is a hash join (key columns from `l.x = r.y` conjuncts; build side = the new
   table) with a residual predicate, and LEFT JOIN padding. Probes run in
@@ -469,8 +494,8 @@ evaluating it as a residual on all pairs.
 | `clank-txn`   |  73 | `validate_batch`, `coalesce`, `theorem_serializable`                          |
 | `clank-wal`   | 125 | codec round-trip, block framing, `recover` under `crash_ok`, superblock codec |
 | `clank-durable` | 194 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model; committer (P7, `lemma_seals`); engine machine (P8, `Engine::lemma_safe`, `cut_ok`); writer/checkpointer IO disjointness (`lemma_ckpt_keeps_writer`, `lemma_writer_keeps_ckpt`); the lift to one disk over every interleaving of their IO (P6, `Engine::lemma_lift`) |
-| `clank-exec`  | 327 | `eval`, `select`, `pred_exec`, `split_key_range`, `lemma_split_restrict`, aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound` |
-| **total**     | **955** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
+| `clank-exec`  | 353 | `eval`, `select`, `pred_exec`, `split_key_range`, `lemma_split_restrict`, aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound`, the comparators `val_order`/`row_order`/`sort_order` match `val_lt`/`row_lt`/`sort_lt`, each a strict total order |
+| **total**     | **981** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
 
 Run `cargo verus verify` in a crate directory (Verus at
 `~/.local/verus/verus-arm64-macos`, vstd pinned in the workspace manifest).
@@ -577,8 +602,11 @@ What the numbers say:
 Everything ClankDB's correctness relies on that is not machine-checked.
 
 **Tools and libraries.** Verus, vstd and the Z3 SMT solver; rustc 1.100.0
-and std (including `sort_by`/`par_sort_by` stability); rayon; sqlparser
-(a misparse yields a different query, never a crash in a kernel).
+and std; rayon; sqlparser (a misparse yields a different query, never a
+crash in a kernel). The sort algorithms are trusted: std's `sort_by` and
+`sort_unstable_by` and rayon's `par_sort_by` sort by the comparator they
+are given, and `sort_by`/`par_sort_by` are stable. The comparators are
+verified (see Order).
 
 **Trusted code inside verified crates.** `checks/trust.txt` is the
 complete list, with reasons; `cargo xtask lint` checks it against the code.
@@ -620,9 +648,10 @@ operation has no effect).
 **Unverified engine glue** (`crates/clank`):
 * SQL binding and planning, including the join planning rule above (a prose
   proof, tested differentially) and `pred_total`'s use for pushdown;
-* sort comparators (the sort of groups into key order included),
-  LIMIT/OFFSET, DISTINCT placement, HAVING and the projection over the
+* LIMIT/OFFSET, DISTINCT placement, HAVING and the projection over the
   aggregation output;
+* that each ORDER BY key names a column of the sorted rows
+  (`sort_order`'s precondition; it holds by construction);
 * morsel-parallel equivalence for parallel SELECT (`concat_ordered`).
   Aggregation is proven end to end (`group_agg_*`; see Query execution);
 * read-set recording in `Txn` — the well-formedness hypothesis of

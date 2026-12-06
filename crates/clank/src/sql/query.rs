@@ -24,15 +24,14 @@ use crate::error::{Error, Result};
 use crate::mem::{push, reserve};
 use crate::txn::Txn;
 use clank_exec::{
-    distinct_rows, eval_list_exec, eval_row, group_agg_leaves, group_agg_rows, pred_exec, select, split_key_range,
-    AggCall, Expr, GroupAgg, SelectPlan, ValuesRow,
+    distinct_rows, eval_list_exec, eval_row, group_agg_leaves, group_agg_rows, pred_exec, row_order, select,
+    sort_order, split_key_range, AggCall, Expr, GroupAgg, SelectPlan, SortKey, ValuesRow,
 };
 use clank_spec::{Metered, TableDef, Value};
 use clank_store::LeafSlice;
 use rayon::prelude::*;
 use sqlparser::ast;
 use std::alloc::Allocator;
-use std::cmp::Ordering;
 use std::sync::Arc;
 
 /// Leaves per scan morsel (a leaf holds up to 1024 rows).
@@ -46,35 +45,6 @@ pub(crate) const PAR_MIN_ROWS: usize = 32 * 1024;
 pub struct QueryResult {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<Value>>,
-}
-
-/// Total order on values used for ORDER BY, MIN/MAX and group output:
-/// NULL < BOOLEAN < INTEGER < TEXT; text compares bytewise (memcmp).
-pub fn total_cmp(a: &Value, b: &Value) -> Ordering {
-    fn rank(v: &Value) -> u8 {
-        match v {
-            Value::Null => 0,
-            Value::Bool(_) => 1,
-            Value::Int(_) => 2,
-            Value::Text(_) => 3,
-        }
-    }
-    match (a, b) {
-        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
-        (Value::Int(x), Value::Int(y)) => x.cmp(y),
-        (Value::Text(x), Value::Text(y)) => x.cmp(y),
-        _ => rank(a).cmp(&rank(b)),
-    }
-}
-
-pub fn rows_cmp(a: &[Value], b: &[Value]) -> Ordering {
-    for (x, y) in a.iter().zip(b) {
-        let c = total_cmp(x, y);
-        if c != Ordering::Equal {
-            return c;
-        }
-    }
-    a.len().cmp(&b.len())
 }
 
 /// Rows charged to a statement's budget.
@@ -154,8 +124,8 @@ pub fn project<'q>(src: Source<'q>, proj: Vec<Expr>, limit: Option<u64>, alloc: 
 /// (`clank_exec::group`): proven equal to `group_agg_spec`, the left fold
 /// over the scanned rows, for every morsel size. Its precondition
 /// `GroupAgg::wf` (argument indices in range) holds by construction. The
-/// driver returns the groups in first-occurrence order; only the sort into
-/// key order is glue.
+/// driver returns the groups in first-occurrence order; std's sort puts
+/// them into key order with the verified comparator `row_order`.
 fn aggregate(src: &Source, ctx: &AggCtx) -> Result<Vec<Vec<Value>>> {
     // Group-key expressions, then the aggregate arguments.
     let mut args = ctx.groups.clone();
@@ -185,10 +155,10 @@ fn aggregate(src: &Source, ctx: &AggCtx) -> Result<Vec<Vec<Value>>> {
         },
     };
     let mut out = out?;
-    // The keys lead each row and are pairwise distinct, and `total_cmp` is
-    // `Equal` only on equal values: comparing whole rows is key order.
+    // The keys lead each row and are pairwise distinct, and `row_order` is
+    // `Equal` only on equal rows: comparing whole rows is key order.
     if nkeys > 0 {
-        out.sort_unstable_by(|a, b| rows_cmp(a, b));
+        out.sort_unstable_by(|a, b| row_order(a, b));
     }
     Ok(out)
 }
@@ -324,41 +294,6 @@ fn limits(q: &ast::Query, params: &[Value]) -> Result<(Option<u64>, u64)> {
         None => 0,
     };
     Ok((limit, offset))
-}
-
-struct SortKey {
-    /// Index into the extended output row.
-    col: usize,
-    desc: bool,
-    nulls_first: bool,
-}
-
-fn key_cmp(a: &Value, b: &Value, k: &SortKey) -> Ordering {
-    match (matches!(a, Value::Null), matches!(b, Value::Null)) {
-        (true, true) => Ordering::Equal,
-        (true, false) => {
-            if k.nulls_first {
-                Ordering::Less
-            } else {
-                Ordering::Greater
-            }
-        },
-        (false, true) => {
-            if k.nulls_first {
-                Ordering::Greater
-            } else {
-                Ordering::Less
-            }
-        },
-        _ => {
-            let c = total_cmp(a, b);
-            if k.desc {
-                c.reverse()
-            } else {
-                c
-            }
-        },
-    }
 }
 
 fn reject_select_extras(s: &ast::Select) -> Result<()> {
@@ -615,15 +550,9 @@ fn run_select(txn: &mut Txn, s: &ast::Select, q: &ast::Query, params: &[Value]) 
         // from the global allocator: hold that much of the budget meanwhile.
         let scratch = rows.len().checked_mul(size_of::<Vec<Value>>()).ok_or(Error::OutOfMemory)?;
         let _held = budget.hold(scratch)?;
-        let cmp = |a: &Vec<Value>, b: &Vec<Value>| {
-            for k in &keys {
-                let c = key_cmp(&a[k.col], &b[k.col], k);
-                if c != Ordering::Equal {
-                    return c;
-                }
-            }
-            Ordering::Equal
-        };
+        // Each key's column indexes `proj`, and each row holds one value per
+        // column of `proj`: `sort_order` asks for exactly that.
+        let cmp = |a: &Vec<Value>, b: &Vec<Value>| sort_order(&keys, a, b);
         if rows.len() >= PAR_MIN_ROWS {
             rows.par_sort_by(cmp);
         } else {
