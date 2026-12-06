@@ -4,6 +4,14 @@
 //! full durability: ClankDB syncs every group commit with F_FULLFSYNC on
 //! macOS (fdatasync elsewhere); SQLite runs in WAL mode with
 //! `synchronous=FULL` and `fullfsync=ON`.
+//!
+//! Both hold all data in memory: ClankDB always does, and SQLite gets a 1 GB
+//! page cache. ClankDB writes table data only in checkpoints, which run in
+//! the background; SQLite copies WAL pages into the database file inside its
+//! commits. So the "+ checkpoint" row times an explicit checkpoint after the
+//! load on both sides. Memory use is not measured.
+//!
+//! In the `ratio` column, more than 1 means ClankDB is better.
 #![forbid(unsafe_code)]
 #![expect(clippy::disallowed_methods, reason = "benchmark driver")]
 use clank::{Database, Value};
@@ -63,6 +71,14 @@ fn args() -> Args {
     a
 }
 
+impl Args {
+    /// Commits per thread in the threaded run, and in total in the
+    /// one-thread run.
+    fn commits_per_thread(&self) -> usize {
+        self.commits / self.threads
+    }
+}
+
 fn fresh_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("clank-bench-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
@@ -70,34 +86,30 @@ fn fresh_dir(tag: &str) -> PathBuf {
     d
 }
 
-struct Report {
-    rows: Vec<(String, String, f64, Option<f64>)>,
-}
-
-impl Report {
-    fn add(&mut self, name: &str, unit: &str, clank: f64, sqlite: Option<f64>) {
-        let fmt = |x: f64| {
-            if x >= 1e6 {
-                format!("{:.2}M", x / 1e6)
-            } else if x >= 1e3 {
-                format!("{:.1}k", x / 1e3)
-            } else {
-                format!("{x:.1}")
-            }
-        };
-        let ratio = sqlite.map(|s| format!("{:.2}x", clank / s)).unwrap_or_default();
-        println!(
-            "{name:<44} {:>10} {:>10} {:>8}   {unit}",
-            fmt(clank),
-            sqlite.map(fmt).unwrap_or_else(|| "-".into()),
-            ratio
-        );
-        self.rows.push((name.into(), unit.into(), clank, sqlite));
+fn fmt(x: f64) -> String {
+    if x >= 1e6 {
+        format!("{:.2}M", x / 1e6)
+    } else if x >= 1e3 {
+        format!("{:.1}k", x / 1e3)
+    } else {
+        format!("{x:.1}")
     }
 }
 
-fn per_sec(n: usize, d: Duration) -> f64 {
-    n as f64 / d.as_secs_f64()
+/// A throughput row: higher is better.
+fn rate(name: &str, unit: &str, n: usize, clank: Duration, sqlite: Option<Duration>) {
+    let per_sec = |d: Duration| n as f64 / d.as_secs_f64();
+    let (c, s) = (per_sec(clank), sqlite.map(per_sec));
+    let ratio = s.map(|s| format!("{:.2}x", c / s)).unwrap_or_default();
+    println!("{name:<44} {:>10} {:>10} {ratio:>8}   {unit}", fmt(c), s.map_or_else(|| "-".into(), fmt));
+}
+
+/// A latency row in milliseconds: lower is better.
+fn latency(name: &str, clank: Duration, sqlite: Option<Duration>) {
+    let ms = |d: Duration| d.as_secs_f64() * 1e3;
+    let (c, s) = (ms(clank), sqlite.map(ms));
+    let ratio = s.map(|s| format!("{:.2}x", s / c)).unwrap_or_default();
+    println!("{name:<44} {:>10} {:>10} {ratio:>8}   ms", fmt(c), s.map_or_else(|| "-".into(), fmt));
 }
 
 const BATCH: i64 = 1000;
@@ -107,16 +119,18 @@ fn row_vals(i: i64) -> (i64, i64, String) {
     (r.below(1000) as i64, r.below(1_000_000) as i64, format!("name-{}", r.below(100_000)))
 }
 
-// ------------------------------------------------------------------ ClankDB
-
-struct ClankRes {
+/// Timings of one engine; both engines run the same steps.
+struct Res {
     load: Duration,
+    checkpoint: Duration,
     lookups: Duration,
     lookups_par: Duration,
     scan: Duration,
     agg: Duration,
     range: Duration,
+    commits_one: Duration,
     commits: Duration,
+    reopen: Duration,
 }
 
 fn insert_sql(n: i64) -> String {
@@ -130,7 +144,9 @@ fn insert_sql(n: i64) -> String {
     s
 }
 
-fn bench_clank(a: &Args, dir: &Path) -> ClankRes {
+// ------------------------------------------------------------------ ClankDB
+
+fn bench_clank(a: &Args, dir: &Path) -> Res {
     let db = Database::open(dir).unwrap();
     let mut c = db.connect();
     c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, grp INTEGER NOT NULL, val INTEGER NOT NULL, name TEXT)")
@@ -159,7 +175,12 @@ fn bench_clank(a: &Args, dir: &Path) -> ClankRes {
     c.execute("COMMIT").unwrap();
     let load = t0.elapsed();
 
-    // 2. Point lookups, one thread.
+    // 2. Checkpoint the load (waits for a background one already running).
+    let t0 = Instant::now();
+    db.checkpoint().unwrap();
+    let checkpoint = t0.elapsed();
+
+    // 3. Point lookups, one thread.
     let mut rng = Rng(42);
     let t0 = Instant::now();
     let mut sum = 0i64;
@@ -173,7 +194,7 @@ fn bench_clank(a: &Args, dir: &Path) -> ClankRes {
     let lookups = t0.elapsed();
     std::hint::black_box(sum);
 
-    // 3. Point lookups, many threads.
+    // 4. Point lookups, many threads.
     let t0 = Instant::now();
     std::thread::scope(|s| {
         for t in 0..a.threads {
@@ -190,19 +211,19 @@ fn bench_clank(a: &Args, dir: &Path) -> ClankRes {
     });
     let lookups_par = t0.elapsed();
 
-    // 4. Full scan with a filter.
+    // 5. Full scan with a filter.
     let t0 = Instant::now();
     let r = c.query("SELECT count(*), sum(val) FROM t WHERE val % 7 = 3 AND grp < 500", &[]).unwrap();
     let scan = t0.elapsed();
     std::hint::black_box(r);
 
-    // 5. Group-by aggregate.
+    // 6. Group-by aggregate.
     let t0 = Instant::now();
     let r = c.query("SELECT grp, count(*), sum(val), max(name) FROM t GROUP BY grp", &[]).unwrap();
     let agg = t0.elapsed();
     assert_eq!(r.rows.len(), 1000);
 
-    // 6. Short range scans (pk pushdown).
+    // 7. Short range scans (pk pushdown).
     let mut rng = Rng(7);
     let t0 = Instant::now();
     for _ in 0..a.ranges {
@@ -213,7 +234,16 @@ fn bench_clank(a: &Args, dir: &Path) -> ClankRes {
     }
     let range = t0.elapsed();
 
-    // 7. Durable single-row commits from many threads (group commit).
+    // 8. Durable single-row commits from one thread (no group commit).
+    let mut rng = Rng(76);
+    let t0 = Instant::now();
+    for _ in 0..a.commits_per_thread() {
+        let k = rng.below(a.rows as u64) as i64;
+        c.execute_with("UPDATE t SET val = val + 1 WHERE id = ?", &[k.into()]).unwrap();
+    }
+    let commits_one = t0.elapsed();
+
+    // 9. Durable single-row commits from many threads (group commit).
     let barrier = Arc::new(Barrier::new(a.threads));
     let t0 = Instant::now();
     std::thread::scope(|s| {
@@ -224,7 +254,7 @@ fn bench_clank(a: &Args, dir: &Path) -> ClankRes {
                 let mut c = db.connect();
                 let mut rng = Rng(77 + t as u64);
                 barrier.wait();
-                for _ in 0..a.commits / a.threads {
+                for _ in 0..a.commits_per_thread() {
                     let k = rng.below(a.rows as u64) as i64;
                     c.execute_with("UPDATE t SET val = val + 1 WHERE id = ?", &[k.into()]).unwrap();
                 }
@@ -232,13 +262,23 @@ fn bench_clank(a: &Args, dir: &Path) -> ClankRes {
         }
     });
     let commits = t0.elapsed();
-    ClankRes { load, lookups, lookups_par, scan, agg, range, commits }
+
+    // 10. Close, reopen (load the checkpoint, replay the log since), and
+    // answer one query.
+    let t0 = Instant::now();
+    drop(c);
+    drop(db);
+    let db = Database::open(dir).unwrap();
+    let r = db.connect().query("SELECT val FROM t WHERE id = ?", &[Value::Int(a.rows / 2)]).unwrap();
+    let reopen = t0.elapsed();
+    assert_eq!(r.rows.len(), 1);
+    Res { load, checkpoint, lookups, lookups_par, scan, agg, range, commits_one, commits, reopen }
 }
 
 // ------------------------------------------------------------------- SQLite
 
 #[cfg(feature = "sqlite-bench")]
-fn bench_sqlite(a: &Args, dir: &Path) -> ClankRes {
+fn bench_sqlite(a: &Args, dir: &Path) -> Res {
     use rusqlite::{params, Connection};
     let path = dir.join("bench.sqlite");
     let open = || {
@@ -275,6 +315,10 @@ fn bench_sqlite(a: &Args, dir: &Path) -> ClankRes {
     }
     c.execute_batch("COMMIT").unwrap();
     let load = t0.elapsed();
+
+    let t0 = Instant::now();
+    c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
+    let checkpoint = t0.elapsed();
 
     let mut rng = Rng(42);
     let t0 = Instant::now();
@@ -332,6 +376,17 @@ fn bench_sqlite(a: &Args, dir: &Path) -> ClankRes {
     }
     let range = t0.elapsed();
 
+    let mut rng = Rng(76);
+    let t0 = Instant::now();
+    {
+        let mut q = c.prepare_cached("UPDATE t SET val = val + 1 WHERE id = ?").unwrap();
+        for _ in 0..a.commits_per_thread() {
+            let k = rng.below(a.rows as u64) as i64;
+            q.execute(params![k]).unwrap();
+        }
+    }
+    let commits_one = t0.elapsed();
+
     let barrier = Arc::new(Barrier::new(a.threads));
     let t0 = Instant::now();
     std::thread::scope(|s| {
@@ -343,7 +398,7 @@ fn bench_sqlite(a: &Args, dir: &Path) -> ClankRes {
                 let mut q = c.prepare_cached("UPDATE t SET val = val + 1 WHERE id = ?").unwrap();
                 let mut rng = Rng(77 + t as u64);
                 barrier.wait();
-                for _ in 0..a.commits / a.threads {
+                for _ in 0..a.commits_per_thread() {
                     let k = rng.below(a.rows as u64) as i64;
                     q.execute(params![k]).unwrap();
                 }
@@ -351,7 +406,14 @@ fn bench_sqlite(a: &Args, dir: &Path) -> ClankRes {
         }
     });
     let commits = t0.elapsed();
-    ClankRes { load, lookups, lookups_par, scan, agg, range, commits }
+
+    // Closing the last connection checkpoints the WAL, so it is timed too.
+    let t0 = Instant::now();
+    drop(c);
+    let v: i64 = open().query_row("SELECT val FROM t WHERE id = ?", params![a.rows / 2], |r| r.get(0)).unwrap();
+    let reopen = t0.elapsed();
+    std::hint::black_box(v);
+    Res { load, checkpoint, lookups, lookups_par, scan, agg, range, commits_one, commits, reopen }
 }
 
 fn main() {
@@ -375,40 +437,22 @@ fn main() {
         r
     });
     #[cfg(not(feature = "sqlite-bench"))]
-    let sr: Option<ClankRes> = None;
+    let sr: Option<Res> = None;
 
     println!("\n{:<44} {:>10} {:>10} {:>8}", "workload", "clank", "sqlite", "ratio");
-    let mut rep = Report { rows: Vec::new() };
-    let s = |f: fn(&ClankRes) -> Duration| sr.as_ref().map(f);
+    let s = |f: fn(&Res) -> Duration| sr.as_ref().map(f);
     let n = a.rows as usize;
-    rep.add("bulk load (1 txn, 1000-row INSERTs)", "rows/s", per_sec(n, cr.load), s(|r| r.load).map(|d| per_sec(n, d)));
-    rep.add(
-        "point lookup, 1 thread",
-        "queries/s",
-        per_sec(a.lookups, cr.lookups),
-        s(|r| r.lookups).map(|d| per_sec(a.lookups, d)),
-    );
-    let pl = a.lookups / a.threads * a.threads;
-    rep.add(
-        &format!("point lookup, {} threads", a.threads),
-        "queries/s",
-        per_sec(pl, cr.lookups_par),
-        s(|r| r.lookups_par).map(|d| per_sec(pl, d)),
-    );
-    rep.add(
-        "range sum, 100 rows by pk",
-        "queries/s",
-        per_sec(a.ranges, cr.range),
-        s(|r| r.range).map(|d| per_sec(a.ranges, d)),
-    );
-    rep.add("scan + filter + agg (full table)", "rows/s", per_sec(n, cr.scan), s(|r| r.scan).map(|d| per_sec(n, d)));
-    rep.add("GROUP BY 1000 groups (full table)", "rows/s", per_sec(n, cr.agg), s(|r| r.agg).map(|d| per_sec(n, d)));
-    let nc = a.commits / a.threads * a.threads;
-    rep.add(
-        &format!("durable 1-row commits, {} threads", a.threads),
-        "commits/s",
-        per_sec(nc, cr.commits),
-        s(|r| r.commits).map(|d| per_sec(nc, d)),
-    );
-    let _ = rep.rows.len();
+    let t = a.threads;
+    rate("bulk load (1 txn, 1000-row INSERTs)", "rows/s", n, cr.load, s(|r| r.load));
+    rate("bulk load + checkpoint", "rows/s", n, cr.load + cr.checkpoint, s(|r| r.load + r.checkpoint));
+    rate("point lookup, 1 thread", "queries/s", a.lookups, cr.lookups, s(|r| r.lookups));
+    let pl = a.lookups / t * t;
+    rate(&format!("point lookup, {t} threads"), "queries/s", pl, cr.lookups_par, s(|r| r.lookups_par));
+    rate("range sum, 100 rows by pk", "queries/s", a.ranges, cr.range, s(|r| r.range));
+    rate("scan + filter + agg (full table)", "rows/s", n, cr.scan, s(|r| r.scan));
+    rate("GROUP BY 1000 groups (full table)", "rows/s", n, cr.agg, s(|r| r.agg));
+    let c1 = a.commits_per_thread();
+    rate("durable 1-row commits, 1 thread", "commits/s", c1, cr.commits_one, s(|r| r.commits_one));
+    rate(&format!("durable 1-row commits, {t} threads"), "commits/s", c1 * t, cr.commits, s(|r| r.commits));
+    latency("close, reopen, first query", cr.reopen, s(|r| r.reopen));
 }
