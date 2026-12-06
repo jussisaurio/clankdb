@@ -8,9 +8,10 @@ Open work, in three sections. `cargo xtask lint` enforces the shape:
 * **Later**: an unranked pool of at most 20 items.
 
 Rules: a new idea goes to Later, unless it blocks an item in Now. Re-rank
-Next when an item finishes. If an item grows past its `Done when:`, split
-it. The commit that finishes an item deletes it here; git log is the
-history. The trust ledger in DESIGN.md and `checks/trust.txt` list what is
+Next when an item finishes. A Next item that needs unfinished work names it
+in an `After:` line; start the highest-ranked item without an open
+`After:`. If an item grows past its `Done when:`, split it. The commit
+that finishes an item deletes it here; git log is the history. The trust ledger in DESIGN.md and `checks/trust.txt` list what is
 unverified; this file lists what to do about it.
 
 ## Now
@@ -22,11 +23,6 @@ unverified; this file lists what to do about it.
   Done when: the machines verify with their refinement to the `DiskM`
   model; `durability.rs` and the log thread only execute commands; the
   crash tests pass with `CLANK_CRASH_SEEDS=2000`.
-- **Join and DISTINCT kernels.** Verify `clank-exec::join`,
-  `distinct_rows` and `pred_total`.
-  Owner: join agent.
-  Done when: `checks/trust.txt` has no `join.rs` entries, and the
-  differential tests pass with `CLANK_DIFF_SEEDS=2000`.
 - **Storage interface.** One verified `Storage` interface whose spec is the
   current contract (`entries`, `get`, `max_key`, `apply` means `apply_ops`,
   scan morsels concatenate to `entries_in_range`). Today's COW B+tree is the
@@ -41,6 +37,7 @@ unverified; this file lists what to do about it.
   counts bytes against nested limits (query, transaction, database) and
   fails an allocation instead of exceeding a limit. Verified collections
   use fallible reservation only.
+  After: Storage interface (its `StorageError` carries allocation failure).
   Done when: a query over its budget returns an error and leaves the
   database usable (a test), and the state machines have proven size bounds.
 - **Engine machine and deterministic simulator.** Make the committer a
@@ -48,6 +45,7 @@ unverified; this file lists what to do about it.
   old generation). Compose committer, writer and checkpointer into one
   machine that owns the checkpoint/rotation boundary and the trigger
   policy. Time becomes an input event (`EpochSignal::wait_published`).
+  After: Durability state machines.
   Done when: `commit.rs` and the checkpoint code in `lib.rs` only pump
   events, and a single-thread simulator runs the whole engine, crashes
   included, from one seed.
@@ -55,7 +53,11 @@ unverified; this file lists what to do about it.
   `Vfs`, behind the storage interface: swizzled references, a verified
   sans-I/O buffer pool (stays within capacity, never evicts a pinned frame,
   reads return the last write), shadow-paging checkpoints, and open without
-  loading all data.
+  loading all data. Includes reclaiming free pages (a page is reused only
+  after a newer checkpoint is durable and no open snapshot reads it). With
+  immutable nodes, swizzling needs a mutable slot per child; start with a
+  page-number map and swizzle only if profiles show the lookup.
+  After: Storage interface.
   Done when: the crash and differential tests pass on the paged backend
   with a buffer pool smaller than the data.
 - **One verified grouped aggregation driver.** Generalize the verified
@@ -73,8 +75,13 @@ unverified; this file lists what to do about it.
 
 ## Later
 
-- **Parallel SELECT proof.** Prove `project`'s morsel split with `par_map`,
-  as `scalar` does (`concat_ordered` is prose today).
+- **Parallel SELECT proof.** Prove `project`'s morsel split and the join's
+  morsel-parallel probe with `par_map`, as `scalar` does (`concat_ordered`
+  is prose today; `lemma_join_split` is the spec side for joins).
+- **Join planner obligations.** Prove that the planner's conjunct split, key
+  selection and column types meet `theorem_planner_join_refines`'
+  hypotheses, and that pushdown of total conjuncts into scans and between
+  join steps is sound (prose today).
 - **Glue invariants in the types.** Replace
   `unreachable!("states of one plan have the same shape")` and
   `expect("inserted above")` with constructions that cannot fail.

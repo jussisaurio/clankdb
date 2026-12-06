@@ -1,35 +1,48 @@
-//! Join, DISTINCT and static totality kernels.
+//! Join, DISTINCT and static totality kernels (verified).
 //!
-//! STATUS: plain Rust with the contracts below; the verified replacement
-//! (same public API) is tracked in the trust ledger.
+//! Semantics and proven contracts:
 //!
-//! Semantics (the contracts the verified version proves):
-//!
-//! * `join_spec(L, R, plan)`: a left-to-right nested loop. For each left row
-//!   `l` (in order), for each right row `r` (in order) whose key columns
-//!   match (`keys_match`: every left key value is non-NULL and equal to the
-//!   right key value), evaluate `pred_holds(residual, l ++ r)`: an error is
-//!   the result (first error in (l, r) order wins), TRUE emits `l ++ r`. With
-//!   `left_outer`, a left row that emitted nothing emits `l ++ NULL^w`
-//!   instead (`w = right_width`).
-//! * Refinement (why key extraction is sound): if `on = c1 AND .. AND cn`
-//!   and the conjuncts at the key positions are `l.x = r.y` on columns of the
-//!   same type, then whenever the reference nested loop over `on` succeeds,
-//!   `join_spec` with those keys and `residual = AND of the other conjuncts
-//!   (original order)` returns the same rows. (Pairs whose keys are FALSE or
-//!   NULL never satisfy `on`; on pairs whose keys are TRUE, the residual
-//!   evaluates exactly the conjuncts `on` evaluates.)
-//! * `distinct_rows(rows)`: the subsequence of rows with no equal row before
-//!   them (SQL DISTINCT: NULLs compare equal), first occurrences in order.
-//! * `pred_total(e, types)`: if TRUE, `pred_holds(Some(e), row)` is `Ok` for
-//!   every row whose values conform to `types` (each NULL or of the
-//!   column's type). Used to decide which predicates may be evaluated on
-//!   more rows than the reference semantics evaluates them on (pushdown
-//!   below a join) without introducing errors.
+//! * `join_spec(L, R, lk, rk, residual, left_outer, w)` is THE semantics of
+//!   a join step: a left-to-right nested loop. For each left row `l` (in
+//!   order), for each right row `r` (in order) whose key columns match
+//!   (`keys_match`: every left key value is non-NULL and equal to the right
+//!   key value), evaluate `pred_holds(residual, l ++ r)`. An error is the
+//!   result (the first error in (l, r) order wins); TRUE emits `l ++ r`.
+//!   With `left_outer`, a left row that emits nothing emits `l ++ NULL^w`.
+//!   `ref_join(L, R, on, ..)` is the reference: no keys, the whole ON
+//!   condition on every pair.
+//! * `probe(&JoinTable::build(R, keys), L, plan)` and `hash_join(L, R, plan)`
+//!   return exactly `join_spec(L, R, plan.left_keys, plan.right_keys,
+//!   plan.residual, plan.left_outer, plan.right_width)`, errors included.
+//!   `JoinTable` carries a type invariant (a CSR bucket index over its
+//!   right rows and keys). `probe` has no precondition: a table built on
+//!   other keys than `plan.right_keys` is rebuilt (the planner never does
+//!   this).
+//! * `theorem_join_refines`: split ON into its conjuncts (`conj_spec`, all
+//!   ANDs flattened). Some conjuncts are hash keys (`l.y = r.x` column
+//!   equalities, `equi_key_spec`). The residual is an AND, of any shape, of
+//!   the total non-key conjuncts followed by the other non-key conjuncts,
+//!   each group in original order (`plan_resid`). If every pair conforms to
+//!   the column types and `ref_join` succeeds, then `join_spec` with those
+//!   keys and that residual returns the same rows.
+//!   `theorem_planner_join_refines` is the same statement for the residual
+//!   built exactly as the planner builds it (`and_all`, left-deep), and
+//!   `theorem_and_shape` shows that only the flattened conjunct list of a
+//!   predicate matters.
+//! * `distinct_rows(rows) == distinct_spec(rows)`: the subsequence of rows
+//!   that have no equal row (NULLs compare equal) at an earlier index.
+//! * `pred_total(e, types) == pred_total_spec(e, types)` (a static type
+//!   check, `sty_spec`), and `theorem_pred_total_sound`: if it holds, then
+//!   `pred_holds(Some(e), row)` is `Ok` on every row that conforms to
+//!   `types`. The planner uses it to decide which conjuncts may run on more
+//!   rows than the reference runs them on.
 use crate::expr::*;
+use crate::select::*;
 #[allow(unused_imports)]
-use clank_spec::{ColType, Val, Value};
+use clank_spec::*;
 use vstd::prelude::*;
+
+verus! {
 
 /// An equi-join of materialized rows.
 #[derive(Clone, Debug)]
@@ -46,7 +59,712 @@ pub struct JoinPlan {
     pub right_width: usize,
 }
 
-verus! {
+// ===================================================================
+// Join semantics
+// ===================================================================
+
+/// Spec view of a sequence of materialized rows.
+pub open spec fn rows_of(s: Seq<Vec<Value>>) -> Seq<Seq<Val>> {
+    s.map_values(|r: Vec<Value>| r.deep_view())
+}
+
+/// Key pair `(a, b)` matches: `l[a]` is non-NULL and equal to `r[b]`.
+pub open spec fn key_ok(l: Seq<Val>, r: Seq<Val>, a: usize, b: usize) -> bool {
+    &&& a < l.len()
+    &&& b < r.len()
+    &&& !(l[a as int] is Null)
+    &&& l[a as int] == r[b as int]
+}
+
+/// Every key pair matches (an empty key list matches every pair).
+pub open spec fn keys_match(l: Seq<Val>, r: Seq<Val>, lk: Seq<usize>, rk: Seq<usize>) -> bool {
+    &&& lk.len() == rk.len()
+    &&& forall|k: int| 0 <= k < lk.len() ==> #[trigger] key_ok(l, r, lk[k], rk[k])
+}
+
+/// Whether the pair `(l, r)` is emitted.
+pub open spec fn pair_holds(
+    l: Seq<Val>,
+    r: Seq<Val>,
+    lk: Seq<usize>,
+    rk: Seq<usize>,
+    residual: Option<Expr>,
+) -> Result<bool, EvalError> {
+    if keys_match(l, r, lk, rk) {
+        pred_holds(residual, l + r)
+    } else {
+        Ok(false)
+    }
+}
+
+/// The joined rows for one left row `l`, right rows in order; first error
+/// wins.
+pub open spec fn row_matches(
+    l: Seq<Val>,
+    rs: Seq<Seq<Val>>,
+    lk: Seq<usize>,
+    rk: Seq<usize>,
+    residual: Option<Expr>,
+) -> Result<Seq<Seq<Val>>, EvalError>
+    decreases rs.len(),
+{
+    if rs.len() == 0 {
+        Ok(Seq::empty())
+    } else {
+        match row_matches(l, rs.drop_last(), lk, rk, residual) {
+            Err(e) => Err(e),
+            Ok(m) => match pair_holds(l, rs.last(), lk, rk, residual) {
+                Err(e) => Err(e),
+                Ok(true) => Ok(m.push(l + rs.last())),
+                Ok(false) => Ok(m),
+            },
+        }
+    }
+}
+
+pub open spec fn nulls(w: nat) -> Seq<Val> {
+    Seq::new(w, |i: int| Val::Null)
+}
+
+/// What a left row contributes: its matches, or (LEFT OUTER, no match) the
+/// row padded with `w` NULLs.
+pub open spec fn emit(l: Seq<Val>, m: Seq<Seq<Val>>, left_outer: bool, w: nat) -> Seq<Seq<Val>> {
+    if left_outer && m.len() == 0 {
+        seq![l + nulls(w)]
+    } else {
+        m
+    }
+}
+
+/// THE semantics of a join: a left-to-right nested loop over left rows,
+/// then right rows; the first error (in (l, r) order) is the result.
+pub open spec fn join_spec(
+    ls: Seq<Seq<Val>>,
+    rs: Seq<Seq<Val>>,
+    lk: Seq<usize>,
+    rk: Seq<usize>,
+    residual: Option<Expr>,
+    left_outer: bool,
+    w: nat,
+) -> Result<Seq<Seq<Val>>, EvalError>
+    decreases ls.len(),
+{
+    if ls.len() == 0 {
+        Ok(Seq::empty())
+    } else {
+        match join_spec(ls.drop_last(), rs, lk, rk, residual, left_outer, w) {
+            Err(e) => Err(e),
+            Ok(out) => match row_matches(ls.last(), rs, lk, rk, residual) {
+                Err(e) => Err(e),
+                Ok(m) => Ok(out + emit(ls.last(), m, left_outer, w)),
+            },
+        }
+    }
+}
+
+/// The reference join: no keys, the whole ON condition evaluated on every
+/// pair.
+pub open spec fn ref_join(
+    ls: Seq<Seq<Val>>,
+    rs: Seq<Seq<Val>>,
+    on: Expr,
+    left_outer: bool,
+    w: nat,
+) -> Result<Seq<Seq<Val>>, EvalError> {
+    join_spec(ls, rs, Seq::empty(), Seq::empty(), Some(on), left_outer, w)
+}
+
+/// Morsel split: joining `a ++ b` is joining `a`, then `b`, and
+/// concatenating; the first error (in `a`, then in `b`) is the result. This
+/// is what a parallel probe over left-row morsels must reassemble.
+pub proof fn lemma_join_split(
+    a: Seq<Seq<Val>>,
+    b: Seq<Seq<Val>>,
+    rs: Seq<Seq<Val>>,
+    lk: Seq<usize>,
+    rk: Seq<usize>,
+    res: Option<Expr>,
+    lo: bool,
+    w: nat,
+)
+    ensures
+        join_spec(a + b, rs, lk, rk, res, lo, w) == match join_spec(a, rs, lk, rk, res, lo, w) {
+            Err(e) => Err(e),
+            Ok(x) => match join_spec(b, rs, lk, rk, res, lo, w) {
+                Err(e) => Err(e),
+                Ok(y) => Ok(x + y),
+            },
+        },
+    decreases b.len(),
+{
+    if b.len() == 0 {
+        assert(a + b =~= a);
+        if let Ok(x) = join_spec(a, rs, lk, rk, res, lo, w) {
+            assert(x + Seq::<Seq<Val>>::empty() =~= x);
+        }
+    } else {
+        lemma_join_split(a, b.drop_last(), rs, lk, rk, res, lo, w);
+        assert((a + b).drop_last() =~= a + b.drop_last());
+        assert((a + b).last() == b.last());
+        if let Ok(x) = join_spec(a, rs, lk, rk, res, lo, w) {
+            if let Ok(y) = join_spec(b.drop_last(), rs, lk, rk, res, lo, w) {
+                if let Ok(m) = row_matches(b.last(), rs, lk, rk, res) {
+                    let e = emit(b.last(), m, lo, w);
+                    assert(x + y + e =~= x + (y + e));
+                }
+            }
+        }
+    }
+}
+
+// ===================================================================
+// Hashing (any function works for correctness; exec == spec is proven so
+// that equal keys land in the same bucket)
+// ===================================================================
+
+const KEY_SEED: u64 = 0x1234_5678_9abc_def0;
+
+const ROW_SEED: u64 = 0x0fed_cba9_8765_4321;
+
+spec fn mix_spec(x: u64) -> u64 {
+    let a = x ^ (x >> 30u64);
+    let b = a.wrapping_mul(0xbf58_476d_1ce4_e5b9u64);
+    let c = b ^ (b >> 27u64);
+    let d = c.wrapping_mul(0x94d0_49bb_1331_11ebu64);
+    d ^ (d >> 31u64)
+}
+
+/// splitmix64 finalizer.
+fn mix(x: u64) -> (r: u64)
+    ensures
+        r == mix_spec(x),
+{
+    let a = x ^ (x >> 30u64);
+    let b = a.wrapping_mul(0xbf58_476d_1ce4_e5b9u64);
+    let c = b ^ (b >> 27u64);
+    let d = c.wrapping_mul(0x94d0_49bb_1331_11ebu64);
+    d ^ (d >> 31u64)
+}
+
+spec fn fnv_spec(x: u64, t: Seq<u8>) -> u64
+    decreases t.len(),
+{
+    if t.len() == 0 {
+        x
+    } else {
+        (fnv_spec(x, t.drop_last()) ^ (t.last() as u64)).wrapping_mul(0x0100_0000_01b3u64)
+    }
+}
+
+spec fn hash_val_spec(v: Val, h: u64) -> u64 {
+    match v {
+        Val::Null => mix_spec(h ^ 0x6e75_6c6cu64),
+        Val::Bool(b) => mix_spec(
+            h ^ (if b {
+                3u64
+            } else {
+                2u64
+            }),
+        ),
+        Val::Int(i) => mix_spec(h ^ (i as u64)).wrapping_add(1u64),
+        Val::Text(t) => mix_spec(fnv_spec(h ^ 0xcbf2_9ce4_8422_2325u64, t) ^ (t.len() as u64)),
+    }
+}
+
+spec fn hash_vals_spec(vs: Seq<Val>, seed: u64) -> u64
+    decreases vs.len(),
+{
+    if vs.len() == 0 {
+        seed
+    } else {
+        hash_val_spec(vs.last(), hash_vals_spec(vs.drop_last(), seed))
+    }
+}
+
+fn hash_value(v: &Value, h: u64) -> (r: u64)
+    ensures
+        r == hash_val_spec(v@, h),
+{
+    match v {
+        Value::Null => mix(h ^ 0x6e75_6c6cu64),
+        Value::Bool(b) => mix(
+            h ^ (if *b {
+                3u64
+            } else {
+                2u64
+            }),
+        ),
+        Value::Int(i) => mix(h ^ (*i as u64)).wrapping_add(1u64),
+        Value::Text(t) => {
+            let x0 = h ^ 0xcbf2_9ce4_8422_2325u64;
+            let mut x = x0;
+            let mut k: usize = 0;
+            while k < t.len()
+                invariant
+                    0 <= k <= t@.len(),
+                    x == fnv_spec(x0, t@.take(k as int)),
+                decreases t@.len() - k,
+            {
+                proof {
+                    assert(t@.take(k as int + 1).drop_last() =~= t@.take(k as int));
+                }
+                x = (x ^ (t[k] as u64)).wrapping_mul(0x0100_0000_01b3u64);
+                k += 1;
+            }
+            proof {
+                assert(t@.take(t@.len() as int) =~= t@);
+            }
+            mix(x ^ (t.len() as u64))
+        },
+    }
+}
+
+/// Every key column exists and is non-NULL.
+spec fn keys_usable(row: Seq<Val>, keys: Seq<usize>) -> bool {
+    forall|k: int|
+        0 <= k < keys.len() ==> #[trigger] keys[k] < row.len() && !(row[keys[k] as int] is Null)
+}
+
+spec fn key_vals(row: Seq<Val>, keys: Seq<usize>) -> Seq<Val> {
+    Seq::new(keys.len(), |k: int| row[keys[k] as int])
+}
+
+spec fn key_hash_spec(row: Seq<Val>, keys: Seq<usize>) -> u64 {
+    hash_vals_spec(key_vals(row, keys), KEY_SEED)
+}
+
+/// Hash of the key columns; None if a key is missing or NULL (such a row
+/// matches nothing).
+fn key_hash(row: &[Value], keys: &[usize]) -> (r: Option<u64>)
+    ensures
+        r is Some <==> keys_usable(values_view(row@), keys@),
+        r is Some ==> r->Some_0 == key_hash_spec(values_view(row@), keys@),
+{
+    let ghost vv = values_view(row@);
+    let mut h: u64 = KEY_SEED;
+    let mut k: usize = 0;
+    while k < keys.len()
+        invariant
+            0 <= k <= keys@.len(),
+            vv == values_view(row@),
+            keys_usable(vv, keys@.take(k as int)),
+            h == hash_vals_spec(key_vals(vv, keys@.take(k as int)), KEY_SEED),
+        decreases keys@.len() - k,
+    {
+        let c = keys[k];
+        if c >= row.len() {
+            proof {
+                assert(keys@[k as int] == c);
+            }
+            return None;
+        }
+        let v = &row[c];
+        if let Value::Null = v {
+            proof {
+                assert(vv[c as int] == v@);
+                assert(keys@[k as int] == c);
+            }
+            return None;
+        }
+        proof {
+            let kk = keys@.take(k as int + 1);
+            assert(key_vals(vv, kk).drop_last() =~= key_vals(vv, keys@.take(k as int)));
+            assert(key_vals(vv, kk).last() == v@);
+            assert forall|q: int| 0 <= q < kk.len() implies #[trigger] kk[q] < vv.len() && !(
+            vv[kk[q] as int] is Null) by {
+                if q < k {
+                    assert(keys@.take(k as int)[q] == kk[q]);
+                }
+            }
+        }
+        h = hash_value(v, h);
+        k += 1;
+    }
+    proof {
+        assert(keys@.take(keys@.len() as int) =~= keys@);
+    }
+    Some(h)
+}
+
+/// Hash of a whole row.
+fn row_hash(row: &[Value]) -> (r: u64)
+    ensures
+        r == hash_vals_spec(values_view(row@), ROW_SEED),
+{
+    let ghost vv = values_view(row@);
+    let mut h: u64 = ROW_SEED;
+    let mut k: usize = 0;
+    while k < row.len()
+        invariant
+            0 <= k <= row@.len(),
+            vv == values_view(row@),
+            h == hash_vals_spec(vv.take(k as int), ROW_SEED),
+        decreases row@.len() - k,
+    {
+        proof {
+            assert(vv.take(k as int + 1).drop_last() =~= vv.take(k as int));
+        }
+        h = hash_value(&row[k], h);
+        k += 1;
+    }
+    proof {
+        assert(vv.take(row@.len() as int) =~= vv);
+    }
+    h
+}
+
+spec fn bucket_of(h: u64, mask: usize) -> usize {
+    (h & (mask as u64)) as usize
+}
+
+fn bucket(h: u64, mask: usize) -> (b: usize)
+    ensures
+        b == bucket_of(h, mask),
+        b <= mask,
+{
+    let m = mask as u64;
+    let x = h & m;
+    assert(x <= m) by (bit_vector)
+        requires
+            x == h & m,
+    ;
+    x as usize
+}
+
+/// Smallest power of two >= n (capped), at least 1.
+fn buckets_for(n: usize) -> (nb: usize)
+    ensures
+        1 <= nb <= usize::MAX / 2,
+{
+    let mut nb: usize = 1;
+    while nb < n && nb <= usize::MAX / 4
+        invariant
+            1 <= nb <= usize::MAX / 2,
+        decreases usize::MAX - nb,
+    {
+        nb = nb * 2;
+    }
+    nb
+}
+
+/// The bucket of a row in a table with `mask + 1` buckets; rows whose keys
+/// are unusable go to the extra bucket `mask + 1` (never probed).
+spec fn key_bucket(row: Seq<Val>, keys: Seq<usize>, mask: usize) -> usize {
+    if keys_usable(row, keys) {
+        bucket_of(key_hash_spec(row, keys), mask)
+    } else {
+        (mask + 1) as usize
+    }
+}
+
+spec fn bks(rs: Seq<Seq<Val>>, keys: Seq<usize>, mask: usize) -> Seq<usize> {
+    Seq::new(rs.len(), |i: int| key_bucket(rs[i], keys, mask))
+}
+
+/// Matching keys imply equal buckets.
+proof fn lemma_bucket_match(l: Seq<Val>, r: Seq<Val>, lk: Seq<usize>, rk: Seq<usize>, mask: usize)
+    requires
+        keys_match(l, r, lk, rk),
+    ensures
+        keys_usable(l, lk),
+        keys_usable(r, rk),
+        key_hash_spec(l, lk) == key_hash_spec(r, rk),
+        key_bucket(r, rk, mask) == bucket_of(key_hash_spec(l, lk), mask),
+{
+    assert forall|k: int| 0 <= k < lk.len() implies #[trigger] lk[k] < l.len() && !(
+    l[lk[k] as int] is Null) by {
+        assert(key_ok(l, r, lk[k], rk[k]));
+    }
+    assert forall|k: int| 0 <= k < rk.len() implies #[trigger] rk[k] < r.len() && !(
+    r[rk[k] as int] is Null) by {
+        assert(key_ok(l, r, lk[k], rk[k]));
+    }
+    assert forall|k: int| 0 <= k < lk.len() implies key_vals(l, lk)[k] == key_vals(r, rk)[k] by {
+        assert(key_ok(l, r, lk[k], rk[k]));
+    }
+    assert(key_vals(l, lk) =~= key_vals(r, rk));
+}
+
+/// A pair whose right row is not in the left row's bucket is not emitted.
+proof fn lemma_pair_false(
+    l: Seq<Val>,
+    r: Seq<Val>,
+    lk: Seq<usize>,
+    rk: Seq<usize>,
+    res: Option<Expr>,
+    mask: usize,
+)
+    requires
+        !(lk.len() == rk.len() && keys_usable(l, lk) && key_bucket(r, rk, mask) == bucket_of(
+            key_hash_spec(l, lk),
+            mask,
+        )),
+    ensures
+        pair_holds(l, r, lk, rk, res) == Ok::<bool, EvalError>(false),
+{
+    if keys_match(l, r, lk, rk) {
+        lemma_bucket_match(l, r, lk, rk, mask);
+    }
+}
+
+// ===================================================================
+// Equality and row building
+// ===================================================================
+
+fn value_eq(a: &Value, b: &Value) -> (r: bool)
+    ensures
+        r == (a@ == b@),
+{
+    match a {
+        Value::Null => match b {
+            Value::Null => true,
+            _ => false,
+        },
+        Value::Int(x) => match b {
+            Value::Int(y) => *x == *y,
+            _ => false,
+        },
+        Value::Bool(x) => match b {
+            Value::Bool(y) => *x == *y,
+            _ => false,
+        },
+        Value::Text(x) => match b {
+            Value::Text(y) => {
+                let r = x.eq(y);
+                proof {
+                    if r {
+                        assert(x@ =~= y@);
+                    }
+                }
+                r
+            },
+            _ => false,
+        },
+    }
+}
+
+/// Spec rows of two materialized rows are equal.
+fn row_eq(a: &[Value], b: &[Value]) -> (r: bool)
+    ensures
+        r == (values_view(a@) == values_view(b@)),
+{
+    if a.len() != b.len() {
+        proof {
+            assert(values_view(a@).len() != values_view(b@).len());
+        }
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < a.len()
+        invariant
+            a@.len() == b@.len(),
+            0 <= k <= a@.len(),
+            forall|q: int| #![trigger a@[q]] 0 <= q < k ==> a@[q]@ == b@[q]@,
+        decreases a@.len() - k,
+    {
+        if !value_eq(&a[k], &b[k]) {
+            proof {
+                assert(values_view(a@)[k as int] != values_view(b@)[k as int]);
+            }
+            return false;
+        }
+        k += 1;
+    }
+    proof {
+        assert(values_view(a@) =~= values_view(b@));
+    }
+    true
+}
+
+fn keys_eq(l: &[Value], r: &[Value], lk: &[usize], rk: &[usize]) -> (m: bool)
+    requires
+        lk@.len() == rk@.len(),
+        keys_usable(values_view(l@), lk@),
+        keys_usable(values_view(r@), rk@),
+    ensures
+        m == keys_match(values_view(l@), values_view(r@), lk@, rk@),
+{
+    let ghost lv = values_view(l@);
+    let ghost rv = values_view(r@);
+    let mut k: usize = 0;
+    while k < lk.len()
+        invariant
+            lk@.len() == rk@.len(),
+            lv == values_view(l@),
+            rv == values_view(r@),
+            keys_usable(lv, lk@),
+            keys_usable(rv, rk@),
+            0 <= k <= lk@.len(),
+            forall|q: int| 0 <= q < k ==> #[trigger] key_ok(lv, rv, lk@[q], rk@[q]),
+        decreases lk@.len() - k,
+    {
+        let a = lk[k];
+        let b = rk[k];
+        assert(a < lv.len() && !(lv[a as int] is Null));
+        assert(b < rv.len());
+        if !value_eq(&l[a], &r[b]) {
+            proof {
+                assert(!key_ok(lv, rv, lk@[k as int], rk@[k as int]));
+            }
+            return false;
+        }
+        proof {
+            assert(key_ok(lv, rv, lk@[k as int], rk@[k as int]));
+        }
+        k += 1;
+    }
+    true
+}
+
+proof fn lemma_vv_deep(v: Vec<Value>)
+    ensures
+        values_view(v@) == v.deep_view(),
+{
+    assert(values_view(v@) =~= v.deep_view());
+}
+
+/// `l ++ r`, copied.
+fn concat_row(l: &[Value], r: &[Value]) -> (o: Vec<Value>)
+    ensures
+        o.deep_view() == values_view(l@) + values_view(r@),
+{
+    let mut o: Vec<Value> = Vec::with_capacity(l.len().saturating_add(r.len()));
+    let mut k: usize = 0;
+    while k < l.len()
+        invariant
+            0 <= k <= l@.len(),
+            o@.len() == k,
+            forall|q: int| 0 <= q < k ==> #[trigger] o@[q]@ == l@[q]@,
+        decreases l@.len() - k,
+    {
+        o.push(l[k].clone_value());
+        k += 1;
+    }
+    let mut k: usize = 0;
+    while k < r.len()
+        invariant
+            0 <= k <= r@.len(),
+            o@.len() == l@.len() + k,
+            forall|q: int| 0 <= q < l@.len() ==> #[trigger] o@[q]@ == l@[q]@,
+            forall|q: int| 0 <= q < k ==> #[trigger] o@[l@.len() + q]@ == r@[q]@,
+        decreases r@.len() - k,
+    {
+        o.push(r[k].clone_value());
+        k += 1;
+    }
+    proof {
+        let want = values_view(l@) + values_view(r@);
+        assert forall|q: int| 0 <= q < want.len() implies #[trigger] o.deep_view()[q] == want[q] by {
+            if q >= l@.len() {
+                assert(o@[l@.len() + (q - l@.len())]@ == r@[q - l@.len()]@);
+            }
+        }
+        assert(o.deep_view() =~= want);
+    }
+    o
+}
+
+/// `l ++ NULL^w`.
+fn pad_row(l: &[Value], w: usize) -> (o: Vec<Value>)
+    ensures
+        o.deep_view() == values_view(l@) + nulls(w as nat),
+{
+    let mut o: Vec<Value> = Vec::with_capacity(l.len().saturating_add(w));
+    let mut k: usize = 0;
+    while k < l.len()
+        invariant
+            0 <= k <= l@.len(),
+            o@.len() == k,
+            forall|q: int| 0 <= q < k ==> #[trigger] o@[q]@ == l@[q]@,
+        decreases l@.len() - k,
+    {
+        o.push(l[k].clone_value());
+        k += 1;
+    }
+    let mut k: usize = 0;
+    while k < w
+        invariant
+            0 <= k <= w,
+            o@.len() == l@.len() + k,
+            forall|q: int| 0 <= q < l@.len() ==> #[trigger] o@[q]@ == l@[q]@,
+            forall|q: int| l@.len() <= q < o@.len() ==> #[trigger] o@[q]@ == Val::Null,
+        decreases w - k,
+    {
+        o.push(Value::Null);
+        k += 1;
+    }
+    proof {
+        assert(o.deep_view() =~= values_view(l@) + nulls(w as nat));
+    }
+    o
+}
+
+/// `pred_holds(residual, l ++ r)` without materializing `l ++ r`.
+fn pair_pred(res: &Option<Expr>, l: &[Value], r: &[Value]) -> (p: Result<bool, EvalError>)
+    ensures
+        p == pred_holds(*res, values_view(l@) + values_view(r@)),
+{
+    if l.len() <= usize::MAX - r.len() {
+        pred_exec(res, &PairRow { left: l, right: r })
+    } else {
+        // Unreachable in practice (two slices cannot cover the address space).
+        let row = concat_row(l, r);
+        proof {
+            lemma_vv_deep(row);
+        }
+        pred_exec(res, &ValuesRow { vals: row.as_slice() })
+    }
+}
+
+// ===================================================================
+// Bucket chains: `heads[b]` is the first row of bucket `b` and `next[i]`
+// the next row of row `i`'s bucket (ascending); the row count ends a
+// chain.
+// ===================================================================
+
+/// The first `j >= k` with `bk[j] == b`, or `bk.len()`.
+spec fn fst(bk: Seq<usize>, b: int, k: int) -> int
+    decreases bk.len() - k,
+{
+    if k >= bk.len() {
+        bk.len() as int
+    } else if bk[k] as int == b {
+        k
+    } else {
+        fst(bk, b, k + 1)
+    }
+}
+
+proof fn lemma_fst(bk: Seq<usize>, b: int, k: int)
+    requires
+        0 <= k <= bk.len(),
+    ensures
+        k <= fst(bk, b, k) <= bk.len(),
+        fst(bk, b, k) < bk.len() ==> bk[fst(bk, b, k)] as int == b,
+        forall|q: int| k <= q < fst(bk, b, k) ==> bk[q] as int != b,
+    decreases bk.len() - k,
+{
+    if k < bk.len() && bk[k] as int != b {
+        lemma_fst(bk, b, k + 1);
+    }
+}
+
+/// Chains over the buckets `bk` (bucket `nb` is in no chain).
+spec fn chain_wf(bk: Seq<usize>, nb: int, heads: Seq<usize>, next: Seq<usize>) -> bool {
+    &&& heads.len() == nb
+    &&& next.len() == bk.len()
+    &&& forall|b: int| 0 <= b < nb ==> #[trigger] heads[b] as int == fst(bk, b, 0)
+    &&& forall|i: int|
+        0 <= i < bk.len() && (bk[i] as int) < nb ==> #[trigger] next[i] as int == fst(
+            bk,
+            bk[i] as int,
+            i + 1,
+        )
+}
+
+// ===================================================================
+// Hash join
+// ===================================================================
 
 /// A row that is the concatenation of two materialized rows, read without
 /// copying.
@@ -77,148 +795,846 @@ impl<'a> RowView for PairRow<'a> {
     }
 }
 
-} // verus!
-
-fn mix(mut x: u64) -> u64 {
-    // splitmix64 finalizer.
-    x ^= x >> 30;
-    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x ^= x >> 27;
-    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
-
-fn hash_value(v: &Value, h: u64) -> u64 {
-    match v {
-        Value::Null => mix(h ^ 0x6e75_6c6c),
-        Value::Bool(b) => mix(h ^ (2 + *b as u64)),
-        Value::Int(i) => mix(h ^ (*i as u64)).wrapping_add(1),
-        Value::Text(t) => {
-            let mut x = h ^ 0xcbf2_9ce4_8422_2325;
-            for &b in t {
-                x = (x ^ b as u64).wrapping_mul(0x0100_0000_01b3);
-            }
-            mix(x ^ t.len() as u64)
-        },
-    }
-}
-
-fn hash_cols(row: &[Value], cols: &[usize]) -> u64 {
-    let mut h = 0x1234_5678_9abc_def0;
-    for &c in cols {
-        h = hash_value(&row[c], h);
-    }
-    h
-}
-
-fn hash_row(row: &[Value]) -> u64 {
-    let mut h = 0x0fed_cba9_8765_4321;
-    for v in row {
-        h = hash_value(v, h);
-    }
-    h
-}
-
-const NIL: usize = usize::MAX;
-
-/// Hash table over the right rows: `heads[h & mask]` is the first row of a
-/// chain linked by `next`; chains list rows in ascending order.
+/// Hash table over the right rows: the rows whose keys hash to bucket `b`
+/// form the chain `heads[b]`, `next[heads[b]]`, ... (ascending, ended by
+/// `right.len()`). Rows with a missing or NULL key value can never match
+/// and are left out.
 pub struct JoinTable<'a> {
     right: &'a [Vec<Value>],
     keys: Vec<usize>,
+    mask: usize,
     heads: Vec<usize>,
     next: Vec<usize>,
-    mask: u64,
 }
 
 impl<'a> JoinTable<'a> {
-    /// Rows with a NULL key value can never match and are left out.
-    pub fn build(right: &'a [Vec<Value>], right_keys: &[usize]) -> JoinTable<'a> {
-        let nb = right.len().max(1).next_power_of_two();
-        let mask = (nb - 1) as u64;
-        let mut heads = vec![NIL; nb];
-        let mut next = vec![NIL; right.len()];
-        // Insert back to front so that every chain is in ascending order.
-        for i in (0..right.len()).rev() {
-            let r = &right[i];
-            if right_keys.iter().any(|&c| matches!(r[c], Value::Null)) {
-                continue;
+    pub closed spec fn right_view(&self) -> Seq<Seq<Val>> {
+        rows_of(self.right@)
+    }
+
+    pub closed spec fn keys_view(&self) -> Seq<usize> {
+        self.keys@
+    }
+
+    /// The table invariant (established by `build`; fields are private).
+    #[verifier::type_invariant]
+    spec fn wf(&self) -> bool {
+        &&& self.mask < usize::MAX / 2
+        &&& chain_wf(
+            bks(rows_of(self.right@), self.keys@, self.mask),
+            self.mask + 1,
+            self.heads@,
+            self.next@,
+        )
+    }
+
+    pub fn build(right: &'a [Vec<Value>], right_keys: &[usize]) -> (t: JoinTable<'a>)
+        ensures
+            t.right_view() == rows_of(right@),
+            t.keys_view() == right_keys@,
+    {
+        let n = right.len();
+        let nb = buckets_for(n);
+        let mask = nb - 1;
+        let ghost rs = rows_of(right@);
+        let ghost bk = bks(rs, right_keys@, mask);
+        let mut heads: Vec<usize> = vec![n; nb];
+        let mut next: Vec<usize> = vec![n; n];
+        // Back to front, so that every chain is ascending.
+        let mut i: usize = n;
+        while i > 0
+            invariant
+                n == right@.len(),
+                rs == rows_of(right@),
+                bk == bks(rs, right_keys@, mask),
+                bk.len() == n,
+                nb == mask + 1,
+                nb <= usize::MAX / 2,
+                0 <= i <= n,
+                heads@.len() == nb,
+                next@.len() == n,
+                forall|b: int| 0 <= b < nb ==> #[trigger] heads@[b] as int == fst(bk, b, i as int),
+                forall|j: int|
+                    i <= j < n && (bk[j] as int) < nb ==> #[trigger] next@[j] as int == fst(
+                        bk,
+                        bk[j] as int,
+                        j + 1,
+                    ),
+            decreases i,
+        {
+            i -= 1;
+            proof {
+                lemma_vv_deep(right@[i as int]);
             }
-            let b = (hash_cols(r, right_keys) & mask) as usize;
-            next[i] = heads[b];
-            heads[b] = i;
+            let ghost h0 = heads@;
+            let ghost n0 = next@;
+            if let Some(h) = key_hash(right[i].as_slice(), right_keys) {
+                let b = bucket(h, mask);
+                proof {
+                    assert(bk[i as int] == b);
+                }
+                let hb = heads[b];
+                next.set(i, hb);
+                heads.set(b, i);
+            } else {
+                proof {
+                    assert(bk[i as int] == nb);
+                }
+            }
+            proof {
+                assert forall|b: int| 0 <= b < nb implies #[trigger] heads@[b] as int == fst(
+                    bk,
+                    b,
+                    i as int,
+                ) by {
+                    assert(h0[b] as int == fst(bk, b, i + 1));
+                }
+                assert forall|j: int| i <= j < n && (bk[j] as int) < nb implies #[trigger] next@[j]
+                    as int == fst(bk, bk[j] as int, j + 1) by {
+                    if j > i {
+                        assert(n0[j] as int == fst(bk, bk[j] as int, j + 1));
+                    }
+                }
+            }
         }
-        JoinTable { right, keys: right_keys.to_vec(), heads, next, mask }
+        JoinTable { right, keys: vstd::slice::slice_to_vec(right_keys), mask, heads, next }
     }
 }
 
-/// `join_spec(left, table.right, plan)`.
-pub fn probe(t: &JoinTable<'_>, left: &[Vec<Value>], plan: &JoinPlan) -> Result<Vec<Vec<Value>>, EvalError> {
-    debug_assert_eq!(t.keys, plan.right_keys);
-    let mut out = Vec::new();
-    for l in left {
-        let mut matched = false;
-        if !plan.left_keys.iter().any(|&c| matches!(l[c], Value::Null)) {
-            let mut i = t.heads[(hash_cols(l, &plan.left_keys) & t.mask) as usize];
-            while i != NIL {
-                let r = &t.right[i];
-                if plan.left_keys.iter().zip(&plan.right_keys).all(|(&a, &b)| l[a] == r[b])
-                    && crate::select::pred_exec(&plan.residual, &PairRow { left: l, right: r })?
-                {
-                    let mut row = Vec::with_capacity(l.len() + r.len());
-                    row.extend_from_slice(l);
-                    row.extend_from_slice(r);
-                    out.push(row);
-                    matched = true;
+proof fn lemma_rm_skip(
+    l: Seq<Val>,
+    rs: Seq<Seq<Val>>,
+    lk: Seq<usize>,
+    rk: Seq<usize>,
+    res: Option<Expr>,
+    a: int,
+    b: int,
+)
+    requires
+        0 <= a <= b <= rs.len(),
+        forall|j: int|
+            a <= j < b ==> #[trigger] pair_holds(l, rs[j], lk, rk, res) == Ok::<bool, EvalError>(
+                false,
+            ),
+    ensures
+        row_matches(l, rs.take(b), lk, rk, res) == row_matches(l, rs.take(a), lk, rk, res),
+    decreases b - a,
+{
+    if a < b {
+        lemma_rm_skip(l, rs, lk, rk, res, a, b - 1);
+        assert(rs.take(b).drop_last() =~= rs.take(b - 1));
+        assert(pair_holds(l, rs[b - 1], lk, rk, res) == Ok::<bool, EvalError>(false));
+    }
+}
+
+proof fn lemma_rm_err(
+    l: Seq<Val>,
+    rs: Seq<Seq<Val>>,
+    lk: Seq<usize>,
+    rk: Seq<usize>,
+    res: Option<Expr>,
+    k: int,
+)
+    requires
+        0 <= k <= rs.len(),
+        row_matches(l, rs.take(k), lk, rk, res) is Err,
+    ensures
+        row_matches(l, rs, lk, rk, res) == row_matches(l, rs.take(k), lk, rk, res),
+    decreases rs.len() - k,
+{
+    if k == rs.len() {
+        assert(rs.take(k) =~= rs);
+    } else {
+        assert(rs.drop_last().take(k) =~= rs.take(k));
+        lemma_rm_err(l, rs.drop_last(), lk, rk, res, k);
+    }
+}
+
+proof fn lemma_js_err(
+    ls: Seq<Seq<Val>>,
+    rs: Seq<Seq<Val>>,
+    lk: Seq<usize>,
+    rk: Seq<usize>,
+    res: Option<Expr>,
+    lo: bool,
+    w: nat,
+    k: int,
+)
+    requires
+        0 <= k <= ls.len(),
+        join_spec(ls.take(k), rs, lk, rk, res, lo, w) is Err,
+    ensures
+        join_spec(ls, rs, lk, rk, res, lo, w) == join_spec(ls.take(k), rs, lk, rk, res, lo, w),
+    decreases ls.len() - k,
+{
+    if k == ls.len() {
+        assert(ls.take(k) =~= ls);
+    } else {
+        assert(ls.drop_last().take(k) =~= ls.take(k));
+        lemma_js_err(ls.drop_last(), rs, lk, rk, res, lo, w, k);
+    }
+}
+
+/// Append the joined rows of left row `l` to `out`.
+fn probe_row(t: &JoinTable<'_>, l: &[Value], plan: &JoinPlan, out: &mut Vec<Vec<Value>>) -> (r:
+    Result<(), EvalError>)
+    requires
+        t.wf(),
+        t.keys_view() == plan.right_keys@,
+    ensures
+        match row_matches(
+            values_view(l@),
+            t.right_view(),
+            plan.left_keys@,
+            plan.right_keys@,
+            plan.residual,
+        ) {
+            Ok(m) => r is Ok && final(out).deep_view() == old(out).deep_view() + m,
+            Err(e) => r == Err::<(), EvalError>(e),
+        },
+{
+    let ghost lv = values_view(l@);
+    let ghost rs = t.right_view();
+    let ghost lk = plan.left_keys@;
+    let ghost rk = plan.right_keys@;
+    let ghost res = plan.residual;
+    let ghost mask = t.mask;
+    let ghost bk = bks(rs, rk, mask);
+    let ghost n = rs.len() as int;
+    let ghost nb = mask + 1;
+    let ghost out0 = out.deep_view();
+    let lks = plan.left_keys.as_slice();
+    let rks = plan.right_keys.as_slice();
+    proof {
+        assert(rs.take(n) =~= rs);
+        assert(rs.take(0) =~= Seq::<Seq<Val>>::empty());
+        assert(out0 + Seq::<Seq<Val>>::empty() =~= out0);
+    }
+    if lks.len() != rks.len() {
+        proof {
+            assert forall|j: int| 0 <= j < n implies #[trigger] pair_holds(lv, rs[j], lk, rk, res)
+                == Ok::<bool, EvalError>(false) by {
+                lemma_pair_false(lv, rs[j], lk, rk, res, mask);
+            }
+            lemma_rm_skip(lv, rs, lk, rk, res, 0, n);
+        }
+        return Ok(());
+    }
+    let h = match key_hash(l, lks) {
+        Some(h) => h,
+        None => {
+            proof {
+                assert forall|j: int| 0 <= j < n implies #[trigger] pair_holds(
+                    lv,
+                    rs[j],
+                    lk,
+                    rk,
+                    res,
+                ) == Ok::<bool, EvalError>(false) by {
+                    lemma_pair_false(lv, rs[j], lk, rk, res, mask);
                 }
-                i = t.next[i];
+                lemma_rm_skip(lv, rs, lk, rk, res, 0, n);
+            }
+            return Ok(());
+        },
+    };
+    let b = bucket(h, t.mask);
+    let nr = t.next.len();
+    // Every right row outside bucket b gives Ok(false).
+    proof {
+        assert forall|j: int| 0 <= j < n && bk[j] != b implies #[trigger] pair_holds(
+            lv,
+            rs[j],
+            lk,
+            rk,
+            res,
+        ) == Ok::<bool, EvalError>(false) by {
+            lemma_pair_false(lv, rs[j], lk, rk, res, mask);
+        }
+        assert(t.heads@[b as int] as int == fst(bk, b as int, 0));
+        lemma_fst(bk, b as int, 0);
+    }
+    let mut j = t.heads[b];
+    proof {
+        lemma_rm_skip(lv, rs, lk, rk, res, 0, j as int);
+    }
+    let ghost mut mv: Seq<Seq<Val>> = Seq::empty();
+    while j < nr
+        invariant
+            t.wf(),
+            t.keys_view() == plan.right_keys@,
+            lv == values_view(l@),
+            rs == t.right_view(),
+            lk == plan.left_keys@,
+            rk == plan.right_keys@,
+            lks@ == lk,
+            rks@ == rk,
+            lk.len() == rk.len(),
+            res == plan.residual,
+            mask == t.mask,
+            bk == bks(rs, rk, mask),
+            n == rs.len(),
+            n == t.right@.len(),
+            n == t.next@.len(),
+            nr == n,
+            nb == mask + 1,
+            keys_usable(lv, lk),
+            b == bucket_of(key_hash_spec(lv, lk), mask),
+            b < nb,
+            0 <= j <= n,
+            j < n ==> bk[j as int] == b,
+            forall|q: int| 0 <= q < n && bk[q] != b ==> #[trigger] pair_holds(lv, rs[q], lk, rk, res)
+                == Ok::<bool, EvalError>(false),
+            row_matches(lv, rs.take(j as int), lk, rk, res) == Ok::<Seq<Seq<Val>>, EvalError>(mv),
+            out.deep_view() == out0 + mv,
+        decreases n - j,
+    {
+        let r = t.right[j].as_slice();
+        proof {
+            lemma_vv_deep(t.right@[j as int]);
+            assert(values_view(r@) == rs[j as int]);
+            assert(keys_usable(rs[j as int], rk));
+            assert(rs.take(j + 1).drop_last() =~= rs.take(j as int));
+            assert(rs.take(j + 1).last() == rs[j as int]);
+        }
+        if keys_eq(l, r, lks, rks) {
+            match pair_pred(&plan.residual, l, r) {
+                Err(e) => {
+                    proof {
+                        lemma_rm_err(lv, rs, lk, rk, res, j + 1);
+                    }
+                    return Err(e);
+                },
+                Ok(true) => {
+                    let row = concat_row(l, r);
+                    let ghost old_out = out.deep_view();
+                    out.push(row);
+                    proof {
+                        assert(out.deep_view() =~= old_out.push(lv + rs[j as int]));
+                        mv = mv.push(lv + rs[j as int]);
+                        assert(out0 + mv =~= old_out.push(lv + rs[j as int]));
+                    }
+                },
+                Ok(false) => {},
             }
         }
-        if plan.left_outer && !matched {
-            let mut row = Vec::with_capacity(l.len() + plan.right_width);
-            row.extend_from_slice(l);
-            row.resize(l.len() + plan.right_width, Value::Null);
-            out.push(row);
+        // rows.take(j + 1) is accounted for; skip the gap up to the next row
+        // of the chain.
+        proof {
+            assert(t.next@[j as int] as int == fst(bk, b as int, j + 1));
+            lemma_fst(bk, b as int, j + 1);
         }
+        let j2 = t.next[j];
+        proof {
+            lemma_rm_skip(lv, rs, lk, rk, res, j + 1, j2 as int);
+        }
+        j = j2;
+    }
+    Ok(())
+}
+
+/// `probe` for a table built on `plan.right_keys`.
+fn probe_with(t: &JoinTable<'_>, left: &[Vec<Value>], plan: &JoinPlan) -> (r: Result<
+    Vec<Vec<Value>>,
+    EvalError,
+>)
+    requires
+        t.wf(),
+        t.keys_view() == plan.right_keys@,
+    ensures
+        rows_view(r) == join_spec(
+            rows_of(left@),
+            t.right_view(),
+            plan.left_keys@,
+            plan.right_keys@,
+            plan.residual,
+            plan.left_outer,
+            plan.right_width as nat,
+        ),
+{
+    let ghost ls = rows_of(left@);
+    let ghost rs = t.right_view();
+    let ghost lk = plan.left_keys@;
+    let ghost rk = plan.right_keys@;
+    let ghost res = plan.residual;
+    let ghost lo = plan.left_outer;
+    let ghost w = plan.right_width as nat;
+    let mut out: Vec<Vec<Value>> = Vec::new();
+    proof {
+        assert(ls.take(0) =~= Seq::<Seq<Val>>::empty());
+        assert(out.deep_view() =~= Seq::<Seq<Val>>::empty());
+    }
+    let mut i: usize = 0;
+    while i < left.len()
+        invariant
+            t.wf(),
+            t.keys_view() == plan.right_keys@,
+            ls == rows_of(left@),
+            rs == t.right_view(),
+            lk == plan.left_keys@,
+            rk == plan.right_keys@,
+            res == plan.residual,
+            lo == plan.left_outer,
+            w == plan.right_width as nat,
+            0 <= i <= left@.len(),
+            join_spec(ls.take(i as int), rs, lk, rk, res, lo, w) == Ok::<
+                Seq<Seq<Val>>,
+                EvalError,
+            >(out.deep_view()),
+        decreases left@.len() - i,
+    {
+        let l = left[i].as_slice();
+        let len0 = out.len();
+        let ghost out0 = out.deep_view();
+        proof {
+            lemma_vv_deep(left@[i as int]);
+            assert(values_view(l@) == ls[i as int]);
+            assert(ls.take(i + 1).drop_last() =~= ls.take(i as int));
+            assert(ls.take(i + 1).last() == ls[i as int]);
+        }
+        if let Err(e) = probe_row(t, l, plan, &mut out) {
+            proof {
+                lemma_js_err(ls, rs, lk, rk, res, lo, w, i + 1);
+            }
+            return Err(e);
+        }
+        let ghost m = out.deep_view().subrange(out0.len() as int, out.deep_view().len() as int);
+        proof {
+            let rm = row_matches(ls[i as int], rs, lk, rk, res);
+            assert(rm is Ok);
+            assert(out.deep_view() == out0 + rm->Ok_0);
+            assert(m =~= rm->Ok_0);
+        }
+        if plan.left_outer && out.len() == len0 {
+            let row = pad_row(l, plan.right_width);
+            let ghost before = out.deep_view();
+            out.push(row);
+            proof {
+                assert(m.len() == 0);
+                assert(out.deep_view() =~= before.push(ls[i as int] + nulls(w)));
+                assert(out.deep_view() =~= out0 + emit(ls[i as int], m, lo, w));
+            }
+        } else {
+            proof {
+                assert(emit(ls[i as int], m, lo, w) == m);
+                assert(out.deep_view() =~= out0 + m);
+            }
+        }
+        i += 1;
+    }
+    proof {
+        assert(ls.take(left@.len() as int) =~= ls);
     }
     Ok(out)
 }
 
-/// `join_spec(left, right, plan)`.
-pub fn hash_join(left: &[Vec<Value>], right: &[Vec<Value>], plan: &JoinPlan) -> Result<Vec<Vec<Value>>, EvalError> {
-    probe(&JoinTable::build(right, &plan.right_keys), left, plan)
+fn usizes_eq(a: &[usize], b: &[usize]) -> (r: bool)
+    ensures
+        r == (a@ == b@),
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < a.len()
+        invariant
+            a@.len() == b@.len(),
+            0 <= k <= a@.len(),
+            forall|q: int| 0 <= q < k ==> a@[q] == b@[q],
+        decreases a@.len() - k,
+    {
+        if a[k] != b[k] {
+            return false;
+        }
+        k += 1;
+    }
+    proof {
+        assert(a@ =~= b@);
+    }
+    true
 }
 
-/// First occurrences, in order (NULLs compare equal).
-pub fn distinct_rows(rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
-    let nb = rows.len().max(1).next_power_of_two();
-    let mask = (nb - 1) as u64;
-    let mut heads = vec![NIL; nb];
-    let mut next = vec![NIL; rows.len()];
-    let mut keep = vec![false; rows.len()];
-    for i in 0..rows.len() {
-        let b = (hash_row(&rows[i]) & mask) as usize;
-        let mut j = heads[b];
-        let mut dup = false;
-        while j != NIL {
-            if rows[j] == rows[i] {
-                dup = true;
-                break;
-            }
-            j = next[j];
-        }
-        if !dup {
-            keep[i] = true;
-            next[i] = heads[b];
-            heads[b] = i;
-        }
+/// `join_spec(left, table.right, plan)`. (A table built on other keys than
+/// `plan.right_keys` is rebuilt; the planner always builds it on
+/// `plan.right_keys`.)
+pub fn probe(t: &JoinTable<'_>, left: &[Vec<Value>], plan: &JoinPlan) -> (r: Result<
+    Vec<Vec<Value>>,
+    EvalError,
+>)
+    ensures
+        rows_view(r) == join_spec(
+            rows_of(left@),
+            t.right_view(),
+            plan.left_keys@,
+            plan.right_keys@,
+            plan.residual,
+            plan.left_outer,
+            plan.right_width as nat,
+        ),
+{
+    proof {
+        use_type_invariant(t);
     }
-    rows.into_iter().zip(keep).filter_map(|(r, k)| k.then_some(r)).collect()
+    if usizes_eq(t.keys.as_slice(), plan.right_keys.as_slice()) {
+        probe_with(t, left, plan)
+    } else {
+        let t2 = JoinTable::build(t.right, plan.right_keys.as_slice());
+        proof {
+            use_type_invariant(&t2);
+        }
+        probe_with(&t2, left, plan)
+    }
 }
+
+/// `join_spec(left, right, plan)`.
+pub fn hash_join(left: &[Vec<Value>], right: &[Vec<Value>], plan: &JoinPlan) -> (r: Result<
+    Vec<Vec<Value>>,
+    EvalError,
+>)
+    ensures
+        rows_view(r) == join_spec(
+            rows_of(left@),
+            rows_of(right@),
+            plan.left_keys@,
+            plan.right_keys@,
+            plan.residual,
+            plan.left_outer,
+            plan.right_width as nat,
+        ),
+{
+    let t = JoinTable::build(right, plan.right_keys.as_slice());
+    proof {
+        use_type_invariant(&t);
+    }
+    probe_with(&t, left, plan)
+}
+
+// ===================================================================
+// DISTINCT
+// ===================================================================
+
+/// SQL DISTINCT (NULLs compare equal): the subsequence of `s` made of the
+/// rows that have no equal row at an earlier index, in order.
+pub open spec fn distinct_spec(s: Seq<Seq<Val>>) -> Seq<Seq<Val>>
+    decreases s.len(),
+{
+    if s.len() == 0 {
+        Seq::empty()
+    } else if s.drop_last().contains(s.last()) {
+        distinct_spec(s.drop_last())
+    } else {
+        distinct_spec(s.drop_last()).push(s.last())
+    }
+}
+
+/// Row `k` of `s` has an equal row at an earlier index.
+#[verifier::opaque]
+spec fn has_earlier(s: Seq<Seq<Val>>, k: int) -> bool {
+    s.take(k).contains(s[k])
+}
+
+proof fn lemma_earlier(s: Seq<Seq<Val>>, j: int, i: int)
+    requires
+        0 <= j < i < s.len(),
+        s[j] == s[i],
+    ensures
+        has_earlier(s, i),
+{
+    reveal(has_earlier);
+    assert(s.take(i)[j] == s[i]);
+}
+
+/// The bucket of a row in a table of `mask + 1` buckets (opaque: the hash
+/// is never unfolded).
+#[verifier::opaque]
+spec fn row_bucket(r: Seq<Val>, mask: usize) -> usize {
+    bucket_of(hash_vals_spec(r, ROW_SEED), mask)
+}
+
+proof fn lemma_row_bucket(r: Seq<Val>, mask: usize, h: u64)
+    requires
+        h == hash_vals_spec(r, ROW_SEED),
+    ensures
+        row_bucket(r, mask) == bucket_of(h, mask),
+{
+    reveal(row_bucket);
+}
+
+/// First occurrences keep their bucket; later duplicates go to `mask + 1`.
+spec fn kept_bks(s: Seq<Seq<Val>>, mask: usize) -> Seq<usize> {
+    Seq::new(
+        s.len(),
+        |k: int|
+            if has_earlier(s, k) {
+                (mask + 1) as usize
+            } else {
+                row_bucket(s[k], mask)
+            },
+    )
+}
+
+/// One plus the last `j < k` with `kb[j] == b`, or 0.
+spec fn lst1(kb: Seq<usize>, b: int, k: int) -> int
+    decreases k,
+{
+    if k <= 0 {
+        0
+    } else if kb[k - 1] as int == b {
+        k
+    } else {
+        lst1(kb, b, k - 1)
+    }
+}
+
+proof fn lemma_lst1(kb: Seq<usize>, b: int, k: int)
+    requires
+        0 <= k <= kb.len(),
+    ensures
+        0 <= lst1(kb, b, k) <= k,
+        lst1(kb, b, k) > 0 ==> kb[lst1(kb, b, k) - 1] as int == b,
+        forall|q: int| lst1(kb, b, k) <= q < k ==> kb[q] as int != b,
+    decreases k,
+{
+    if k > 0 && kb[k - 1] as int != b {
+        lemma_lst1(kb, b, k - 1);
+    }
+}
+
+/// The first occurrence of row `k`'s value.
+proof fn lemma_first_occ(s: Seq<Seq<Val>>, k: int) -> (f: int)
+    requires
+        0 <= k < s.len(),
+    ensures
+        0 <= f <= k,
+        s[f] == s[k],
+        !has_earlier(s, f),
+    decreases k,
+{
+    reveal(has_earlier);
+    if has_earlier(s, k) {
+        let j = choose|j: int| 0 <= j < s.take(k).len() && s.take(k)[j] == s[k];
+        assert(s[j] == s[k]);
+        lemma_first_occ(s, j)
+    } else {
+        k
+    }
+}
+
+proof fn lemma_lst1_step(kb: Seq<usize>, b: int, i: int)
+    requires
+        0 <= i,
+    ensures
+        lst1(kb, b, i + 1) == if kb[i] as int == b {
+            i + 1
+        } else {
+            lst1(kb, b, i)
+        },
+{
+}
+
+/// A row that differs from every kept row of its bucket before it is a
+/// first occurrence.
+proof fn lemma_no_dup(s: Seq<Seq<Val>>, mask: usize, i: int, b: usize)
+    requires
+        0 <= i < s.len(),
+        b == row_bucket(s[i], mask),
+        forall|k: int|
+            0 <= k < i && kept_bks(s, mask)[k] as int == b ==> #[trigger] s[k] != s[i],
+    ensures
+        !has_earlier(s, i),
+{
+    if has_earlier(s, i) {
+        let f = lemma_first_occ(s, i);
+        assert(row_bucket(s[f], mask) == b);
+        assert(kept_bks(s, mask)[f] == b);
+        assert(s[f] != s[i]);
+    }
+}
+
+/// `distinct_spec(rows)`: first occurrences, in order (NULLs compare equal).
+pub fn distinct_rows(rows: Vec<Vec<Value>>) -> (r: Vec<Vec<Value>>)
+    ensures
+        r.deep_view() == distinct_spec(rows.deep_view()),
+{
+    let ghost dv = rows.deep_view();
+    let mut rows = rows;
+    let n = rows.len();
+    let nb = buckets_for(n);
+    let mask = nb - 1;
+    let ghost kb = kept_bks(dv, mask);
+    // One chain per bucket over the kept rows, last row first; a link is a
+    // row index plus one, 0 ends a chain.
+    let mut heads: Vec<usize> = vec![0usize; nb];
+    let mut next: Vec<usize> = vec![0usize; n];
+    let mut keep: Vec<bool> = vec![false; n];
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            n == rows@.len(),
+            n == dv.len(),
+            dv == rows.deep_view(),
+            nb == mask + 1,
+            mask < usize::MAX / 2,
+            kb == kept_bks(dv, mask),
+            kb.len() == n,
+            0 <= i <= n,
+            heads@.len() == nb,
+            next@.len() == n,
+            keep@.len() == n,
+            forall|b: int| 0 <= b < nb ==> #[trigger] heads@[b] as int == lst1(kb, b, i as int),
+            forall|k: int|
+                0 <= k < i && (kb[k] as int) < nb ==> #[trigger] next@[k] as int == lst1(
+                    kb,
+                    kb[k] as int,
+                    k,
+                ),
+            forall|k: int| 0 <= k < i ==> #[trigger] keep@[k] == !has_earlier(dv, k),
+        decreases n - i,
+    {
+        let h = row_hash(rows[i].as_slice());
+        proof {
+            lemma_vv_deep(rows@[i as int]);
+        }
+        let b = bucket(h, mask);
+        proof {
+            lemma_row_bucket(dv[i as int], mask, h);
+            assert(b == row_bucket(dv[i as int], mask));
+            assert(heads@[b as int] as int == lst1(kb, b as int, i as int));
+            lemma_lst1(kb, b as int, i as int);
+        }
+        // Walk the kept rows of bucket b, last first.
+        let mut j1 = heads[b];
+        let mut dup = false;
+        while j1 > 0
+            invariant
+                n == rows@.len(),
+                n == dv.len(),
+                dv == rows.deep_view(),
+                nb == mask + 1,
+                kb == kept_bks(dv, mask),
+                kb.len() == n,
+                0 <= i < n,
+                next@.len() == n,
+                forall|k: int|
+                    0 <= k < i && (kb[k] as int) < nb ==> #[trigger] next@[k] as int == lst1(
+                        kb,
+                        kb[k] as int,
+                        k,
+                    ),
+                b < nb,
+                j1 <= i,
+                j1 > 0 ==> kb[j1 - 1] as int == b,
+                dup ==> has_earlier(dv, i as int),
+                !dup ==> forall|k: int|
+                    j1 <= k < i && kb[k] as int == b ==> #[trigger] dv[k] != dv[i as int],
+            decreases j1,
+        {
+            let j = j1 - 1;
+            proof {
+                lemma_vv_deep(rows@[j as int]);
+                lemma_vv_deep(rows@[i as int]);
+            }
+            if row_eq(rows[j].as_slice(), rows[i].as_slice()) {
+                proof {
+                    lemma_earlier(dv, j as int, i as int);
+                }
+                dup = true;
+                j1 = 0;
+            } else {
+                proof {
+                    assert(next@[j as int] as int == lst1(kb, b as int, j as int));
+                    lemma_lst1(kb, b as int, j as int);
+                }
+                j1 = next[j];
+            }
+        }
+        proof {
+            if !dup {
+                lemma_no_dup(dv, mask, i as int, b);
+            }
+        }
+        let ghost h0 = heads@;
+        let ghost n0 = next@;
+        let ghost k0 = keep@;
+        keep.set(i, !dup);
+        if !dup {
+            let hb = heads[b];
+            next.set(i, hb);
+            heads.set(b, i + 1);
+        }
+        proof {
+            assert(kb[i as int] == if dup {
+                nb
+            } else {
+                b
+            });
+            assert forall|c: int| 0 <= c < nb implies #[trigger] heads@[c] as int == lst1(
+                kb,
+                c,
+                i + 1,
+            ) by {
+                lemma_lst1_step(kb, c, i as int);
+                assert(h0[c] as int == lst1(kb, c, i as int));
+            }
+            assert forall|k: int| 0 <= k < i + 1 && (kb[k] as int) < nb implies #[trigger] next@[k]
+                as int == lst1(kb, kb[k] as int, k) by {
+                if k < i {
+                    assert(n0[k] as int == lst1(kb, kb[k] as int, k));
+                }
+            }
+            assert forall|k: int| 0 <= k < i + 1 implies #[trigger] keep@[k] == !has_earlier(dv, k) by {
+                if k < i {
+                    assert(k0[k] == !has_earlier(dv, k));
+                }
+            }
+        }
+        i += 1;
+    }
+    // Compact the kept rows to the front, in order.
+    let mut w: usize = 0;
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            n == dv.len(),
+            rows@.len() == n,
+            keep@.len() == n,
+            forall|k: int| 0 <= k < n ==> #[trigger] keep@[k] == !has_earlier(dv, k),
+            0 <= w <= i <= n,
+            distinct_spec(dv.take(i as int)).len() == w,
+            forall|k: int|
+                0 <= k < w ==> #[trigger] rows@[k].deep_view() == distinct_spec(
+                    dv.take(i as int),
+                )[k],
+            forall|k: int| i <= k < n ==> #[trigger] rows@[k].deep_view() == dv[k],
+        decreases n - i,
+    {
+        proof {
+            reveal(has_earlier);
+            let s1 = dv.take(i + 1);
+            assert(s1.drop_last() =~= dv.take(i as int));
+            assert(s1.last() == dv[i as int]);
+        }
+        if keep[i] {
+            rows.as_mut_slice().swap(w, i);
+            w += 1;
+        }
+        i += 1;
+    }
+    rows.truncate(w);
+    proof {
+        assert(dv.take(n as int) =~= dv);
+        assert(rows.deep_view() =~= distinct_spec(dv));
+    }
+    rows
+}
+
+// ===================================================================
+// Static totality (predicate pushdown)
+// ===================================================================
 
 /// Static type of an expression that cannot fail on conforming rows.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum STy {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum STy {
     Int,
     Text,
     Bool,
@@ -226,39 +1642,1308 @@ enum STy {
     Null,
 }
 
-fn sty(e: &Expr, types: &[ColType]) -> Option<STy> {
-    use STy::*;
-    let fits = |t: STy, want: STy| t == want || t == Null;
+pub open spec fn sty_fits(t: STy, want: STy) -> bool {
+    t == want || t == STy::Null
+}
+
+pub open spec fn lit_sty(v: Val) -> STy {
+    match v {
+        Val::Null => STy::Null,
+        Val::Int(_) => STy::Int,
+        Val::Text(_) => STy::Text,
+        Val::Bool(_) => STy::Bool,
+    }
+}
+
+pub open spec fn col_sty(t: ColType) -> STy {
+    match t {
+        ColType::Int => STy::Int,
+        ColType::Text => STy::Text,
+    }
+}
+
+pub open spec fn sty_bin(op: BinOp, ta: STy, tb: STy) -> Option<STy> {
+    if op == BinOp::And || op == BinOp::Or {
+        if sty_fits(ta, STy::Bool) && sty_fits(tb, STy::Bool) {
+            Some(STy::Bool)
+        } else {
+            None
+        }
+    } else if is_cmp(op) {
+        if ta == tb || ta == STy::Null || tb == STy::Null {
+            Some(STy::Bool)
+        } else {
+            None
+        }
+    } else if op == BinOp::Concat {
+        if sty_fits(ta, STy::Text) && sty_fits(tb, STy::Text) {
+            Some(STy::Text)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// The static type of `e` over rows conforming to `types`; `None` = `e`
+/// may fail (or is not understood).
+pub open spec fn sty_spec(e: Expr, types: Seq<ColType>) -> Option<STy>
+    decreases e,
+{
     match e {
-        Expr::Col(i) => match types.get(*i)? {
-            ColType::Int => Some(Int),
-            ColType::Text => Some(Text),
+        Expr::Col(i) => if i < types.len() {
+            Some(col_sty(types[i as int]))
+        } else {
+            None
         },
-        Expr::Lit(v) => Some(match v {
-            Value::Null => Null,
-            Value::Int(_) => Int,
-            Value::Text(_) => Text,
-            Value::Bool(_) => Bool,
-        }),
-        Expr::Unary(UnOp::IsNull | UnOp::IsNotNull, x) => sty(x, types).map(|_| Bool),
-        Expr::Unary(UnOp::Not, x) => fits(sty(x, types)?, Bool).then_some(Bool),
-        Expr::Unary(UnOp::Neg, _) => None,
-        Expr::Binary(op, a, b) => {
-            let (ta, tb) = (sty(a, types)?, sty(b, types)?);
-            match op {
-                BinOp::And | BinOp::Or => (fits(ta, Bool) && fits(tb, Bool)).then_some(Bool),
-                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                    (ta == tb || ta == Null || tb == Null).then_some(Bool)
+        Expr::Lit(v) => Some(lit_sty(v@)),
+        Expr::Unary(op, x) => match op {
+            UnOp::Neg => None,
+            UnOp::Not => match sty_spec(*x, types) {
+                Some(t) => if sty_fits(t, STy::Bool) {
+                    Some(STy::Bool)
+                } else {
+                    None
                 },
-                BinOp::Concat => (fits(ta, Text) && fits(tb, Text)).then_some(Text),
-                _ => None,
+                None => None,
+            },
+            _ => match sty_spec(*x, types) {
+                Some(_) => Some(STy::Bool),
+                None => None,
+            },
+        },
+        Expr::Binary(op, a, b) => match sty_spec(*a, types) {
+            None => None,
+            Some(ta) => match sty_spec(*b, types) {
+                None => None,
+                Some(tb) => sty_bin(op, ta, tb),
+            },
+        },
+    }
+}
+
+/// `e` is statically a (nullable) boolean.
+pub open spec fn pred_total_spec(e: Expr, types: Seq<ColType>) -> bool {
+    sty_spec(e, types) == Some(STy::Bool) || sty_spec(e, types) == Some(STy::Null)
+}
+
+/// `v` is NULL or a value of static type `t`.
+pub open spec fn has_sty(v: Val, t: STy) -> bool {
+    match t {
+        STy::Null => v is Null,
+        STy::Int => v is Null || v is Int,
+        STy::Text => v is Null || v is Text,
+        STy::Bool => v is Null || v is Bool,
+    }
+}
+
+/// A typed expression evaluates without error, to a value of its type, on
+/// every conforming row.
+pub proof fn lemma_sty_sound(e: Expr, types: Seq<ColType>, row: Seq<Val>)
+    requires
+        row_fits(row, types),
+        sty_spec(e, types) is Some,
+    ensures
+        eval(e, row) is Ok,
+        has_sty(eval(e, row)->Ok_0, sty_spec(e, types)->Some_0),
+    decreases e,
+{
+    match e {
+        Expr::Col(i) => {
+            assert(val_fits(row[i as int], types[i as int]));
+        },
+        Expr::Lit(v) => {},
+        Expr::Unary(op, x) => {
+            if op != UnOp::Neg {
+                lemma_sty_sound(*x, types, row);
             }
+        },
+        Expr::Binary(op, a, b) => {
+            lemma_sty_sound(*a, types, row);
+            lemma_sty_sound(*b, types, row);
+        },
+    }
+}
+
+/// THEOREM (`pred_total` soundness): a predicate accepted by `pred_total`
+/// never fails on a row conforming to `types`.
+pub proof fn theorem_pred_total_sound(e: Expr, types: Seq<ColType>, row: Seq<Val>)
+    requires
+        pred_total_spec(e, types),
+        row_fits(row, types),
+    ensures
+        pred_holds(Some(e), row) is Ok,
+{
+    lemma_sty_sound(e, types, row);
+}
+
+fn sty_eq(a: STy, b: STy) -> (r: bool)
+    ensures
+        r == (a == b),
+{
+    match (a, b) {
+        (STy::Int, STy::Int) | (STy::Text, STy::Text) | (STy::Bool, STy::Bool) | (
+            STy::Null,
+            STy::Null,
+        ) => true,
+        _ => false,
+    }
+}
+
+fn sty_fits_exec(t: STy, want: STy) -> (r: bool)
+    ensures
+        r == sty_fits(t, want),
+{
+    sty_eq(t, want) || sty_eq(t, STy::Null)
+}
+
+fn sty_bin_exec(op: BinOp, ta: STy, tb: STy) -> (r: Option<STy>)
+    ensures
+        r == sty_bin(op, ta, tb),
+{
+    match op {
+        BinOp::And | BinOp::Or => if sty_fits_exec(ta, STy::Bool) && sty_fits_exec(tb, STy::Bool) {
+            Some(STy::Bool)
+        } else {
+            None
+        },
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => if sty_eq(ta, tb) || sty_eq(
+            ta,
+            STy::Null,
+        ) || sty_eq(tb, STy::Null) {
+            Some(STy::Bool)
+        } else {
+            None
+        },
+        BinOp::Concat => if sty_fits_exec(ta, STy::Text) && sty_fits_exec(tb, STy::Text) {
+            Some(STy::Text)
+        } else {
+            None
+        },
+        _ => None,
+    }
+}
+
+fn sty(e: &Expr, types: &[ColType]) -> (r: Option<STy>)
+    ensures
+        r == sty_spec(*e, types@),
+    decreases e,
+{
+    match e {
+        Expr::Col(i) => if *i < types.len() {
+            match types[*i] {
+                ColType::Int => Some(STy::Int),
+                ColType::Text => Some(STy::Text),
+            }
+        } else {
+            None
+        },
+        Expr::Lit(v) => Some(
+            match v {
+                Value::Null => STy::Null,
+                Value::Int(_) => STy::Int,
+                Value::Text(_) => STy::Text,
+                Value::Bool(_) => STy::Bool,
+            },
+        ),
+        Expr::Unary(op, x) => match op {
+            UnOp::Neg => None,
+            UnOp::Not => match sty(x, types) {
+                Some(t) => if sty_fits_exec(t, STy::Bool) {
+                    Some(STy::Bool)
+                } else {
+                    None
+                },
+                None => None,
+            },
+            UnOp::IsNull | UnOp::IsNotNull => match sty(x, types) {
+                Some(_) => Some(STy::Bool),
+                None => None,
+            },
+        },
+        Expr::Binary(op, a, b) => {
+            let ta = sty(a, types)?;
+            let tb = sty(b, types)?;
+            sty_bin_exec(*op, ta, tb)
         },
     }
 }
 
 /// TRUE only if `pred_holds(Some(e), row)` cannot fail on rows conforming
-/// to `types`.
-pub fn pred_total(e: &Expr, types: &[ColType]) -> bool {
-    matches!(sty(e, types), Some(STy::Bool | STy::Null))
+/// to `types` (`theorem_pred_total_sound`).
+pub fn pred_total(e: &Expr, types: &[ColType]) -> (r: bool)
+    ensures
+        r == pred_total_spec(*e, types@),
+{
+    match sty(e, types) {
+        Some(STy::Bool) | Some(STy::Null) => true,
+        _ => false,
+    }
 }
+
+// ===================================================================
+// Refinement: hash-join keys + residual vs. the whole ON on every pair
+// ===================================================================
+
+/// The top-level conjuncts of `e`, left to right (mirrors the planner's
+/// `bind::conjuncts`: every AND node is flattened).
+pub open spec fn conj_spec(e: Expr) -> Seq<Expr>
+    decreases e,
+{
+    match e {
+        Expr::Binary(op, a, b) => if op == BinOp::And {
+            conj_spec(*a) + conj_spec(*b)
+        } else {
+            seq![e]
+        },
+        _ => seq![e],
+    }
+}
+
+/// Left-deep AND of a non-empty list (mirrors the planner's `bind::and_all`).
+pub open spec fn and_fold(v: Seq<Expr>) -> Expr
+    decreases v.len(),
+{
+    if v.len() <= 1 {
+        v[0]
+    } else {
+        Expr::Binary(BinOp::And, Box::new(and_fold(v.drop_last())), Box::new(v.last()))
+    }
+}
+
+/// `bind::and_all`: `None` for an empty list.
+pub open spec fn and_all_spec(v: Seq<Expr>) -> Option<Expr> {
+    if v.len() == 0 {
+        None
+    } else {
+        Some(and_fold(v))
+    }
+}
+
+/// A hash-key conjunct `l.y = r.x` (either orientation) for left rows of
+/// width `lw`: (left column, right column).
+pub open spec fn equi_key_spec(c: Expr, lw: nat) -> Option<(usize, usize)> {
+    match c {
+        Expr::Binary(op, a, b) => if op == BinOp::Eq {
+            match (*a, *b) {
+                (Expr::Col(x), Expr::Col(y)) => if lw <= x && y < lw {
+                    Some((y, (x - lw) as usize))
+                } else if lw <= y && x < lw {
+                    Some((x, (y - lw) as usize))
+                } else {
+                    None
+                },
+                _ => None,
+            }
+        } else {
+            None
+        },
+        _ => None,
+    }
+}
+
+/// Left key columns of the selected conjuncts (`sel[i]`: `cs[i]` is a key).
+pub open spec fn plan_lk(cs: Seq<Expr>, sel: Seq<bool>, lw: nat) -> Seq<usize>
+    decreases cs.len(),
+{
+    if cs.len() == 0 {
+        Seq::empty()
+    } else {
+        let k = plan_lk(cs.drop_last(), sel.drop_last(), lw);
+        if sel.last() {
+            k.push((equi_key_spec(cs.last(), lw)->Some_0).0)
+        } else {
+            k
+        }
+    }
+}
+
+/// Right key columns of the selected conjuncts.
+pub open spec fn plan_rk(cs: Seq<Expr>, sel: Seq<bool>, lw: nat) -> Seq<usize>
+    decreases cs.len(),
+{
+    if cs.len() == 0 {
+        Seq::empty()
+    } else {
+        let k = plan_rk(cs.drop_last(), sel.drop_last(), lw);
+        if sel.last() {
+            k.push((equi_key_spec(cs.last(), lw)->Some_0).1)
+        } else {
+            k
+        }
+    }
+}
+
+/// The non-key conjuncts with `pred_total_spec == total`, in original order.
+pub open spec fn resid(cs: Seq<Expr>, sel: Seq<bool>, types: Seq<ColType>, total: bool) -> Seq<
+    Expr,
+>
+    decreases cs.len(),
+{
+    if cs.len() == 0 {
+        Seq::empty()
+    } else {
+        let r = resid(cs.drop_last(), sel.drop_last(), types, total);
+        if !sel.last() && pred_total_spec(cs.last(), types) == total {
+            r.push(cs.last())
+        } else {
+            r
+        }
+    }
+}
+
+/// The planner's residual list: total non-key conjuncts, then the other
+/// non-key conjuncts, each group in original order.
+pub open spec fn plan_resid(cs: Seq<Expr>, sel: Seq<bool>, types: Seq<ColType>) -> Seq<Expr> {
+    resid(cs, sel, types, true) + resid(cs, sel, types, false)
+}
+
+/// `res` is an AND (of any shape) of exactly the conjuncts `rl`, or `None`
+/// if `rl` is empty.
+pub open spec fn residual_of(res: Option<Expr>, rl: Seq<Expr>) -> bool {
+    if rl.len() == 0 {
+        res is None
+    } else {
+        res is Some && conj_spec(res->Some_0) == rl
+    }
+}
+
+/// Every column `e` reads is below `n`.
+pub open spec fn cols_below(e: Expr, n: nat) -> bool
+    decreases e,
+{
+    match e {
+        Expr::Col(i) => i < n,
+        Expr::Lit(_) => true,
+        Expr::Unary(_, x) => cols_below(*x, n),
+        Expr::Binary(_, a, b) => cols_below(*a, n) && cols_below(*b, n),
+    }
+}
+
+// ---- Three-valued AND over evaluation results ----
+
+spec fn tt() -> Result<Val, EvalError> {
+    Ok(Val::Bool(true))
+}
+
+/// `eval(a AND b)` in terms of the results of `a` and `b` (exactly the AND
+/// arm of `eval`).
+spec fn and3(a: Result<Val, EvalError>, b: Result<Val, EvalError>) -> Result<Val, EvalError> {
+    match a {
+        Err(x) => Err(x),
+        Ok(Val::Bool(false)) => Ok(Val::Bool(false)),
+        Ok(Val::Bool(true)) => match b {
+            Err(x) => Err(x),
+            Ok(Val::Bool(y)) => Ok(Val::Bool(y)),
+            Ok(Val::Null) => Ok(Val::Null),
+            Ok(_) => Err(EvalError::TypeMismatch),
+        },
+        Ok(Val::Null) => match b {
+            Err(x) => Err(x),
+            Ok(Val::Bool(false)) => Ok(Val::Bool(false)),
+            Ok(Val::Bool(true)) => Ok(Val::Null),
+            Ok(Val::Null) => Ok(Val::Null),
+            Ok(_) => Err(EvalError::TypeMismatch),
+        },
+        Ok(_) => Err(EvalError::TypeMismatch),
+    }
+}
+
+/// A non-boolean value used as a condition is a type error.
+spec fn norm(x: Result<Val, EvalError>) -> Result<Val, EvalError> {
+    match x {
+        Ok(Val::Int(_)) => Err(EvalError::TypeMismatch),
+        Ok(Val::Text(_)) => Err(EvalError::TypeMismatch),
+        _ => x,
+    }
+}
+
+/// A boolean or NULL result.
+spec fn bn(x: Result<Val, EvalError>) -> bool {
+    match x {
+        Ok(Val::Bool(_)) => true,
+        Ok(Val::Null) => true,
+        _ => false,
+    }
+}
+
+/// `pred_holds` on an evaluation result.
+spec fn ph(x: Result<Val, EvalError>) -> Result<bool, EvalError> {
+    match x {
+        Ok(Val::Bool(b)) => Ok(b),
+        Ok(Val::Null) => Ok(false),
+        Ok(_) => Err(EvalError::TypeMismatch),
+        Err(e) => Err(e),
+    }
+}
+
+/// Left fold of AND over results (TRUE for none).
+spec fn fold_and(xs: Seq<Result<Val, EvalError>>) -> Result<Val, EvalError>
+    decreases xs.len(),
+{
+    if xs.len() == 0 {
+        tt()
+    } else {
+        and3(fold_and(xs.drop_last()), xs.last())
+    }
+}
+
+spec fn evals(cs: Seq<Expr>, row: Seq<Val>) -> Seq<Result<Val, EvalError>> {
+    cs.map_values(|c: Expr| eval(c, row))
+}
+
+proof fn lemma_and3(a: Result<Val, EvalError>, b: Result<Val, EvalError>, c: Result<Val, EvalError>)
+    ensures
+        and3(and3(a, b), c) == and3(a, and3(b, c)),
+        and3(norm(a), b) == and3(a, b),
+        and3(a, norm(b)) == and3(a, b),
+        norm(and3(a, b)) == and3(a, b),
+        and3(tt(), a) == norm(a),
+        and3(a, tt()) == norm(a),
+        and3(a, b) == tt() ==> a == tt() && b == tt(),
+        a is Err ==> and3(a, b) == a,
+        bn(a) && bn(c) && !(and3(and3(a, b), c) is Err) ==> and3(and3(a, b), c) == and3(
+            and3(a, c),
+            b,
+        ),
+        bn(a) && bn(b) ==> bn(and3(a, b)),
+        ph(norm(a)) == ph(a),
+        norm(norm(a)) == norm(a),
+        !(norm(a) is Err) ==> bn(norm(a)),
+{
+}
+
+proof fn lemma_fold_norm(xs: Seq<Result<Val, EvalError>>)
+    ensures
+        norm(fold_and(xs)) == fold_and(xs),
+{
+    if xs.len() > 0 {
+        lemma_and3(fold_and(xs.drop_last()), xs.last(), tt());
+    }
+}
+
+proof fn lemma_fold_append(xs: Seq<Result<Val, EvalError>>, ys: Seq<Result<Val, EvalError>>)
+    ensures
+        fold_and(xs + ys) == and3(fold_and(xs), fold_and(ys)),
+    decreases ys.len(),
+{
+    if ys.len() == 0 {
+        assert(xs + ys =~= xs);
+        lemma_fold_norm(xs);
+        lemma_and3(fold_and(xs), tt(), tt());
+    } else {
+        assert((xs + ys).drop_last() =~= xs + ys.drop_last());
+        assert((xs + ys).last() == ys.last());
+        lemma_fold_append(xs, ys.drop_last());
+        lemma_and3(fold_and(xs), fold_and(ys.drop_last()), ys.last());
+    }
+}
+
+proof fn lemma_fold_true(xs: Seq<Result<Val, EvalError>>)
+    requires
+        fold_and(xs) == tt(),
+    ensures
+        forall|i: int| 0 <= i < xs.len() ==> xs[i] == tt(),
+    decreases xs.len(),
+{
+    if xs.len() > 0 {
+        lemma_and3(fold_and(xs.drop_last()), xs.last(), tt());
+        lemma_fold_true(xs.drop_last());
+        assert forall|i: int| 0 <= i < xs.len() implies xs[i] == tt() by {
+            if i < xs.len() - 1 {
+                assert(xs.drop_last()[i] == xs[i]);
+            }
+        }
+    }
+}
+
+proof fn lemma_fold_single(x: Result<Val, EvalError>)
+    ensures
+        fold_and(seq![x]) == norm(x),
+{
+    let s = seq![x];
+    let e = Seq::<Result<Val, EvalError>>::empty();
+    assert(s.drop_last() =~= e);
+    assert(fold_and(e) == tt());
+    assert(s.last() == x);
+    assert(fold_and(s) == and3(fold_and(s.drop_last()), s.last()));
+    lemma_and3(x, tt(), tt());
+}
+
+proof fn lemma_evals_append(xs: Seq<Expr>, ys: Seq<Expr>, row: Seq<Val>)
+    ensures
+        evals(xs + ys, row) == evals(xs, row) + evals(ys, row),
+{
+    assert(evals(xs + ys, row) =~= evals(xs, row) + evals(ys, row));
+}
+
+proof fn lemma_evals_push(xs: Seq<Expr>, c: Expr, row: Seq<Val>)
+    ensures
+        evals(xs.push(c), row) == evals(xs, row).push(eval(c, row)),
+{
+    assert(evals(xs.push(c), row) =~= evals(xs, row).push(eval(c, row)));
+}
+
+/// The value of an AND tree is the fold of its flattened conjuncts.
+proof fn lemma_shape(e: Expr, row: Seq<Val>)
+    ensures
+        norm(eval(e, row)) == fold_and(evals(conj_spec(e), row)),
+    decreases e,
+{
+    let single = seq![e];
+    assert(evals(single, row) =~= seq![eval(e, row)]);
+    match e {
+        Expr::Binary(op, a, b) => {
+            if op == BinOp::And {
+                lemma_shape(*a, row);
+                lemma_shape(*b, row);
+                let ca = conj_spec(*a);
+                let cb = conj_spec(*b);
+                lemma_evals_append(ca, cb, row);
+                lemma_fold_append(evals(ca, row), evals(cb, row));
+                let ea = eval(*a, row);
+                let eb = eval(*b, row);
+                lemma_and3(ea, eb, tt());
+                lemma_and3(ea, norm(eb), tt());
+                assert(eval(e, row) == and3(ea, eb));
+            } else {
+                lemma_fold_single(eval(e, row));
+            }
+        },
+        _ => {
+            lemma_fold_single(eval(e, row));
+        },
+    }
+}
+
+/// THEOREM (AND shape): only the flattened conjunct list of a predicate
+/// matters, not how its ANDs are nested.
+pub proof fn theorem_and_shape(e1: Expr, e2: Expr, row: Seq<Val>)
+    requires
+        conj_spec(e1) == conj_spec(e2),
+    ensures
+        pred_holds(Some(e1), row) == pred_holds(Some(e2), row),
+{
+    lemma_shape(e1, row);
+    lemma_shape(e2, row);
+    lemma_and3(eval(e1, row), tt(), tt());
+    lemma_and3(eval(e2, row), tt(), tt());
+}
+
+// ---- Key conjuncts ----
+
+proof fn lemma_bytes_cmp_zero(x: Seq<u8>, y: Seq<u8>)
+    ensures
+        (bytes_cmp(x, y) == 0) == (x == y),
+    decreases x.len(),
+{
+    if x.len() > 0 && y.len() > 0 {
+        lemma_bytes_cmp_zero(x.drop_first(), y.drop_first());
+        if x[0] == y[0] && x.drop_first() == y.drop_first() {
+            assert forall|i: int| 0 <= i < x.len() implies x[i] == y[i] by {
+                if i > 0 {
+                    assert(x[i] == x.drop_first()[i - 1]);
+                    assert(y[i] == y.drop_first()[i - 1]);
+                }
+            }
+            assert(x =~= y);
+        }
+        if x == y {
+            assert(x.drop_first() =~= y.drop_first());
+        }
+    } else if x.len() == 0 && y.len() == 0 {
+        assert(x =~= y);
+    }
+}
+
+proof fn lemma_val_cmp_eq(a: Val, b: Val)
+    requires
+        !(a is Null),
+        !(b is Null),
+    ensures
+        (val_cmp(a, b) == Some(0int)) == (a == b),
+{
+    match (a, b) {
+        (Val::Text(x), Val::Text(y)) => {
+            lemma_bytes_cmp_zero(x, y);
+        },
+        _ => {},
+    }
+}
+
+/// A key conjunct is TRUE on `l ++ r` exactly when its key pair matches.
+proof fn lemma_key_conj(c: Expr, lw: nat, l: Seq<Val>, r: Seq<Val>)
+    requires
+        equi_key_spec(c, lw) is Some,
+        l.len() == lw,
+    ensures
+        key_ok(l, r, (equi_key_spec(c, lw)->Some_0).0, (equi_key_spec(c, lw)->Some_0).1) == (
+        eval(c, l + r) == tt()),
+{
+    let row = l + r;
+    if let Expr::Binary(op, a, b) = c {
+        assert(op == BinOp::Eq);
+        let x = (*a)->Col_0;
+        let y = (*b)->Col_0;
+        assert(*a == Expr::Col(x));
+        assert(*b == Expr::Col(y));
+        let ab = equi_key_spec(c, lw)->Some_0;
+        if x < row.len() && y < row.len() {
+            let vx = row[x as int];
+            let vy = row[y as int];
+            assert(eval(*a, row) == Ok::<Val, EvalError>(vx));
+            assert(eval(*b, row) == Ok::<Val, EvalError>(vy));
+            assert(eval(c, row) == eval_binary(BinOp::Eq, vx, vy));
+            if !(vx is Null) && !(vy is Null) {
+                lemma_val_cmp_eq(vx, vy);
+            }
+            if lw <= x && y < lw {
+                assert(ab == (y, (x - lw) as usize));
+                assert(vx == r[x - lw]);
+                assert(vy == l[y as int]);
+            } else {
+                assert(ab == (x, (y - lw) as usize));
+                assert(vx == l[x as int]);
+                assert(vy == r[y - lw]);
+            }
+        } else {
+            if x >= row.len() {
+                assert(eval(*a, row) == Err::<Val, EvalError>(EvalError::BadColumn));
+            } else {
+                assert(eval(*b, row) == Err::<Val, EvalError>(EvalError::BadColumn));
+            }
+            assert(eval(c, row) is Err);
+        }
+    }
+}
+
+proof fn lemma_keys_iff(cs: Seq<Expr>, sel: Seq<bool>, lw: nat, l: Seq<Val>, r: Seq<Val>)
+    requires
+        sel.len() == cs.len(),
+        l.len() == lw,
+        forall|i: int| 0 <= i < cs.len() && sel[i] ==> (#[trigger] equi_key_spec(cs[i], lw)) is Some,
+    ensures
+        plan_lk(cs, sel, lw).len() == plan_rk(cs, sel, lw).len(),
+        keys_match(l, r, plan_lk(cs, sel, lw), plan_rk(cs, sel, lw)) == (forall|i: int|
+            0 <= i < cs.len() && sel[i] ==> #[trigger] eval(cs[i], l + r) == tt()),
+    decreases cs.len(),
+{
+    if cs.len() > 0 {
+        let cs1 = cs.drop_last();
+        let sel1 = sel.drop_last();
+        assert forall|i: int| 0 <= i < cs1.len() && sel1[i] implies (#[trigger] equi_key_spec(
+            cs1[i],
+            lw,
+        )) is Some by {
+            assert(cs1[i] == cs[i]);
+            assert(sel1[i] == sel[i]);
+            assert(equi_key_spec(cs[i], lw) is Some);
+        }
+        lemma_keys_iff(cs1, sel1, lw, l, r);
+        let lk1 = plan_lk(cs1, sel1, lw);
+        let rk1 = plan_rk(cs1, sel1, lw);
+        let lk = plan_lk(cs, sel, lw);
+        let rk = plan_rk(cs, sel, lw);
+        let n = cs.len() - 1;
+        let all = forall|i: int| 0 <= i < cs.len() && sel[i] ==> #[trigger] eval(cs[i], l + r)
+            == tt();
+        let all1 = forall|i: int| 0 <= i < cs1.len() && sel1[i] ==> #[trigger] eval(cs1[i], l + r)
+            == tt();
+        if sel.last() {
+            assert(equi_key_spec(cs[n], lw) is Some);
+            lemma_key_conj(cs.last(), lw, l, r);
+            let a = (equi_key_spec(cs.last(), lw)->Some_0).0;
+            let b = (equi_key_spec(cs.last(), lw)->Some_0).1;
+            assert(lk == lk1.push(a));
+            assert(rk == rk1.push(b));
+            if keys_match(l, r, lk, rk) {
+                assert forall|k: int| 0 <= k < lk1.len() implies #[trigger] key_ok(
+                    l,
+                    r,
+                    lk1[k],
+                    rk1[k],
+                ) by {
+                    assert(key_ok(l, r, lk[k], rk[k]));
+                }
+                assert(key_ok(l, r, lk[lk1.len() as int], rk[lk1.len() as int]));
+                assert forall|i: int| 0 <= i < cs.len() && sel[i] implies #[trigger] eval(
+                    cs[i],
+                    l + r,
+                ) == tt() by {
+                    if i < n {
+                        assert(cs1[i] == cs[i]);
+                        assert(sel1[i] == sel[i]);
+                    }
+                }
+            }
+            if all {
+                assert forall|i: int| 0 <= i < cs1.len() && sel1[i] implies #[trigger] eval(
+                    cs1[i],
+                    l + r,
+                ) == tt() by {
+                    assert(cs1[i] == cs[i]);
+                    assert(sel1[i] == sel[i]);
+                }
+                assert(eval(cs[n], l + r) == tt());
+                assert forall|k: int| 0 <= k < lk.len() implies #[trigger] key_ok(
+                    l,
+                    r,
+                    lk[k],
+                    rk[k],
+                ) by {
+                    if k < lk1.len() {
+                        assert(key_ok(l, r, lk1[k], rk1[k]));
+                    }
+                }
+            }
+        } else {
+            assert(lk == lk1);
+            assert(rk == rk1);
+            if all {
+                assert forall|i: int| 0 <= i < cs1.len() && sel1[i] implies #[trigger] eval(
+                    cs1[i],
+                    l + r,
+                ) == tt() by {
+                    assert(cs1[i] == cs[i]);
+                    assert(sel1[i] == sel[i]);
+                }
+            }
+            if all1 {
+                assert forall|i: int| 0 <= i < cs.len() && sel[i] implies #[trigger] eval(
+                    cs[i],
+                    l + r,
+                ) == tt() by {
+                    if i < n {
+                        assert(cs1[i] == cs[i]);
+                        assert(sel1[i] == sel[i]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- Residual: drop the (TRUE) keys, move the total conjuncts first ----
+
+proof fn lemma_fold_push(cs: Seq<Expr>, c: Expr, row: Seq<Val>)
+    ensures
+        fold_and(evals(cs.push(c), row)) == and3(fold_and(evals(cs, row)), eval(c, row)),
+{
+    lemma_evals_push(cs, c, row);
+    let xs = evals(cs, row);
+    assert(xs.push(eval(c, row)).drop_last() =~= xs);
+    assert(xs.push(eval(c, row)).last() == eval(c, row));
+}
+
+proof fn lemma_resid_step(cs: Seq<Expr>, sel: Seq<bool>, types: Seq<ColType>, t: bool)
+    requires
+        cs.len() > 0,
+        sel.len() == cs.len(),
+    ensures
+        resid(cs, sel, types, t) == if !sel.last() && pred_total_spec(cs.last(), types) == t {
+            resid(cs.drop_last(), sel.drop_last(), types, t).push(cs.last())
+        } else {
+            resid(cs.drop_last(), sel.drop_last(), types, t)
+        },
+{
+}
+
+proof fn lemma_resid_all(
+    cs: Seq<Expr>,
+    sel: Seq<bool>,
+    types: Seq<ColType>,
+    t: bool,
+    p: spec_fn(Expr) -> bool,
+)
+    requires
+        sel.len() == cs.len(),
+        forall|i: int| 0 <= i < cs.len() ==> p(#[trigger] cs[i]),
+    ensures
+        forall|k: int|
+            0 <= k < resid(cs, sel, types, t).len() ==> p(#[trigger] resid(cs, sel, types, t)[k])
+                && pred_total_spec(resid(cs, sel, types, t)[k], types) == t,
+    decreases cs.len(),
+{
+    if cs.len() > 0 {
+        let cs1 = cs.drop_last();
+        let sel1 = sel.drop_last();
+        assert forall|i: int| 0 <= i < cs1.len() implies p(#[trigger] cs1[i]) by {
+            assert(cs1[i] == cs[i]);
+        }
+        lemma_resid_all(cs1, sel1, types, t, p);
+        lemma_resid_step(cs, sel, types, t);
+        let r1 = resid(cs1, sel1, types, t);
+        let r = resid(cs, sel, types, t);
+        assert(p(cs[cs.len() - 1]));
+        assert forall|k: int| 0 <= k < r.len() implies p(#[trigger] r[k]) && pred_total_spec(
+            r[k],
+            types,
+        ) == t by {
+            if k < r1.len() {
+                assert(r[k] == r1[k]);
+            } else {
+                assert(r[k] == cs.last());
+            }
+        }
+    }
+}
+
+proof fn lemma_fold_bn(rl: Seq<Expr>, types: Seq<ColType>, row: Seq<Val>)
+    requires
+        row_fits(row, types),
+        forall|k: int| 0 <= k < rl.len() ==> pred_total_spec(#[trigger] rl[k], types),
+    ensures
+        bn(fold_and(evals(rl, row))),
+    decreases rl.len(),
+{
+    if rl.len() > 0 {
+        let r1 = rl.drop_last();
+        let c = rl.last();
+        assert forall|k: int| 0 <= k < r1.len() implies pred_total_spec(#[trigger] r1[k], types) by {
+            assert(r1[k] == rl[k]);
+        }
+        lemma_fold_bn(r1, types, row);
+        assert(rl =~= r1.push(c));
+        lemma_fold_push(r1, c, row);
+        assert(pred_total_spec(rl[rl.len() - 1], types));
+        lemma_sty_sound(c, types, row);
+        assert(bn(eval(c, row)));
+        lemma_and3(fold_and(evals(r1, row)), eval(c, row), tt());
+    }
+}
+
+/// On a pair whose key conjuncts are TRUE, a non-failing fold of all
+/// conjuncts equals AND(fold(total residual), fold(other residual)).
+proof fn lemma_reorder(cs: Seq<Expr>, sel: Seq<bool>, types: Seq<ColType>, row: Seq<Val>)
+    requires
+        sel.len() == cs.len(),
+        row_fits(row, types),
+        forall|i: int| 0 <= i < cs.len() && sel[i] ==> #[trigger] eval(cs[i], row) == tt(),
+        !(fold_and(evals(cs, row)) is Err),
+    ensures
+        fold_and(evals(cs, row)) == and3(
+            fold_and(evals(resid(cs, sel, types, true), row)),
+            fold_and(evals(resid(cs, sel, types, false), row)),
+        ),
+    decreases cs.len(),
+{
+    if cs.len() == 0 {
+        lemma_and3(tt(), tt(), tt());
+    } else {
+        let cs1 = cs.drop_last();
+        let sel1 = sel.drop_last();
+        let c = cs.last();
+        let x = eval(c, row);
+        assert(cs =~= cs1.push(c));
+        lemma_fold_push(cs1, c, row);
+        let f1 = fold_and(evals(cs1, row));
+        assert(fold_and(evals(cs, row)) == and3(f1, x));
+        lemma_and3(f1, x, tt());
+        assert forall|i: int| 0 <= i < cs1.len() && sel1[i] implies #[trigger] eval(cs1[i], row)
+            == tt() by {
+            assert(cs1[i] == cs[i]);
+            assert(sel1[i] == sel[i]);
+        }
+        lemma_reorder(cs1, sel1, types, row);
+        lemma_resid_step(cs, sel, types, true);
+        lemma_resid_step(cs, sel, types, false);
+        let t1 = resid(cs1, sel1, types, true);
+        let u1 = resid(cs1, sel1, types, false);
+        let ft = fold_and(evals(t1, row));
+        let fu = fold_and(evals(u1, row));
+        lemma_resid_all(cs1, sel1, types, true, |e: Expr| true);
+        lemma_fold_bn(t1, types, row);
+        if sel.last() {
+            assert(eval(cs[cs.len() - 1], row) == tt());
+            lemma_fold_norm(evals(cs1, row));
+        } else if pred_total_spec(c, types) {
+            lemma_sty_sound(c, types, row);
+            assert(bn(x));
+            lemma_fold_push(t1, c, row);
+            lemma_and3(ft, fu, x);
+            lemma_and3(ft, x, fu);
+        } else {
+            lemma_fold_push(u1, c, row);
+            lemma_and3(ft, fu, x);
+        }
+    }
+}
+
+/// One pair: the plan's decision equals the reference's whenever the
+/// reference does not fail.
+proof fn lemma_pair_refines(
+    l: Seq<Val>,
+    r: Seq<Val>,
+    on: Expr,
+    sel: Seq<bool>,
+    residual: Option<Expr>,
+    types: Seq<ColType>,
+    lw: nat,
+)
+    requires
+        sel.len() == conj_spec(on).len(),
+        forall|i: int|
+            0 <= i < sel.len() && sel[i] ==> (#[trigger] equi_key_spec(conj_spec(on)[i], lw)) is Some,
+        residual_of(residual, plan_resid(conj_spec(on), sel, types)),
+        l.len() == lw,
+        row_fits(l + r, types),
+        pred_holds(Some(on), l + r) is Ok,
+    ensures
+        pair_holds(
+            l,
+            r,
+            plan_lk(conj_spec(on), sel, lw),
+            plan_rk(conj_spec(on), sel, lw),
+            residual,
+        ) == pair_holds(l, r, Seq::empty(), Seq::empty(), Some(on)),
+{
+    let cs = conj_spec(on);
+    let row = l + r;
+    let xs = evals(cs, row);
+    let lk = plan_lk(cs, sel, lw);
+    let rk = plan_rk(cs, sel, lw);
+    assert(keys_match(l, r, Seq::empty(), Seq::empty()));
+    lemma_shape(on, row);
+    lemma_and3(eval(on, row), tt(), tt());
+    // fold(xs) == norm(eval(on)), which does not fail.
+    lemma_keys_iff(cs, sel, lw, l, r);
+    if keys_match(l, r, lk, rk) {
+        lemma_reorder(cs, sel, types, row);
+        let t = resid(cs, sel, types, true);
+        let u = resid(cs, sel, types, false);
+        lemma_evals_append(t, u, row);
+        lemma_fold_append(evals(t, row), evals(u, row));
+        if plan_resid(cs, sel, types).len() == 0 {
+            assert(evals(t + u, row) =~= Seq::<Result<Val, EvalError>>::empty());
+        } else {
+            let re = residual->Some_0;
+            lemma_shape(re, row);
+            lemma_and3(eval(re, row), tt(), tt());
+        }
+    } else {
+        // Some key conjunct is not TRUE, so the fold is not TRUE.
+        if fold_and(xs) == tt() {
+            lemma_fold_true(xs);
+            assert forall|i: int| 0 <= i < cs.len() && sel[i] implies #[trigger] eval(cs[i], row)
+                == tt() by {
+                assert(xs[i] == eval(cs[i], row));
+            }
+        }
+        lemma_fold_norm(xs);
+        lemma_and3(fold_and(xs), tt(), tt());
+    }
+}
+
+proof fn lemma_row_congr(
+    l: Seq<Val>,
+    rs: Seq<Seq<Val>>,
+    lk1: Seq<usize>,
+    rk1: Seq<usize>,
+    res1: Option<Expr>,
+    lk2: Seq<usize>,
+    rk2: Seq<usize>,
+    res2: Option<Expr>,
+)
+    requires
+        row_matches(l, rs, lk2, rk2, res2) is Ok,
+        forall|j: int|
+            0 <= j < rs.len() && (#[trigger] pair_holds(l, rs[j], lk2, rk2, res2)) is Ok
+                ==> pair_holds(l, rs[j], lk1, rk1, res1) == pair_holds(l, rs[j], lk2, rk2, res2),
+    ensures
+        row_matches(l, rs, lk1, rk1, res1) == row_matches(l, rs, lk2, rk2, res2),
+    decreases rs.len(),
+{
+    if rs.len() > 0 {
+        let rs1 = rs.drop_last();
+        assert forall|j: int|
+            0 <= j < rs1.len() && (#[trigger] pair_holds(l, rs1[j], lk2, rk2, res2)) is Ok
+                implies pair_holds(l, rs1[j], lk1, rk1, res1) == pair_holds(
+            l,
+            rs1[j],
+            lk2,
+            rk2,
+            res2,
+        ) by {
+            assert(rs1[j] == rs[j]);
+        }
+        lemma_row_congr(l, rs1, lk1, rk1, res1, lk2, rk2, res2);
+        assert(pair_holds(l, rs[rs.len() - 1], lk2, rk2, res2) is Ok);
+    }
+}
+
+proof fn lemma_join_congr(
+    ls: Seq<Seq<Val>>,
+    rs: Seq<Seq<Val>>,
+    lk1: Seq<usize>,
+    rk1: Seq<usize>,
+    res1: Option<Expr>,
+    lk2: Seq<usize>,
+    rk2: Seq<usize>,
+    res2: Option<Expr>,
+    lo: bool,
+    w: nat,
+)
+    requires
+        join_spec(ls, rs, lk2, rk2, res2, lo, w) is Ok,
+        forall|i: int, j: int|
+            0 <= i < ls.len() && 0 <= j < rs.len() && (#[trigger] pair_holds(
+                ls[i],
+                rs[j],
+                lk2,
+                rk2,
+                res2,
+            )) is Ok ==> pair_holds(ls[i], rs[j], lk1, rk1, res1) == pair_holds(
+                ls[i],
+                rs[j],
+                lk2,
+                rk2,
+                res2,
+            ),
+    ensures
+        join_spec(ls, rs, lk1, rk1, res1, lo, w) == join_spec(ls, rs, lk2, rk2, res2, lo, w),
+    decreases ls.len(),
+{
+    if ls.len() > 0 {
+        let ls1 = ls.drop_last();
+        let n = ls.len() - 1;
+        assert forall|i: int, j: int|
+            0 <= i < ls1.len() && 0 <= j < rs.len() && (#[trigger] pair_holds(
+                ls1[i],
+                rs[j],
+                lk2,
+                rk2,
+                res2,
+            )) is Ok implies pair_holds(ls1[i], rs[j], lk1, rk1, res1) == pair_holds(
+            ls1[i],
+            rs[j],
+            lk2,
+            rk2,
+            res2,
+        ) by {
+            assert(ls1[i] == ls[i]);
+        }
+        lemma_join_congr(ls1, rs, lk1, rk1, res1, lk2, rk2, res2, lo, w);
+        assert forall|j: int|
+            0 <= j < rs.len() && (#[trigger] pair_holds(ls[n], rs[j], lk2, rk2, res2)) is Ok
+                implies pair_holds(ls[n], rs[j], lk1, rk1, res1) == pair_holds(
+            ls[n],
+            rs[j],
+            lk2,
+            rk2,
+            res2,
+        ) by {}
+        lemma_row_congr(ls[n], rs, lk1, rk1, res1, lk2, rk2, res2);
+    }
+}
+
+/// THEOREM (key extraction refines the reference join). Split the ON
+/// condition into its conjuncts `cs = conj_spec(on)`; `sel[i]` marks the
+/// hash-key conjuncts (each an `l.y = r.x` column equality); the residual
+/// is an AND (any shape) of the total non-key conjuncts followed by the
+/// other non-key conjuncts, each group in original order. If every left row
+/// has width `lw`, every pair `l ++ r` conforms to `types`, and the
+/// reference join (the whole ON on every pair) succeeds, then the hash join
+/// returns exactly the same rows.
+pub proof fn theorem_join_refines(
+    ls: Seq<Seq<Val>>,
+    rs: Seq<Seq<Val>>,
+    on: Expr,
+    sel: Seq<bool>,
+    residual: Option<Expr>,
+    types: Seq<ColType>,
+    lw: nat,
+    left_outer: bool,
+    w: nat,
+)
+    requires
+        sel.len() == conj_spec(on).len(),
+        forall|i: int|
+            0 <= i < sel.len() && sel[i] ==> (#[trigger] equi_key_spec(conj_spec(on)[i], lw)) is Some,
+        residual_of(residual, plan_resid(conj_spec(on), sel, types)),
+        forall|i: int| 0 <= i < ls.len() ==> (#[trigger] ls[i]).len() == lw,
+        forall|i: int, j: int|
+            0 <= i < ls.len() && 0 <= j < rs.len() ==> row_fits(#[trigger] ls[i] + #[trigger] rs[j], types),
+        ref_join(ls, rs, on, left_outer, w) is Ok,
+    ensures
+        join_spec(
+            ls,
+            rs,
+            plan_lk(conj_spec(on), sel, lw),
+            plan_rk(conj_spec(on), sel, lw),
+            residual,
+            left_outer,
+            w,
+        ) == ref_join(ls, rs, on, left_outer, w),
+{
+    let cs = conj_spec(on);
+    let e = Seq::<usize>::empty();
+    assert forall|i: int, j: int|
+        0 <= i < ls.len() && 0 <= j < rs.len() && (#[trigger] pair_holds(
+            ls[i],
+            rs[j],
+            e,
+            e,
+            Some(on),
+        )) is Ok implies pair_holds(
+        ls[i],
+        rs[j],
+        plan_lk(cs, sel, lw),
+        plan_rk(cs, sel, lw),
+        residual,
+    ) == pair_holds(ls[i], rs[j], e, e, Some(on)) by {
+        assert(keys_match(ls[i], rs[j], e, e));
+        assert(row_fits(ls[i] + rs[j], types));
+        lemma_pair_refines(ls[i], rs[j], on, sel, residual, types, lw);
+    }
+    lemma_join_congr(
+        ls,
+        rs,
+        plan_lk(cs, sel, lw),
+        plan_rk(cs, sel, lw),
+        residual,
+        e,
+        e,
+        Some(on),
+        left_outer,
+        w,
+    );
+}
+
+// ---- The planner's exact residual: `and_all(residual_total ++ residual_rest)` ----
+
+proof fn lemma_conj_flat(e: Expr)
+    ensures
+        forall|k: int|
+            0 <= k < conj_spec(e).len() ==> conj_spec(#[trigger] conj_spec(e)[k]) == seq![
+                conj_spec(e)[k],
+            ],
+    decreases e,
+{
+    match e {
+        Expr::Binary(op, a, b) => {
+            if op == BinOp::And {
+                lemma_conj_flat(*a);
+                lemma_conj_flat(*b);
+                let ca = conj_spec(*a);
+                let cb = conj_spec(*b);
+                assert forall|k: int|
+                    0 <= k < conj_spec(e).len() implies conj_spec(
+                    #[trigger] conj_spec(e)[k],
+                ) == seq![conj_spec(e)[k]] by {
+                    if k < ca.len() {
+                        assert(conj_spec(e)[k] == ca[k]);
+                    } else {
+                        assert(conj_spec(e)[k] == cb[k - ca.len()]);
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+proof fn lemma_and_all_conj(v: Seq<Expr>)
+    requires
+        v.len() > 0,
+        forall|k: int| 0 <= k < v.len() ==> conj_spec(#[trigger] v[k]) == seq![v[k]],
+    ensures
+        conj_spec(and_fold(v)) == v,
+    decreases v.len(),
+{
+    if v.len() == 1 {
+        assert(seq![v[0]] =~= v);
+    } else {
+        let v1 = v.drop_last();
+        assert forall|k: int| 0 <= k < v1.len() implies conj_spec(#[trigger] v1[k]) == seq![
+            v1[k],
+        ] by {
+            assert(v1[k] == v[k]);
+        }
+        lemma_and_all_conj(v1);
+        assert(conj_spec(v[v.len() - 1]) == seq![v[v.len() - 1]]);
+        assert(v1 + seq![v.last()] =~= v);
+    }
+}
+
+/// THEOREM (the planner's join step): `theorem_join_refines` with the
+/// residual built exactly as the planner builds it,
+/// `and_all(residual_total ++ residual_rest)`.
+pub proof fn theorem_planner_join_refines(
+    ls: Seq<Seq<Val>>,
+    rs: Seq<Seq<Val>>,
+    on: Expr,
+    sel: Seq<bool>,
+    types: Seq<ColType>,
+    lw: nat,
+    left_outer: bool,
+    w: nat,
+)
+    requires
+        sel.len() == conj_spec(on).len(),
+        forall|i: int|
+            0 <= i < sel.len() && sel[i] ==> (#[trigger] equi_key_spec(conj_spec(on)[i], lw)) is Some,
+        forall|i: int| 0 <= i < ls.len() ==> (#[trigger] ls[i]).len() == lw,
+        forall|i: int, j: int|
+            0 <= i < ls.len() && 0 <= j < rs.len() ==> row_fits(#[trigger] ls[i] + #[trigger] rs[j], types),
+        ref_join(ls, rs, on, left_outer, w) is Ok,
+    ensures
+        join_spec(
+            ls,
+            rs,
+            plan_lk(conj_spec(on), sel, lw),
+            plan_rk(conj_spec(on), sel, lw),
+            and_all_spec(plan_resid(conj_spec(on), sel, types)),
+            left_outer,
+            w,
+        ) == ref_join(ls, rs, on, left_outer, w),
+{
+    let cs = conj_spec(on);
+    let p = |c: Expr| conj_spec(c) == seq![c];
+    lemma_conj_flat(on);
+    assert forall|i: int| 0 <= i < cs.len() implies p(#[trigger] cs[i]) by {}
+    lemma_resid_all(cs, sel, types, true, p);
+    lemma_resid_all(cs, sel, types, false, p);
+    let t = resid(cs, sel, types, true);
+    let u = resid(cs, sel, types, false);
+    let v = t + u;
+    if v.len() > 0 {
+        assert forall|k: int| 0 <= k < v.len() implies conj_spec(#[trigger] v[k]) == seq![v[k]] by {
+            if k < t.len() {
+                assert(v[k] == t[k]);
+                assert(p(t[k]));
+            } else {
+                assert(v[k] == u[k - t.len()]);
+                assert(p(u[k - t.len()]));
+            }
+        }
+        lemma_and_all_conj(v);
+    }
+    theorem_join_refines(ls, rs, on, sel, and_all_spec(v), types, lw, left_outer, w);
+}
+
+/// The planner classifies conjuncts with the types of all tables; for a
+/// conjunct that reads only the first `n` columns this is the same as
+/// using the types of those columns.
+pub proof fn lemma_sty_prefix(e: Expr, types: Seq<ColType>, n: nat)
+    requires
+        cols_below(e, n),
+        n <= types.len(),
+    ensures
+        sty_spec(e, types.take(n as int)) == sty_spec(e, types),
+        pred_total_spec(e, types.take(n as int)) == pred_total_spec(e, types),
+    decreases e,
+{
+    match e {
+        Expr::Unary(_, x) => {
+            lemma_sty_prefix(*x, types, n);
+        },
+        Expr::Binary(_, a, b) => {
+            lemma_sty_prefix(*a, types, n);
+            lemma_sty_prefix(*b, types, n);
+        },
+        _ => {},
+    }
+}
+
+} // verus!

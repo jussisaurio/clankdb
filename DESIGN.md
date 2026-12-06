@@ -69,7 +69,7 @@ drive them. The status is in brackets; BACKLOG.md has the work.
             │ commit pipeline: committer thread ─▶ log thread (group commit) ─▶ publish │
             │ durability: MANIFEST, log.<g>, ckpt.<i>, recovery, checkpoints, Vfs      │
             └──────────────────────────────────────────────────────────────────────────┘
-  verified:   clank-exec   eval, select, split_key_range, aggregates, (join: in progress)
+  verified:   clank-exec   eval, select, split_key_range, aggregates, join, DISTINCT
               clank-store  PAX leaves, persistent COW B+tree
               clank-txn    validate_batch, coalesce, theorem_serializable
               clank-wal    record codec, block framing, recover, superblock
@@ -228,8 +228,8 @@ evaluating it as a residual on all pairs.
 | `clank-store` | 126 | PAX leaf and COW B+tree refine `entries`/`apply_ops`/`entries_in_range`       |
 | `clank-txn`   |  73 | `validate_batch`, `coalesce`, `theorem_serializable`                          |
 | `clank-wal`   | 126 | codec round-trip, block framing, `recover` under `crash_ok`, superblock pick  |
-| `clank-exec`  | 169 | `eval`, `select`, `pred_exec`, `split_key_range`, `lemma_split_restrict`, aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation without GROUP BY (`scalar_agg_*`, `lemma_scalar_merge`, `lemma_scalar_columns`) |
-| **total**     | **524** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
+| `clank-exec`  | 274 | `eval`, `select`, `pred_exec`, `split_key_range`, `lemma_split_restrict`, aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation without GROUP BY (`scalar_agg_*`, `lemma_scalar_merge`, `lemma_scalar_columns`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound` |
+| **total**     | **629** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
 
 Run `cargo verus verify` in a crate directory (Verus at
 `~/.local/verus/verus-arm64-macos`, vstd pinned in the workspace manifest).
@@ -347,8 +347,15 @@ Also: the OS honours `F_FULLFSYNC`/`fdatasync` and directory fsync.
 * `Vfs` implementations.
 
 **Verified kernels with open obligations:**
-* `clank-exec::join` — hash join, DISTINCT and `pred_total` have stated
-  contracts; their verification is in progress.
+* `clank-exec::join` — `probe`/`hash_join` equal `join_spec` (errors
+  included), `distinct_rows` equals `distinct_spec`, `pred_total` is sound
+  (`theorem_pred_total_sound`), and `theorem_planner_join_refines` proves
+  that hash keys plus the planner's residual return the reference join's
+  rows whenever the reference succeeds. `lemma_join_split` states how
+  left-row morsels compose. Open: that the planner's conjunct split, key
+  selection and column types meet the theorem's hypotheses, pushdown of
+  total conjuncts into scans and between join steps (prose, above), and
+  `concat_ordered` itself.
 * `split_key_range` is sound for *successful* results only: a predicate
   that would fail on a row outside the extracted range may succeed when the
   scan is restricted (the same direction as join pushdown).

@@ -15,8 +15,9 @@
 //!   the morsel-parallel driver, proven equal to the sequential fold.
 //! * `par`: `par_map`, the one trusted scheduling primitive (functional
 //!   contract: result `i` is `f(items[i])`).
-//! * `join`: hash equi-join, DISTINCT and the static totality check used for
-//!   predicate pushdown (contracts stated; verification in progress).
+//! * `join`: hash equi-join (proven equal to a nested-loop spec, and key
+//!   extraction proven to refine the whole-ON reference join), DISTINCT, and
+//!   the static totality check used for predicate pushdown (proven sound).
 // Verus-friendly idioms that clippy flags: an explicit `match` instead of
 // `matches!`/`Option::map`, `x = x + 1`, `&Vec` parameters (their view is
 // what the specs talk about).

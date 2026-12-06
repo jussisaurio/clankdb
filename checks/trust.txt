@@ -26,18 +26,6 @@ crates/wal/src/crc.rs | unsafe        | crc32c      | x86_64: calls crc32c_x86 a
 crates/wal/src/crc.rs | unsafe        | crc32c_arm  | target_feature fn: callers must check for the crc feature
 crates/wal/src/crc.rs | unsafe        | crc32c_x86  | target_feature fn: callers must check for sse4.2
 
-# Join kernel: verification in progress (BACKLOG Now: join agent).
-crates/exec/src/join.rs | unverified_fn | mix           | hash mixing, join kernel not yet verified
-crates/exec/src/join.rs | unverified_fn | hash_value    | join kernel not yet verified
-crates/exec/src/join.rs | unverified_fn | hash_cols     | join kernel not yet verified
-crates/exec/src/join.rs | unverified_fn | hash_row      | join kernel not yet verified
-crates/exec/src/join.rs | unverified_fn | build         | join kernel not yet verified
-crates/exec/src/join.rs | unverified_fn | probe         | join kernel not yet verified
-crates/exec/src/join.rs | unverified_fn | hash_join     | join kernel not yet verified
-crates/exec/src/join.rs | unverified_fn | distinct_rows | join kernel not yet verified
-crates/exec/src/join.rs | unverified_fn | sty           | join kernel not yet verified
-crates/exec/src/join.rs | unverified_fn | pred_total    | join kernel not yet verified
-
 # Trait impls and conveniences for the engine glue. Verified code cannot
 # call them, so no proof depends on them.
 crates/spec/src/value.rs    | unverified_fn | clone      | Clone for Value (glue only)
