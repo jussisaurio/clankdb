@@ -14,7 +14,11 @@ crates/txn/src/theory.rs  | unused_imports | imports used only by ghost code loo
 crates/wal/src/codec.rs   | unused_imports | imports used only by ghost code look unused to rustc
 crates/exec/src/join.rs   | unused_imports | imports used only by ghost code look unused to rustc
 crates/exec/src/keyrange.rs | unused_imports | imports used only by ghost code look unused to rustc
+crates/durable/src/model.rs | unused_imports | imports used only by ghost code look unused to rustc
 crates/store/src/tree.rs  | dead_code | ghost fields are erased in rustc builds, so they are never read
+crates/durable/src/ckpt.rs | dead_code | ghost fields are erased in rustc builds, so they are never read
+crates/durable/src/recovery.rs | dead_code | ghost fields are erased in rustc builds, so they are never read
+crates/durable/src/writer.rs | dead_code | ghost fields are erased in rustc builds, so they are never read
 crates/clank/src/commit.rs | clippy::too_many_arguments | pipeline spawn wiring; goes away with the engine machine
 crates/clank/src/vfs.rs   | clippy::len_without_is_empty | a file's length is an I/O call; emptiness is not a separate question
 crates/clank/src/vfs.rs   | clippy::should_implement_trait | an infinite generator, not an Iterator

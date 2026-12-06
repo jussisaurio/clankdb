@@ -3,8 +3,8 @@
 //!
 //! ```text
 //!  txns ──CMsg──▶ committer ──WMsg──▶ writer ──▶ publish snapshot + ack
-//!                 validate_batch       frame_record, write, fsync
-//!                 coalesce, apply
+//!                 validate_batch       LogWriter (verified machine):
+//!                 coalesce, apply      frame_record, write, fsync
 //! ```
 //!
 //! The committer is the only writer of the history and of the head state, so
@@ -12,13 +12,16 @@
 //! Snapshots are published only after their epoch is durable, so no reader
 //! ever observes state that could be lost in a crash.
 #![expect(clippy::disallowed_methods, clippy::disallowed_types, reason = "driver: listed in checks/effects.txt")]
+use crate::durability::Files;
 use crate::error::{Error, Result};
 use crate::state::{apply_log_ops, DbState};
-use crate::vfs::{VFile, Vfs};
 use arc_swap::ArcSwap;
+use clank_durable::model::Res;
+use clank_durable::writer::{LogWriter, WCmd, WFail};
+use clank_durable::FileId;
 use clank_spec::{KeyOp, TableDef};
 use clank_txn::{coalesce, validate_batch, CommitRequest, History};
-use clank_wal::{encode_record, frame_record, EpochRecord, LogOp, BLOCK_SIZE};
+use clank_wal::{encode_record, EpochRecord, LogOp};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError};
@@ -147,9 +150,8 @@ pub struct Committer {
 pub fn spawn(
     rx: Receiver<CMsg>,
     head: DbState,
-    gen: u64,
-    log: Arc<dyn VFile>,
-    vfs: Arc<dyn Vfs>,
+    machine: LogWriter,
+    files: Files,
     published: Arc<ArcSwap<DbState>>,
     poison: Arc<Poison>,
     log_bytes: Arc<AtomicU64>,
@@ -158,6 +160,7 @@ pub fn spawn(
 ) -> Vec<std::thread::JoinHandle<()>> {
     let (wtx, wrx) = std::sync::mpsc::channel();
     let history = History::new(head.epoch);
+    let gen = machine.gen();
     signal.validated.store(head.epoch, Ordering::Release);
     signal.publish(head.epoch);
     let committer = Committer {
@@ -172,8 +175,7 @@ pub fn spawn(
         signal: signal.clone(),
         tun,
     };
-    let writer =
-        Writer { rx: wrx, file: log, vfs, gen, next_block: 0, published, poison, log_bytes, signal, buf: Vec::new() };
+    let writer = Writer { rx: wrx, m: machine, files, published, poison, log_bytes, signal, pending: VecDeque::new() };
     vec![
         std::thread::Builder::new().name("clank-commit".into()).spawn(move || committer.run()).unwrap(),
         std::thread::Builder::new().name("clank-log".into()).spawn(move || writer.run()).unwrap(),
@@ -364,104 +366,135 @@ fn flush(acc: &mut BTreeMap<u32, Vec<KeyOp>>, ops: &mut Vec<LogOp>) {
     }
 }
 
-/// Upper bound on one group-commit write.
-const MAX_WRITE: usize = 32 << 20;
-
+/// Drives the verified log writer (`clank_durable::writer`): it frames each
+/// epoch's payload and decides every write, fsync, publication and
+/// acknowledgement; this thread executes its commands.
 struct Writer {
     rx: Receiver<WMsg>,
-    file: Arc<dyn VFile>,
-    vfs: Arc<dyn Vfs>,
-    gen: u64,
-    next_block: u64,
+    m: LogWriter,
+    files: Files,
     published: Arc<ArcSwap<DbState>>,
     poison: Arc<Poison>,
     log_bytes: Arc<AtomicU64>,
     signal: Arc<EpochSignal>,
-    buf: Vec<u8>,
+    /// Framed epochs not yet acknowledged, oldest first.
+    pending: VecDeque<(Arc<DbState>, Vec<Ack>)>,
 }
 
 impl Writer {
     fn run(mut self) {
         loop {
             let Ok(first) = self.rx.recv() else { return };
-            let mut pending: Vec<(Arc<DbState>, Vec<Ack>)> = Vec::new();
-            self.buf.clear();
             let mut next = Some(first);
             while let Some(msg) = next.take() {
                 match msg {
                     WMsg::Epoch { payload, state, acks } => {
-                        let n = frame_record(self.gen, self.next_block, &payload, &mut self.buf);
-                        self.next_block += n;
-                        pending.push((state, acks));
-                        if self.buf.len() < MAX_WRITE {
+                        let e = state.epoch;
+                        self.pending.push_back((state, acks));
+                        let c = match self.poison.check() {
+                            Ok(()) => self.m.commit(e, &payload),
+                            Err(_) => self.m.poison(),
+                        };
+                        // `Idle`: framed and buffered; anything else started
+                        // a batch (the buffer is full) or failed.
+                        let more = matches!(c, WCmd::Idle);
+                        let _ = self.drive(c);
+                        if more {
                             if let Ok(m) = self.rx.try_recv() {
                                 next = Some(m);
                             }
                         }
                     },
                     WMsg::Rotate { gen, reply } => {
-                        self.flush(&mut pending);
-                        let r = self.poison.check().and_then(|_| self.rotate(gen));
-                        if let Err(e) = &r {
-                            self.poison.set(e.to_string());
-                        }
-                        let _ = reply.send(r);
+                        self.flush();
+                        let _ = reply.send(self.rotate(gen));
                     },
                     WMsg::Shutdown => {
-                        self.flush(&mut pending);
+                        self.flush();
                         return;
                     },
                 }
             }
-            self.flush(&mut pending);
+            self.flush();
         }
-    }
-
-    fn rotate(&mut self, gen: u64) -> Result<()> {
-        self.file.sync()?;
-        let f = self.vfs.create(&crate::durability::log_name(gen))?;
-        self.vfs.sync_dir()?;
-        self.file = f;
-        self.gen = gen;
-        self.next_block = 0;
-        self.log_bytes.store(0, Ordering::Relaxed);
-        Ok(())
     }
 
     /// One write + one fsync for everything framed so far, then publish the
     /// newest state and acknowledge (in epoch order).
-    fn flush(&mut self, pending: &mut Vec<(Arc<DbState>, Vec<Ack>)>) {
-        if pending.is_empty() {
-            return;
+    fn flush(&mut self) {
+        let c = match self.poison.check() {
+            Ok(()) => self.m.flush(),
+            Err(_) if self.pending.is_empty() => return,
+            Err(_) => self.m.poison(),
+        };
+        let _ = self.drive(c);
+    }
+
+    fn rotate(&mut self, gen: u64) -> Result<()> {
+        if let Err(e) = self.poison.check() {
+            let c = self.m.poison();
+            let _ = self.drive(c);
+            return Err(e);
         }
-        let first_block = self.next_block - (self.buf.len() / BLOCK_SIZE) as u64;
-        let r = self.poison.check().and_then(|_| {
-            self.file.write_at(first_block * BLOCK_SIZE as u64, &self.buf)?;
-            self.file.sync()?;
-            Ok(())
-        });
-        self.log_bytes.fetch_add(self.buf.len() as u64, Ordering::Relaxed);
-        self.buf.clear();
-        match r {
-            Ok(()) => {
-                let newest = pending.last().unwrap().0.clone();
-                let e = newest.epoch;
-                self.published.store(newest);
-                self.signal.publish(e);
-                for (state, acks) in pending.drain(..) {
-                    for a in acks {
-                        let _ = a.send(Ok(state.epoch));
+        let c = self.m.rotate(gen);
+        self.drive(c)
+    }
+
+    /// Carry out the machine's commands until it is idle or fails.
+    fn drive(&mut self, mut c: WCmd) -> Result<()> {
+        loop {
+            c = match c {
+                WCmd::Idle => return Ok(()),
+                WCmd::Io(io) => {
+                    let r = self.files.run(io);
+                    if let Some(v) = self.files.spare.take() {
+                        if matches!(r, Res::Ok) {
+                            self.log_bytes.fetch_add(v.len() as u64, Ordering::Relaxed);
+                        }
+                        self.m.recycle(v);
                     }
-                }
-            },
-            Err(e) => {
-                self.poison.set(e.to_string());
-                for (_, acks) in pending.drain(..) {
-                    for a in acks {
-                        let _ = a.send(Err(e.clone()));
+                    self.m.io_done(r)
+                },
+                WCmd::Publish(e) => {
+                    // Every framed epoch up to `e` is durable.
+                    if let Some((state, _)) = self.pending.iter().rev().find(|(s, _)| s.epoch == e) {
+                        self.published.store(state.clone());
                     }
-                }
-            },
+                    self.signal.publish(e);
+                    self.m.step()
+                },
+                WCmd::Ack(e) => {
+                    while self.pending.front().is_some_and(|(s, _)| s.epoch <= e) {
+                        let (state, acks) = self.pending.pop_front().unwrap();
+                        for a in acks {
+                            let _ = a.send(Ok(state.epoch));
+                        }
+                    }
+                    self.m.step()
+                },
+                WCmd::Rotated(g) => {
+                    self.files.close(FileId::Log(g.saturating_sub(1)));
+                    self.log_bytes.store(0, Ordering::Relaxed);
+                    self.m.step()
+                },
+                WCmd::Fail(why) => {
+                    let e = match why {
+                        WFail::Io => self.files.take_err(),
+                        WFail::Poisoned => match self.poison.check() {
+                            Err(e) => e,
+                            Ok(()) => Error::Io("log writer failed".into()),
+                        },
+                        WFail::Protocol => Error::Io("internal: log writer protocol violation".into()),
+                    };
+                    self.poison.set(e.to_string());
+                    for (_, acks) in self.pending.drain(..) {
+                        for a in acks {
+                            let _ = a.send(Err(e.clone()));
+                        }
+                    }
+                    return Err(e);
+                },
+            }
         }
     }
 }

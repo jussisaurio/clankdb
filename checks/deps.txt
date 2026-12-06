@@ -6,6 +6,7 @@ clank | dev | rand
 clank | dev | rusqlite
 clank | dev | tempfile
 clank | normal | arc-swap
+clank | normal | clank-durable
 clank | normal | clank-exec
 clank | normal | clank-spec
 clank | normal | clank-store
@@ -14,6 +15,8 @@ clank | normal | clank-wal
 clank | normal | rayon
 clank | normal | rusqlite
 clank | normal | sqlparser
+clank-durable | normal | clank-wal
+clank-durable | normal | vstd
 clank-exec | normal | clank-spec
 clank-exec | normal | clank-store
 clank-exec | normal | rayon

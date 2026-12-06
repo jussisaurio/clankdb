@@ -1,0 +1,15 @@
+[package]
+name = "clank-durable"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+vstd = { workspace = true }
+clank-wal = { workspace = true }
+
+[package.metadata.verus]
+verify = true
+
+[lints]
+workspace = true

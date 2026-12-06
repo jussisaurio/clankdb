@@ -1,0 +1,776 @@
+//! Vocabulary shared by the machines: file ids, IO commands, the ghost
+//! trace, and the abstract disk model the trace is judged by.
+//!
+//! DISK MODEL (`DiskM`, mirrors `SimVfs` in crates/clank):
+//! * per file: `data` (what reads return), `durable` (what survives a power
+//!   loss: the contents at the last completed fsync) and `pending` (the
+//!   writes since that fsync, which a crash may apply, lose or tear);
+//! * the directory: `files` (current entries), `dnames` (entries that are
+//!   durable: present at the last completed directory sync) and `grave`
+//!   (removed files whose name was durable; a crash may bring them back).
+//!
+//! The model advances only on completed operations (`Fact::Done` with a
+//! non-error result). A failed operation is modelled as having no effect.
+//! The machines never rely on the effect of a failed operation: the log
+//! writer and recovery stop at the first failure, and a failed checkpoint
+//! only ever touched a file or manifest slot that the next attempt
+//! rewrites in full before anything depends on it.
+//!
+//! A completed read teaches the model the file's data (reads return the
+//! page-cache contents by definition).
+use clank_wal::*;
+// Used only by proofs, which rustc builds erase.
+#[allow(unused_imports)]
+use vstd::bytes::*;
+use vstd::prelude::*;
+
+verus! {
+
+broadcast use clank_wal::codec::le::group_le;
+
+/// The files of a database directory. The driver maps them to names
+/// (`MANIFEST`, `log.<g>`, `ckpt.<i>`); this mapping is trusted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FileId {
+    Manifest,
+    Log(u64),
+    Ckpt(u64),
+}
+
+/// One IO command for the driver to execute.
+pub enum Io {
+    /// List the directory (result: the canonical file ids present).
+    List,
+    Open(FileId),
+    /// Read the whole file (result: its bytes).
+    Read(FileId),
+    /// Create or truncate.
+    Create(FileId),
+    WriteAt(FileId, u64, Vec<u8>),
+    Sync(FileId),
+    SyncDir,
+    Remove(FileId),
+}
+
+pub enum IoV {
+    List,
+    Open(FileId),
+    Read(FileId),
+    Create(FileId),
+    WriteAt(FileId, u64, Seq<u8>),
+    Sync(FileId),
+    SyncDir,
+    Remove(FileId),
+}
+
+impl View for Io {
+    type V = IoV;
+
+    open spec fn view(&self) -> IoV {
+        match self {
+            Io::List => IoV::List,
+            Io::Open(f) => IoV::Open(*f),
+            Io::Read(f) => IoV::Read(*f),
+            Io::Create(f) => IoV::Create(*f),
+            Io::WriteAt(f, o, b) => IoV::WriteAt(*f, *o, b@),
+            Io::Sync(f) => IoV::Sync(*f),
+            Io::SyncDir => IoV::SyncDir,
+            Io::Remove(f) => IoV::Remove(*f),
+        }
+    }
+}
+
+/// The result of an IO command, as the driver reports it.
+pub enum Res {
+    Ok,
+    Err,
+    /// `Read`: the file's bytes.
+    Data(Vec<u8>),
+    /// `List`: the canonical files present, and whether non-canonical
+    /// `log.*` / `ckpt.*` names are present too.
+    Names(Vec<FileId>, bool),
+}
+
+pub enum ResV {
+    Ok,
+    Err,
+    Data(Seq<u8>),
+    Names(Seq<FileId>, bool),
+}
+
+impl View for Res {
+    type V = ResV;
+
+    open spec fn view(&self) -> ResV {
+        match self {
+            Res::Ok => ResV::Ok,
+            Res::Err => ResV::Err,
+            Res::Data(b) => ResV::Data(b@),
+            Res::Names(n, x) => ResV::Names(n@, *x),
+        }
+    }
+}
+
+/// One entry of a machine's ghost trace.
+pub enum Fact {
+    /// IO command emitted.
+    Issue(IoV),
+    /// Its completion, reported by the driver.
+    Done(IoV, ResV),
+    /// Log writer: epoch, generation, first block, payload.
+    Framed(u64, u64, u64, Seq<u8>),
+    Publish(u64),
+    Ack(u64),
+    /// Log writer switched to this generation.
+    Rotated(u64),
+    /// Checkpointer request: id, epoch, log_gen, image, blocks.
+    Request(u64, u64, u64, Seq<u8>, u64),
+    /// Checkpointer: a manifest naming this superblock is durable.
+    Switched(Superblock),
+    Finished(Superblock),
+    /// Recovery: the superblock it recovers from.
+    Picked(Superblock),
+    /// Recovery: records handed out for replay, from this file.
+    Replay(FileId, Seq<RecordV>),
+    /// Recovery done: superblock, new log generation, epoch.
+    Recovered(Superblock, u64, u64),
+    /// External poison (the database failed elsewhere).
+    Poisoned,
+    /// Failure reported to the driver.
+    Fail,
+}
+
+// ------------------------------------------------------------- disk model
+
+pub struct FileM {
+    pub data: Seq<u8>,
+    pub durable: Seq<u8>,
+    pub pending: Seq<(int, Seq<u8>)>,
+}
+
+pub struct DiskM {
+    pub files: Map<FileId, FileM>,
+    pub dnames: Set<FileId>,
+    pub grave: Map<FileId, Seq<u8>>,
+}
+
+pub open spec fn empty_file() -> FileM {
+    FileM { data: Seq::empty(), durable: Seq::empty(), pending: Seq::empty() }
+}
+
+/// `d` with `b` written at `off` (zero-extended if `off` is past the end).
+pub open spec fn write_into(d: Seq<u8>, off: int, b: Seq<u8>) -> Seq<u8> {
+    let n = if off + b.len() > d.len() {
+        off + b.len()
+    } else {
+        d.len() as int
+    };
+    Seq::new(
+        n as nat,
+        |i: int|
+            if off <= i < off + b.len() {
+                b[i - off]
+            } else if i < d.len() {
+                d[i]
+            } else {
+                0u8
+            },
+    )
+}
+
+/// The effect of one completed IO command.
+pub open spec fn io_effect(d: DiskM, io: IoV, r: ResV) -> DiskM {
+    if r is Err {
+        d
+    } else {
+        match io {
+            IoV::Open(f) => if d.files.contains_key(f) {
+                d
+            } else {
+                DiskM { files: d.files.insert(f, empty_file()), ..d }
+            },
+            IoV::Read(f) => match r {
+                ResV::Data(b) => {
+                    let m = if d.files.contains_key(f) {
+                        d.files[f]
+                    } else {
+                        empty_file()
+                    };
+                    DiskM { files: d.files.insert(f, FileM { data: b, ..m }), ..d }
+                },
+                _ => d,
+            },
+            IoV::Create(f) => {
+                let keep = d.dnames.contains(f) && d.files.contains_key(f);
+                let m = FileM {
+                    data: Seq::empty(),
+                    durable: if keep {
+                        d.files[f].durable
+                    } else {
+                        Seq::empty()
+                    },
+                    pending: Seq::empty(),
+                };
+                DiskM { files: d.files.insert(f, m), ..d }
+            },
+            IoV::WriteAt(f, off, b) => if d.files.contains_key(f) {
+                let m = d.files[f];
+                let m2 = FileM {
+                    data: write_into(m.data, off as int, b),
+                    pending: m.pending.push((off as int, b)),
+                    ..m
+                };
+                DiskM { files: d.files.insert(f, m2), ..d }
+            } else {
+                d
+            },
+            IoV::Sync(f) => if d.files.contains_key(f) {
+                let m = d.files[f];
+                DiskM { files: d.files.insert(f, FileM { durable: m.data, pending: Seq::empty(), ..m }), ..d }
+            } else {
+                d
+            },
+            IoV::SyncDir => DiskM { dnames: d.files.dom(), grave: Map::empty(), ..d },
+            IoV::Remove(f) => DiskM {
+                files: d.files.remove(f),
+                grave: if d.dnames.contains(f) && d.files.contains_key(f) {
+                    d.grave.insert(f, d.files[f].durable)
+                } else {
+                    d.grave
+                },
+                ..d
+            },
+            IoV::List => d,
+        }
+    }
+}
+
+/// The file an IO command acts on, if any.
+pub open spec fn io_file(io: IoV) -> Option<FileId> {
+    match io {
+        IoV::Open(f) => Some(f),
+        IoV::Read(f) => Some(f),
+        IoV::Create(f) => Some(f),
+        IoV::WriteAt(f, _, _) => Some(f),
+        IoV::Sync(f) => Some(f),
+        IoV::Remove(f) => Some(f),
+        IoV::List => None,
+        IoV::SyncDir => None,
+    }
+}
+
+/// A command on another file leaves file `f` alone.
+pub proof fn lemma_keep(d: DiskM, io: IoV, r: ResV, f: FileId)
+    requires
+        io_file(io) != Some(f),
+    ensures
+        io_effect(d, io, r).files.contains_key(f) == d.files.contains_key(f),
+        d.files.contains_key(f) ==> io_effect(d, io, r).files[f] == d.files[f],
+        d.files.contains_key(f) && d.dnames.contains(f) ==> io_effect(d, io, r).dnames.contains(f),
+{
+}
+
+/// The disk after the completed operations of trace `t`, from `d0`.
+pub open spec fn disk_of(d0: DiskM, t: Seq<Fact>) -> DiskM
+    decreases t.len(),
+{
+    if t.len() == 0 {
+        d0
+    } else {
+        let d = disk_of(d0, t.drop_last());
+        match t.last() {
+            Fact::Done(io, r) => io_effect(d, io, r),
+            _ => d,
+        }
+    }
+}
+
+// ------------------------------------------------------------- traces
+
+pub proof fn lemma_disk_push(d0: DiskM, t: Seq<Fact>, x: Fact)
+    ensures
+        disk_of(d0, t.push(x)) == (match x {
+            Fact::Done(io, r) => io_effect(disk_of(d0, t), io, r),
+            _ => disk_of(d0, t),
+        }),
+{
+    assert(t.push(x).drop_last() =~= t);
+}
+
+/// `q` held at every point of `t`: for each entry, `q(entries before it, entry)`.
+pub open spec fn every(t: Seq<Fact>, q: spec_fn(Seq<Fact>, Fact) -> bool) -> bool {
+    forall|i: int| 0 <= i < t.len() ==> #[trigger] q(t.take(i), t[i])
+}
+
+pub proof fn lemma_every_push(t: Seq<Fact>, x: Fact, q: spec_fn(Seq<Fact>, Fact) -> bool)
+    requires
+        every(t, q),
+        q(t, x),
+    ensures
+        every(t.push(x), q),
+{
+    let t2 = t.push(x);
+    assert forall|i: int| 0 <= i < t2.len() implies #[trigger] q(t2.take(i), t2[i]) by {
+        if i < t.len() {
+            assert(t2.take(i) =~= t.take(i));
+            assert(q(t.take(i), t[i]));
+        } else {
+            assert(t2.take(i) =~= t);
+        }
+    }
+}
+
+/// `b` extends `a` (a prefix relation whose transitivity the solver sees).
+pub open spec fn grows(a: Seq<Fact>, b: Seq<Fact>) -> bool {
+    &&& a.len() <= b.len()
+    &&& forall|i: int| 0 <= i < a.len() ==> #[trigger] b[i] == a[i]
+}
+
+pub proof fn lemma_grows_prefix(a: Seq<Fact>, b: Seq<Fact>)
+    requires
+        grows(a, b),
+    ensures
+        a.is_prefix_of(b),
+{
+    assert(a =~= b.subrange(0, a.len() as int));
+}
+
+pub proof fn lemma_prefix_push(a: Seq<Fact>, x: Fact)
+    ensures
+        a.is_prefix_of(a.push(x)),
+{
+    assert(a =~= a.push(x).subrange(0, a.len() as int));
+}
+
+pub proof fn lemma_prefix_trans(a: Seq<Fact>, b: Seq<Fact>, c: Seq<Fact>)
+    requires
+        a.is_prefix_of(b),
+        b.is_prefix_of(c),
+    ensures
+        a.is_prefix_of(c),
+{
+    assert forall|i: int| 0 <= i < a.len() implies #[trigger] a[i] == c.subrange(0, a.len() as int)[i] by {
+        assert(a[i] == b.subrange(0, a.len() as int)[i]);
+        assert(b[i] == c.subrange(0, b.len() as int)[i]);
+    }
+    assert(a =~= c.subrange(0, a.len() as int));
+}
+
+pub open spec fn is_failure(x: Fact) -> bool {
+    match x {
+        Fact::Done(_, ResV::Err) => true,
+        Fact::Poisoned => true,
+        Fact::Fail => true,
+        _ => false,
+    }
+}
+
+/// Some IO failed, or a failure was reported or imposed, in `t`.
+pub open spec fn failed(t: Seq<Fact>) -> bool {
+    exists|i: int| 0 <= i < t.len() && #[trigger] is_failure(t[i])
+}
+
+pub proof fn lemma_failed_push(t: Seq<Fact>, x: Fact)
+    ensures
+        failed(t.push(x)) == (failed(t) || is_failure(x)),
+{
+    let t2 = t.push(x);
+    if failed(t) {
+        let i = choose|i: int| 0 <= i < t.len() && #[trigger] is_failure(t[i]);
+        assert(t2[i] == t[i]);
+    }
+    if is_failure(x) {
+        assert(t2[t.len() as int] == x);
+    }
+    if failed(t2) {
+        let i = choose|i: int| 0 <= i < t2.len() && #[trigger] is_failure(t2[i]);
+        if i < t.len() {
+            assert(t2[i] == t[i]);
+        }
+    }
+}
+
+/// `f` was created and a directory sync completed afterwards, both in `t`.
+pub open spec fn created_synced(t: Seq<Fact>, f: FileId) -> bool {
+    exists|j: int, k: int|
+        0 <= j < k < t.len() && #[trigger] t[j] == Fact::Done(IoV::Create(f), ResV::Ok) && #[trigger] t[k]
+            == Fact::Done(IoV::SyncDir, ResV::Ok)
+}
+
+pub proof fn lemma_created_synced_push(t: Seq<Fact>, x: Fact, f: FileId)
+    requires
+        created_synced(t, f),
+    ensures
+        created_synced(t.push(x), f),
+{
+    let (j, k) = choose|j: int, k: int|
+        0 <= j < k < t.len() && #[trigger] t[j] == Fact::Done(IoV::Create(f), ResV::Ok) && #[trigger] t[k]
+            == Fact::Done(IoV::SyncDir, ResV::Ok);
+    assert(t.push(x)[j] == t[j]);
+    assert(t.push(x)[k] == t[k]);
+}
+
+// ------------------------------------------------------------- framing
+
+/// The blocks of a log holding `ps` (opaque payloads), numbered from 0;
+/// exactly what `frame_record` produces when called with consecutive
+/// `first_block`s starting at 0. Mirrors `clank_wal::log_blocks`.
+pub open spec fn pl_blocks(gen: u64, ps: Seq<Seq<u8>>) -> Seq<Seq<u8>>
+    decreases ps.len(),
+{
+    if ps.len() == 0 {
+        Seq::empty()
+    } else {
+        let prev = pl_blocks(gen, ps.drop_last());
+        prev + frame(gen, prev.len(), ps.last())
+    }
+}
+
+pub open spec fn enc_records(recs: Seq<RecordV>) -> Seq<Seq<u8>> {
+    recs.map_values(|r: RecordV| enc_record(r))
+}
+
+/// With encoded records as payloads, `pl_blocks` is wal's `log_blocks`.
+pub proof fn lemma_log_blocks_pl(gen: u64, recs: Seq<RecordV>)
+    ensures
+        log_blocks(gen, recs) == pl_blocks(gen, enc_records(recs)),
+    decreases recs.len(),
+{
+    if recs.len() > 0 {
+        lemma_log_blocks_pl(gen, recs.drop_last());
+        assert(enc_records(recs).drop_last() =~= enc_records(recs.drop_last()));
+    } else {
+        assert(enc_records(recs) =~= Seq::<Seq<u8>>::empty());
+    }
+}
+
+pub proof fn lemma_pl_push(gen: u64, ps: Seq<Seq<u8>>, p: Seq<u8>)
+    ensures
+        pl_blocks(gen, ps.push(p)) == pl_blocks(gen, ps) + frame(gen, pl_blocks(gen, ps).len(), p),
+{
+    assert(ps.push(p).drop_last() =~= ps);
+}
+
+pub proof fn lemma_flatten_cat(a: Seq<Seq<u8>>, b: Seq<Seq<u8>>)
+    ensures
+        flatten(a + b) == flatten(a) + flatten(b),
+    decreases b.len(),
+{
+    if b.len() == 0 {
+        assert(a + b =~= a);
+        assert(flatten(a) + flatten(b) =~= flatten(a));
+    } else {
+        lemma_flatten_cat(a, b.drop_last());
+        assert((a + b).drop_last() =~= a + b.drop_last());
+        assert((a + b).last() == b.last());
+        assert(flatten(a) + flatten(b.drop_last()) + b.last() =~= flatten(a) + (flatten(b.drop_last())
+            + b.last()));
+    }
+}
+
+pub proof fn lemma_chunk_len(p: Seq<u8>, i: nat)
+    requires
+        i < nblocks(p.len()),
+    ensures
+        i * PAYLOAD_MAX <= p.len(),
+        chunk_of(p, i).len() <= PAYLOAD_MAX,
+{
+    let n = p.len();
+    if n > 0 {
+        let q = ((n + PAYLOAD_MAX - 1) as int / (PAYLOAD_MAX as int)) as nat;
+        assert(i + 1 <= q);
+        assert(q * 4064 <= n + 4063) by (nonlinear_arith)
+            requires
+                q == (n + 4063) as int / 4064int,
+        ;
+        assert((i + 1) * 4064 <= q * 4064) by (nonlinear_arith)
+            requires
+                i + 1 <= q,
+        ;
+        assert(i * 4064 + 4064 == (i + 1) * 4064) by (nonlinear_arith);
+    } else {
+        assert(i == 0);
+    }
+}
+
+pub proof fn lemma_nblocks_le(n: nat)
+    ensures
+        1 <= nblocks(n) <= n + 1,
+{
+    if n > 0 {
+        let q = ((n + PAYLOAD_MAX - 1) as int / (PAYLOAD_MAX as int));
+        assert(q <= n) by (nonlinear_arith)
+            requires
+                q == (n + 4063) as int / 4064int,
+                n >= 1,
+        ;
+        assert(q >= 1) by (nonlinear_arith)
+            requires
+                q == (n + 4063) as int / 4064int,
+                n >= 1,
+        ;
+    }
+}
+
+pub proof fn lemma_block_len(gen: u64, no: u64, flags: u8, chunk: Seq<u8>)
+    requires
+        chunk.len() <= PAYLOAD_MAX,
+    ensures
+        block_bytes(gen, no, flags, chunk).len() == BLOCK_SIZE,
+{
+    let pre = header_prefix(gen, no, chunk.len() as u32, flags);
+    assert(pre.len() == 28);
+}
+
+pub open spec fn all_blocks(s: Seq<Seq<u8>>) -> bool {
+    forall|i: int| 0 <= i < s.len() ==> (#[trigger] s[i]).len() == BLOCK_SIZE
+}
+
+pub proof fn lemma_frame_blocks(gen: u64, first: nat, p: Seq<u8>)
+    ensures
+        all_blocks(frame(gen, first, p)),
+        frame(gen, first, p).len() == nblocks(p.len()),
+        frame(gen, first, p).len() >= 1,
+{
+    let k = nblocks(p.len());
+    assert forall|i: int| 0 <= i < frame(gen, first, p).len() implies (#[trigger] frame(
+        gen,
+        first,
+        p,
+    )[i]).len() == BLOCK_SIZE by {
+        lemma_chunk_len(p, i as nat);
+        lemma_block_len(gen, (first + i) as u64, frame_flags(i as nat, k), chunk_of(p, i as nat));
+    }
+    if p.len() > 0 {
+        assert(((p.len() + PAYLOAD_MAX - 1) as int / (PAYLOAD_MAX as int)) >= 1);
+    }
+}
+
+pub proof fn lemma_flatten_len(s: Seq<Seq<u8>>)
+    requires
+        all_blocks(s),
+    ensures
+        flatten(s).len() == BLOCK_SIZE * s.len(),
+    decreases s.len(),
+{
+    if s.len() > 0 {
+        assert(all_blocks(s.drop_last()));
+        lemma_flatten_len(s.drop_last());
+        assert(s.last() == s[s.len() - 1]);
+        assert(BLOCK_SIZE * (s.len() - 1) + BLOCK_SIZE == BLOCK_SIZE * s.len()) by (nonlinear_arith);
+    }
+}
+
+pub proof fn lemma_pl_blocks(gen: u64, ps: Seq<Seq<u8>>)
+    ensures
+        all_blocks(pl_blocks(gen, ps)),
+        flatten(pl_blocks(gen, ps)).len() == BLOCK_SIZE * pl_blocks(gen, ps).len(),
+    decreases ps.len(),
+{
+    if ps.len() > 0 {
+        lemma_pl_blocks(gen, ps.drop_last());
+        let prev = pl_blocks(gen, ps.drop_last());
+        let fr = frame(gen, prev.len(), ps.last());
+        lemma_frame_blocks(gen, prev.len(), ps.last());
+        assert forall|i: int| 0 <= i < (prev + fr).len() implies (#[trigger] (prev + fr)[i]).len()
+            == BLOCK_SIZE by {
+            if i < prev.len() {
+                assert((prev + fr)[i] == prev[i]);
+            } else {
+                assert((prev + fr)[i] == fr[i - prev.len()]);
+            }
+        }
+    }
+    lemma_flatten_len(pl_blocks(gen, ps));
+}
+
+/// The blocks of a prefix of the payloads are a prefix of the blocks.
+pub proof fn lemma_pl_prefix(gen: u64, ps: Seq<Seq<u8>>, k: int)
+    requires
+        0 <= k <= ps.len(),
+    ensures
+        pl_blocks(gen, ps.take(k)).len() <= pl_blocks(gen, ps).len(),
+        pl_blocks(gen, ps) == pl_blocks(gen, ps.take(k)) + pl_blocks(gen, ps).skip(
+            pl_blocks(gen, ps.take(k)).len() as int,
+        ),
+    decreases ps.len() - k,
+{
+    if k == ps.len() {
+        assert(ps.take(k) =~= ps);
+        assert(pl_blocks(gen, ps).skip(pl_blocks(gen, ps).len() as int) =~= Seq::<Seq<u8>>::empty());
+        assert(pl_blocks(gen, ps) + Seq::<Seq<u8>>::empty() =~= pl_blocks(gen, ps));
+    } else {
+        lemma_pl_prefix(gen, ps.drop_last(), k);
+        assert(ps.drop_last().take(k) =~= ps.take(k));
+        let a = pl_blocks(gen, ps.take(k));
+        let b = pl_blocks(gen, ps.drop_last());
+        let c = pl_blocks(gen, ps);
+        assert(c == b + frame(gen, b.len(), ps.last()));
+        assert(c =~= a + c.skip(a.len() as int)) by {
+            assert(b =~= a + b.skip(a.len() as int));
+        }
+    }
+}
+
+// ------------------------------------------------------------- writes
+
+pub proof fn lemma_write_append(d: Seq<u8>, b: Seq<u8>)
+    ensures
+        write_into(d, d.len() as int, b) == d + b,
+{
+    assert(write_into(d, d.len() as int, b) =~= d + b);
+}
+
+pub proof fn lemma_write_inside(d: Seq<u8>, off: int, b: Seq<u8>)
+    requires
+        0 <= off,
+        off + b.len() <= d.len(),
+    ensures
+        write_into(d, off, b).len() == d.len(),
+        write_into(d, off, b).subrange(off, off + b.len()) == b,
+        forall|i: int|
+            0 <= i < d.len() && !(off <= i < off + b.len()) ==> #[trigger] write_into(d, off, b)[i] == d[i],
+{
+    assert(write_into(d, off, b).subrange(off, off + b.len()) =~= b);
+}
+
+/// Bytes outside the written range keep their old values.
+pub proof fn lemma_write_outside(d: Seq<u8>, off: int, b: Seq<u8>, a: int, n: int)
+    requires
+        0 <= a,
+        0 <= n,
+        0 <= off,
+        a + n <= d.len(),
+        a + n <= off || off + b.len() <= a,
+    ensures
+        write_into(d, off, b).len() >= d.len(),
+        write_into(d, off, b).subrange(a, a + n) == d.subrange(a, a + n),
+{
+    assert(write_into(d, off, b).subrange(a, a + n) =~= d.subrange(a, a + n));
+}
+
+/// Bytes inside the written range are the written ones.
+pub proof fn lemma_write_within(d: Seq<u8>, off: int, b: Seq<u8>, a: int, n: int)
+    requires
+        0 <= off <= a,
+        0 <= n,
+        a + n <= off + b.len(),
+    ensures
+        write_into(d, off, b).len() >= off + b.len(),
+        write_into(d, off, b).subrange(a, a + n) == b.subrange(a - off, a - off + n),
+{
+    assert(write_into(d, off, b).subrange(a, a + n) =~= b.subrange(a - off, a - off + n));
+}
+
+// ------------------------------------------------------------- superblocks
+
+/// The 4 KiB manifest slot image of `s`.
+pub open spec fn slot_bytes(s: Superblock) -> Seq<u8> {
+    enc_superblock(s) + Seq::new((SB_SLOT - SB_SIZE) as nat, |i: int| 0u8)
+}
+
+/// Slot `k` of manifest image `m` holds a valid superblock `s`, in the slot
+/// its sequence number selects.
+pub open spec fn slot_sb(m: Seq<u8>, k: int, s: Superblock) -> bool {
+    &&& 0 <= k < 2
+    &&& m.len() >= (k + 1) * SB_SLOT
+    &&& s.seq % 2 == k
+    &&& m.subrange(k * SB_SLOT, k * SB_SLOT + SB_SIZE) == enc_superblock(s)
+}
+
+/// Manifest image `m` names `s`: recovery picks `s` from it (`s` is valid in
+/// its slot and the other slot holds nothing newer).
+pub open spec fn names_sb(m: Seq<u8>, s: Superblock) -> bool {
+    &&& slot_sb(m, (s.seq % 2) as int, s)
+    &&& forall|o: Superblock| #[trigger] slot_sb(m, 1 - (s.seq % 2) as int, o) ==> o.seq < s.seq
+}
+
+/// Files that superblock `s` needs: the manifest, its checkpoint, and every
+/// log generation from `log_gen` on.
+pub open spec fn named(s: Superblock, f: FileId) -> bool {
+    match f {
+        FileId::Manifest => true,
+        FileId::Ckpt(i) => i == s.ckpt_id,
+        FileId::Log(g) => g >= s.log_gen,
+    }
+}
+
+pub proof fn lemma_sb_layout(s: Superblock)
+    ensures
+        enc_superblock(s).len() == SB_SIZE,
+        enc_superblock(s).subrange(8, 16) == spec_u64_to_le_bytes(s.seq),
+        enc_superblock(s).subrange(16, 24) == spec_u64_to_le_bytes(s.ckpt_epoch),
+        enc_superblock(s).subrange(24, 32) == spec_u64_to_le_bytes(s.ckpt_id),
+        enc_superblock(s).subrange(32, 40) == spec_u64_to_le_bytes(s.ckpt_blocks),
+        enc_superblock(s).subrange(40, 48) == spec_u64_to_le_bytes(s.log_gen),
+{
+    let e = enc_superblock(s);
+    assert(sb_body(s).len() == 48);
+    assert(e.subrange(8, 16) =~= spec_u64_to_le_bytes(s.seq));
+    assert(e.subrange(16, 24) =~= spec_u64_to_le_bytes(s.ckpt_epoch));
+    assert(e.subrange(24, 32) =~= spec_u64_to_le_bytes(s.ckpt_id));
+    assert(e.subrange(32, 40) =~= spec_u64_to_le_bytes(s.ckpt_blocks));
+    assert(e.subrange(40, 48) =~= spec_u64_to_le_bytes(s.log_gen));
+}
+
+pub proof fn lemma_sb_inj(a: Superblock, b: Superblock)
+    requires
+        enc_superblock(a) == enc_superblock(b),
+    ensures
+        a == b,
+{
+    lemma_sb_layout(a);
+    lemma_sb_layout(b);
+    assert(spec_u64_from_le_bytes(spec_u64_to_le_bytes(a.seq)) == a.seq);
+    assert(spec_u64_from_le_bytes(spec_u64_to_le_bytes(b.seq)) == b.seq);
+    assert(spec_u64_from_le_bytes(spec_u64_to_le_bytes(a.ckpt_epoch)) == a.ckpt_epoch);
+    assert(spec_u64_from_le_bytes(spec_u64_to_le_bytes(b.ckpt_epoch)) == b.ckpt_epoch);
+    assert(spec_u64_from_le_bytes(spec_u64_to_le_bytes(a.ckpt_id)) == a.ckpt_id);
+    assert(spec_u64_from_le_bytes(spec_u64_to_le_bytes(b.ckpt_id)) == b.ckpt_id);
+    assert(spec_u64_from_le_bytes(spec_u64_to_le_bytes(a.ckpt_blocks)) == a.ckpt_blocks);
+    assert(spec_u64_from_le_bytes(spec_u64_to_le_bytes(b.ckpt_blocks)) == b.ckpt_blocks);
+    assert(spec_u64_from_le_bytes(spec_u64_to_le_bytes(a.log_gen)) == a.log_gen);
+    assert(spec_u64_from_le_bytes(spec_u64_to_le_bytes(b.log_gen)) == b.log_gen);
+}
+
+/// A superblock whose encoding has zero bytes 8..16 has sequence number 0.
+pub proof fn lemma_sb_zero_seq(s: Superblock)
+    requires
+        enc_superblock(s).subrange(8, 16) == Seq::new(8, |i: int| 0u8),
+    ensures
+        s.seq == 0,
+{
+    lemma_sb_layout(s);
+    spec_u64_to_le_bytes_to_open(s.seq);
+    let x = s.seq;
+    let o = spec_u64_to_le_bytes_open(x);
+    assert(o[0] == 0u8 && o[1] == 0u8 && o[2] == 0u8 && o[3] == 0u8);
+    assert(o[4] == 0u8 && o[5] == 0u8 && o[6] == 0u8 && o[7] == 0u8);
+    assert(x == 0) by (bit_vector)
+        requires
+            (x & 0xff) as u8 == 0u8,
+            ((x >> 8) & 0xff) as u8 == 0u8,
+            ((x >> 16) & 0xff) as u8 == 0u8,
+            ((x >> 24) & 0xff) as u8 == 0u8,
+            ((x >> 32) & 0xff) as u8 == 0u8,
+            ((x >> 40) & 0xff) as u8 == 0u8,
+            ((x >> 48) & 0xff) as u8 == 0u8,
+            ((x >> 56) & 0xff) as u8 == 0u8,
+    ;
+}
+
+/// Exec: the slot image of `s`.
+pub fn slot_image(s: &Superblock) -> (v: Vec<u8>)
+    ensures
+        v@ == slot_bytes(*s),
+{
+    let mut v = encode_superblock(s);
+    proof {
+        lemma_sb_layout(*s);
+    }
+    v.resize(SB_SLOT, 0u8);
+    assert(v@ =~= slot_bytes(*s));
+    v
+}
+
+} // verus!

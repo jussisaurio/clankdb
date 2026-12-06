@@ -47,8 +47,10 @@ drive them. The status is in brackets; BACKLOG.md has the work.
 
 1. **Durability.** After any crash that `crash_ok` allows, recovery yields
    a prefix of the commit history that contains every acknowledged commit.
-   [Proven for the kernels: `recover`, the superblock pick, the codec. The
-   writer, checkpointer and recovery machines are in progress.]
+   [Proven for the kernels (`recover`, the superblock codec, framing) and
+   for each durability machine on its own (P1–P5 below). Open: the
+   composition of writer and checkpointer, and the end-to-end theorem over
+   the disk model (P6).]
 2. **Serializability.** The committed history equals `decisions` over the
    arrival order, and `theorem_serializable` holds for it. [Proven for the
    kernel. The read-set hypothesis is established by the glue.]
@@ -69,11 +71,12 @@ drive them. The status is in brackets; BACKLOG.md has the work.
             │ commit pipeline: committer thread ─▶ log thread (group commit) ─▶ publish │
             │ durability: MANIFEST, log.<g>, ckpt.<i>, recovery, checkpoints, Vfs      │
             └──────────────────────────────────────────────────────────────────────────┘
-  verified:   clank-exec   eval, select, split_key_range, aggregates, join, DISTINCT
-              clank-store  PAX leaves, persistent COW B+tree
-              clank-txn    validate_batch, coalesce, theorem_serializable
-              clank-wal    record codec, block framing, recover, superblock
-              clank-spec   Val/Value, entries + apply_ops, catalog, keys
+  verified:   clank-exec     eval, select, split_key_range, aggregates, join, DISTINCT
+              clank-store    PAX leaves, persistent COW B+tree
+              clank-txn      validate_batch, coalesce, theorem_serializable
+              clank-durable  log writer, checkpointer, recovery (sans-I/O machines)
+              clank-wal      record codec, block framing, recover, superblock
+              clank-spec     Val/Value, entries + apply_ops, catalog, keys
 ```
 
 ### Storage (`clank-store`)
@@ -116,10 +119,10 @@ transactions serially, in batch order, on the latest state. Its hypothesis is
 that each transaction's writes depend only on keys inside its read ranges;
 the engine meets it by recording every scanned range (trust ledger).
 
-### Durability (`clank-wal` + `durability.rs`, `commit.rs`)
+### Durability (`clank-wal`, `clank-durable`; drivers `durability.rs`, `commit.rs`)
 
 Files in one directory: `MANIFEST` (two 4 KiB superblock slots, the valid one
-with the higher sequence wins: `pick_superblock`), log generations `log.<g>`
+with the higher sequence wins: `recovery::pick`), log generations `log.<g>`
 (4 KiB blocks, append-only, each epoch record framed with CRC32C, generation
 and position), and checkpoints `ckpt.<i>` (full state, framed like a log).
 
@@ -128,22 +131,42 @@ The log thread writes each epoch batch and makes it durable with one fsync
 transactions acknowledged, so no reader observes state a crash could lose.
 Recovery is a pure function of the directory: `recover` is proven to return a
 prefix of the logged records that contains every durable record, under
-`crash_ok`. Invariants the driver maintains:
+`crash_ok`.
 
-1. A recovered generation is never appended to; recovery starts a new one.
-2. Generations are created in order and the directory is synced before the
-   first record, so live generations are a contiguous range.
-3. Epoch numbers are contiguous across checkpoint and logs; a gap or repeat
-   is corruption, never skipped.
-4. A checkpoint is fully synced before the manifest names it; unnamed files
-   are garbage and are removed on open.
-5. Any I/O error poisons the database (fail-stop); nothing is retried.
+The protocol is three sans-I/O machines in `clank-durable`: the log
+writer, the checkpointer and recovery. Each takes events (I/O results,
+epochs, requests) and returns one command at a time (`Io`, publish, ack,
+replay). The drivers in `crates/clank` only execute the commands against
+the `Vfs` (`durability::Files`). Each machine records a ghost trace of what
+it emitted and what it was told, and proves that every step keeps a safety
+predicate over that trace and over the abstract disk the trace produces
+(`DiskM`: per file, the data, the durable contents and the pending writes;
+the directory entries, the durable entries, and removed entries a crash
+can bring back):
 
-*In progress:* these invariants are currently maintained by driver code that
-interleaves I/O with logic. They are being moved into sans-I/O state machines
-(`step(event) -> commands`) whose properties (ack ⇒ durable, append-only,
-fail-stop, checkpoint/manifest ordering, recovery contiguity) are proven in
-Verus, with thin drivers executing the commands against the `Vfs`.
+* **P1, ack ⇒ durable.** `Publish(e)` and `Ack(e)` happen only when every
+  generation of this writer is durable with exactly the frames of all its
+  payloads.
+* **P2, append-only.** Blocks are numbered from 0 per generation, epochs
+  are contiguous, and a write starts at the end of the file's contents. The
+  writer writes only its own generation and creates only the next one,
+  after a directory sync.
+* **P3, fail-stop.** After a failure, nothing is issued, framed,
+  published or acknowledged.
+* **P4, checkpoint order.** The manifest is written only when the
+  checkpoint file is durable with exactly the image. A file is removed only
+  when the manifest durably names a superblock that does not name it.
+* **P5, recovery.** The directory is listed first and synced before
+  anything is created. The checkpoint is replayed first, with the
+  manifest's block count, then logs `log_gen, log_gen+1, ...` with
+  contiguous epochs; anything else is corruption. The new generation is
+  past every listed one, so recovery never appends to a generation that
+  existed. Nothing is assumed about the directory before recovery.
+
+Writing these proofs found a crash bug in the old driver: a process crash
+during init or rotation, then a power loss after the restart, could leave a
+durable log name and no durable manifest. Recovery now syncs the directory
+right after it lists it.
 
 ### Memory limits (planned)
 
@@ -227,9 +250,10 @@ evaluating it as a residual on all pairs.
 | `clank-spec`  |  30 | value model, `apply_ops`, catalog and key lemmas                              |
 | `clank-store` | 126 | PAX leaf and COW B+tree refine `entries`/`apply_ops`/`entries_in_range`       |
 | `clank-txn`   |  73 | `validate_batch`, `coalesce`, `theorem_serializable`                          |
-| `clank-wal`   | 126 | codec round-trip, block framing, `recover` under `crash_ok`, superblock pick  |
+| `clank-wal`   | 125 | codec round-trip, block framing, `recover` under `crash_ok`, superblock codec |
+| `clank-durable` | 117 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model |
 | `clank-exec`  | 274 | `eval`, `select`, `pred_exec`, `split_key_range`, `lemma_split_restrict`, aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation without GROUP BY (`scalar_agg_*`, `lemma_scalar_merge`, `lemma_scalar_columns`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound` |
-| **total**     | **629** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
+| **total**     | **745** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
 
 Run `cargo verus verify` in a crate directory (Verus at
 `~/.local/verus/verus-arm64-macos`, vstd pinned in the workspace manifest).
@@ -237,6 +261,9 @@ Run `cargo verus verify` in a crate directory (Verus at
 ## Testing
 
 * **Verification**: see above.
+* **Machine crashes** (`crates/durable/tests/machines.rs`): every crash
+  point of small schedules, every crash image the disk model allows at each,
+  and every I/O error, run through the machines and recovery.
 * **Crash recovery** (`tests/crash.rs`): a deterministic simulated file system
   (`SimVfs`) that loses or tears un-synced writes at random crash points;
   after every crash the database must open without reporting corruption and
@@ -323,7 +350,9 @@ Two `external_body` items:
 3. the device does not invent a block valid for the current generation and
    position (fresh generations; no CRC32C collision on a torn block);
 4. records are encodable and the log fits in `u64` block numbers.
-Also: the OS honours `F_FULLFSYNC`/`fdatasync` and directory fsync.
+Also: the OS honours `F_FULLFSYNC`/`fdatasync` and directory fsync, and a
+real file system behaves as the `DiskM` model says (including: a failed
+operation has no effect).
 
 **Unverified engine glue** (`crates/clank`):
 * SQL binding and planning, including the join planning rule above (a prose
@@ -342,8 +371,13 @@ Also: the OS honours `F_FULLFSYNC`/`fdatasync` and directory fsync.
 * read-set recording in `Txn` — the well-formedness hypothesis of
   `theorem_serializable` (every key a transaction's writes depend on lies in
   a recorded read range);
-* the commit pipeline and durability driver (being replaced by verified
-  sans-I/O state machines);
+* the commit pipeline (the committer is not a machine yet);
+* the durability drivers: the `FileId` ↔ file name mapping, and that each
+  `Io` command is executed as issued and its result reported truthfully (a
+  complete listing; a read returns the page-cache contents);
+* `checkpoint_image` and `apply_log_ops`;
+* that the log writer and the checkpointer together keep each other's
+  start conditions (prose; P6);
 * `Vfs` implementations.
 
 **Verified kernels with open obligations:**

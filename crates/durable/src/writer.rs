@@ -1,0 +1,1080 @@
+//! The log writer: group commit, rotation, publish/ack after durability,
+//! fail-stop.
+//!
+//! Events: `commit` (a committed epoch's payload), `flush` (the queue ran
+//! dry), `rotate`, `poison` (the database failed elsewhere), `io_done` (the
+//! result of the last IO command) and `next` (a non-IO command was carried
+//! out). Each returns the next command. One IO command is outstanding at a
+//! time. A batch is one `WriteAt` of every frame since the last batch,
+//! then one `Sync`, then `Publish(e)` and `Ack(e)` for the newest epoch `e`.
+//! A batch starts early when the buffer reaches `MAX_WRITE` bytes.
+//!
+//! Rotation to generation `g + 1` (only when nothing is buffered):
+//! `Create(log g+1)`, `Sync(log g+1)` (so an earlier file of that name
+//! cannot survive a crash), `SyncDir`, then `Rotated(g + 1)`.
+//!
+//! After the first failed IO, external poison or protocol misuse, the
+//! machine only answers `Fail`.
+use crate::model::*;
+use clank_wal::*;
+use vstd::prelude::*;
+
+verus! {
+
+broadcast use clank_wal::codec::le::group_le;
+
+/// A batch starts as soon as this many bytes are buffered.
+pub const MAX_WRITE: usize = 32 << 20;
+
+/// Block numbers stay below this, so byte offsets fit in `u64`.
+pub const MAX_BLOCKS: u64 = 0x0000_1000_0000_0000;
+
+pub enum WFail {
+    /// An IO command failed.
+    Io,
+    /// The writer failed earlier, or was poisoned.
+    Poisoned,
+    /// An event out of protocol (a driver bug).
+    Protocol,
+}
+
+pub enum WCmd {
+    /// Nothing to do until the next event.
+    Idle,
+    Io(Io),
+    /// Every epoch up to this one is durable: publish its state.
+    Publish(u64),
+    /// Acknowledge every commit up to this epoch.
+    Ack(u64),
+    /// The log continues in this generation.
+    Rotated(u64),
+    Fail(WFail),
+}
+
+pub enum WPhase {
+    Idle,
+    Write,
+    Sync,
+    Ack,
+    RotCreate,
+    RotSync,
+    RotSyncDir,
+}
+
+// ------------------------------------------------------------- trace folds
+
+/// The payloads framed into generation `g` so far.
+pub open spec fn pays(t: Seq<Fact>, g: u64) -> Seq<Seq<u8>>
+    decreases t.len(),
+{
+    if t.len() == 0 {
+        Seq::empty()
+    } else {
+        let p = pays(t.drop_last(), g);
+        match t.last() {
+            Fact::Framed(_, g2, _, pl) => if g2 == g {
+                p.push(pl)
+            } else {
+                p
+            },
+            _ => p,
+        }
+    }
+}
+
+/// The newest epoch framed (`e0` if none).
+pub open spec fn last_epoch(e0: u64, t: Seq<Fact>) -> u64
+    decreases t.len(),
+{
+    if t.len() == 0 {
+        e0
+    } else {
+        match t.last() {
+            Fact::Framed(e, _, _, _) => e,
+            _ => last_epoch(e0, t.drop_last()),
+        }
+    }
+}
+
+/// The generation being written (`g0` until the first rotation).
+pub open spec fn cur_gen(g0: u64, t: Seq<Fact>) -> u64
+    decreases t.len(),
+{
+    if t.len() == 0 {
+        g0
+    } else {
+        match t.last() {
+            Fact::Rotated(g) => g,
+            _ => cur_gen(g0, t.drop_last()),
+        }
+    }
+}
+
+/// Log generation `h` survives a crash with exactly the frames of every
+/// payload given for it: the file and its directory entry are durable and
+/// the file's durable contents are those frames.
+pub open spec fn log_durable(d: DiskM, t: Seq<Fact>, h: u64) -> bool {
+    &&& d.files.contains_key(FileId::Log(h))
+    &&& d.dnames.contains(FileId::Log(h))
+    &&& d.files[FileId::Log(h)].durable == flatten(pl_blocks(h, pays(t, h)))
+}
+
+/// What the writer needs at the start: its first generation exists, is
+/// empty (also durably), and its directory entry is durable.
+pub open spec fn writer_start(d: DiskM, g: u64) -> bool {
+    &&& d.files.contains_key(FileId::Log(g))
+    &&& d.dnames.contains(FileId::Log(g))
+    &&& d.files[FileId::Log(g)].data == Seq::<u8>::empty()
+    &&& d.files[FileId::Log(g)].durable == Seq::<u8>::empty()
+}
+
+/// THE LOG WRITER'S SAFETY PROPERTIES. Fact `x` may follow trace `t`, for
+/// a writer that started on disk `d0` with generation `g0` after epoch `e0`.
+///
+/// P1 (ack/publish => durable): `Publish(e)`/`Ack(e)` names the newest
+///   framed epoch, and every generation from `g0` to the current one is
+///   durable with exactly the frames of all its payloads (`log_durable`).
+/// P2 (append-only, contiguous): `Framed` numbers blocks contiguously from
+///   0 per generation (as `pl_blocks`, i.e. as `frame_record` with
+///   consecutive first blocks) and epochs contiguously from `e0 + 1`. A
+///   `WriteAt` goes only to the current generation, starts at the end of
+///   the file's current contents, which is a whole-payload prefix of the
+///   framed log, and extends it to exactly the framed log. Only generation
+///   `g0` or one created and directory-synced by the writer is written.
+///   Only the next generation is created; nothing is removed, read or
+///   listed. `Rotated(g)` only when `g` is the next generation, created,
+///   directory-synced and durably empty.
+/// P3 (fail-stop): no IO is issued, nothing framed, published, acked or
+///   rotated after a failure (`failed`).
+pub open spec fn writer_ok(d0: DiskM, g0: u64, e0: u64, t: Seq<Fact>, x: Fact) -> bool {
+    let d = disk_of(d0, t);
+    let g = cur_gen(g0, t);
+    let p = pays(t, g);
+    match x {
+        Fact::Issue(io) => !failed(t) && match io {
+            IoV::WriteAt(f, off, b) => {
+                &&& f == FileId::Log(g)
+                &&& g0 <= g
+                &&& (g != g0 ==> created_synced(t, f))
+                &&& d.files.contains_key(f)
+                &&& exists|k: int|
+                    #![trigger p.take(k)]
+                    0 <= k <= p.len() && d.files[f].data == flatten(pl_blocks(g, p.take(k))) && off
+                        == BLOCK_SIZE * pl_blocks(g, p.take(k)).len()
+                &&& d.files[f].data + b == flatten(pl_blocks(g, p))
+            },
+            IoV::Sync(f) => f == FileId::Log(g) || (g < u64::MAX && f == FileId::Log((g + 1) as u64)),
+            IoV::Create(f) => g < u64::MAX && f == FileId::Log((g + 1) as u64),
+            IoV::SyncDir => true,
+            _ => false,
+        },
+        Fact::Framed(e, g2, b, _) => {
+            &&& !failed(t)
+            &&& g2 == g
+            &&& b == pl_blocks(g, p).len()
+            &&& e == last_epoch(e0, t) + 1
+        },
+        Fact::Publish(e) => {
+            &&& !failed(t)
+            &&& e == last_epoch(e0, t)
+            &&& forall|h: u64| g0 <= h <= g ==> #[trigger] log_durable(d, t, h)
+        },
+        Fact::Ack(e) => {
+            &&& !failed(t)
+            &&& e == last_epoch(e0, t)
+            &&& forall|h: u64| g0 <= h <= g ==> #[trigger] log_durable(d, t, h)
+        },
+        Fact::Rotated(g2) => {
+            &&& !failed(t)
+            &&& g < u64::MAX
+            &&& g2 == g + 1
+            &&& created_synced(t, FileId::Log(g2))
+            &&& log_durable(d, t, g2)
+            &&& d.files[FileId::Log(g2)].data == Seq::<u8>::empty()
+        },
+        Fact::Done(_, _) => true,
+        Fact::Poisoned => true,
+        Fact::Fail => true,
+        _ => false,
+    }
+}
+
+pub open spec fn wq(d0: DiskM, g0: u64, e0: u64) -> spec_fn(Seq<Fact>, Fact) -> bool {
+    |t: Seq<Fact>, x: Fact| writer_ok(d0, g0, e0, t, x)
+}
+
+/// The returned command is the newest fact of the trace.
+pub open spec fn w_cmd_ok(t: Seq<Fact>, c: WCmd) -> bool {
+    match c {
+        WCmd::Idle => true,
+        WCmd::Io(io) => t.len() > 0 && t.last() == Fact::Issue(io@),
+        WCmd::Publish(e) => t.len() > 0 && t.last() == Fact::Publish(e),
+        WCmd::Ack(e) => t.len() > 0 && t.last() == Fact::Ack(e),
+        WCmd::Rotated(g) => t.len() > 0 && t.last() == Fact::Rotated(g),
+        WCmd::Fail(_) => failed(t),
+    }
+}
+
+proof fn lemma_push(d0: DiskM, g0: u64, e0: u64, t: Seq<Fact>, x: Fact)
+    ensures
+        disk_of(d0, t.push(x)) == (match x {
+            Fact::Done(io, r) => io_effect(disk_of(d0, t), io, r),
+            _ => disk_of(d0, t),
+        }),
+        cur_gen(g0, t.push(x)) == (match x {
+            Fact::Rotated(g) => g,
+            _ => cur_gen(g0, t),
+        }),
+        last_epoch(e0, t.push(x)) == (match x {
+            Fact::Framed(e, _, _, _) => e,
+            _ => last_epoch(e0, t),
+        }),
+        forall|h: u64|
+            #[trigger] pays(t.push(x), h) == (match x {
+                Fact::Framed(_, g2, _, pl) => if g2 == h {
+                    pays(t, h).push(pl)
+                } else {
+                    pays(t, h)
+                },
+                _ => pays(t, h),
+            }),
+        failed(t.push(x)) == (failed(t) || is_failure(x)),
+{
+    assert(t.push(x).drop_last() =~= t);
+    lemma_disk_push(d0, t, x);
+    lemma_failed_push(t, x);
+    assert forall|h: u64|
+        #[trigger] pays(t.push(x), h) == (match x {
+            Fact::Framed(_, g2, _, pl) => if g2 == h {
+                pays(t, h).push(pl)
+            } else {
+                pays(t, h)
+            },
+            _ => pays(t, h),
+        }) by {
+        assert(t.push(x).drop_last() =~= t);
+    }
+}
+
+/// The log writer: group commit, rotation, publish/ack after durability.
+// The ghost fields are erased (never read) in plain rustc builds.
+#[allow(dead_code)]
+pub struct LogWriter {
+    gen: u64,
+    /// Blocks framed in `gen`.
+    next_block: u64,
+    /// Blocks written to `gen`.
+    flushed: u64,
+    /// Newest epoch framed.
+    epoch: u64,
+    /// Frames not yet written.
+    buf: Vec<u8>,
+    dirty: bool,
+    failed: bool,
+    phase: WPhase,
+    target: u64,
+    trace: Ghost<Seq<Fact>>,
+    d0: Ghost<DiskM>,
+    g0: Ghost<u64>,
+    e0: Ghost<u64>,
+    /// The outstanding IO command.
+    io: Ghost<IoV>,
+    /// Payloads of `gen` written / synced.
+    nw: Ghost<nat>,
+    ns: Ghost<nat>,
+    /// Where the rotation target's creation completed.
+    cidx: Ghost<int>,
+}
+
+impl LogWriter {
+    pub closed spec fn trace(&self) -> Seq<Fact> {
+        self.trace@
+    }
+
+    pub closed spec fn d0(&self) -> DiskM {
+        self.d0@
+    }
+
+    pub closed spec fn g0(&self) -> u64 {
+        self.g0@
+    }
+
+    pub closed spec fn e0(&self) -> u64 {
+        self.e0@
+    }
+
+    closed spec fn base_inv(&self) -> bool {
+        let t = self.trace@;
+        &&& every(t, wq(self.d0@, self.g0@, self.e0@))
+        &&& self.gen == cur_gen(self.g0@, t)
+        &&& self.epoch == last_epoch(self.e0@, t)
+        &&& self.failed == failed(t)
+        &&& self.g0@ <= self.gen
+        &&& forall|h: u64| h > self.gen ==> #[trigger] pays(t, h) == Seq::<Seq<u8>>::empty()
+    }
+
+    closed spec fn live_inv(&self) -> bool {
+        let t = self.trace@;
+        let d = disk_of(self.d0@, t);
+        let g = self.gen;
+        let p = pays(t, g);
+        let f = FileId::Log(g);
+        &&& self.next_block == pl_blocks(g, p).len()
+        &&& self.next_block <= MAX_BLOCKS
+        &&& self.nw@ <= p.len()
+        &&& self.ns@ <= self.nw@
+        &&& d.files.contains_key(f)
+        &&& d.dnames.contains(f)
+        &&& d.files[f].data == flatten(pl_blocks(g, p.take(self.nw@ as int)))
+        &&& d.files[f].durable == flatten(pl_blocks(g, p.take(self.ns@ as int)))
+        &&& self.flushed == pl_blocks(g, p.take(self.nw@ as int)).len()
+        &&& self.dirty == (self.nw@ < p.len())
+        &&& forall|h: u64| self.g0@ <= h < g ==> #[trigger] log_durable(d, t, h)
+        &&& (g != self.g0@ ==> created_synced(t, f))
+        &&& self.phase_inv()
+    }
+
+    closed spec fn phase_inv(&self) -> bool {
+        let t = self.trace@;
+        let d = disk_of(self.d0@, t);
+        let g = self.gen;
+        let p = pays(t, g);
+        let f = FileId::Log(g);
+        let tf = FileId::Log(self.target);
+        match self.phase {
+            WPhase::Idle => self.ns@ == self.nw@ && d.files[f].data + self.buf@ == flatten(pl_blocks(g, p)),
+            WPhase::Write => {
+                &&& self.ns@ == self.nw@
+                &&& self.nw@ < p.len()
+                &&& self.buf@.len() == 0
+                &&& t.len() > 0
+                &&& t.last() == Fact::Issue(self.io@)
+                &&& self.io@ matches IoV::WriteAt(wf, off, b) && wf == f && off == BLOCK_SIZE * self.flushed
+                    && d.files[f].data + b == flatten(pl_blocks(g, p))
+            },
+            WPhase::Sync => {
+                &&& self.nw@ == p.len()
+                &&& self.buf@.len() == 0
+                &&& t.len() > 0
+                &&& t.last() == Fact::Issue(self.io@)
+                &&& self.io@ == IoV::Sync(f)
+            },
+            WPhase::Ack => self.ns@ == self.nw@ && self.nw@ == p.len() && self.buf@.len() == 0,
+            WPhase::RotCreate => {
+                &&& self.ns@ == self.nw@
+                &&& self.nw@ == p.len()
+                &&& self.buf@.len() == 0
+                &&& g < u64::MAX
+                &&& self.target == g + 1
+                &&& t.len() > 0
+                &&& t.last() == Fact::Issue(self.io@)
+                &&& self.io@ == IoV::Create(tf)
+            },
+            WPhase::RotSync => {
+                &&& self.ns@ == self.nw@
+                &&& self.nw@ == p.len()
+                &&& self.buf@.len() == 0
+                &&& g < u64::MAX
+                &&& self.target == g + 1
+                &&& t.len() > 0
+                &&& t.last() == Fact::Issue(self.io@)
+                &&& self.io@ == IoV::Sync(tf)
+                &&& 0 <= self.cidx@ < t.len()
+                &&& t[self.cidx@] == Fact::Done(IoV::Create(tf), ResV::Ok)
+                &&& d.files.contains_key(tf)
+                &&& d.files[tf].data == Seq::<u8>::empty()
+            },
+            WPhase::RotSyncDir => {
+                &&& self.ns@ == self.nw@
+                &&& self.nw@ == p.len()
+                &&& self.buf@.len() == 0
+                &&& g < u64::MAX
+                &&& self.target == g + 1
+                &&& t.len() > 0
+                &&& t.last() == Fact::Issue(self.io@)
+                &&& self.io@ == IoV::SyncDir
+                &&& 0 <= self.cidx@ < t.len()
+                &&& t[self.cidx@] == Fact::Done(IoV::Create(tf), ResV::Ok)
+                &&& d.files.contains_key(tf)
+                &&& d.files[tf].data == Seq::<u8>::empty()
+                &&& d.files[tf].durable == Seq::<u8>::empty()
+            },
+        }
+    }
+
+    pub closed spec fn inv(&self) -> bool {
+        &&& self.base_inv()
+        &&& !self.failed ==> self.live_inv()
+    }
+
+    /// The writer's safety properties hold for everything it has done.
+    pub proof fn lemma_safe(&self)
+        requires
+            self.inv(),
+        ensures
+            every(self.trace(), wq(self.d0(), self.g0(), self.e0())),
+    {
+    }
+
+    /// Start writing generation `gen` (created, empty and directory-synced)
+    /// after epoch `epoch`.
+    pub fn new(gen: u64, epoch: u64, d0: Ghost<DiskM>) -> (w: Self)
+        requires
+            writer_start(d0@, gen),
+        ensures
+            w.inv(),
+            w.trace() == Seq::<Fact>::empty(),
+            w.d0() == d0@,
+            w.g0() == gen,
+            w.e0() == epoch,
+    {
+        let w = LogWriter {
+            gen,
+            next_block: 0,
+            flushed: 0,
+            epoch,
+            buf: Vec::new(),
+            dirty: false,
+            failed: false,
+            phase: WPhase::Idle,
+            target: 0,
+            trace: Ghost(Seq::empty()),
+            d0,
+            g0: Ghost(gen),
+            e0: Ghost(epoch),
+            io: Ghost(IoV::SyncDir),
+            nw: Ghost(0),
+            ns: Ghost(0),
+            cidx: Ghost(0),
+        };
+        proof {
+            let t = Seq::<Fact>::empty();
+            assert(Seq::<Seq<u8>>::empty().take(0) =~= Seq::<Seq<u8>>::empty());
+            assert(flatten(Seq::<Seq<u8>>::empty()) + w.buf@ =~= Seq::<u8>::empty());
+        }
+        w
+    }
+
+    /// The generation being written.
+    pub fn gen(&self) -> (g: u64)
+        ensures
+            self.inv() ==> g == cur_gen(self.g0(), self.trace()),
+    {
+        self.gen
+    }
+
+    /// Newest epoch framed.
+    pub fn epoch(&self) -> (e: u64)
+        ensures
+            self.inv() ==> e == last_epoch(self.e0(), self.trace()),
+    {
+        self.epoch
+    }
+
+    /// The writer has stopped (fail-stop).
+    pub fn is_failed(&self) -> (b: bool)
+        ensures
+            self.inv() ==> b == failed(self.trace()),
+    {
+        self.failed
+    }
+
+    /// Return the buffer of a completed write for reuse.
+    pub fn recycle(&mut self, v: Vec<u8>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).trace() == old(self).trace(),
+            final(self).d0() == old(self).d0(),
+            final(self).g0() == old(self).g0(),
+            final(self).e0() == old(self).e0(),
+    {
+        if self.buf.is_empty() {
+            let mut v = v;
+            v.clear();
+            self.buf = v;
+            proof {
+                if !self.failed {
+                    match self.phase {
+                        WPhase::Idle => {
+                            let t = self.trace@;
+                            let d = disk_of(self.d0@, t);
+                            assert(d.files[FileId::Log(self.gen)].data + self.buf@ =~= d.files[FileId::Log(
+                                self.gen,
+                            )].data);
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+    }
+
+    proof fn lemma_take_all(p: Seq<Seq<u8>>)
+        ensures
+            p.take(p.len() as int) == p,
+    {
+        assert(p.take(p.len() as int) =~= p);
+    }
+
+    /// Append `x` to the trace (it must satisfy the safety properties).
+    fn push(&mut self, Ghost(x): Ghost<Fact>, fail: bool)
+        requires
+            old(self).base_inv(),
+            writer_ok(old(self).d0@, old(self).g0@, old(self).e0@, old(self).trace@, x),
+            !(x is Rotated),
+            !(x is Framed),
+            fail == is_failure(x),
+        ensures
+            final(self).trace@ == old(self).trace@.push(x),
+            final(self).failed == (old(self).failed || is_failure(x)),
+            final(self).gen == old(self).gen,
+            final(self).epoch == old(self).epoch,
+            final(self).next_block == old(self).next_block,
+            final(self).flushed == old(self).flushed,
+            final(self).buf == old(self).buf,
+            final(self).dirty == old(self).dirty,
+            final(self).phase == old(self).phase,
+            final(self).target == old(self).target,
+            final(self).d0 == old(self).d0,
+            final(self).g0 == old(self).g0,
+            final(self).e0 == old(self).e0,
+            final(self).io == old(self).io,
+            final(self).nw == old(self).nw,
+            final(self).ns == old(self).ns,
+            final(self).cidx == old(self).cidx,
+            final(self).base_inv(),
+            disk_of(final(self).d0@, final(self).trace@) == (match x {
+                Fact::Done(io, r) => io_effect(disk_of(old(self).d0@, old(self).trace@), io, r),
+                _ => disk_of(old(self).d0@, old(self).trace@),
+            }),
+            forall|h: u64| #[trigger] pays(final(self).trace@, h) == pays(old(self).trace@, h),
+    {
+        proof {
+            lemma_push(self.d0@, self.g0@, self.e0@, self.trace@, x);
+            lemma_every_push(self.trace@, x, wq(self.d0@, self.g0@, self.e0@));
+        }
+        self.trace = Ghost(self.trace@.push(x));
+        if fail {
+            self.failed = true;
+        }
+    }
+
+    /// Fail on a protocol violation.
+    fn fail_protocol(&mut self) -> (c: WCmd)
+        requires
+            old(self).inv(),
+            !old(self).failed,
+        ensures
+            final(self).inv(),
+            old(self).trace().is_prefix_of(final(self).trace()),
+            final(self).d0() == old(self).d0(),
+            final(self).g0() == old(self).g0(),
+            final(self).e0() == old(self).e0(),
+            w_cmd_ok(final(self).trace(), c),
+    {
+        self.push(Ghost(Fact::Fail), true);
+        proof {
+            assert(failed(self.trace@)) by {
+                assert(is_failure(self.trace@[self.trace@.len() - 1]));
+            }
+        }
+        WCmd::Fail(WFail::Protocol)
+    }
+
+    /// Hand every buffered frame to one write.
+    fn start_flush(&mut self) -> (c: WCmd)
+        requires
+            old(self).inv(),
+            !old(self).failed,
+            old(self).phase is Idle,
+            old(self).dirty,
+        ensures
+            final(self).inv(),
+            old(self).trace().is_prefix_of(final(self).trace()),
+            final(self).d0() == old(self).d0(),
+            final(self).g0() == old(self).g0(),
+            final(self).e0() == old(self).e0(),
+            w_cmd_ok(final(self).trace(), c),
+    {
+        let ghost t = self.trace@;
+        let ghost d = disk_of(self.d0@, t);
+        let ghost g = self.gen;
+        let ghost p = pays(t, g);
+        let mut bytes: Vec<u8> = Vec::new();
+        core::mem::swap(&mut bytes, &mut self.buf);
+        proof {
+            lemma_pl_prefix(g, p, self.nw@ as int);
+            assert(self.flushed * 4096 <= MAX_BLOCKS * 4096) by (nonlinear_arith)
+                requires
+                    self.flushed <= MAX_BLOCKS,
+            ;
+        }
+        let off = self.flushed * (BLOCK_SIZE as u64);
+        let io = Io::WriteAt(FileId::Log(self.gen), off, bytes);
+        let ghost x = Fact::Issue(io@);
+        proof {
+            let k = self.nw@ as int;
+            assert(0 <= k <= p.len() && d.files[FileId::Log(g)].data == flatten(pl_blocks(g, p.take(k))) && off
+                == BLOCK_SIZE * pl_blocks(g, p.take(k)).len());
+            assert(writer_ok(self.d0@, self.g0@, self.e0@, t, x));
+        }
+        self.push(Ghost(x), false);
+        self.phase = WPhase::Write;
+        self.io = Ghost(io@);
+        proof {
+            let t2 = self.trace@;
+            assert(disk_of(self.d0@, t2) == d);
+            assert(pays(t2, g) == p);
+            assert(self.buf@.len() == 0);
+            assert(t2.last() == Fact::Issue(self.io@));
+            assert forall|h: u64| self.g0@ <= h < g implies #[trigger] log_durable(d, t2, h) by {
+                assert(log_durable(d, t, h));
+                assert(pays(t2, h) == pays(t, h));
+            }
+            if g != self.g0@ {
+                lemma_created_synced_push(t, x, FileId::Log(g));
+            }
+            assert(self.phase_inv());
+        }
+        WCmd::Io(io)
+    }
+
+    /// A committed epoch: frame its payload into the buffer. Starts a batch
+    /// when the buffer is full.
+    pub fn commit(&mut self, e: u64, payload: &[u8]) -> (c: WCmd)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            old(self).trace().is_prefix_of(final(self).trace()),
+            final(self).d0() == old(self).d0(),
+            final(self).g0() == old(self).g0(),
+            final(self).e0() == old(self).e0(),
+            w_cmd_ok(final(self).trace(), c),
+    {
+        if self.failed {
+            return WCmd::Fail(WFail::Poisoned);
+        }
+        let idle = matches!(self.phase, WPhase::Idle);
+        let len = payload.len() as u64;
+        if !idle || self.epoch == u64::MAX || e != self.epoch + 1 || len >= MAX_BLOCKS || self.next_block
+            >= MAX_BLOCKS - len {
+            return self.fail_protocol();
+        }
+        let ghost t = self.trace@;
+        let ghost d = disk_of(self.d0@, t);
+        let ghost g = self.gen;
+        let ghost p = pays(t, g);
+        let ghost x = Fact::Framed(e, self.gen, self.next_block, payload@);
+        let ghost old_buf = self.buf@;
+        proof {
+            lemma_nblocks_le(payload@.len());
+            assert(writer_ok(self.d0@, self.g0@, self.e0@, t, x));
+            lemma_push(self.d0@, self.g0@, self.e0@, t, x);
+            lemma_every_push(t, x, wq(self.d0@, self.g0@, self.e0@));
+        }
+        let n = frame_record(self.gen, self.next_block, payload, &mut self.buf);
+        self.trace = Ghost(self.trace@.push(x));
+        self.next_block += n;
+        self.epoch = e;
+        self.dirty = true;
+        proof {
+            let t2 = self.trace@;
+            let p2 = pays(t2, g);
+            assert(p2 == p.push(payload@));
+            assert(disk_of(self.d0@, t2) == d);
+            lemma_pl_push(g, p, payload@);
+            let fr = frame(g, pl_blocks(g, p).len(), payload@);
+            lemma_frame_blocks(g, pl_blocks(g, p).len(), payload@);
+            lemma_flatten_cat(pl_blocks(g, p), fr);
+            assert(p2.take(self.nw@ as int) =~= p.take(self.nw@ as int));
+            assert(d.files[FileId::Log(g)].data + self.buf@ =~= (d.files[FileId::Log(g)].data + old_buf)
+                + flatten(fr));
+            assert forall|h: u64| self.g0@ <= h < g implies #[trigger] log_durable(d, t2, h) by {
+                assert(log_durable(d, t, h));
+                assert(pays(t2, h) == pays(t, h));
+            }
+            assert forall|h: u64| h > self.gen implies #[trigger] pays(t2, h) == Seq::<Seq<u8>>::empty() by {
+                assert(pays(t, h) == Seq::<Seq<u8>>::empty());
+            }
+            if g != self.g0@ {
+                lemma_created_synced_push(t, x, FileId::Log(g));
+            }
+            assert(failed(t2) == failed(t));
+        }
+        if self.buf.len() >= MAX_WRITE {
+            return self.start_flush();
+        }
+        WCmd::Idle
+    }
+
+    /// The event queue is empty: write out everything buffered.
+    pub fn flush(&mut self) -> (c: WCmd)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            old(self).trace().is_prefix_of(final(self).trace()),
+            final(self).d0() == old(self).d0(),
+            final(self).g0() == old(self).g0(),
+            final(self).e0() == old(self).e0(),
+            w_cmd_ok(final(self).trace(), c),
+    {
+        if self.failed {
+            return WCmd::Fail(WFail::Poisoned);
+        }
+        match self.phase {
+            WPhase::Idle => {},
+            _ => {
+                return self.fail_protocol();
+            },
+        }
+        if !self.dirty {
+            return WCmd::Idle;
+        }
+        self.start_flush()
+    }
+
+    /// Switch to generation `g` (must be the next one; nothing may be
+    /// buffered).
+    pub fn rotate(&mut self, g: u64) -> (c: WCmd)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            old(self).trace().is_prefix_of(final(self).trace()),
+            final(self).d0() == old(self).d0(),
+            final(self).g0() == old(self).g0(),
+            final(self).e0() == old(self).e0(),
+            w_cmd_ok(final(self).trace(), c),
+    {
+        if self.failed {
+            return WCmd::Fail(WFail::Poisoned);
+        }
+        let idle = matches!(self.phase, WPhase::Idle);
+        if !idle || self.dirty || self.gen == u64::MAX || g != self.gen + 1 {
+            return self.fail_protocol();
+        }
+        let io = Io::Create(FileId::Log(g));
+        let ghost x = Fact::Issue(io@);
+        proof {
+            assert(writer_ok(self.d0@, self.g0@, self.e0@, self.trace@, x));
+        }
+        let ghost t = self.trace@;
+        self.push(Ghost(x), false);
+        self.target = g;
+        self.phase = WPhase::RotCreate;
+        self.io = Ghost(io@);
+        proof {
+            let p = pays(t, self.gen);
+            let d = disk_of(self.d0@, t);
+            assert(self.buf@ =~= Seq::<u8>::empty()) by {
+                Self::lemma_take_all(p);
+                assert(d.files[FileId::Log(self.gen)].data + self.buf@ == d.files[FileId::Log(self.gen)].data);
+            }
+            assert forall|h: u64| self.g0@ <= h < self.gen implies #[trigger] log_durable(d, self.trace@, h) by {
+                assert(log_durable(d, t, h));
+            }
+            if self.gen != self.g0@ {
+                lemma_created_synced_push(t, x, FileId::Log(self.gen));
+            }
+        }
+        WCmd::Io(io)
+    }
+
+    /// The database failed elsewhere: stop.
+    pub fn poison(&mut self) -> (c: WCmd)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            old(self).trace().is_prefix_of(final(self).trace()),
+            final(self).d0() == old(self).d0(),
+            final(self).g0() == old(self).g0(),
+            final(self).e0() == old(self).e0(),
+            w_cmd_ok(final(self).trace(), c),
+    {
+        if !self.failed {
+            self.push(Ghost(Fact::Poisoned), true);
+            proof {
+                assert(is_failure(self.trace@[self.trace@.len() - 1]));
+            }
+        }
+        WCmd::Fail(WFail::Poisoned)
+    }
+
+    /// A non-IO command (`Publish`) was carried out.
+    pub fn step(&mut self) -> (c: WCmd)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            old(self).trace().is_prefix_of(final(self).trace()),
+            final(self).d0() == old(self).d0(),
+            final(self).g0() == old(self).g0(),
+            final(self).e0() == old(self).e0(),
+            w_cmd_ok(final(self).trace(), c),
+    {
+        if self.failed {
+            return WCmd::Fail(WFail::Poisoned);
+        }
+        match self.phase {
+            WPhase::Idle => WCmd::Idle,
+            WPhase::Ack => {
+                let ghost t = self.trace@;
+                let ghost d = disk_of(self.d0@, t);
+                let ghost x = Fact::Ack(self.epoch);
+                proof {
+                    let p = pays(t, self.gen);
+                    Self::lemma_take_all(p);
+                    assert forall|h: u64| self.g0@ <= h <= self.gen implies #[trigger] log_durable(d, t, h) by {
+                        if h < self.gen {
+                            assert(log_durable(d, t, h));
+                        }
+                    }
+                    assert(writer_ok(self.d0@, self.g0@, self.e0@, t, x));
+                }
+                self.push(Ghost(x), false);
+                self.phase = WPhase::Idle;
+                proof {
+                    let p = pays(t, self.gen);
+                    assert(self.buf@ =~= Seq::<u8>::empty());
+                    assert(d.files[FileId::Log(self.gen)].data + self.buf@ =~= d.files[FileId::Log(
+                        self.gen,
+                    )].data);
+                    assert forall|h: u64| self.g0@ <= h < self.gen implies #[trigger] log_durable(
+                        d,
+                        self.trace@,
+                        h,
+                    ) by {
+                        assert(log_durable(d, t, h));
+                    }
+                    if self.gen != self.g0@ {
+                        lemma_created_synced_push(t, x, FileId::Log(self.gen));
+                    }
+                }
+                WCmd::Ack(self.epoch)
+            },
+            _ => self.fail_protocol(),
+        }
+    }
+
+    /// The outstanding IO command completed with `r`.
+    pub fn io_done(&mut self, r: Res) -> (c: WCmd)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            old(self).trace().is_prefix_of(final(self).trace()),
+            final(self).d0() == old(self).d0(),
+            final(self).g0() == old(self).g0(),
+            final(self).e0() == old(self).e0(),
+            w_cmd_ok(final(self).trace(), c),
+    {
+        if self.failed {
+            return WCmd::Fail(WFail::Poisoned);
+        }
+        let outstanding = !matches!(self.phase, WPhase::Idle | WPhase::Ack);
+        if !outstanding {
+            return self.fail_protocol();
+        }
+        let ok = matches!(r, Res::Ok);
+        let ghost t0 = self.trace@;
+        let ghost d0 = disk_of(self.d0@, t0);
+        let ghost io = self.io@;
+        let ghost x = Fact::Done(io, if ok {
+            ResV::Ok
+        } else {
+            ResV::Err
+        });
+        self.push(Ghost(x), !ok);
+        if !ok {
+            return WCmd::Fail(WFail::Io);
+        }
+        let ghost t1 = self.trace@;
+        let ghost d1 = disk_of(self.d0@, t1);
+        let ghost g = self.gen;
+        let ghost p = pays(t1, g);
+        let ghost f = FileId::Log(g);
+        proof {
+            assert(p == pays(t0, g));
+            assert forall|h: u64| self.g0@ <= h < g implies #[trigger] log_durable(d0, t1, h) by {
+                assert(log_durable(d0, t0, h));
+            }
+            if g != self.g0@ {
+                lemma_created_synced_push(t0, x, f);
+            }
+        }
+        match self.phase {
+            WPhase::Write => {
+                proof {
+                    lemma_pl_blocks(g, p.take(self.nw@ as int));
+                    lemma_write_append(
+                        d0.files[f].data,
+                        match io {
+                            IoV::WriteAt(_, _, b) => b,
+                            _ => Seq::empty(),
+                        },
+                    );
+                    Self::lemma_take_all(p);
+                    assert(d1.files[f].data == flatten(pl_blocks(g, p)));
+                    assert forall|h: u64| self.g0@ <= h < g implies #[trigger] log_durable(d1, t1, h) by {
+                        assert(log_durable(d0, t1, h));
+                    }
+                }
+                self.flushed = self.next_block;
+                self.nw = Ghost(p.len());
+                self.dirty = false;
+                let io2 = Io::Sync(FileId::Log(self.gen));
+                let ghost x2 = Fact::Issue(io2@);
+                proof {
+                    assert(writer_ok(self.d0@, self.g0@, self.e0@, t1, x2));
+                }
+                self.push(Ghost(x2), false);
+                self.phase = WPhase::Sync;
+                self.io = Ghost(io2@);
+                proof {
+                    let t2 = self.trace@;
+                    assert forall|h: u64| self.g0@ <= h < g implies #[trigger] log_durable(d1, t2, h) by {
+                        assert(log_durable(d1, t1, h));
+                    }
+                    if g != self.g0@ {
+                        lemma_created_synced_push(t1, x2, f);
+                    }
+                }
+                WCmd::Io(io2)
+            },
+            WPhase::Sync => {
+                self.ns = Ghost(self.nw@);
+                self.phase = WPhase::Ack;
+                let ghost x2 = Fact::Publish(self.epoch);
+                proof {
+                    Self::lemma_take_all(p);
+                    assert forall|h: u64| self.g0@ <= h <= g implies #[trigger] log_durable(d1, t1, h) by {
+                        if h < g {
+                            assert(log_durable(d0, t1, h));
+                        }
+                    }
+                    assert(writer_ok(self.d0@, self.g0@, self.e0@, t1, x2));
+                }
+                self.push(Ghost(x2), false);
+                proof {
+                    let t2 = self.trace@;
+                    assert forall|h: u64| self.g0@ <= h < g implies #[trigger] log_durable(d1, t2, h) by {
+                        assert(log_durable(d1, t1, h));
+                    }
+                    if g != self.g0@ {
+                        lemma_created_synced_push(t1, x2, f);
+                    }
+                }
+                WCmd::Publish(self.epoch)
+            },
+            WPhase::RotCreate => {
+                let tf = FileId::Log(self.target);
+                self.cidx = Ghost((t1.len() - 1) as int);
+                let io2 = Io::Sync(tf);
+                let ghost x2 = Fact::Issue(io2@);
+                proof {
+                    assert(writer_ok(self.d0@, self.g0@, self.e0@, t1, x2));
+                    assert forall|h: u64| self.g0@ <= h < g implies #[trigger] log_durable(d1, t1, h) by {
+                        assert(log_durable(d0, t1, h));
+                    }
+                }
+                self.push(Ghost(x2), false);
+                self.phase = WPhase::RotSync;
+                self.io = Ghost(io2@);
+                proof {
+                    let t2 = self.trace@;
+                    assert forall|h: u64| self.g0@ <= h < g implies #[trigger] log_durable(d1, t2, h) by {
+                        assert(log_durable(d1, t1, h));
+                    }
+                    if g != self.g0@ {
+                        lemma_created_synced_push(t1, x2, f);
+                    }
+                }
+                WCmd::Io(io2)
+            },
+            WPhase::RotSync => {
+                let io2 = Io::SyncDir;
+                let ghost x2 = Fact::Issue(io2@);
+                proof {
+                    assert(writer_ok(self.d0@, self.g0@, self.e0@, t1, x2));
+                    assert forall|h: u64| self.g0@ <= h < g implies #[trigger] log_durable(d1, t1, h) by {
+                        assert(log_durable(d0, t1, h));
+                    }
+                }
+                self.push(Ghost(x2), false);
+                self.phase = WPhase::RotSyncDir;
+                self.io = Ghost(io2@);
+                proof {
+                    let t2 = self.trace@;
+                    assert forall|h: u64| self.g0@ <= h < g implies #[trigger] log_durable(d1, t2, h) by {
+                        assert(log_durable(d1, t1, h));
+                    }
+                    if g != self.g0@ {
+                        lemma_created_synced_push(t1, x2, f);
+                    }
+                }
+                WCmd::Io(io2)
+            },
+            WPhase::RotSyncDir => {
+                let tg = self.target;
+                let ghost tf = FileId::Log(tg);
+                let ghost x2 = Fact::Rotated(tg);
+                proof {
+                    Self::lemma_take_all(p);
+                    assert(created_synced(t1, tf)) by {
+                        assert(t1[self.cidx@] == Fact::Done(IoV::Create(tf), ResV::Ok));
+                        assert(t1[t1.len() - 1] == Fact::Done(IoV::SyncDir, ResV::Ok));
+                    }
+                    assert(pays(t1, tg) == Seq::<Seq<u8>>::empty());
+                    assert(pl_blocks(tg, Seq::<Seq<u8>>::empty()) == Seq::<Seq<u8>>::empty());
+                    assert(writer_ok(self.d0@, self.g0@, self.e0@, t1, x2));
+                    lemma_push(self.d0@, self.g0@, self.e0@, t1, x2);
+                    lemma_every_push(t1, x2, wq(self.d0@, self.g0@, self.e0@));
+                }
+                self.trace = Ghost(self.trace@.push(x2));
+                self.gen = tg;
+                self.next_block = 0;
+                self.flushed = 0;
+                self.nw = Ghost(0);
+                self.ns = Ghost(0);
+                self.dirty = false;
+                self.phase = WPhase::Idle;
+                proof {
+                    let t2 = self.trace@;
+                    assert(disk_of(self.d0@, t2) == d1);
+                    assert(pays(t2, tg) == Seq::<Seq<u8>>::empty());
+                    assert(Seq::<Seq<u8>>::empty().take(0) =~= Seq::<Seq<u8>>::empty());
+                    assert(d1.files[tf].data + self.buf@ =~= Seq::<u8>::empty());
+                    assert forall|h: u64| self.g0@ <= h < tg implies #[trigger] log_durable(d1, t2, h) by {
+                        assert(pays(t2, h) == pays(t1, h));
+                        if h < g {
+                            assert(log_durable(d0, t0, h));
+                        } else {
+                            assert(h == g);
+                            assert(pays(t1, g) == pays(t0, g));
+                        }
+                    }
+                    assert forall|h: u64| h > tg implies #[trigger] pays(t2, h) == Seq::<Seq<u8>>::empty() by {
+                        assert(pays(t1, h) == pays(t0, h));
+                    }
+                    lemma_created_synced_push(t1, x2, tf);
+                    assert(failed(t2) == failed(t1));
+                }
+                WCmd::Rotated(tg)
+            },
+            _ => {
+                proof {
+                    assert(false);
+                }
+                WCmd::Idle
+            },
+        }
+    }
+
+}
+
+} // verus!

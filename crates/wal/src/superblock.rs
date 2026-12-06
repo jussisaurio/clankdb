@@ -137,26 +137,6 @@ pub fn decode_superblock(b: &[u8]) -> (r: Option<Superblock>)
     }
 }
 
-/// Choose the current superblock from the two slots.
-pub fn pick_superblock(a: Option<Superblock>, b: Option<Superblock>) -> (r: Option<Superblock>)
-    ensures
-        a is None && b is None ==> r is None,
-        r matches Some(s) ==> (a == Some(s) || b == Some(s)),
-        r matches Some(s) ==> (a matches Some(x) ==> x.seq <= s.seq) && (b matches Some(y)
-            ==> y.seq <= s.seq),
-{
-    match (a, b) {
-        (Some(x), Some(y)) => if x.seq >= y.seq {
-            Some(x)
-        } else {
-            Some(y)
-        },
-        (Some(x), None) => Some(x),
-        (None, Some(y)) => Some(y),
-        (None, None) => None,
-    }
-}
-
 } // verus!
 
 #[cfg(test)]
@@ -195,16 +175,5 @@ mod tests {
         assert_eq!(decode_superblock(&b[..SB_SIZE - 1]), None);
         assert_eq!(decode_superblock(&[]), None);
         assert_eq!(decode_superblock(&[0u8; SB_SIZE]), None);
-    }
-
-    #[test]
-    fn pick() {
-        let a = sample();
-        let b = Superblock { seq: 43, ..a };
-        assert_eq!(pick_superblock(Some(a), Some(b)), Some(b));
-        assert_eq!(pick_superblock(Some(b), Some(a)), Some(b));
-        assert_eq!(pick_superblock(None, Some(a)), Some(a));
-        assert_eq!(pick_superblock(Some(a), None), Some(a));
-        assert_eq!(pick_superblock(None, None), None);
     }
 }

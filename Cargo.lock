@@ -58,6 +58,7 @@ name = "clank"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "clank-durable",
  "clank-exec",
  "clank-spec",
  "clank-store",
@@ -68,6 +69,14 @@ dependencies = [
  "rusqlite",
  "sqlparser",
  "tempfile",
+]
+
+[[package]]
+name = "clank-durable"
+version = "0.1.0"
+dependencies = [
+ "clank-wal",
+ "vstd",
 ]
 
 [[package]]

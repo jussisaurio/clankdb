@@ -16,13 +16,6 @@ unverified; this file lists what to do about it.
 
 ## Now
 
-- **Durability state machines.** Sans-I/O log writer, checkpointer and
-  recovery machines, so that `durability.rs` and the `clank-log` thread
-  become thin drivers.
-  Owner: durability agent.
-  Done when: the machines verify with their refinement to the `DiskM`
-  model; `durability.rs` and the log thread only execute commands; the
-  crash tests pass with `CLANK_CRASH_SEEDS=2000`.
 - **Storage interface.** One verified `Storage` interface whose spec is the
   current contract (`entries`, `get`, `max_key`, `apply` means `apply_ops`,
   scan morsels concatenate to `entries_in_range`). Today's COW B+tree is the
@@ -51,10 +44,17 @@ unverified; this file lists what to do about it.
   old generation). Compose committer, writer and checkpointer into one
   machine that owns the checkpoint/rotation boundary and the trigger
   policy. Time becomes an input event (`EpochSignal::wait_published`).
-  After: Durability state machines.
   Done when: `commit.rs` and the checkpoint code in `lib.rs` only pump
   events, and a single-thread simulator runs the whole engine, crashes
   included, from one seed.
+- **End-to-end durability theorem (P6).** Over `DiskM`: in every crash
+  image of every trace of the composed engine machine, recovery returns a
+  prefix of the commit history that holds every acknowledged epoch. This
+  includes the proof that writer and checkpointer keep each other's start
+  conditions (prose today).
+  After: Engine machine and deterministic simulator.
+  Done when: Theorem 1 in DESIGN.md has no open part except the stated
+  environment assumptions.
 - **Paged storage backend.** The same COW B+tree with nodes in pages on the
   `Vfs`, behind the storage interface: swizzled references, a verified
   sans-I/O buffer pool (stays within capacity, never evicts a pinned frame,

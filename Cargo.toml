@@ -6,6 +6,7 @@ members = [
     "crates/txn",
     "crates/wal",
     "crates/exec",
+    "crates/durable",
     "crates/clank",
     "crates/xtask",
 ]
@@ -22,6 +23,7 @@ clank-store = { path = "crates/store" }
 clank-txn = { path = "crates/txn" }
 clank-wal = { path = "crates/wal" }
 clank-exec = { path = "crates/exec" }
+clank-durable = { path = "crates/durable" }
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)', 'cfg(verus_keep_ghost)', 'cfg(verus_keep_ghost_body)'] }

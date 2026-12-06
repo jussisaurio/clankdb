@@ -21,6 +21,7 @@ clank-spec = { workspace = true }
 clank-store = { workspace = true }
 clank-txn = { workspace = true }
 clank-wal = { workspace = true }
+clank-durable = { workspace = true }
 clank-exec = { workspace = true }
 arc-swap = "1.9.5"
 rayon = "1.12.0"

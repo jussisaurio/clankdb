@@ -30,7 +30,7 @@ pub use error::{Error, Result};
 pub use sql::{Output, QueryResult};
 
 use arc_swap::ArcSwap;
-use clank_wal::Superblock;
+use clank_durable::ckpt::Checkpointer;
 use commit::{CMsg, EpochSignal, Poison, Tunables};
 use sqlparser::ast::Statement;
 use state::DbState;
@@ -41,7 +41,7 @@ use std::sync::mpsc::{sync_channel, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use txn::{RowIds, Txn};
-use vfs::{StdVfs, VFile, Vfs};
+use vfs::{StdVfs, Vfs};
 
 /// Engine tunables.
 #[derive(Clone, Debug)]
@@ -70,14 +70,14 @@ impl Default for Options {
     }
 }
 
+/// The verified checkpointer (`clank_durable::ckpt`) and its files.
 struct CkptState {
-    manifest: Arc<dyn VFile>,
-    sb: Superblock,
+    m: Checkpointer,
+    files: durability::Files,
 }
 
 /// State shared by connections and the background checkpointer.
 struct Core {
-    vfs: Arc<dyn Vfs>,
     state: Arc<ArcSwap<DbState>>,
     tx: Sender<CMsg>,
     poison: Arc<Poison>,
@@ -97,8 +97,9 @@ impl Core {
         let (state, gen) = rrx.recv().map_err(|_| Error::Closed)??;
         // Checkpoint `gen` holds the state at the rotation boundary; log
         // generations >= `gen` hold everything after it.
-        let sb = durability::write_checkpoint(&*self.vfs, &*ck.manifest, &ck.sb, &state, gen, gen)?;
-        ck.sb = sb;
+        let (image, blocks) = durability::checkpoint_image(&state, gen);
+        let CkptState { m, files } = &mut *ck;
+        durability::run_checkpoint(m, files, gen, state.epoch, gen, image, blocks)?;
         Ok(())
     }
 }
@@ -162,7 +163,7 @@ impl Database {
 
     #[expect(clippy::disallowed_methods, reason = "driver: listed in checks/effects.txt")]
     pub fn open_info(vfs: Arc<dyn Vfs>, opts: Options) -> Result<(Database, OpenInfo)> {
-        let rec = durability::open_and_recover(&*vfs)?;
+        let rec = durability::open_and_recover(&vfs)?;
         let info = OpenInfo { replayed_records: rec.replayed_records, epoch: rec.state.epoch };
         let published = Arc::new(ArcSwap::from_pointee(rec.state.clone()));
         let poison = Arc::new(Poison::default());
@@ -177,9 +178,8 @@ impl Database {
         let threads = commit::spawn(
             rx,
             rec.state,
-            rec.gen,
+            rec.writer,
             rec.log,
-            vfs.clone(),
             published.clone(),
             poison.clone(),
             log_bytes.clone(),
@@ -187,13 +187,12 @@ impl Database {
             tun,
         );
         let core = Arc::new(Core {
-            vfs,
             state: published,
             tx,
             poison,
             log_bytes,
             signal,
-            ckpt: Mutex::new(CkptState { manifest: rec.manifest, sb: rec.sb }),
+            ckpt: Mutex::new(CkptState { m: rec.ckpt, files: rec.ckpt_files }),
             rowids: RowIds::default(),
         });
         let (ntx, nrx) = sync_channel::<()>(1);
