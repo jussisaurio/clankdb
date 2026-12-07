@@ -347,7 +347,8 @@ A predicate (WHERE, ON, HAVING) keeps a row, drops it, or fails
 (`test`), so a conjunct that drops the row hides the errors of the
 others at any depth. An executor may evaluate the conjuncts in any order
 and stop at the first that drops. This replaces short-circuit evaluation
-in a fixed order (principle 1). Builds: `backlog/logical-plan.md`.
+in a fixed order (principle 1). The executor's evaluation refines the
+spec's (`lemma_eval_refines`, `lemma_pred_refines`).
 
 ### Q2. Plans and rewrites
 
@@ -415,8 +416,9 @@ any of the good rows, as many as OFFSET and LIMIT give, and with an
 error only when LIMIT is reached anyway. Theorem 3 becomes: each
 outcome of a query is allowed on its snapshot. Determinism is of bags
 (principle 4): the order of rows without ORDER BY, and which error a
-query reports, can change with the schedule. Builds:
-`backlog/logical-plan.md`.
+query reports, can change with the schedule. Theorem 3 is proven for
+`run_query`; that the glue runs every query through it builds
+`backlog/plan-in-glue.md`.
 
 ### Q3. Column batches
 

@@ -25,7 +25,7 @@ what to do about it.
 ## Now
 
 - [Keys of any type, and secondary indexes](backlog/keys-and-indexes.md). Owner: storage agent.
-- [A verified logical plan](backlog/logical-plan.md). Owner: query agent.
+- [The glue runs the logical plan](backlog/plan-in-glue.md). Owner: query agent.
 
 ## Next
 
@@ -70,7 +70,6 @@ what to do about it.
 - [Scalar functions and CAST](backlog/scalar-functions.md)
 - [Scans at DuckDB's speed](backlog/scans-at-duckdb-speed.md)
 - [Subqueries, WITH, set operations and views](backlog/subqueries.md)
-- [The glue runs the logical plan](backlog/plan-in-glue.md)
 - [Top-k for ORDER BY with LIMIT](backlog/top-k.md)
 - [Window functions](backlog/window-functions.md)
 

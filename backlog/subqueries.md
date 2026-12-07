@@ -13,7 +13,7 @@ once for each outer row. The rewrite belongs in the logical plan, with a
 proof that it keeps the meaning.
 
 Area: query
-After: logical-plan
+After: plan-in-glue
 Done when: subqueries in FROM, IN, EXISTS and scalar subqueries
 (correlated or not), WITH (not recursive), UNION [ALL], INTERSECT,
 EXCEPT and CREATE VIEW work; the differential test generates them; the

@@ -6,5 +6,5 @@ ClankDB as on SQLite and 23 times as long as on DuckDB (the scoreboard,
 `tpch_q3`) before choosing a fix.
 
 Area: query
-After: logical-plan, column-batches
+After: plan-in-glue, column-batches
 Done when: Q3 is within 2× of DuckDB at the scoreboard's size.

@@ -7,7 +7,7 @@ pipeline (`query::run_query`), so there is little to show; the logical
 plan gives EXPLAIN its content.
 
 Area: query
-After: logical-plan
+After: plan-in-glue
 Done when: EXPLAIN shows the plan of a query (its operators, join order,
 build sides and pushed-down predicates), and EXPLAIN ANALYZE adds the
 row count and time of each operator; a test checks the output for a

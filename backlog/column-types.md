@@ -12,7 +12,7 @@ other types (see `backlog/one-value-order.md`), to the key encoding
 (DESIGN.md, The storage and query cores, S1) and to the storage format.
 
 Area: query
-After: keys-and-indexes, logical-plan
+After: keys-and-indexes, plan-in-glue
 Done when: DECIMAL(p, s), DATE, TIMESTAMP and BLOB columns work in
 CREATE TABLE, INSERT, WHERE, ORDER BY and GROUP BY; DECIMAL arithmetic
 is exact and its overflow is an error; the differential test generates

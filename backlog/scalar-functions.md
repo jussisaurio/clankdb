@@ -11,6 +11,6 @@ storage and query cores, Q1), with a spec for each function,
 its NULL rule and its errors, and a CAST between each pair of types.
 
 Area: query
-After: logical-plan
+After: plan-in-glue
 Done when: the functions above and CAST work, each with a spec and a
 proof that its kernel meets it; the differential test generates them.

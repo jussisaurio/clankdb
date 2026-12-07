@@ -6,6 +6,6 @@ can swap the tables of a RIGHT join by hand, but a FULL join has no
 workaround except a UNION, which is not supported either.
 
 Area: query
-After: logical-plan
+After: plan-in-glue
 Done when: RIGHT and FULL OUTER JOIN work; the differential test
 generates them; the FULL join kernel is proven against its spec.
