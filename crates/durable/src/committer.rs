@@ -106,6 +106,21 @@ pub open spec fn last_rot(t: Seq<CoFact>) -> Option<(u64, u64)>
     }
 }
 
+/// The epoch, generation and payload of each epoch sent, in order.
+pub open spec fn co_frs(t: Seq<CoFact>) -> Seq<(u64, u64, Seq<u8>)>
+    decreases t.len(),
+{
+    if t.len() == 0 {
+        Seq::empty()
+    } else {
+        let s = co_frs(t.drop_last());
+        match t.last() {
+            CoFact::Sent(e, g, p) => s.push((e, g, p)),
+            _ => s,
+        }
+    }
+}
+
 /// THE COMMITTER'S SAFETY PROPERTIES. Fact `x` may follow trace `t`, for a
 /// committer that started after epoch `e0` on log generation `g0`.
 ///
@@ -202,6 +217,10 @@ pub proof fn lemma_co_push(g0: u64, t: Seq<CoFact>, x: CoFact)
         last_rot(t.push(x)) == (match x {
             CoFact::Rotate(g, b) => Some((g, b)),
             _ => last_rot(t),
+        }),
+        co_frs(t.push(x)) == (match x {
+            CoFact::Sent(e, g, p) => co_frs(t).push((e, g, p)),
+            _ => co_frs(t),
         }),
 {
     assert(t.push(x).drop_last() =~= t);
@@ -377,6 +396,37 @@ pub proof fn lemma_sent_gen(e0: u64, g0: u64, t: Seq<CoFact>, j: int)
     assert(co_ok(e0, g0, t.take(j), t[j]));
     lemma_mono(e0, g0, t, 0, j);
     assert(t.take(0) =~= Seq::<CoFact>::empty());
+}
+
+/// The `i`-th epoch sent is `e0 + i + 1`, with the `i`-th payload
+/// submitted.
+pub proof fn lemma_co_frs(e0: u64, g0: u64, t: Seq<CoFact>)
+    requires
+        co_all(e0, g0, t),
+    ensures
+        co_frs(t).len() == nsent(t),
+        nsent(t) <= subs(t).len(),
+        forall|i: int|
+            0 <= i < co_frs(t).len() ==> #[trigger] co_frs(t)[i].0 == e0 + i + 1 && co_frs(t)[i].2 == subs(t)[i],
+    decreases t.len(),
+{
+    if t.len() > 0 {
+        let n = t.len() - 1;
+        let s = t.drop_last();
+        assert(s =~= t.take(n));
+        assert(s.push(t[n]) =~= t);
+        lemma_co_all_prefix(e0, g0, t, n);
+        lemma_co_frs(e0, g0, s);
+        lemma_co_push(g0, s, t[n]);
+        assert(co_ok(e0, g0, t.take(n), t[n]));
+        assert forall|i: int| 0 <= i < co_frs(t).len() implies #[trigger] co_frs(t)[i].0 == e0 + i + 1
+            && co_frs(t)[i].2 == subs(t)[i] by {
+            if i < co_frs(s).len() {
+                assert(co_frs(t)[i] == co_frs(s)[i]);
+                assert(subs(t)[i] == subs(s)[i]);
+            }
+        }
+    }
 }
 
 /// THE COMMITTER THEOREM: the properties of `co_props` follow from

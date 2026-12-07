@@ -310,6 +310,7 @@ impl Engine {
         &&& self.ck.inv()
         &&& self.co.e0() == self.w.e0()
         &&& self.co.g0() == self.w.g0()
+        &&& frs(self.w.trace()).is_prefix_of(co_frs(self.co.trace()))
         &&& reqs_cut(self.ck.trace(), self.co.trace())
         &&& match self.kphase {
             KPhase::Idle => !self.failed ==> sealed(self.co.trace()) is None,
@@ -389,6 +390,14 @@ impl Engine {
             self.committer().g0() == self.writer().g0(),
             self.has_failed() == failed(self.writer().trace()),
             !self.has_failed() ==> self.aligned(),
+            ({
+                let f = frs(self.writer().trace());
+                let ct = self.committer().trace();
+                &&& f.is_prefix_of(co_frs(ct))
+                &&& f.len() <= subs(ct).len()
+                &&& forall|i: int|
+                    0 <= i < f.len() ==> #[trigger] f[i].0 == self.writer().e0() + i + 1 && f[i].2 == subs(ct)[i]
+            }),
             match self.cut() {
                 Some((g, b)) => {
                     &&& last_rot(self.committer().trace()) == Some((g, b))
@@ -400,6 +409,13 @@ impl Engine {
         self.w.lemma_safe();
         self.ck.lemma_safe();
         self.co.lemma_safe();
+        lemma_co_frs(self.co.e0(), self.co.g0(), self.co.trace());
+        let f = frs(self.w.trace());
+        let cf = co_frs(self.co.trace());
+        assert forall|i: int| 0 <= i < f.len() implies #[trigger] f[i].0 == self.writer().e0() + i + 1 && f[i].2
+            == subs(self.co.trace())[i] by {
+            assert(f[i] == cf.subrange(0, f.len() as int)[i]);
+        }
         if self.cut() is Some {
             lemma_cut(self.co.e0(), self.co.g0(), self.co.trace());
         }
@@ -585,6 +601,9 @@ impl Engine {
             wbytes: 0,
             ckpt_bytes,
         };
+        proof {
+            lemma_pre_refl(Seq::<(u64, u64, Seq<u8>)>::empty());
+        }
         if !e.aligned_now() {
             e.w.poison();
             e.failed = true;
@@ -759,10 +778,19 @@ impl Engine {
                 lemma_co_push(self.co.g0(), t, x);
                 lemma_pre_push(t, x);
                 lemma_reqs_push(self.ck.trace(), t, x);
+                s1.w.lemma_safe();
+                s1.co.lemma_safe();
+                lemma_frs_len(s1.w.d0(), s1.w.g0(), s1.w.e0(), s1.w.trace());
+                lemma_co_frs(s1.co.e0(), s1.co.g0(), t);
+                assert(co_frs(t).subrange(0, co_frs(t).len() as int) =~= co_frs(t));
+                assert(frs(s1.w.trace()) == co_frs(t));
             }
             let c = self.w.commit(e, &p);
             let ghost s2 = *self;
             proof {
+                let x3 = (e, co_gen(self.co.g0(), t), p@);
+                lemma_pre_push(co_frs(t), x3);
+                lemma_pre_refl(co_frs(t).push(x3));
                 lemma_pre_refl(s1.ck.trace());
                 Self::lemma_ext_trans(*old(self), s1, s2);
             }

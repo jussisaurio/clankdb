@@ -66,9 +66,11 @@ drive them. The status is in brackets; BACKLOG.md has the work.
    superblock). Crash images of the logs are proven: in every crash image
    of the real disk (`crash_disk`), each log generation from the current
    superblock's on survives, and wal's crash model admits it with at least
-   its acknowledged payloads durable (`Engine::lemma_crash`). Open: that
-   the frames carry the committed payloads, crash images of the manifest
-   and the checkpoints, and recovery run on a crash image.]
+   its acknowledged payloads durable (`Engine::lemma_crash`). The frames
+   carry the committed payloads: the writer's `i`-th frame is epoch
+   `e0 + i + 1` with the `i`-th payload submitted (`Engine::lemma_safe`).
+   Open: crash images of the manifest and the checkpoints, and recovery
+   run on a crash image.]
 2. **Serializability.** The committed history equals `decisions` over the
    arrival order, and `theorem_serializable` holds for it. [Proven for the
    kernel. The read-set hypothesis is established by the glue.]
@@ -300,7 +302,13 @@ can bring back):
   the superblock's holds only epochs up to its epoch, and every later
   epoch is in the superblock's generation or a later one: GC loses no
   epoch the checkpoint does not hold, and replay from the superblock
-  misses none.
+  misses none. The writer's frames, in order (`frs`), are a prefix of the
+  epochs the committer sent with their generations and payloads
+  (`co_frs`): `commit` frames exactly the payload it is given, and no
+  other writer step frames anything. So the `i`-th frame is epoch
+  `e0 + i + 1` with the `i`-th payload submitted (`lemma_co_frs`), and a
+  generation's payloads (`pays`) are those of its frames
+  (`lemma_pays_frs`).
 * **Composition** (`compose.rs`). The checkpointer never touches a log
   generation that its current superblock names (`lemma_ckpt_io`); the
   writer touches only log generations (`lemma_writer_io`). So the IO of
@@ -566,9 +574,9 @@ evaluating it as a residual on all pairs.
 | `clank-store` | 201 | `Storage` interface; PAX leaf and COW B+tree over a page store refine `entries`/`apply_ops`/`entries_in_range`; leaf codec (`decode` accepts exactly the encodings); buffer pool (capacity, no pinned or dirty eviction, refines a map from page to bytes) |
 | `clank-txn`   |  73 | `validate_batch`, `coalesce`, `theorem_serializable`                          |
 | `clank-wal`   | 125 | codec round-trip, block framing, `recover` under `crash_ok`, superblock codec |
-| `clank-durable` | 232 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model; committer (P7, `lemma_seals`); engine machine (P8, `Engine::lemma_safe`, `cut_ok`; log GC through checkpoint plus recovery, `Engine::lemma_gc`); writer/checkpointer IO disjointness (`lemma_ckpt_keeps_writer`, `lemma_writer_keeps_ckpt`); the lift to one disk over every interleaving of their IO (P6, `Engine::lemma_lift`); recovery leaves no newer log generation or checkpoint (`Recovery::finish`); crash images of the log generations meet wal's `crash_ok` with every acknowledged payload durable (`Engine::lemma_crash`) |
+| `clank-durable` | 238 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model; committer (P7, `lemma_seals`); engine machine (P8, `Engine::lemma_safe`, `cut_ok`; log GC through checkpoint plus recovery, `Engine::lemma_gc`); writer/checkpointer IO disjointness (`lemma_ckpt_keeps_writer`, `lemma_writer_keeps_ckpt`); the lift to one disk over every interleaving of their IO (P6, `Engine::lemma_lift`); recovery leaves no newer log generation or checkpoint (`Recovery::finish`); crash images of the log generations meet wal's `crash_ok` with every acknowledged payload durable (`Engine::lemma_crash`); the frames carry the submitted payloads in epoch order (`Engine::lemma_safe`, `frs`, `co_frs`) |
 | `clank-exec`  | 387 | `eval`, `select`, `pred_exec`, `split_key_range`, `lemma_split_restrict`, aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), morsel-parallel SELECT: `select_morsels` = `select_spec`, `project_morsels` = `sel_rows`, `filter_morsels` = `filter_spec`, `join_morsels` = `join_spec`, errors included (`lemma_chunks`, `concat_rows`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound`, the comparators `val_order`/`row_order`/`sort_order` match `val_lt`/`row_lt`/`sort_lt`, each a strict total order |
-| **total**     | **1053** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
+| **total**     | **1059** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
 
 Run `cargo verus verify` in a crate directory (Verus at
 `~/.local/verus/verus-arm64-macos`, vstd pinned in the workspace manifest).
@@ -757,10 +765,11 @@ not durable may vanish, and a removed file may come back).
   of the two lanes' IO (`Engine::lemma_lift`), from the disk recovery
   leaves (`fresh_start`, `Recovery::finish`), given the complete listing
   above (`lq`), and garbage collection of old logs through checkpoint plus
-  recovery (`Engine::lemma_gc`), and crash images of the log generations
-  (`Engine::lemma_crash`). Open: that the frames the writer writes carry
-  the payloads the committer sent, crash images of the manifest and the
-  checkpoints, and recovery run on a crash image;
+  recovery (`Engine::lemma_gc`), crash images of the log generations
+  (`Engine::lemma_crash`), and that the frames the writer writes carry
+  the payloads the committer sent (`Engine::lemma_safe`). Open: crash
+  images of the manifest and the checkpoints, and recovery run on a crash
+  image;
 * the page cache (`pages.rs`): that `load` returns a leaf with the rows
   and schema of the leaf `store` was given for that page (the `Pages::load`
   contract the tree's proofs use), that it fills a frame only with the

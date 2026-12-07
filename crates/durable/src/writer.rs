@@ -83,6 +83,37 @@ pub open spec fn pays(t: Seq<Fact>, g: u64) -> Seq<Seq<u8>>
     }
 }
 
+/// The epoch, generation and payload of each frame, in order.
+pub open spec fn frs(t: Seq<Fact>) -> Seq<(u64, u64, Seq<u8>)>
+    decreases t.len(),
+{
+    if t.len() == 0 {
+        Seq::empty()
+    } else {
+        let s = frs(t.drop_last());
+        match t.last() {
+            Fact::Framed(e, g, _, pl) => s.push((e, g, pl)),
+            _ => s,
+        }
+    }
+}
+
+/// The payloads of the frames in `s` that belong to generation `g`.
+pub open spec fn gen_pays(s: Seq<(u64, u64, Seq<u8>)>, g: u64) -> Seq<Seq<u8>>
+    decreases s.len(),
+{
+    if s.len() == 0 {
+        Seq::empty()
+    } else {
+        let p = gen_pays(s.drop_last(), g);
+        if s.last().1 == g {
+            p.push(s.last().2)
+        } else {
+            p
+        }
+    }
+}
+
 /// The newest epoch framed (`e0` if none).
 pub open spec fn last_epoch(e0: u64, t: Seq<Fact>) -> u64
     decreases t.len(),
@@ -268,6 +299,10 @@ proof fn lemma_push(d0: DiskM, g0: u64, e0: u64, t: Seq<Fact>, x: Fact)
                 _ => pays(t, h),
             }),
         failed(t.push(x)) == (failed(t) || is_failure(x)),
+        frs(t.push(x)) == (match x {
+            Fact::Framed(e, g, _, pl) => frs(t).push((e, g, pl)),
+            _ => frs(t),
+        }),
 {
     assert(t.push(x).drop_last() =~= t);
     lemma_disk_push(d0, t, x);
@@ -282,6 +317,42 @@ proof fn lemma_push(d0: DiskM, g0: u64, e0: u64, t: Seq<Fact>, x: Fact)
             _ => pays(t, h),
         }) by {
         assert(t.push(x).drop_last() =~= t);
+    }
+}
+
+/// Each frame's epoch is one past the previous one's, so the newest is
+/// `e0` plus the number of frames.
+pub proof fn lemma_frs_len(d0: DiskM, g0: u64, e0: u64, t: Seq<Fact>)
+    requires
+        every(t, wq(d0, g0, e0)),
+    ensures
+        last_epoch(e0, t) == e0 + frs(t).len(),
+    decreases t.len(),
+{
+    if t.len() > 0 {
+        let t0 = t.drop_last();
+        assert(t0.push(t.last()) =~= t);
+        crate::compose::lemma_every_pop(t0, t.last(), wq(d0, g0, e0));
+        lemma_frs_len(d0, g0, e0, t0);
+        lemma_push(d0, g0, e0, t0, t.last());
+    }
+}
+
+/// The payloads framed into generation `g` are those of its frames.
+pub proof fn lemma_pays_frs(t: Seq<Fact>, g: u64)
+    ensures
+        pays(t, g) == gen_pays(frs(t), g),
+    decreases t.len(),
+{
+    if t.len() > 0 {
+        let t0 = t.drop_last();
+        lemma_pays_frs(t0, g);
+        match t.last() {
+            Fact::Framed(e, g2, _, pl) => {
+                assert(frs(t).drop_last() =~= frs(t0));
+            },
+            _ => {},
+        }
     }
 }
 
@@ -621,6 +692,7 @@ impl LogWriter {
                 _ => disk_of(old(self).d0@, old(self).trace@),
             }),
             forall|h: u64| #[trigger] pays(final(self).trace@, h) == pays(old(self).trace@, h),
+            frs(final(self).trace@) == frs(old(self).trace@),
     {
         proof {
             lemma_push(self.d0@, self.g0@, self.e0@, self.trace@, x);
@@ -644,6 +716,7 @@ impl LogWriter {
             final(self).g0() == old(self).g0(),
             final(self).e0() == old(self).e0(),
             w_cmd_ok(final(self).trace(), c),
+            frs(final(self).trace()) == frs(old(self).trace()),
             c == WCmd::Fail(WFail::Protocol),
     {
         self.push(Ghost(Fact::Fail), true);
@@ -669,6 +742,7 @@ impl LogWriter {
             final(self).g0() == old(self).g0(),
             final(self).e0() == old(self).e0(),
             w_cmd_ok(final(self).trace(), c),
+            frs(final(self).trace()) == frs(old(self).trace()),
             c is Io ==> final(self).owed() == Some(c->Io_0@),
     {
         let ghost t = self.trace@;
@@ -726,6 +800,9 @@ impl LogWriter {
             final(self).g0() == old(self).g0(),
             final(self).e0() == old(self).e0(),
             w_cmd_ok(final(self).trace(), c),
+            frs(final(self).trace()) == frs(old(self).trace()) || frs(final(self).trace()) == frs(
+                old(self).trace(),
+            ).push((e, cur_gen(old(self).g0(), old(self).trace()), payload@)),
             c is Io ==> final(self).owed() == Some(c->Io_0@),
     {
         if self.failed {
@@ -795,6 +872,7 @@ impl LogWriter {
             final(self).g0() == old(self).g0(),
             final(self).e0() == old(self).e0(),
             w_cmd_ok(final(self).trace(), c),
+            frs(final(self).trace()) == frs(old(self).trace()),
             c is Io ==> final(self).owed() == Some(c->Io_0@),
     {
         if self.failed {
@@ -824,6 +902,7 @@ impl LogWriter {
             final(self).g0() == old(self).g0(),
             final(self).e0() == old(self).e0(),
             w_cmd_ok(final(self).trace(), c),
+            frs(final(self).trace()) == frs(old(self).trace()),
             c is Io ==> final(self).owed() == Some(c->Io_0@),
     {
         if self.failed {
@@ -872,6 +951,7 @@ impl LogWriter {
             final(self).e0() == old(self).e0(),
             final(self).owed() == old(self).owed(),
             w_cmd_ok(final(self).trace(), c),
+            frs(final(self).trace()) == frs(old(self).trace()),
             c == WCmd::Fail(WFail::Poisoned),
     {
         if !self.failed {
@@ -894,6 +974,7 @@ impl LogWriter {
             final(self).g0() == old(self).g0(),
             final(self).e0() == old(self).e0(),
             w_cmd_ok(final(self).trace(), c),
+            frs(final(self).trace()) == frs(old(self).trace()),
             c is Io ==> final(self).owed() == Some(c->Io_0@),
     {
         if self.failed {
@@ -951,6 +1032,7 @@ impl LogWriter {
             final(self).g0() == old(self).g0(),
             final(self).e0() == old(self).e0(),
             w_cmd_ok(final(self).trace(), c),
+            frs(final(self).trace()) == frs(old(self).trace()),
             c is Io ==> final(self).owed() == Some(c->Io_0@),
     {
         let outstanding = !matches!(self.phase, WPhase::Idle | WPhase::Ack);
