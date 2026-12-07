@@ -632,8 +632,8 @@ fn report(a: &Args) {
         });
         let doc = json!({
             "schema": 1,
-            "note": "Wall time on a machine that other jobs shared while this ran: provisional. \
-                     Ratios are ClankDB against each engine; more than 1 means ClankDB is better.",
+            "note": "One run. Ratios are ClankDB against each engine; more than 1 means ClankDB is better.",
+            "runs": 1,
             "date": today(),
             "machine": machine(),
             "engines": engines,
@@ -650,6 +650,7 @@ fn report(a: &Args) {
                 "ycsb_records": a.records,
                 "ycsb_ops": a.ycsb_ops,
                 "tpcc_warehouses": a.threads,
+                "sqlite_memstatus": !engine::sqlite_memstatus_off(),
             },
             "workloads": rows,
             "clickbench": click,

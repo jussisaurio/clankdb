@@ -134,7 +134,7 @@ jobs:
 
       - name: ClickBench (report only)
         continue-on-error: true
-        run: cargo xtask bench --groups clickbench --out target/bench/clickbench.json
+        run: cargo xtask bench --groups clickbench --runs 1 --out target/bench/clickbench.json
 
       - uses: actions/upload-artifact@v4
         if: always()

@@ -8,7 +8,7 @@
 use clank::vfs::{StdVfs, SyncMode, Vfs};
 use clank::{Database, Options, Value};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 /// A result value, normalized across engines for comparison.
@@ -177,13 +177,39 @@ pub struct Sqlite {
 }
 
 impl Sqlite {
+    /// Exits if the linked SQLite keeps memory statistics (see
+    /// [`sqlite_memstatus_off`]): the numbers would measure a mutex.
     pub fn new(path: PathBuf, sync: SyncMode) -> Sqlite {
+        static OFF: OnceLock<bool> = OnceLock::new();
+        if !*OFF.get_or_init(sqlite_memstatus_off) {
+            eprintln!(
+                "clank-bench: this SQLite keeps memory statistics, so every allocation takes one \
+                 global mutex. Build it with LIBSQLITE3_FLAGS=-DSQLITE_DEFAULT_MEMSTATUS=0 \
+                 (.cargo/config.toml sets it for cargo in this repository)."
+            );
+            std::process::exit(1);
+        }
         Sqlite { path, sync }
     }
 }
 
 pub fn sqlite_version() -> String {
     rusqlite::version().to_string()
+}
+
+/// Whether the linked SQLite was compiled with `SQLITE_DEFAULT_MEMSTATUS=0`.
+/// The bundled build keeps memory statistics by default, and then every
+/// SQLite allocation takes one global mutex, which serializes the threads
+/// of a multi-threaded read.
+pub fn sqlite_memstatus_off() -> bool {
+    let c = rusqlite::Connection::open_in_memory().expect("open SQLite");
+    let mut st = c.prepare("PRAGMA compile_options").expect("SQLite compile_options");
+    let opts: Vec<String> = st
+        .query_map([], |r| r.get(0))
+        .expect("SQLite compile_options")
+        .collect::<Result<_, _>>()
+        .expect("SQLite compile_options");
+    opts.iter().any(|o| o == "DEFAULT_MEMSTATUS=0")
 }
 
 impl Engine for Sqlite {
@@ -461,5 +487,15 @@ pub mod duck {
 
     pub fn version() -> String {
         String::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// `.cargo/config.toml` reaches the bundled SQLite's build, so the bench
+    /// compares against SQLite without the memory-statistics mutex.
+    #[test]
+    fn sqlite_keeps_no_memory_statistics() {
+        assert!(super::sqlite_memstatus_off());
     }
 }

@@ -1,3 +1,11 @@
 [alias]
 # Deterministic project checks; see crates/xtask/src/main.rs.
 xtask = "run -q -p xtask --"
+
+[env]
+# The bench's SQLite (rusqlite's bundled build) without memory statistics.
+# With them, every SQLite allocation takes one global mutex, and SQLite's
+# multi-threaded numbers would measure that mutex (sqlite.org lists
+# SQLITE_DEFAULT_MEMSTATUS=0 among its recommended options). The bench
+# refuses to run if the build lacks it (`engine::sqlite_memstatus_off`).
+LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_MEMSTATUS=0"
