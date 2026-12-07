@@ -1243,12 +1243,12 @@ pub fn check(sources: &[Source], callees: &[Callee], clippy: &Clippy, list: &str
     errs
 }
 
-/// A backticked identifier path in DESIGN.md: `name`, `Type::name`,
+/// A backticked identifier path in a Markdown file: `name`, `Type::name`,
 /// `module::name`, with an optional `()`.
-fn cited(design: &str) -> Vec<(usize, String)> {
+fn cited(text: &str) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     let mut fenced = false;
-    for (n, l) in design.lines().enumerate() {
+    for (n, l) in text.lines().enumerate() {
         if l.trim_start().starts_with("```") {
             fenced = !fenced;
             continue;
@@ -1276,7 +1276,8 @@ fn subsequence(segs: &[&str], path: &[&str]) -> bool {
     segs.iter().all(|s| it.any(|p| p == s))
 }
 
-/// Each lemma, theorem and function name DESIGN.md cites exists.
+/// Each lemma, theorem and function name that `file` (DESIGN.md or a
+/// backlog item) cites exists.
 ///
 /// * `lemma_*` and `theorem_*` (with any qualifiers): a function of that
 ///   name in a verified crate, outside tests.
@@ -1287,10 +1288,10 @@ fn subsequence(segs: &[&str], path: &[&str]) -> bool {
 /// Names in upper case (types, variants, constants) and bare names other
 /// than lemmas and theorems are not checked: they include std items,
 /// keywords and variables, so the check would fail on correct prose.
-pub fn citations(sources: &[Source], design: &str) -> Vec<String> {
+pub fn citations(sources: &[Source], file: &str, text: &str) -> Vec<String> {
     let mut errs = Vec::new();
     let mut seen = BTreeSet::new();
-    for (n, span) in cited(design) {
+    for (n, span) in cited(text) {
         let segs: Vec<&str> = span.split("::").collect();
         let Some((name, quals)) = segs.split_last() else { continue };
         let lemma = name.starts_with("lemma_") || name.starts_with("theorem_");
@@ -1317,7 +1318,7 @@ pub fn citations(sources: &[Source], design: &str) -> Vec<String> {
         });
         if !found {
             let what = if lemma { "a lemma or theorem in a verified crate" } else { "a function, field or module" };
-            errs.push(format!("citations: DESIGN.md:{n}: `{span}` is not {what}; fix the citation"));
+            errs.push(format!("citations: {file}:{n}: `{span}` is not {what}; fix the citation"));
         }
     }
     errs
@@ -1839,7 +1840,7 @@ theorem | Resources | f (open) | design X
         let s = sources();
         let d = "`Pool::lemma_len` `pool::Pool::get()` `clank_store::decode` `lemma_gone` `Pool::nothing` \
                  `Vec` `x` `a + b`\n```\n`lemma_in_code`\n```\n`Pool::frames`\n";
-        let e = citations(&s, d);
+        let e = citations(&s, "DESIGN.md", d);
         assert_eq!(e.len(), 2, "{e:?}");
         assert!(e[0].contains("DESIGN.md:1: `lemma_gone` is not a lemma"));
         assert!(e[1].contains("DESIGN.md:1: `Pool::nothing` is not a function, field or module"));

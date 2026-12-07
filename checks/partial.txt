@@ -2,8 +2,8 @@
 # success. Each returns a `Result` or an `Option`, and its `ensures` names
 # the result only under `r matches Ok(..) ==>` or `r is Some ==>`: a body
 # that always fails, or always returns `None`, meets it. Such a contract proves what a successful call returns,
-# not that a call succeeds, nor which errors it can return. The BACKLOG
-# item "Contracts that say which errors occur" shrinks this list; do not
+# not that a call succeeds, nor which errors it can return. The item
+# `backlog/contracts-errors.md` shrinks this list; do not
 # grow it without a reason.
 #
 # `cargo xtask scan` prints the current set (`partial:` lines).

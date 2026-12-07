@@ -1,227 +1,85 @@
 # Backlog
 
-Open work, in three sections. `cargo xtask lint` enforces the shape:
+Every known item of work has a file in `backlog/`, with no limit on how
+many there are. This file is the plan: what is in progress and what comes
+next. `cargo xtask lint` enforces the shape:
 
-* **Now**: work in progress, at most 3 items, running agents included. Each
-  item has an `Owner:` and a `Done when:` condition.
-* **Next**: at most 7 items, in rank order. Each has a `Done when:`.
-* **Later**: an unranked pool of at most 20 items.
+* An item file starts with `# Title`. It says what is wrong, with
+  evidence, and what to do. It has an `Area:` line, a `Done when:` line,
+  and an `After:` line with the file names of the items it needs first,
+  if there are any.
+* **Now**: at most 3 entries, running agents included. Each has an
+  `Owner:`.
+* **Next**: at most 7 entries, numbered in rank order.
+* **Pool**: every other item, by area. The lint generates it; run
+  `cargo xtask lint --bless` after you add or remove an item file.
 
-Rules: a new idea goes to Later, unless it blocks an item in Now. Re-rank
-Next when an item finishes. A Next item that needs unfinished work names it
-in an `After:` line; start the highest-ranked item without an open
-`After:`. If an item grows past its `Done when:`, split it. The commit
-that finishes an item deletes it here; git log is the history. The trust ledger in DESIGN.md and `checks/trust.txt` list what is
-unverified; this file lists what to do about it.
+Rules: a new idea gets an item file, and so goes to the pool, unless it
+blocks an entry in Now. Re-rank Next when an item finishes. Start the
+highest-ranked entry in Next whose `After:` items are all finished. If an
+item grows past its `Done when:`, split it. The commit that finishes an
+item deletes its file; git log is the history. The trust ledger in
+DESIGN.md and `checks/trust.txt` list what is unverified; the items say
+what to do about it.
 
 ## Now
 
+- [Design the storage and query cores](backlog/core-design.md). Owner: lead.
+- [Capabilities a database must have](backlog/capabilities.md). Owner: capabilities agent.
+
 ## Next
 
-- **A failed sync leaves the file unknown.** The disk model says a failed
-  operation has no effect (`model.rs`, and the environment assumptions in
-  DESIGN.md). On Linux a failed fsync can drop dirty pages or mark them
-  clean while the page cache still holds them (PostgreSQL's fsyncgate,
-  2018): a reopen in the same boot reads bytes that never reached the
-  device, and recovery's `Sync` of a file it has only read returns
-  success without writing them. Model a failed write or sync as leaving
-  the file's unsynced range unknown, both what later reads return and what
-  a power loss keeps, and make recovery write again, then sync, every
-  block it relies on that it did not write itself since the open.
-  After: the corrupt log record and the manifest rollback.
-  Done when: `DiskM` models it, `theorem_durable` holds with the
-  assumption gone from the trust ledger, and the simulator injects a
-  failed sync that keeps the page-cache bytes and then reopens in the same
-  boot.
-- **Shadow-paging checkpoints.** A checkpoint writes the paged tree's
-  dirty pages, then a superblock that names the root. Open reads the root
-  and does not load or replay the data. A page is reused only after a newer
-  checkpoint is durable and no open snapshot reads it. Inner nodes move
-  into pages too; the page file stops being only a cache.
-  Done when: reopen time does not grow with the data (a test), a scan of
-  a table larger than the buffer pool keeps a bounded number of leaves in
-  memory (a test counts them), the crash tests pass with a buffer pool
-  smaller than the data, and it is proven that the tree an open reads is
-  the committed state at the checkpoint's epoch (no `checkpoint_image`
-  glue left).
-- **Liveness of the engine.** Move the protocol bookkeeping of `commit.rs`
-  (pending epoch states and replies, the published head, which checkpoint
-  run serves a request) into `engine::Engine` as tickets. Prove that every
-  open ticket has an owner (a lane whose queue holds it, or the list of
-  answers a failed engine hands out), and that while a ticket is open, its
-  owner's next call is not `Idle` and a ranking measure decreases with
-  each call. With fair lanes, every caller is answered. The glue only
-  delivers the answers the engine returns. Also prove that a recovery run
-  ends (a ranking measure on the recovery machine). Then the two replay
-  loops of the trust ledger can follow: with ghost tables in the engine
-  and the recovery machine, check each call to `Tables::apply_parts` and
-  `Tables::replay` against the records the machine handles, so that
-  Theorem 1 reaches the commit lane's tables at the recovered epoch.
-  Done when: the two lemmas and the recovery measure are proven, each
-  line of `checks/waits.txt` names the ticket and lemma that answer it,
-  and the trust ledger's liveness entry lists only scheduling fairness,
-  I/O calls that return, and the wait loops in `commit.rs`.
-- **Point lookups at scale.** SQLite, with 1000 lookups to a read
-  transaction, makes 2.2M point lookups a second on one thread at 1M
-  rows; ClankDB makes 1.24M, and 639K at 20M rows (single runs on a
-  loaded machine). Callgrind on the perf gate's `lookup`: 5.7K
-  instructions and 11 allocations a lookup, 28% of the instructions in
-  malloc and free, because each execution binds and plans the statement
-  again (`bind::lower`, catalog lookups by name, SipHash maps). Keep a
-  statement's plan in the connection; then no allocation per lookup,
-  a cheaper page lookup in the verified `Pool` (each `Pages::load` hashes
-  with SipHash and takes a shard mutex), wider inner nodes, a faster
-  search in a leaf, and prefetching for batched lookups. The perf gate
-  cannot see the 20M-row case: its workloads fit in the cache. Add a
-  workload larger than the last-level cache and count its misses
-  (Callgrind's cache simulation), so a change to the memory layout that
-  costs misses fails the gate.
-  Done when: in the scoreboard, ClankDB is ahead of the faster engine
-  (`vs best` above 1) on both 1-thread point-lookup rows, at 1M rows and
-  at 20M, the perf gate's `lookup` makes no allocation per lookup, and
-  the gate counts cache misses.
-- **Pipelined commits.** A connection waits for one sync per
-  transaction, so 8 writers reach 965 durable commits per second (4.9K
-  with barrier syncs). `Connection::commit_pending` lets a writer keep
-  many commits in flight, so one group commit covers them all; the bench
-  does not use it yet. Try io_uring and a preallocated log on Linux.
-  Done when: 8 writers reach at least 20K durable commits per second with
-  full syncs, and the crash tests cover handles that are in flight at the
-  crash.
+1. [Pages are the source of truth](backlog/pages-are-the-truth.md)
+2. [A write costs the size of its change](backlog/writes-cost-the-change.md)
+3. [Keys of any type, and secondary indexes](backlog/keys-and-indexes.md)
+4. [A verified logical plan](backlog/logical-plan.md)
+5. [Column batches between operators](backlog/column-batches.md)
+6. [Floating point and AVG](backlog/real-and-avg.md)
+7. [A failed sync leaves the file unknown](backlog/failed-sync.md)
 
-## Later
+## Pool
 
-- **Join planner obligations.** Prove that the planner's conjunct split, key
-  selection and column types meet `theorem_planner_join_refines`'
-  hypotheses, and that pushdown of total conjuncts into scans and between
-  join steps is sound (prose today).
-- **Glue invariants in the types.** Replace the `expect`/`unreachable!`
-  invariants left in the glue (`"catalog and trees agree"` and
-  `"table exists"` in `txn.rs`, `"scan_source yields leaves"` in
-  `sql/dml.rs`, `"two or more tables"` in `sql/join.rs`) with
-  constructions that cannot fail. Make `LeafSlice::leaf` private, with
-  accessors bounded by `start..end`: the glue reads rows through the
-  public `Arc<Leaf>` (`durability.rs`, `sql/dml.rs`), and nothing stops a
-  read outside the slice, which the read set does not record.
-- **Lower the glue ratchet.** Drive the counts in `checks/ratchet.txt`
-  (`unwrap`, indexing, unchecked arithmetic, `as` casts) toward zero, mostly
-  by moving logic into verified kernels.
-- **Morsel parallelism.** Any LIMIT makes the scan sequential: run
-  ordered morsels in parallel and stop early. Tune the morsel constants
-  (`MORSEL_SLICES`, `MORSEL_ROWS`, `PAR_MIN_ROWS`,
-  `AGG_MORSELS_PER_THREAD`) on more than one machine. The morsel tables of
-  an aggregation merge one after another on one thread, which bounds
-  GROUP BY over many groups: merge them in parallel, one hash partition of
-  the keys per thread (`lemma_group_merge` per partition).
-- **Spill to storage.** When a query's hash tables or sorts exceed its
-  budget, spill them instead of failing, as DuckDB does (Kuiper et al.,
-  "Robust External Hash Aggregation in the Solid State Age", ICDE 2024;
-  "Saving Private Hash Join", VLDB 2025). One pool, sized in bytes, holds
-  table pages and query pages. Query intermediates live in fixed-size
-  pages that go to a temporary file as they are: they address their
-  variable-size data by offset, not by pointer, so a spill needs no
-  serialization. The pool evicts clean table pages first, then the query
-  pages of the partitions needed last. Joins and aggregations partition by
-  hash radix and keep as many partitions in memory as fit, so only the
-  excess goes to storage and the cost grows with it, with no cliff. Needs
-  Pool budget in bytes and Query state under the budget first.
-- **Two conventions as checks.** `checks/` rules that (a) the engine names
-  `clank_store::Tree` only in the alias `state::Backend` (the type system
-  already keeps every table operation on the `Storage` trait), and (b)
-  verified crates grow vectors on query paths only through
-  `try_push`/`try_reserve`, so a new kernel cannot bring back an aborting
-  `push`. The group path still calls the aborting `morsel_bounds`
-  (`group.rs`); switch it to `morsel_bounds_in` first.
-- **Byte compare as fast as memcmp.** With the verified `bytes_cmp_exec`,
-  `sort_unstable_by` on 100k distinct text keys takes 1.6 to 2.1 times as
-  long as with `memcmp`. Inlined, the last compare is a branch that
-  mispredicts; the result of the opaque `memcmp` call stays data. ORDER BY
-  on 1M rows is within noise, because memory traffic bounds that sort.
-- **Query state and writes under the budget.** Rows (`Vec<Value>`), text
-  payloads, the aggregation driver's tables and `par_map`'s result list
-  come from the global allocator (the driver also grows them infallibly),
-  so the budget counts collection spines, not row contents. Give rows, the
-  aggregation driver and `par_map` the statement's allocator, and make
-  `Column::get` and `concat_bytes` fallible. Charge the UPDATE change list
-  and the transaction write buffer to the transaction budget. `Arc`
-  control blocks stay global until `Arc::new_in` is stable. Then let a
-  transaction take database budget in chunks and keep the rest locally,
-  so a database limit does not make concurrent statements contend on one
-  counter (see Memory limits, Cost, in DESIGN.md).
-- **Contracts that say which errors occur.** Most exec contracts hold
-  only on success (`r matches Ok(..) ==> ..`), so a backend that fails
-  every call meets them. Give `Storage`, `Pages` and the durability
-  machines error contracts: an error names its source (the allocator, a
-  page read, an I/O call), and a call whose sources all succeed succeeds.
-  `checks/partial.txt` lists these functions with the errors each can
-  return; each one fixed is a line removed. The lint finds these
-  contracts by their text, so a failure clause that says only that the
-  state is unchanged (`r is None ==> out unchanged`, about eight today,
-  such as `pool.rs` and `committer.rs`) passes it, yet a body that always
-  fails meets it. Check by mutation instead: replace each body that
-  returns a `Result` or `Option` with one that always fails, and list
-  each function whose contract still verifies.
-  Done when: every exec method of `Storage` and `Pages` ensures which
-  errors it can return, `Tree` proves it, and their lines are gone from
-  `checks/partial.txt`.
-- **In-doubt commits.** An epoch whose log write is durable but whose
-  acknowledgment fails (a lane dies after the publish) returns an error,
-  although the commit survives a restart. A caller that retries it
-  commits twice. Return a distinct error for this case, so the caller
-  knows the outcome is unknown. Done when: the simulator counts the case
-  and checks that each such epoch is either applied once after recovery
-  or reported as in doubt, never as failed.
-- **Top-k for ORDER BY with LIMIT.** Keep the best `LIMIT + OFFSET` rows in
-  a bounded heap instead of sorting all rows. Today such a query sorts every
-  row and can exceed a small statement budget.
-- **Model-check the thread driver.** The simulator steps the lanes in one
-  thread, so the threaded driver's condition variables (lost or missed
-  wakeups) are tested only by the threaded tests. Run the commit driver
-  under a model checker for Rust concurrency (shuttle or loom).
-- **Barrier sync as a lemma.** Prove over `DiskM` the argument in DESIGN.md
-  that a power loss under `SyncMode::Barrier` leaves a disk that a crash
-  under `Full` could leave.
-- **One value order.** Prove that `val_cmp` and `val_lt` define the same
-  order (today they are linked only for equality).
-- **Machine size bounds.** The engine machine buffers at most a configured
-  number of bytes (the writer applies backpressure to commits), and
-  recovery replays a log of any size in bounded memory (a chunked
-  `recover`).
-  Done when: both bounds are proven, and a test recovers a log larger than
-  the bound.
-- **Pool budget in bytes.** The buffer pool counts leaves
-  (`Options::pool_pages`), not bytes, and its frames and decoded leaves
-  come from the global allocator. Size the pool in bytes and charge its
-  frames to the database budget.
-- **Scans at DuckDB's speed.** Scan + filter + aggregate is not reliably
-  within 2× of DuckDB. Callgrind on its workers: the hardware divide in
-  `arith_ls` for `% 7` takes 31% (divide by a constant with a multiply,
-  with a proof that the quotient is the same), memmove and memset 30%
-  (kernels zero-fill and return 2.5 KB lane arrays by value: write into
-  arrays the scan reuses), and the fold 20% (fold one aggregate at a time
-  when there is no GROUP BY key). Then compress the PAX columns, as
-  DuckDB does: bit-packing and frame-of-reference for integers,
-  dictionaries and FSST for text, ALP for floats. The vector kernels read
-  the compressed form, so scans move fewer bytes.
-- **Faster joins.** TPC-H-style Q3, a join of three tables, takes 2.1
-  times as long on ClankDB as on SQLite and 23 times as long as on DuckDB
-  (the scoreboard, 2026-12-07). Find where the time goes (Callgrind on
-  the perf gate's `tpch_q3`) before choosing a fix. Split from Vectorized
-  execution: join output keeps the column layout, so `Source::Leaves` and
-  `Source::Rows` become one shape and the vector path (`clank_exec::vector`)
-  runs WHERE and aggregation over join output too.
-  Done when: Q3 is within 2× of DuckDB at the scoreboard's size, and an
-  aggregation over a join runs the vector kernels (a test).
-- **ClickBench SQL.** The 15 ClickBench queries that ClankDB rejects need
-  AVG (Q3, Q4, Q10, Q28, Q31 to Q33), LIKE with a substring kernel (Q21
-  to Q24), `length` (Q28), `strftime` (Q19, Q43), CASE (Q40), GROUP BY
-  on an output alias (Q19, Q29, Q40) and REGEXP_REPLACE (Q29, which Turso
-  also skips). Done when: all queries but Q29 run on the scoreboard, and
-  their results equal SQLite's.
-- **Proof headroom.** In the gate image, `filter_morsels` uses 85% of
-  Z3's default resource limit and `lemma_apply_split` 57%
-  (`target/verify/rlimit.txt`). A new definition in a module moved one
-  count there 2.2x, so an unrelated change to these modules can push them
-  over the limit. Split them into lemmas, as `lemma_tinv` was split
-  (21.2M to at most 6.5M). Done when: no function uses more than a third
-  of the limit.
+<!-- The pool: generated by `cargo xtask lint --bless`. -->
+
+### spec
+
+- [One value order](backlog/one-value-order.md)
+
+### storage
+
+- [Point lookups at scale](backlog/point-lookups-at-scale.md)
+
+### durability
+
+- [Barrier sync as a lemma](backlog/barrier-sync-lemma.md)
+- [Corrupt reads that recovery still trusts](backlog/corrupt-reads-recovery-trusts.md)
+- [In-doubt commits](backlog/in-doubt-commits.md)
+- [Liveness of the engine](backlog/liveness.md)
+- [Machine size bounds](backlog/machine-size-bounds.md)
+- [Model-check the thread driver](backlog/model-check-driver.md)
+- [Pipelined commits](backlog/pipelined-commits.md)
+
+### query
+
+- [Byte compare as fast as memcmp](backlog/byte-compare.md)
+- [ClickBench SQL](backlog/clickbench-sql.md)
+- [Faster joins](backlog/faster-joins.md)
+- [Morsel parallelism](backlog/morsel-parallelism.md)
+- [Scans at DuckDB's speed](backlog/scans-at-duckdb-speed.md)
+- [Top-k for ORDER BY with LIMIT](backlog/top-k.md)
+
+### memory
+
+- [Pool budget in bytes](backlog/pool-budget-in-bytes.md)
+- [Query state and writes under the budget](backlog/query-state-budget.md)
+- [Spill to storage](backlog/spill.md)
+
+### checks
+
+- [Contracts that say which errors occur](backlog/contracts-errors.md)
+- [Glue invariants in the types](backlog/glue-invariants.md)
+- [Lower the glue ratchet](backlog/glue-ratchet.md)
+- [Proof headroom](backlog/proof-headroom.md)
+- [Two conventions as checks](backlog/two-conventions.md)
+
+<!-- End of the pool. -->

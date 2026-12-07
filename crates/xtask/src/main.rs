@@ -3,13 +3,14 @@
 //! * `lint [--bless]`: formatting; clippy with warnings as errors; the glue
 //!   lint ratchet; the trust allowlist; lint suppressions; effects; blocking
 //!   calls and the simulator counters of their failure exits; direct
-//!   dependencies; verified-item counts in DESIGN.md; BACKLOG.md
-//!   structure; the glue's calls to verified functions with a
+//!   dependencies; verified-item counts in DESIGN.md; the plan in
+//!   BACKLOG.md and the items in `backlog/` (`backlog.rs`); the glue's calls to verified functions with a
 //!   `requires` and what covers each (`checks/hypotheses.txt`, with the
 //!   `check` covers' order, `flow.rs`); the covers no rule checks
-//!   (`checks/covers.txt`); the code DESIGN.md cites; the workloads in
+//!   (`checks/covers.txt`); the code DESIGN.md and backlog items cite; the workloads in
 //!   `checks/perf.txt`; the DESIGN.md benchmark table. `--bless` writes
-//!   lower counts back to `checks/ratchet.txt` and `checks/covers.txt`.
+//!   lower counts back to `checks/ratchet.txt` and `checks/covers.txt`,
+//!   and the generated pool to BACKLOG.md.
 //! * `verify`: `cargo verus verify` in each verified crate, in the pinned
 //!   linux/arm64 image (`verify.rs`, `gate.rs`); the counts must equal
 //!   `checks/verified.txt`.
@@ -28,6 +29,7 @@
 //! its list differ in either direction, so the lists are always exact.
 #![expect(clippy::disallowed_methods, reason = "build tool: runs commands and reads files")]
 
+mod backlog;
 mod bench;
 mod counters;
 mod cover;
@@ -224,7 +226,7 @@ impl Cx {
         self.deps();
         self.design_counts();
         self.readme_layout();
-        self.backlog();
+        self.backlog(bless);
         perf::lint(self);
         bench::lint(self);
         let mut fmt = self.cargo();
@@ -541,52 +543,63 @@ impl Cx {
         }
     }
 
-    /// BACKLOG.md: `## Now` (at most 3 items, each with an owner and a done
-    /// condition), `## Next` (at most 7, ranked, each with a done condition),
-    /// `## Later` (at most 20). Items are `- **Title.**` bullets.
-    fn backlog(&mut self) {
-        let text = std::fs::read_to_string(self.root.join("BACKLOG.md")).expect("BACKLOG.md");
-        let mut sections: Vec<(String, Vec<String>)> = Vec::new();
-        for l in text.lines() {
-            if let Some(h) = l.strip_prefix("## ") {
-                sections.push((h.trim().to_string(), Vec::new()));
-            } else if let Some((_, items)) = sections.last_mut() {
-                if l.starts_with("- ") {
-                    items.push(l.to_string());
-                } else if let Some(last) = items.last_mut() {
-                    last.push('\n');
-                    last.push_str(l);
-                }
+    /// `BACKLOG.md` and the item files in `backlog/` (see backlog.rs).
+    /// `--bless` writes the generated pool block.
+    fn backlog(&mut self, bless: bool) {
+        let (items, mut errs) = self.backlog_items();
+        let path = self.root.join("BACKLOG.md");
+        let plan = std::fs::read_to_string(&path).expect("BACKLOG.md");
+        let checked = backlog::check(&plan, &items);
+        errs.extend(checked.errs);
+        for f in ["DESIGN.md", "README.md", "CLAUDE.md", "BACKLOG.md"] {
+            let text = std::fs::read_to_string(self.root.join(f)).unwrap_or_default();
+            errs.extend(backlog::links(f, &text, &items));
+        }
+        for (slug, text) in self.backlog_files() {
+            errs.extend(backlog::links(&format!("backlog/{slug}.md"), &text, &items));
+        }
+        match checked.blessed {
+            Some(text) if bless => {
+                std::fs::write(&path, text).expect("write BACKLOG.md");
+                eprintln!("xtask: wrote the pool in BACKLOG.md");
+            },
+            Some(_) => errs.push(
+                "BACKLOG.md: the pool is not the block generated from backlog/; run `cargo xtask lint --bless`".into(),
+            ),
+            None => {},
+        }
+        for e in errs {
+            self.fail(e);
+        }
+    }
+
+    /// The item files in `backlog/`, by file name without `.md`.
+    fn backlog_items(&self) -> (BTreeMap<String, backlog::Item>, Vec<String>) {
+        let mut errs = Vec::new();
+        let mut items = BTreeMap::new();
+        for (slug, text) in self.backlog_files() {
+            if let Some(i) = backlog::item(&slug, &text, &mut errs) {
+                items.insert(slug, i);
             }
         }
-        let names: Vec<&str> = sections.iter().map(|(h, _)| h.as_str()).collect();
-        if names != ["Now", "Next", "Later"] {
-            return self.fail(format!("backlog: sections must be exactly Now, Next, Later (found {names:?})"));
-        }
-        let rules: [(usize, &[&str]); 3] = [(3, &["Owner:", "Done when:"]), (7, &["Done when:"]), (20, &[])];
-        let mut titles = BTreeSet::new();
-        for ((name, items), (max, needs)) in sections.iter().zip(rules) {
-            if items.len() > max {
-                self.fail(format!(
-                    "backlog: {name} has {} items, at most {max} allowed; finish, demote or merge items",
-                    items.len()
-                ));
-            }
-            for item in items {
-                let Some(title) = item.strip_prefix("- **").and_then(|t| t.split("**").next()) else {
-                    self.fail(format!("backlog: {name}: an item must start with `- **Title.**`: {}", first_line(item)));
-                    continue;
-                };
-                if !titles.insert(title.to_string()) {
-                    self.fail(format!("backlog: duplicate item `{title}`"));
-                }
-                for n in needs {
-                    if !item.contains(n) {
-                        self.fail(format!("backlog: {name}: `{title}` needs `{n}`"));
-                    }
-                }
-            }
-        }
+        (items, errs)
+    }
+
+    /// `(file name without .md, text)` of each file in `backlog/`.
+    fn backlog_files(&self) -> Vec<(String, String)> {
+        let dir = self.root.join("backlog");
+        let mut out: Vec<(String, String)> = std::fs::read_dir(&dir)
+            .expect("backlog/")
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "md"))
+            .map(|p| {
+                let slug = p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                (slug, std::fs::read_to_string(&p).expect("backlog item"))
+            })
+            .collect();
+        out.sort();
+        out
     }
 
     /// Every source file, scanned, for the hypotheses and citations rules.
@@ -641,14 +654,19 @@ impl Cx {
         }
     }
 
-    /// `checks/hypotheses.txt`, `checks/covers.txt` and the code DESIGN.md
+    /// `checks/hypotheses.txt`, `checks/covers.txt` and the code DESIGN.md and backlog items
     /// cites (see hyp.rs).
     fn hypotheses(&mut self, bless: bool) {
         eprintln!("xtask: hypotheses and citations");
         let sources = self.scan_all();
         let design = std::fs::read_to_string(self.root.join("DESIGN.md")).expect("DESIGN.md");
-        for e in hyp::citations(&sources, &design) {
+        for e in hyp::citations(&sources, "DESIGN.md", &design) {
             self.fail(e);
+        }
+        for (slug, text) in self.backlog_files() {
+            for e in hyp::citations(&sources, &format!("backlog/{slug}.md"), &text) {
+                self.fail(e);
+            }
         }
         let list = std::fs::read_to_string(self.root.join("checks/hypotheses.txt")).expect("checks/hypotheses.txt");
         let readme = std::fs::read_to_string(self.root.join("README.md")).expect("README.md");
@@ -806,8 +824,4 @@ impl Cx {
         self.run("cargo test --release --workspace", cmd);
         self.covers();
     }
-}
-
-fn first_line(s: &str) -> &str {
-    s.lines().next().unwrap_or("")
 }

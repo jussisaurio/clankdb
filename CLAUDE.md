@@ -1,7 +1,8 @@
 # ClankDB
 
 A proof-first in-process SQL database. Read `DESIGN.md` (architecture,
-top-level theorems, trust ledger) and `BACKLOG.md` (what to work on).
+top-level theorems, trust ledger), `BACKLOG.md` (what to work on) and
+`backlog/` (every item of work).
 
 The bar: a proof-first database that is the fastest in-process database
 in the world. Each workload is measured against the fastest in-process
@@ -119,9 +120,12 @@ the code exactly, so an addition is always a visible, reviewed line.
   verified ones; the theorem status block is generated (see Hypotheses).
 * **Citations**: each lemma, theorem and qualified lower-case name (such as
   `Pool::fill`) that `DESIGN.md` cites in backticks exists in the code.
-* **Backlog** (`BACKLOG.md`): Now (at most 3, with `Owner:` and
-  `Done when:`), Next (at most 7, ranked, with `Done when:`), Later (at most
-  20).
+* **Backlog**: every item of work is a file in `backlog/` (`# Title`,
+  `Area:`, `Done when:`, optional `After:`), with no limit. `BACKLOG.md`
+  is the plan: Now (at most 3, each with an `Owner:`), Next (at most 7,
+  ranked), and a pool of the other items that `cargo xtask lint --bless`
+  generates. Each link to `backlog/<slug>.md` names an item, and the code
+  an item cites exists.
 * No `dbg!`, `todo!` or `unimplemented!` anywhere. The glue denies
   `unsafe`; the one exception (a system call in `vfs.rs`) is an
   `expect(unsafe_code)` listed in `checks/allows.txt`.

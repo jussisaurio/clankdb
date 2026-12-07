@@ -70,7 +70,8 @@ backlog item.
 
 The end state is four theorems about the whole engine. Each one composes
 kernel theorems that exist today with proofs of the state machines that
-drive them. The status is in brackets; BACKLOG.md has the work.
+drive them. The status is in brackets; BACKLOG.md has the plan, and
+`backlog/` the items of work.
 
 None of the four is one Verus statement about the running engine yet:
 
@@ -343,7 +344,8 @@ more than 10% slower than the memory backend (3 interleaved A/B pairs). Two
 backends would need two sets of proofs and tests. The `Storage` interface
 is the same, so the engine changed only the `state::Table` alias.
 
-**Next: shadow-paging checkpoints** (BACKLOG.md). A checkpoint writes the
+**Next: pages as the source of truth** (`backlog/pages-are-the-truth.md`,
+after `backlog/core-design.md`). A checkpoint writes the
 changed pages bottom-up, then switches the root in the manifest. Open
 reads the root and replays the log tail through `Tables::replay`; it does
 not load the data. A page is used again only after the next checkpoint is
@@ -772,7 +774,7 @@ Spilling to storage comes later.
   when it returns (the outer vector only): it belongs to the caller.
 * The library never sets `#[global_allocator]`; an application may.
 
-Not under a budget yet (BACKLOG.md, Later):
+Not under a budget yet (`backlog/query-state-budget.md`):
 * the rows themselves (`Vec<Value>` and text payloads) and `Arc` control
   blocks: rows are reserved fallibly but on the global allocator;
 * aggregation (`clank_exec::group`): its group table, DISTINCT value sets
@@ -1135,7 +1137,7 @@ it also checks part of the argument: a `test` must run the call and a
   and its `ensures` names the result only under `r matches Ok(..) ==>`,
   `r is Ok ==>` or the same with `Some`, so a body that always fails, or
   always returns `None`, meets it. Each line says which errors (or when
-  `None`) the function can return, read from the code. The BACKLOG item Contracts that say which errors occur
+  `None`) the function can return, read from the code. The item `backlog/contracts-errors.md`
   shrinks the list.
 * `waits.txt`: every blocking call in the database, with what answers it,
   what answers it when the database fails or a lane dies, and the
@@ -1145,7 +1147,9 @@ it also checks part of the argument: a `test` must run the call and a
   crates of `verified.txt` as verified.
 * Citations: each lemma, theorem and qualified lower-case name (such as
   `Pool::fill`) that DESIGN.md cites in backticks names code that exists.
-* The shape of BACKLOG.md (Now, Next, Later, with limits).
+* The shape of BACKLOG.md (Now and Next, with limits, and the pool that
+  the lint generates from `backlog/`), the fields of each item file, and
+  that each link to an item file names one.
 * `perf.txt`: the instruction and allocation counts of the performance
   gate (see Benchmarks). The lint checks only that it lists exactly the
   bench's workloads; `cargo xtask perf` runs the gate, in Docker.
@@ -1197,7 +1201,7 @@ columns, count, sum, min and max, and single-column primary keys.
   schema and queries (DuckDB runs its own). ClankDB's schema stores the
   Date, TIMESTAMP, CHAR and VARCHAR columns as TEXT and has no composite
   primary key. The 15 queries that ClankDB cannot run are reported as
-  unsupported (BACKLOG.md, ClickBench SQL). Each ClankDB result must
+  unsupported (`backlog/clickbench-sql.md`). Each ClankDB result must
   equal SQLite's, row for row. The exceptions are the 7 queries whose
   answer is not unique on this data (ties under ORDER BY ... LIMIT, and
   Q18, which has a LIMIT without ORDER BY); `clickbench::compare`
@@ -1245,17 +1249,17 @@ What the numbers say (one run; each gap is a backlog item):
 * Against SQLite, ClankDB is ahead on every workload except four. A
   checkpoint after the load (162 ms against under 1 ms) and close, reopen
   and first query (223 ms against 0.5 ms) are slow because a checkpoint
-  writes the whole table and an open reads it all back (Shadow-paging
-  checkpoints). TPC-H-style Q3, a join of three tables, is at 0.47×
-  (Faster joins). A durable commit on one thread is at 0.89×, because
-  each one waits for its own sync (Pipelined commits). The ClickBench load
+  writes the whole table and an open reads it all back (`backlog/pages-are-the-truth.md`). TPC-H-style Q3, a join of three tables, is at 0.47×
+  (`backlog/faster-joins.md`). A durable commit on one thread is at 0.89×, because
+  each one waits for its own sync (`backlog/pipelined-commits.md`). The ClickBench load
   is within 10% of both engines.
 * Against DuckDB, ClankDB is ahead on point reads, range sums, short
   scans and every write mix (YCSB-style A, B and E, TPC-C-style, commits
   from 8 threads). It is behind on analytics: scan + filter + aggregate
   at 0.63×, GROUP BY at 0.16×, TPC-H-style Q1 and Q6 at about 0.3×, Q3
   at 0.04×, and ClickBench at 0.18× in sum and 0.38× in geometric mean
-  (Vectorized execution, Compressed leaves, Faster joins).
+  (`backlog/scans-at-duckdb-speed.md`, `backlog/column-batches.md`,
+  `backlog/faster-joins.md`).
 * The three engines are equally durable: under `--sync full` each commit
   waits for F_FULLFSYNC on macOS. DuckDB's default sync is fsync, which
   on macOS does not flush the drive's cache. With that default, DuckDB
