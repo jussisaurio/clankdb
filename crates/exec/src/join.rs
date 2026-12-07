@@ -757,7 +757,7 @@ pub(crate) proof fn lemma_vv_deep(v: Vec<Value>)
 }
 
 /// `l ++ r`, copied.
-fn concat_row(l: &[Value], r: &[Value]) -> (o: Result<Vec<Value>, EvalError>)
+pub(crate) fn concat_row(l: &[Value], r: &[Value]) -> (o: Result<Vec<Value>, EvalError>)
     ensures
         match o {
             Ok(v) => v.deep_view() == values_view(l@) + values_view(r@),

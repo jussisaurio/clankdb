@@ -31,6 +31,9 @@
 //!   `Planned`, a plan that only the proven rewrites of
 //!   `clank_spec::rewrite` change, so it keeps the meaning of the plan as
 //!   bound.
+//! * `lrun`: the executor over a plan, proven to refine its meaning, and
+//!   Theorem 3 (`theorem_query_results`): each outcome of a query is
+//!   allowed on its snapshot.
 //! * `join`: hash equi-join (proven equal to a nested-loop spec, and key
 //!   extraction proven to refine the whole-ON reference join), DISTINCT, and
 //!   the static totality check used for predicate pushdown (proven sound).
@@ -58,6 +61,7 @@ pub mod group;
 pub mod join;
 pub mod keyrange;
 pub mod lplan;
+pub mod lrun;
 pub mod morsel;
 pub mod order;
 pub mod par;

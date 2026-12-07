@@ -1140,3 +1140,57 @@ fn vector_group_agrees() {
         }
     }
 }
+
+// ===================================================================
+// running a plan
+// ===================================================================
+
+fn ints(rows: &[&[i64]]) -> Vec<Vec<Value>> {
+    rows.iter().map(|r| r.iter().map(|&v| Value::Int(v)).collect()).collect()
+}
+
+/// `SELECT DISTINCT a.1, b.1 FROM a, b WHERE a.0 = b.0 AND a.1 > 1`, run as
+/// bound and after the planner's rewrites (both conjuncts marked, `a.1 > 1`
+/// pushed to `a`, and `a.0 = b.0` made a hash node), with OFFSET and LIMIT.
+#[test]
+fn run_query_as_bound_and_planned() {
+    use crate::lplan::{Dir, LPlan, Planned, Step};
+    use crate::lrun::run_query;
+    let ts = vec![ints(&[&[1, 5], &[2, 1], &[3, 7], &[3, 7]]), ints(&[&[1, 10], &[3, 30], &[3, 31], &[4, 40]])];
+    let bound = || {
+        let pred = bin(BinOp::And, bin(BinOp::Eq, col(0), col(2)), bin(BinOp::Gt, col(1), int(1)));
+        let cross = LPlan::Cross(Box::new(LPlan::Scan(0)), Box::new(LPlan::Scan(1)));
+        let body = LPlan::Project(vec![col(1), col(3)], Box::new(LPlan::Filter(pred, Box::new(cross))));
+        Planned::new(LPlan::Distinct(Box::new(body)), vec![2, 2])
+    };
+    let run = |pl: &Planned, offset: usize, limit: Option<usize>| {
+        let Ok(mut rows) = run_query(pl, &ts, Global, offset, limit, 2) else { panic!("the query fails") };
+        rows.sort_by_key(|r| format!("{r:?}"));
+        rows
+    };
+    let want = ints(&[&[5, 10], &[7, 30], &[7, 31]]);
+    assert_eq!(run(&bound(), 0, None), want);
+    let down = |n: usize| vec![Dir::Down; n];
+    let pl = bound().apply(&down(2), &Step::Mark(vec![true])).apply(&down(2), &Step::Mark(vec![false]));
+    let pl = pl.apply(&down(4), &Step::MarkLeft).apply(&down(3), &Step::Hash(true));
+    let hash = match pl.plan() {
+        LPlan::Distinct(p) => match &**p {
+            LPlan::Project(_, f) => match &**f {
+                LPlan::Filter(_, h) => matches!(&**h, LPlan::Hash(..)),
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    };
+    assert!(hash, "the planned plan has a hash node");
+    assert_eq!(run(&pl, 0, None), want);
+    assert_eq!(run(&pl, 1, Some(1)).len(), 1);
+    assert_eq!(run(&pl, 5, None).len(), 0);
+    // A failing predicate is an error of the query.
+    let bad = Planned::new(LPlan::Filter(bin(BinOp::Div, int(1), col(0)), Box::new(LPlan::Scan(0))), vec![2]);
+    assert!(run_query(&bad, &vec![ints(&[&[0, 0]])], Global, 0, None, 2).is_err());
+    // Rows that do not have their table's width are corrupt.
+    let short = vec![ints(&[&[1]]), ints(&[&[1, 10]])];
+    assert!(run_query(&bound(), &short, Global, 0, None, 2).is_err());
+}

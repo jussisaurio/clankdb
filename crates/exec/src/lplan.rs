@@ -67,6 +67,8 @@ pub enum LPlan {
     /// right row, and `n` is the width of the left row. A hash join, which
     /// builds on `l` when `build_left` and on `r` otherwise.
     Hash(Expr, Expr, usize, bool, Box<LPlan>, Box<LPlan>),
+    /// The rows of the plan, each once.
+    Distinct(Box<LPlan>),
 }
 
 pub open spec fn view_of(p: LPlan) -> sp::Plan
@@ -82,6 +84,7 @@ pub open spec fn view_of(p: LPlan) -> sp::Plan
             eq_keys(lower(lk), lower(rk), n as nat),
             cross_of(view_of(*l), view_of(*r)),
         ),
+        LPlan::Distinct(q) => sp::Plan::Distinct(Box::new(view_of(*q))),
     }
 }
 
@@ -126,7 +129,7 @@ pub enum Step {
     Hash(bool),
 }
 
-fn copy_expr(e: &Expr) -> (r: Expr)
+pub(crate) fn copy_expr(e: &Expr) -> (r: Expr)
     ensures
         lower(r) == lower(*e),
     decreases e,
@@ -254,6 +257,7 @@ fn width(p: &LPlan, ws: &Vec<usize>) -> (r: Option<usize>)
         },
         LPlan::Filter(_, q) => width(q, ws),
         LPlan::Mark(_, q) => width(q, ws),
+        LPlan::Distinct(q) => width(q, ws),
         LPlan::Project(es, _) => Some(es.len()),
         LPlan::Cross(l, r) => match (width(l, ws), width(r, ws)) {
             (Some(a), Some(b)) => if a <= usize::MAX - b {
@@ -473,6 +477,15 @@ fn step_at(p: LPlan, path: &Vec<Dir>, i: usize, step: &Step, ws: &Vec<usize>) ->
             LPlan::Filter(e, Box::new(y))
         } else {
             LPlan::Filter(e, x)
+        },
+        LPlan::Distinct(x) => if d == Dir::Down {
+            let y = step_at(*x, path, i + 1, step, ws);
+            proof {
+                lemma_equiv_congr((*x)@, y@, y@, sp::Expr::Col(0), seq![], w);
+            }
+            LPlan::Distinct(Box::new(y))
+        } else {
+            LPlan::Distinct(x)
         },
         LPlan::Mark(e, x) => if d == Dir::Down {
             let y = step_at(*x, path, i + 1, step, ws);
