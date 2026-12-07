@@ -365,6 +365,20 @@ pub proof fn lemma_sent_payload(e0: u64, g0: u64, t: Seq<CoFact>, j: int)
     assert(subs(t).take(a.len() as int)[ns as int] == subs(t)[ns as int]);
 }
 
+/// An epoch is sent to the start generation or a later one.
+pub proof fn lemma_sent_gen(e0: u64, g0: u64, t: Seq<CoFact>, j: int)
+    requires
+        co_all(e0, g0, t),
+        0 <= j < t.len(),
+        t[j] is Sent,
+    ensures
+        g0 <= t[j]->Sent_1,
+{
+    assert(co_ok(e0, g0, t.take(j), t[j]));
+    lemma_mono(e0, g0, t, 0, j);
+    assert(t.take(0) =~= Seq::<CoFact>::empty());
+}
+
 /// THE COMMITTER THEOREM: the properties of `co_props` follow from
 /// `co_all`, which the committer keeps as its invariant.
 pub proof fn lemma_seals(e0: u64, g0: u64, t: Seq<CoFact>)

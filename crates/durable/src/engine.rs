@@ -189,6 +189,23 @@ pub open spec fn cut_ok(t: Seq<CoFact>, g: u64, b: u64) -> bool {
     forall|j: int| 0 <= j < t.len() && #[trigger] t[j] is Sent ==> (t[j]->Sent_0 <= b <==> t[j]->Sent_1 < g)
 }
 
+/// Each rotation of a committer trace is a correct cut.
+pub proof fn lemma_rot_cut(e0: u64, g0: u64, t: Seq<CoFact>, i: int)
+    requires
+        co_all(e0, g0, t),
+        0 <= i < t.len(),
+        t[i] is Rotate,
+    ensures
+        cut_ok(t, t[i]->Rotate_0, t[i]->Rotate_1),
+{
+    lemma_seals(e0, g0, t);
+    let (g, b) = (t[i]->Rotate_0, t[i]->Rotate_1);
+    assert forall|j: int| 0 <= j < t.len() && #[trigger] t[j] is Sent implies (t[j]->Sent_0 <= b <==> t[j]->Sent_1
+        < g) by {
+        assert(j != i);
+    }
+}
+
 /// The newest rotation of a committer trace is a correct cut.
 pub proof fn lemma_cut(e0: u64, g0: u64, t: Seq<CoFact>)
     requires
@@ -197,13 +214,53 @@ pub proof fn lemma_cut(e0: u64, g0: u64, t: Seq<CoFact>)
     ensures
         cut_ok(t, last_rot(t)->Some_0.0, last_rot(t)->Some_0.1),
 {
-    lemma_seals(e0, g0, t);
     let i = lemma_last_rot(t);
-    let (g, b) = last_rot(t)->Some_0;
-    assert forall|j: int| 0 <= j < t.len() && #[trigger] t[j] is Sent implies (t[j]->Sent_0 <= b <==> t[j]->Sent_1
-        < g) by {
-        assert(t[i] is Rotate);
-        assert(j != i);
+    lemma_rot_cut(e0, g0, t, i);
+}
+
+/// The committer rotated to generation `g` at boundary `b`.
+pub open spec fn has_rot(t: Seq<CoFact>, g: u64, b: u64) -> bool {
+    exists|i: int| 0 <= i < t.len() && t[i] == CoFact::Rotate(g, b)
+}
+
+/// Each checkpoint requested in checkpointer trace `ct` is at a rotation of
+/// committer trace `t`: its log generation and epoch are the rotation's
+/// generation and boundary.
+pub open spec fn reqs_cut(ct: Seq<Fact>, t: Seq<CoFact>) -> bool {
+    forall|i: int| 0 <= i < ct.len() && #[trigger] ct[i] is Request ==> has_rot(t, ct[i]->Request_2, ct[i]->Request_1)
+}
+
+proof fn lemma_reqs_push(ct: Seq<Fact>, t: Seq<CoFact>, x: CoFact)
+    requires
+        reqs_cut(ct, t),
+    ensures
+        reqs_cut(ct, t.push(x)),
+{
+    assert forall|i: int| 0 <= i < ct.len() && #[trigger] ct[i] is Request implies has_rot(
+        t.push(x),
+        ct[i]->Request_2,
+        ct[i]->Request_1,
+    ) by {
+        let j = choose|j: int| 0 <= j < t.len() && t[j] == CoFact::Rotate(ct[i]->Request_2, ct[i]->Request_1);
+        assert(t.push(x)[j] == t[j]);
+    }
+}
+
+/// The cut a start superblock `sb0` names is correct for a committer that
+/// started at or after it: every sent epoch is past its checkpoint's, in
+/// a generation it names.
+proof fn lemma_sb0_cut(e0: u64, g0: u64, t: Seq<CoFact>, sb0: Superblock)
+    requires
+        co_all(e0, g0, t),
+        crate::recovery::start_ep(sb0) <= e0,
+        sb0.log_gen <= g0,
+    ensures
+        cut_ok(t, sb0.log_gen, crate::recovery::start_ep(sb0)),
+{
+    lemma_seals(e0, g0, t);
+    assert forall|j: int| 0 <= j < t.len() && #[trigger] t[j] is Sent implies (t[j]->Sent_0
+        <= crate::recovery::start_ep(sb0) <==> t[j]->Sent_1 < sb0.log_gen) by {
+        lemma_sent_gen(e0, g0, t, j);
     }
 }
 
@@ -253,6 +310,7 @@ impl Engine {
         &&& self.ck.inv()
         &&& self.co.e0() == self.w.e0()
         &&& self.co.g0() == self.w.g0()
+        &&& reqs_cut(self.ck.trace(), self.co.trace())
         &&& match self.kphase {
             KPhase::Idle => !self.failed ==> sealed(self.co.trace()) is None,
             KPhase::Sealed => sealed(self.co.trace()) is Some,
@@ -347,6 +405,58 @@ impl Engine {
         }
     }
 
+    /// LOG GC THROUGH CHECKPOINT AND RECOVERY. Each checkpoint requested,
+    /// and so each superblock written to the manifest, is at a rotation
+    /// (`reqs_cut`), so it is a correct cut: its checkpoint id is not 0, so
+    /// recovery starts from its epoch (`start_ep`), and the generations it
+    /// names hold exactly the sent epochs after it. So is the current
+    /// superblock; the start one if the committer started at or after it
+    /// (`Recovery::finish`). Recovery from any of them gets each sent epoch
+    /// once, from the checkpoint or from a log generation that garbage
+    /// collection keeps (`lifted`).
+    pub proof fn lemma_gc(&self)
+        requires
+            self.inv(),
+        ensures
+            ({
+                let ct = self.checkpointer().trace();
+                forall|i: int|
+                    0 <= i < ct.len() && #[trigger] ct[i] is Request ==> {
+                        &&& ct[i]->Request_0 != 0
+                        &&& cut_ok(self.committer().trace(), ct[i]->Request_2, ct[i]->Request_1)
+                    }
+            }),
+            ({
+                let sb0 = self.checkpointer().sb0();
+                let cur = cur_sb(sb0, self.checkpointer().trace());
+                let co = self.committer();
+                cur != sb0 || (crate::recovery::start_ep(sb0) <= co.e0() && sb0.log_gen <= co.g0())
+                    ==> cut_ok(co.trace(), cur.log_gen, crate::recovery::start_ep(cur))
+            }),
+    {
+        let ct = self.ck.trace();
+        let t = self.co.trace();
+        let (e0, g0) = (self.co.e0(), self.co.g0());
+        let (sb0, d0) = (self.ck.sb0(), self.ck.d0());
+        self.ck.lemma_safe();
+        self.co.lemma_safe();
+        assert forall|i: int| 0 <= i < ct.len() && #[trigger] ct[i] is Request implies {
+            &&& ct[i]->Request_0 != 0
+            &&& cut_ok(t, ct[i]->Request_2, ct[i]->Request_1)
+        } by {
+            lemma_req_id(sb0, d0, ct, i);
+            let j = choose|j: int| 0 <= j < t.len() && t[j] == CoFact::Rotate(ct[i]->Request_2, ct[i]->Request_1);
+            lemma_rot_cut(e0, g0, t, j);
+        }
+        let cur = cur_sb(sb0, ct);
+        if cur != sb0 {
+            let i = lemma_cur_req(sb0, d0, ct);
+            assert(ct[i]->Request_0 != 0);
+        } else if crate::recovery::start_ep(sb0) <= e0 && sb0.log_gen <= g0 {
+            lemma_sb0_cut(e0, g0, t, sb0);
+        }
+    }
+
     /// THE LIFT. `it` interleaves the writer's completions, perhaps ending
     /// in that of its owed command (result `rw`), with the checkpointer's
     /// (result `rc`): the real disk after `it` simulates each machine's
@@ -386,6 +496,7 @@ impl Engine {
             w.inv(),
             w.trace() == Seq::<Fact>::empty(),
             ck.inv(),
+            ck.trace() == Seq::<Fact>::empty(),
         ensures
             e.inv(),
             e.writer().d0() == w.d0(),
@@ -496,6 +607,7 @@ impl Engine {
                     proof {
                         lemma_co_push(self.co.g0(), t, CoFact::Rotate(g, b));
                         lemma_pre_push(t, CoFact::Rotate(g, b));
+                        lemma_reqs_push(self.ck.trace(), t, CoFact::Rotate(g, b));
                         lemma_pre_refl(s0.w.trace());
                         lemma_pre_refl(s0.ck.trace());
                     }
@@ -590,6 +702,7 @@ impl Engine {
                 let x = CoFact::Sent(e, co_gen(self.co.g0(), t), p@);
                 lemma_co_push(self.co.g0(), t, x);
                 lemma_pre_push(t, x);
+                lemma_reqs_push(self.ck.trace(), t, x);
             }
             let c = self.w.commit(e, &p);
             let ghost s2 = *self;
@@ -764,6 +877,7 @@ impl Engine {
         proof {
             lemma_co_push(self.co.g0(), t, CoFact::Submit(e, payload@));
             lemma_pre_push(t, CoFact::Submit(e, payload@));
+            lemma_reqs_push(self.ck.trace(), t, CoFact::Submit(e, payload@));
         }
         ok
     }
@@ -884,6 +998,7 @@ impl Engine {
                         proof {
                             lemma_co_push(self.co.g0(), t, CoFact::Seal(b));
                             lemma_pre_push(t, CoFact::Seal(b));
+                            lemma_reqs_push(self.ck.trace(), t, CoFact::Seal(b));
                         }
                         self.kphase = KPhase::Sealed;
                         self.run_epoch = b;
@@ -1007,6 +1122,21 @@ impl Engine {
         proof {
             lemma_pre_refl(s0.w.trace());
             lemma_pre_refl(s0.co.trace());
+            let ct0 = s0.ck.trace();
+            let ct = self.ck.trace();
+            let t = self.co.trace();
+            let k = lemma_last_rot(t);
+            assert forall|i: int| 0 <= i < ct.len() && #[trigger] ct[i] is Request implies has_rot(
+                t,
+                ct[i]->Request_2,
+                ct[i]->Request_1,
+            ) by {
+                if i < ct0.len() {
+                    assert(ct0[i] == ct.subrange(0, ct0.len() as int)[i]);
+                } else {
+                    assert(t[k] == CoFact::Rotate(ct[i]->Request_2, ct[i]->Request_1));
+                }
+            }
         }
         let r = self.on_ck(c);
         proof {
@@ -1057,6 +1187,20 @@ impl Engine {
         proof {
             lemma_pre_refl(s0.w.trace());
             lemma_pre_refl(s0.co.trace());
+            let ct0 = s0.ck.trace();
+            let ct = self.ck.trace();
+            let n = ct0.len() as int;
+            self.ck.lemma_safe();
+            assert(ct.take(n) =~= ct0);
+            lemma_no_req(self.ck.sb0(), self.ck.d0(), ct, n);
+            assert forall|i: int| 0 <= i < ct.len() && #[trigger] ct[i] is Request implies has_rot(
+                self.co.trace(),
+                ct[i]->Request_2,
+                ct[i]->Request_1,
+            ) by {
+                assert(i < n);
+                assert(ct0[i] == ct.take(n)[i]);
+            }
         }
         let r = self.on_ck(c);
         proof {

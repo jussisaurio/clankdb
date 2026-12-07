@@ -22,9 +22,10 @@ unverified; this file lists what to do about it.
   proven (`Engine::lemma_lift`: over every interleaving of the two lanes'
   IO, the real disk simulates each machine's ghost disk, given
   `fresh_start`), and recovery leaves `fresh_start`, given a listing of
-  the whole directory (`Recovery::finish`, `lq`). Open: log GC through
-  checkpoint plus recovery, crash images of the real disk from `lifted`,
-  and that frames carry the committer's payloads.
+  the whole directory (`Recovery::finish`, `lq`). Log GC through
+  checkpoint plus recovery is proven (`Engine::lemma_gc`). Open: crash
+  images of the real disk from `lifted`, and that frames carry the
+  committer's payloads.
   Owner: durability agent.
   Done when: Theorem 1 in DESIGN.md has no open part except the stated
   environment assumptions.

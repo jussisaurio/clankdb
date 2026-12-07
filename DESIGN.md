@@ -55,9 +55,14 @@ drive them. The status is in brackets; BACKLOG.md has the work.
    in, the real disk simulates each machine's ghost disk on the files it
    depends on, from a start disk with no newer log generation or
    checkpoint; recovery leaves such a disk, given a listing of the whole
-   directory (`Recovery::finish`). Open: log garbage collection through
-   checkpoint plus recovery, crash images of the real disk, and that the
-   frames carry the committed payloads.]
+   directory (`Recovery::finish`). Log garbage collection through
+   checkpoint plus recovery is proven: every superblock the checkpointer
+   requests, and the current one, cuts the sent epochs at its log
+   generation and epoch, so the logs it drops hold only epochs it
+   contains and replay from it starts at the right epoch
+   (`Engine::lemma_gc`, with `Recovery::finish` for the start
+   superblock). Open: crash images of the real disk, and that the frames
+   carry the committed payloads.]
 2. **Serializability.** The committed history equals `decisions` over the
    arrival order, and `theorem_serializable` holds for it. [Proven for the
    kernel. The read-set hypothesis is established by the glue.]
@@ -281,7 +286,15 @@ can bring back):
   (`aligned`). A checkpoint run's cut `(g, b)` is the newest rotation and
   separates the sent epochs: an epoch is ≤ b exactly when it went to a
   generation below g (`cut_ok`). The checkpointer then runs exactly the
-  request `(id g, epoch b, log_gen g)`.
+  request `(id g, epoch b, log_gen g)`. Every request it ever made names a
+  rotation (`reqs_cut`), so every requested superblock, which a crash can
+  leave in the manifest, and the current one are such cuts
+  (`Engine::lemma_gc`; the start superblock given that recovery replayed
+  up to it, which `Recovery::finish` ensures). So a log generation below
+  the superblock's holds only epochs up to its epoch, and every later
+  epoch is in the superblock's generation or a later one: GC loses no
+  epoch the checkpoint does not hold, and replay from the superblock
+  misses none.
 * **Composition** (`compose.rs`). The checkpointer never touches a log
   generation that its current superblock names (`lemma_ckpt_io`); the
   writer touches only log generations (`lemma_writer_io`). So the IO of
@@ -502,9 +515,9 @@ evaluating it as a residual on all pairs.
 | `clank-store` | 201 | `Storage` interface; PAX leaf and COW B+tree over a page store refine `entries`/`apply_ops`/`entries_in_range`; leaf codec (`decode` accepts exactly the encodings); buffer pool (capacity, no pinned or dirty eviction, refines a map from page to bytes) |
 | `clank-txn`   |  73 | `validate_batch`, `coalesce`, `theorem_serializable`                          |
 | `clank-wal`   | 125 | codec round-trip, block framing, `recover` under `crash_ok`, superblock codec |
-| `clank-durable` | 197 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model; committer (P7, `lemma_seals`); engine machine (P8, `Engine::lemma_safe`, `cut_ok`); writer/checkpointer IO disjointness (`lemma_ckpt_keeps_writer`, `lemma_writer_keeps_ckpt`); the lift to one disk over every interleaving of their IO (P6, `Engine::lemma_lift`); recovery leaves no newer log generation or checkpoint (`Recovery::finish`) |
+| `clank-durable` | 208 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model; committer (P7, `lemma_seals`); engine machine (P8, `Engine::lemma_safe`, `cut_ok`; log GC through checkpoint plus recovery, `Engine::lemma_gc`); writer/checkpointer IO disjointness (`lemma_ckpt_keeps_writer`, `lemma_writer_keeps_ckpt`); the lift to one disk over every interleaving of their IO (P6, `Engine::lemma_lift`); recovery leaves no newer log generation or checkpoint (`Recovery::finish`) |
 | `clank-exec`  | 353 | `eval`, `select`, `pred_exec`, `split_key_range`, `lemma_split_restrict`, aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound`, the comparators `val_order`/`row_order`/`sort_order` match `val_lt`/`row_lt`/`sort_lt`, each a strict total order |
-| **total**     | **984** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
+| **total**     | **995** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
 
 Run `cargo verus verify` in a crate directory (Verus at
 `~/.local/verus/verus-arm64-macos`, vstd pinned in the workspace manifest).
@@ -681,9 +694,10 @@ operation has no effect).
   the machines' ghost disks to the one real disk over every interleaving
   of the two lanes' IO (`Engine::lemma_lift`), from the disk recovery
   leaves (`fresh_start`, `Recovery::finish`), given the complete listing
-  above (`lq`). Open: garbage collection of old logs, which relies on
-  checkpoint plus recovery; crash images of the real disk; and that the
-  frames the writer writes carry the payloads the committer sent;
+  above (`lq`), and garbage collection of old logs through checkpoint plus
+  recovery (`Engine::lemma_gc`). Open: crash images of the real disk, and
+  that the frames the writer writes carry the payloads the committer
+  sent;
 * the page cache (`pages.rs`): that `load` returns a leaf with the rows
   and schema of the leaf `store` was given for that page (the `Pages::load`
   contract the tree's proofs use), that it fills a frame only with the

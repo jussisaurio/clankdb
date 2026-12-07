@@ -272,6 +272,121 @@ proof fn lemma_cpush(sb0: Superblock, d0: DiskM, t: Seq<Fact>, x: Fact)
     lemma_disk_push(d0, t, x);
 }
 
+/// The newest request is in the trace.
+pub proof fn lemma_last_req(t: Seq<Fact>) -> (i: int)
+    requires
+        last_req(t) is Some,
+    ensures
+        0 <= i < t.len(),
+        t[i] == ({
+            let r = last_req(t)->Some_0;
+            Fact::Request(r.id, r.epoch, r.log_gen, r.image, r.blocks)
+        }),
+    decreases t.len(),
+{
+    match t.last() {
+        Fact::Request(_, _, _, _, _) => (t.len() - 1) as int,
+        _ => {
+            let i = lemma_last_req(t.drop_last());
+            assert(t[i] == t.drop_last()[i]);
+            i
+        },
+    }
+}
+
+/// A requested checkpoint id is never 0.
+pub proof fn lemma_req_id(sb0: Superblock, d0: DiskM, t: Seq<Fact>, i: int)
+    requires
+        every(t, cq(sb0, d0)),
+        0 <= i < t.len(),
+        t[i] is Request,
+    ensures
+        t[i]->Request_0 != 0,
+{
+    assert(cq(sb0, d0)(t.take(i), t[i]));
+}
+
+/// A current superblock other than `sb0` is that of a request in the
+/// trace: its checkpoint id, epoch and log generation.
+pub proof fn lemma_cur_req(sb0: Superblock, d0: DiskM, t: Seq<Fact>) -> (i: int)
+    requires
+        every(t, cq(sb0, d0)),
+        cur_sb(sb0, t) != sb0,
+    ensures
+        0 <= i < t.len(),
+        t[i] is Request,
+        t[i]->Request_0 == cur_sb(sb0, t).ckpt_id,
+        t[i]->Request_1 == cur_sb(sb0, t).ckpt_epoch,
+        t[i]->Request_2 == cur_sb(sb0, t).log_gen,
+    decreases t.len(),
+{
+    let t1 = t.drop_last();
+    let x = t.last();
+    assert(t1.push(x) =~= t);
+    crate::compose::lemma_every_pop(t1, x, cq(sb0, d0));
+    lemma_cpush(sb0, d0, t1, x);
+    if x is Switched {
+        let i = lemma_last_req(t1);
+        assert(t[i] == t1[i]);
+        i
+    } else {
+        let i = lemma_cur_req(sb0, d0, t1);
+        assert(t[i] == t1[i]);
+        i
+    }
+}
+
+/// The newest id only grows along the trace.
+pub proof fn lemma_max_mono(sb0: Superblock, d0: DiskM, t: Seq<Fact>, n: int)
+    requires
+        every(t, cq(sb0, d0)),
+        0 <= n <= t.len(),
+    ensures
+        max_id(sb0, t.take(n)) <= max_id(sb0, t),
+    decreases t.len(),
+{
+    if n == t.len() {
+        assert(t.take(n) =~= t);
+    } else {
+        let t1 = t.drop_last();
+        let x = t.last();
+        assert(t1.push(x) =~= t);
+        crate::compose::lemma_every_pop(t1, x, cq(sb0, d0));
+        lemma_cpush(sb0, d0, t1, x);
+        lemma_max_mono(sb0, d0, t1, n);
+        assert(t.take(n) =~= t1.take(n));
+    }
+}
+
+/// Past a point where the newest id is what it is at the end, the trace
+/// holds no request.
+pub proof fn lemma_no_req(sb0: Superblock, d0: DiskM, t: Seq<Fact>, n: int)
+    requires
+        every(t, cq(sb0, d0)),
+        0 <= n <= t.len(),
+        max_id(sb0, t.take(n)) == max_id(sb0, t),
+    ensures
+        forall|i: int| n <= i < t.len() ==> !(#[trigger] t[i] is Request),
+    decreases t.len(),
+{
+    if n < t.len() {
+        let t1 = t.drop_last();
+        let x = t.last();
+        assert(t1.push(x) =~= t);
+        crate::compose::lemma_every_pop(t1, x, cq(sb0, d0));
+        lemma_cpush(sb0, d0, t1, x);
+        lemma_max_mono(sb0, d0, t1, n);
+        assert(t.take(n) =~= t1.take(n));
+        assert(!(x is Request));
+        lemma_no_req(sb0, d0, t1, n);
+        assert forall|i: int| n <= i < t.len() implies !(#[trigger] t[i] is Request) by {
+            if i < t1.len() {
+                assert(t[i] == t1[i]);
+            }
+        }
+    }
+}
+
 /// Exec: does `s` name `f`?
 pub fn is_named(s: &Superblock, f: FileId) -> (b: bool)
     ensures
@@ -571,6 +686,8 @@ impl Checkpointer {
             final(self).inv(),
             final(self).idle(),
             old(self).trace().is_prefix_of(final(self).trace()),
+            final(self).trace@ == old(self).trace@.push(Fact::Fail),
+            final(self).max_id == old(self).max_id,
             final(self).d0() == old(self).d0(),
             final(self).sb0() == old(self).sb0(),
             c_cmd_ok(final(self).trace(), c),
@@ -600,6 +717,12 @@ impl Checkpointer {
             c is Io ==> last_req(final(self).trace()) == Some(
                 ReqV { id, epoch, log_gen, image: image@, blocks },
             ),
+            ({
+                let t = final(self).trace();
+                forall|i: int|
+                    old(self).trace().len() <= i < t.len() && #[trigger] t[i] is Request ==> t[i]->Request_1
+                        == epoch && t[i]->Request_2 == log_gen
+            }),
     {
         let idle = matches!(self.phase, CPhase::Idle);
         if !idle || id <= self.max_id || self.cur.seq == u64::MAX || log_gen < self.cur.log_gen || epoch
@@ -632,6 +755,8 @@ impl Checkpointer {
             assert(t0.is_prefix_of(self.trace@)) by {
                 assert(self.trace@.take(t0.len() as int) =~= t0);
             }
+            assert(self.trace@[t0.len() as int] == x);
+            assert(self.trace@[t0.len() as int + 1] == y);
         }
         CCmd::Io(io)
     }
@@ -677,6 +802,7 @@ impl Checkpointer {
             final(self).sb0() == old(self).sb0(),
             c_cmd_ok(final(self).trace(), c),
             c is Io ==> final(self).owed() == Some(c->Io_0@),
+            max_id(final(self).sb0(), final(self).trace()) == max_id(old(self).sb0(), old(self).trace()),
     {
         let ghost t00 = self.trace@;
         let c = self.io_done_inner(r);
@@ -693,6 +819,7 @@ impl Checkpointer {
             final(self).inv(),
             final(self).trace@.len() >= old(self).trace@.len(),
             final(self).trace@.take(old(self).trace@.len() as int) == old(self).trace@,
+            final(self).max_id == old(self).max_id,
             final(self).d0() == old(self).d0(),
             final(self).sb0() == old(self).sb0(),
             c_cmd_ok(final(self).trace(), c),

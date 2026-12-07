@@ -437,6 +437,30 @@ proof fn lemma_rpush(d0: DiskM, t: Seq<Fact>, x: Fact)
     lemma_failed_push(t, x);
 }
 
+/// The replayed epoch is at least that of the picked superblock's
+/// checkpoint.
+proof fn lemma_rs_ep(d0: DiskM, t: Seq<Fact>)
+    requires
+        every(t, rq(d0)),
+        rs(t).picked is Some,
+    ensures
+        rs(t).ep >= start_ep(rs(t).picked->Some_0),
+    decreases t.len(),
+{
+    let t1 = t.drop_last();
+    let x = t.last();
+    assert(t1.push(x) =~= t);
+    crate::compose::lemma_every_pop(t1, x, rq(d0));
+    if !(x is Picked) {
+        lemma_rs_ep(d0, t1);
+        if let Fact::Replay(FileId::Log(_), recs) = x {
+            if recs.len() > 0 {
+                assert(recs[recs.len() - 1].0 == rs(t1).ep + recs.len());
+            }
+        }
+    }
+}
+
 proof fn lemma_replay_log(d0: DiskM, t: Seq<Fact>, g: u64, recs: Seq<RecordV>, n: u64)
     requires
         !failed(t),
@@ -1165,6 +1189,8 @@ impl Recovery {
                 &&& c.idle()
                 &&& c.trace() == Seq::<Fact>::empty()
                 &&& c.d0() == d
+                &&& w.g0() >= c.sb0().log_gen
+                &&& w.e0() >= start_ep(c.sb0())
                 &&& every(self.trace(), lq(self.d0())) ==> logs_fresh(d, w.g0()) && ckpts_fresh(
                     d,
                     c.sb0().ckpt_id,
@@ -1176,6 +1202,7 @@ impl Recovery {
                 let ghost d = disk_of(self.d0@, self.trace@);
                 proof {
                     assert(ckpt_start(d, self.sb));
+                    lemma_rs_ep(self.d0@, self.trace@);
                     let t = self.trace@;
                     if every(t, lq(self.d0@)) {
                         assert(lq(self.d0@)(t.take(1), t[1]));
