@@ -14,16 +14,125 @@ pub struct SelectPlan {
     pub limit: Option<u64>,
 }
 
-/// WHERE semantics: only TRUE keeps a row; a non-boolean is a type error.
+/// Whether a value is `t` (TRUE for `t`, FALSE for `!t`): NULL is neither,
+/// and a value that is not a boolean is a type error.
+pub open spec fn truth(r: Result<Val, EvalError>, t: bool) -> Result<bool, EvalError> {
+    match r {
+        Ok(Val::Bool(b)) => Ok(b == t),
+        Ok(Val::Null) => Ok(false),
+        Ok(_) => Err(EvalError::TypeMismatch),
+        Err(e) => Err(e),
+    }
+}
+
+/// Two tests, where `d` decides: `d` if either test gives `d`, whether or
+/// not the other fails; else the first error; else the second test. With
+/// `d` false it is "both" (the spec's `out_all`), with `d` true "either"
+/// (`out_any`).
+pub open spec fn decide(d: bool, x: Result<bool, EvalError>, y: Result<bool, EvalError>) -> Result<
+    bool,
+    EvalError,
+> {
+    match x {
+        Ok(v) => if v == d {
+            Ok(d)
+        } else {
+            y
+        },
+        Err(e) => match y {
+            Ok(w) => if w == d {
+                Ok(d)
+            } else {
+                Err(e)
+            },
+            Err(_) => Err(e),
+        },
+    }
+}
+
+/// Whether `p` is `t` on `row` (the spec's `test`): AND, OR and NOT are
+/// taken apart, so that FALSE and NULL both drop and a conjunct that drops
+/// the row hides the errors of the others. Any other expression is
+/// evaluated (`truth` of `eval`).
+pub open spec fn ptest(p: Expr, row: Seq<Val>, t: bool) -> Result<bool, EvalError>
+    decreases p,
+{
+    match p {
+        Expr::Binary(op, a, b) => if op == BinOp::And || op == BinOp::Or {
+            decide((op == BinOp::And) != t, ptest(*a, row, t), ptest(*b, row, t))
+        } else {
+            truth(eval(p, row), t)
+        },
+        Expr::Unary(op, a) => if op == UnOp::Not {
+            ptest(*a, row, !t)
+        } else {
+            truth(eval(p, row), t)
+        },
+        _ => truth(eval(p, row), t),
+    }
+}
+
+/// WHERE semantics: only TRUE keeps a row (`ptest`).
 pub open spec fn pred_holds(pred: Option<Expr>, row: Seq<Val>) -> Result<bool, EvalError> {
     match pred {
         None => Ok(true),
-        Some(p) => match eval(p, row) {
-            Ok(Val::Bool(b)) => Ok(b),
-            Ok(Val::Null) => Ok(false),
-            Ok(_) => Err(EvalError::TypeMismatch),
-            Err(e) => Err(e),
+        Some(p) => ptest(p, row, true),
+    }
+}
+
+/// Where the evaluation gives a boolean or NULL, the test reads it.
+pub proof fn lemma_ptest_eval(e: Expr, row: Seq<Val>, t: bool)
+    requires
+        eval(e, row) matches Ok(v) && (v is Bool || v is Null),
+    ensures
+        ptest(e, row, t) == truth(eval(e, row), t),
+    decreases e,
+{
+    match e {
+        Expr::Binary(op, a, b) => {
+            if op == BinOp::And || op == BinOp::Or {
+                if eval(*a, row) matches Ok(v) && (v is Bool || v is Null) {
+                    lemma_ptest_eval(*a, row, t);
+                }
+                if eval(*b, row) matches Ok(v) && (v is Bool || v is Null) {
+                    lemma_ptest_eval(*b, row, t);
+                }
+            }
         },
+        Expr::Unary(op, a) => {
+            if op == UnOp::Not {
+                lemma_ptest_eval(*a, row, !t);
+            }
+        },
+        _ => {},
+    }
+}
+
+/// A test that passes is an evaluation to `t`.
+pub proof fn lemma_ptest_true(e: Expr, row: Seq<Val>, t: bool)
+    requires
+        ptest(e, row, t) == Ok::<bool, EvalError>(true),
+    ensures
+        eval(e, row) == Ok::<Val, EvalError>(Val::Bool(t)),
+    decreases e,
+{
+    match e {
+        Expr::Binary(op, a, b) => {
+            if op == BinOp::And || op == BinOp::Or {
+                if ptest(*a, row, t) == Ok::<bool, EvalError>(true) {
+                    lemma_ptest_true(*a, row, t);
+                }
+                if ptest(*b, row, t) == Ok::<bool, EvalError>(true) {
+                    lemma_ptest_true(*b, row, t);
+                }
+            }
+        },
+        Expr::Unary(op, a) => {
+            if op == UnOp::Not {
+                lemma_ptest_true(*a, row, !t);
+            }
+        },
+        _ => {},
     }
 }
 
@@ -182,6 +291,63 @@ impl<'a> RowView for LeafRow<'a> {
 // WHERE and the projection list over a RowView
 // ===================================================================
 
+/// `truth` of `eval`.
+fn truth_in<R: RowView>(p: &Expr, r: &R, t: bool) -> (res: Result<bool, EvalError>)
+    requires
+        r.wf(),
+    ensures
+        res == truth(eval(*p, r.row()), t),
+{
+    match eval_in(p, r) {
+        Ok(ValRef::Bool(b)) => Ok(b == t),
+        Ok(ValRef::Null) => Ok(false),
+        Ok(_) => Err(EvalError::TypeMismatch),
+        Err(e) => Err(e),
+    }
+}
+
+/// `ptest`: evaluates the right side of AND or OR only when the left side
+/// does not decide. Out of line, as `eval_in` is, which its callers' loops
+/// need to stay as they are.
+#[inline(never)]
+pub fn test_in<R: RowView>(p: &Expr, r: &R, t: bool) -> (res: Result<bool, EvalError>)
+    requires
+        r.wf(),
+    ensures
+        res == ptest(*p, r.row(), t),
+    decreases p,
+{
+    match p {
+        Expr::Binary(op, a, b) => {
+            let d = match op {
+                BinOp::And => !t,
+                BinOp::Or => t,
+                _ => return truth_in(p, r, t),
+            };
+            match test_in(a, r, t) {
+                Ok(v) => if v == d {
+                    Ok(d)
+                } else {
+                    test_in(b, r, t)
+                },
+                Err(e) => match test_in(b, r, t) {
+                    Ok(w) => if w == d {
+                        Ok(d)
+                    } else {
+                        Err(e)
+                    },
+                    Err(_) => Err(e),
+                },
+            }
+        },
+        Expr::Unary(op, a) => match op {
+            UnOp::Not => test_in(a, r, !t),
+            _ => truth_in(p, r, t),
+        },
+        _ => truth_in(p, r, t),
+    }
+}
+
 pub fn pred_exec<R: RowView>(pred: &Option<Expr>, r: &R) -> (res: Result<bool, EvalError>)
     requires
         r.wf(),
@@ -190,12 +356,7 @@ pub fn pred_exec<R: RowView>(pred: &Option<Expr>, r: &R) -> (res: Result<bool, E
 {
     match pred {
         None => Ok(true),
-        Some(p) => match eval_in(p, r) {
-            Ok(ValRef::Bool(b)) => Ok(b),
-            Ok(ValRef::Null) => Ok(false),
-            Ok(_) => Err(EvalError::TypeMismatch),
-            Err(e) => Err(e),
-        },
+        Some(p) => test_in(p, r, true),
     }
 }
 

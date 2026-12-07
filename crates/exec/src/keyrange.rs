@@ -399,17 +399,6 @@ pub proof fn lemma_restricts_select(
 // Exact key ranges: dropping the conjuncts the range already decides
 // ===================================================================
 
-/// How AND, OR and WHERE read an evaluation result: booleans and NULL as
-/// themselves, any other value as a type error.
-pub open spec fn as_bool(r: Result<Val, EvalError>) -> Result<Val, EvalError> {
-    match r {
-        Ok(Val::Bool(b)) => Ok(Val::Bool(b)),
-        Ok(Val::Null) => Ok(Val::Null),
-        Ok(_) => Err(EvalError::TypeMismatch),
-        Err(e) => Err(e),
-    }
-}
-
 /// The row's key column holds an Int inside `[lo, hi]`.
 pub open spec fn key_in(row: Seq<Val>, k: nat, lo: i64, hi: i64) -> bool {
     k < row.len() && row[k as int] is Int && lo <= row[k as int]->Int_0 && row[k as int]->Int_0
@@ -417,13 +406,13 @@ pub open spec fn key_in(row: Seq<Val>, k: nat, lo: i64, hi: i64) -> bool {
 }
 
 /// On every row whose key is in `[lo, hi]`, the residual decides exactly as
-/// `pred` does: `None` means `pred` is TRUE there; `Some(r)` means `r` and
-/// `pred` have the same boolean reading (same truth value, same error).
+/// `pred` does: `None` means `pred` holds there; `Some(r)` means `r` and
+/// `pred` filter alike (`ptest`: same decision, same error).
 pub open spec fn residual_exact(pred: Expr, rest: Option<Expr>, k: nat, lo: i64, hi: i64) -> bool {
     forall|row: Seq<Val>| #[trigger]
         key_in(row, k, lo, hi) ==> match rest {
-            None => eval(pred, row) == Ok::<Val, EvalError>(Val::Bool(true)),
-            Some(r) => as_bool(eval(r, row)) == as_bool(eval(pred, row)),
+            None => ptest(pred, row, true) == Ok::<bool, EvalError>(true),
+            Some(r) => ptest(r, row, true) == ptest(pred, row, true),
         }
 }
 
@@ -529,8 +518,8 @@ fn split(e: Expr, k: usize) -> (r: (i64, i64, Option<Expr>))
             (Some(x), Some(y)) => Some(Expr::Binary(BinOp::And, Box::new(x), Box::new(y))),
         };
         assert forall|row: Seq<Val>| #[trigger] key_in(row, k as nat, lo, hi) implies match rest {
-            None => eval(ge, row) == Ok::<Val, EvalError>(Val::Bool(true)),
-            Some(r) => as_bool(eval(r, row)) == as_bool(eval(ge, row)),
+            None => ptest(ge, row, true) == Ok::<bool, EvalError>(true),
+            Some(r) => ptest(r, row, true) == ptest(ge, row, true),
         } by {
             assert(key_in(row, k as nat, l1, h1));
             assert(key_in(row, k as nat, l2, h2));
@@ -538,7 +527,16 @@ fn split(e: Expr, k: usize) -> (r: (i64, i64, Option<Expr>))
         (lo, hi, rest)
     } else {
         match cmp_exact(&e, k) {
-            Some((lo, hi)) => (lo, hi, None),
+            Some((lo, hi)) => {
+                assert forall|row: Seq<Val>| #[trigger] key_in(row, k as nat, lo, hi) implies ptest(
+                    ge,
+                    row,
+                    true,
+                ) == Ok::<bool, EvalError>(true) by {
+                    lemma_ptest_eval(ge, row, true);
+                }
+                (lo, hi, None)
+            },
             None => {
                 let (lo, hi) = range(&e, k);
                 (lo, hi, Some(e))
@@ -595,8 +593,8 @@ pub proof fn lemma_key_restricts(rows: Seq<Entry>, pred: Expr, rest: Option<Expr
         if in_range(rows[i], lo, hi) {
             assert(key_in(row, k, lo, hi));
             lemma_residual_holds(pred, rest, k, lo, hi, row);
-        } else {
-            assert(eval(pred, row) != Ok::<Val, EvalError>(Val::Bool(true)));
+        } else if ptest(pred, row, true) == Ok::<bool, EvalError>(true) {
+            lemma_ptest_true(pred, row, true);
         }
     }
 }

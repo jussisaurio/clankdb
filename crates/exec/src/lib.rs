@@ -1,8 +1,12 @@
 //! Verified query kernels.
 //!
 //! * `expr`: SQL scalar expressions — the spec `eval` IS the semantics
-//!   (three-valued logic, short-circuit AND/OR, checked arithmetic, strict
-//!   typing), and `eval_row` is proven to compute it.
+//!   (three-valued logic, AND/OR that absorb an error when the other side
+//!   decides, checked arithmetic, strict typing), and `eval_row` is proven
+//!   to compute it.
+//! * `refine`: the proof that `eval`, and the WHERE test `ptest`, refine
+//!   the spec's `ev` and `test` on the lowered expression: a value is the
+//!   spec's value, an error is one the spec allows.
 //! * `select`: filter + project + limit over leaf slices, proven equal to a
 //!   left-to-right fold over the scanned rows.
 //! * `keyrange`: sound key-range extraction from predicates, the theorem
@@ -57,6 +61,7 @@ pub mod lplan;
 pub mod morsel;
 pub mod order;
 pub mod par;
+pub mod refine;
 pub mod scalar;
 pub mod select;
 pub mod vector;

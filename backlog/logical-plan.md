@@ -19,15 +19,19 @@ refines it. This takes in the planner obligations of
 
 Done so far: the rewrites, each proven (`clank_spec::rewrite`,
 `clank_spec::congr`), and `Planned` in `crates/exec/src/lplan.rs`, which
-only `Planned::apply` changes. No glue calls them yet, and `run` does not
-go through a plan.
+only `Planned::apply` changes. The evaluator absorbs as the spec does
+(`eval_in` calls `absorb_in` only after a failure; WHERE and ON take
+AND, OR and NOT apart as `test` does), and it refines the spec:
+`lemma_eval_refines` and `lemma_pred_refines` in
+`crates/exec/src/refine.rs`. No glue calls the plan yet, and `run` does
+not go through one.
 
-Open: the evaluator in `crates/exec/src/expr.rs` returns the first error
-from the left, so `x AND FALSE` with a failing `x` is an error, where the
-spec (`and`) gives FALSE. Make the executor absorb as the spec does (a
-failing side is decided by the other side being FALSE, or TRUE for OR);
-this costs nothing on the paths that do not fail, and it is what lets
-the planner reorder conjuncts.
+Open: an executor over `LPlan` (with aggregate, distinct and a query
+layer for ORDER BY, OFFSET and LIMIT) that reuses the verified operators
+and refines `meaning`, and Theorem 3 stated from it; then the glue binds
+SQL to `Planned::new`, chooses the join order, build side and pushdown
+with `Planned::apply`, and runs `plan()`, so that the planner lines of
+`theorem_planner_join_refines` and `lemma_sty_prefix` can go.
 
 Builds: DESIGN.md, The storage and query cores, Q1 (values and errors) and Q2 (plans and rewrites).
 Area: query

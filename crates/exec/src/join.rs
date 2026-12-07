@@ -345,7 +345,9 @@ fn hash_ref(v: &ValRef<'_>, h: u64) -> (r: u64)
     }
 }
 
-/// The hash of a row read through a view.
+/// The hash of a row read through a view. Inlined: its one caller runs it
+/// per lane.
+#[inline(always)]
 pub(crate) fn view_hash<R: RowView>(r: &R) -> (h: u64)
     requires
         r.wf(),
@@ -634,7 +636,9 @@ pub(crate) fn value_eq_ref(a: &Value, b: &ValRef<'_>) -> (r: bool)
     }
 }
 
-/// A materialized row equals a row read through a view.
+/// A materialized row equals a row read through a view. Inlined, as
+/// `KeyIndex::find` is.
+#[inline(always)]
 pub(crate) fn row_eq_view<R: RowView>(a: &[Value], b: &R) -> (r: bool)
     requires
         b.wf(),
@@ -1982,6 +1986,7 @@ pub proof fn theorem_pred_total_sound(e: Expr, types: Seq<ColType>, row: Seq<Val
         pred_holds(Some(e), row) is Ok,
 {
     lemma_sty_sound(e, types, row);
+    lemma_ptest_eval(e, row, true);
 }
 
 fn sty_eq(a: STy, b: STy) -> (r: bool)
@@ -2227,134 +2232,68 @@ pub open spec fn cols_below(e: Expr, n: nat) -> bool
     }
 }
 
-// ---- Three-valued AND over evaluation results ----
+// ---- AND over test results ----
 
-spec fn tt() -> Result<Val, EvalError> {
-    Ok(Val::Bool(true))
+spec fn tt() -> Result<bool, EvalError> {
+    Ok(true)
 }
 
-/// `eval(a AND b)` in terms of the results of `a` and `b` (exactly the AND
-/// arm of `eval`).
-spec fn and3(a: Result<Val, EvalError>, b: Result<Val, EvalError>) -> Result<Val, EvalError> {
-    match a {
-        Err(x) => Err(x),
-        Ok(Val::Bool(false)) => Ok(Val::Bool(false)),
-        Ok(Val::Bool(true)) => match b {
-            Err(x) => Err(x),
-            Ok(Val::Bool(y)) => Ok(Val::Bool(y)),
-            Ok(Val::Null) => Ok(Val::Null),
-            Ok(_) => Err(EvalError::TypeMismatch),
-        },
-        Ok(Val::Null) => match b {
-            Err(x) => Err(x),
-            Ok(Val::Bool(false)) => Ok(Val::Bool(false)),
-            Ok(Val::Bool(true)) => Ok(Val::Null),
-            Ok(Val::Null) => Ok(Val::Null),
-            Ok(_) => Err(EvalError::TypeMismatch),
-        },
-        Ok(_) => Err(EvalError::TypeMismatch),
-    }
+/// `ptest` of `a AND b` from the tests of `a` and `b`.
+spec fn both(a: Result<bool, EvalError>, b: Result<bool, EvalError>) -> Result<bool, EvalError> {
+    decide(false, a, b)
 }
 
-/// A non-boolean value used as a condition is a type error.
-spec fn norm(x: Result<Val, EvalError>) -> Result<Val, EvalError> {
-    match x {
-        Ok(Val::Int(_)) => Err(EvalError::TypeMismatch),
-        Ok(Val::Text(_)) => Err(EvalError::TypeMismatch),
-        _ => x,
-    }
-}
-
-/// A boolean or NULL result.
-spec fn bn(x: Result<Val, EvalError>) -> bool {
-    match x {
-        Ok(Val::Bool(_)) => true,
-        Ok(Val::Null) => true,
-        _ => false,
-    }
-}
-
-/// `pred_holds` on an evaluation result.
-spec fn ph(x: Result<Val, EvalError>) -> Result<bool, EvalError> {
-    match x {
-        Ok(Val::Bool(b)) => Ok(b),
-        Ok(Val::Null) => Ok(false),
-        Ok(_) => Err(EvalError::TypeMismatch),
-        Err(e) => Err(e),
-    }
-}
-
-/// Left fold of AND over results (TRUE for none).
-spec fn fold_and(xs: Seq<Result<Val, EvalError>>) -> Result<Val, EvalError>
+/// Left fold of `both` over tests (TRUE for none).
+spec fn fold_both(xs: Seq<Result<bool, EvalError>>) -> Result<bool, EvalError>
     decreases xs.len(),
 {
     if xs.len() == 0 {
         tt()
     } else {
-        and3(fold_and(xs.drop_last()), xs.last())
+        both(fold_both(xs.drop_last()), xs.last())
     }
 }
 
-spec fn evals(cs: Seq<Expr>, row: Seq<Val>) -> Seq<Result<Val, EvalError>> {
-    cs.map_values(|c: Expr| eval(c, row))
+spec fn tests(cs: Seq<Expr>, row: Seq<Val>) -> Seq<Result<bool, EvalError>> {
+    cs.map_values(|c: Expr| ptest(c, row, true))
 }
 
-proof fn lemma_and3(a: Result<Val, EvalError>, b: Result<Val, EvalError>, c: Result<Val, EvalError>)
+proof fn lemma_both(a: Result<bool, EvalError>, b: Result<bool, EvalError>, c: Result<bool, EvalError>)
     ensures
-        and3(and3(a, b), c) == and3(a, and3(b, c)),
-        and3(norm(a), b) == and3(a, b),
-        and3(a, norm(b)) == and3(a, b),
-        norm(and3(a, b)) == and3(a, b),
-        and3(tt(), a) == norm(a),
-        and3(a, tt()) == norm(a),
-        and3(a, b) == tt() ==> a == tt() && b == tt(),
-        a is Err ==> and3(a, b) == a,
-        bn(a) && bn(c) && !(and3(and3(a, b), c) is Err) ==> and3(and3(a, b), c) == and3(
-            and3(a, c),
-            b,
-        ),
-        bn(a) && bn(b) ==> bn(and3(a, b)),
-        ph(norm(a)) == ph(a),
-        norm(norm(a)) == norm(a),
-        !(norm(a) is Err) ==> bn(norm(a)),
+        both(both(a, b), c) == both(a, both(b, c)),
+        both(tt(), a) == a,
+        both(a, tt()) == a,
+        both(a, b) == tt() ==> a == tt() && b == tt(),
+        a is Ok && b is Ok ==> both(a, b) is Ok,
+        a is Ok && c is Ok ==> both(both(a, b), c) == both(both(a, c), b),
 {
 }
 
-proof fn lemma_fold_norm(xs: Seq<Result<Val, EvalError>>)
+proof fn lemma_fold_append(xs: Seq<Result<bool, EvalError>>, ys: Seq<Result<bool, EvalError>>)
     ensures
-        norm(fold_and(xs)) == fold_and(xs),
-{
-    if xs.len() > 0 {
-        lemma_and3(fold_and(xs.drop_last()), xs.last(), tt());
-    }
-}
-
-proof fn lemma_fold_append(xs: Seq<Result<Val, EvalError>>, ys: Seq<Result<Val, EvalError>>)
-    ensures
-        fold_and(xs + ys) == and3(fold_and(xs), fold_and(ys)),
+        fold_both(xs + ys) == both(fold_both(xs), fold_both(ys)),
     decreases ys.len(),
 {
     if ys.len() == 0 {
         assert(xs + ys =~= xs);
-        lemma_fold_norm(xs);
-        lemma_and3(fold_and(xs), tt(), tt());
+        lemma_both(fold_both(xs), tt(), tt());
     } else {
         assert((xs + ys).drop_last() =~= xs + ys.drop_last());
         assert((xs + ys).last() == ys.last());
         lemma_fold_append(xs, ys.drop_last());
-        lemma_and3(fold_and(xs), fold_and(ys.drop_last()), ys.last());
+        lemma_both(fold_both(xs), fold_both(ys.drop_last()), ys.last());
     }
 }
 
-proof fn lemma_fold_true(xs: Seq<Result<Val, EvalError>>)
+proof fn lemma_fold_true(xs: Seq<Result<bool, EvalError>>)
     requires
-        fold_and(xs) == tt(),
+        fold_both(xs) == tt(),
     ensures
         forall|i: int| 0 <= i < xs.len() ==> xs[i] == tt(),
     decreases xs.len(),
 {
     if xs.len() > 0 {
-        lemma_and3(fold_and(xs.drop_last()), xs.last(), tt());
+        lemma_both(fold_both(xs.drop_last()), xs.last(), tt());
         lemma_fold_true(xs.drop_last());
         assert forall|i: int| 0 <= i < xs.len() implies xs[i] == tt() by {
             if i < xs.len() - 1 {
@@ -2364,41 +2303,42 @@ proof fn lemma_fold_true(xs: Seq<Result<Val, EvalError>>)
     }
 }
 
-proof fn lemma_fold_single(x: Result<Val, EvalError>)
+proof fn lemma_fold_single(x: Result<bool, EvalError>)
     ensures
-        fold_and(seq![x]) == norm(x),
+        fold_both(seq![x]) == x,
 {
     let s = seq![x];
-    let e = Seq::<Result<Val, EvalError>>::empty();
+    let e = Seq::<Result<bool, EvalError>>::empty();
     assert(s.drop_last() =~= e);
-    assert(fold_and(e) == tt());
+    assert(fold_both(e) == tt());
     assert(s.last() == x);
-    assert(fold_and(s) == and3(fold_and(s.drop_last()), s.last()));
-    lemma_and3(x, tt(), tt());
+    assert(fold_both(s) == both(fold_both(s.drop_last()), s.last()));
+    lemma_both(x, tt(), tt());
 }
 
-proof fn lemma_evals_append(xs: Seq<Expr>, ys: Seq<Expr>, row: Seq<Val>)
+proof fn lemma_tests_append(xs: Seq<Expr>, ys: Seq<Expr>, row: Seq<Val>)
     ensures
-        evals(xs + ys, row) == evals(xs, row) + evals(ys, row),
+        tests(xs + ys, row) == tests(xs, row) + tests(ys, row),
 {
-    assert(evals(xs + ys, row) =~= evals(xs, row) + evals(ys, row));
+    assert(tests(xs + ys, row) =~= tests(xs, row) + tests(ys, row));
 }
 
-proof fn lemma_evals_push(xs: Seq<Expr>, c: Expr, row: Seq<Val>)
+proof fn lemma_tests_push(xs: Seq<Expr>, c: Expr, row: Seq<Val>)
     ensures
-        evals(xs.push(c), row) == evals(xs, row).push(eval(c, row)),
+        tests(xs.push(c), row) == tests(xs, row).push(ptest(c, row, true)),
 {
-    assert(evals(xs.push(c), row) =~= evals(xs, row).push(eval(c, row)));
+    assert(tests(xs.push(c), row) =~= tests(xs, row).push(ptest(c, row, true)));
 }
 
-/// The value of an AND tree is the fold of its flattened conjuncts.
+/// The test of an AND tree is the fold of the tests of its flattened
+/// conjuncts.
 proof fn lemma_shape(e: Expr, row: Seq<Val>)
     ensures
-        norm(eval(e, row)) == fold_and(evals(conj_spec(e), row)),
+        ptest(e, row, true) == fold_both(tests(conj_spec(e), row)),
     decreases e,
 {
     let single = seq![e];
-    assert(evals(single, row) =~= seq![eval(e, row)]);
+    assert(tests(single, row) =~= seq![ptest(e, row, true)]);
     match e {
         Expr::Binary(op, a, b) => {
             if op == BinOp::And {
@@ -2406,19 +2346,15 @@ proof fn lemma_shape(e: Expr, row: Seq<Val>)
                 lemma_shape(*b, row);
                 let ca = conj_spec(*a);
                 let cb = conj_spec(*b);
-                lemma_evals_append(ca, cb, row);
-                lemma_fold_append(evals(ca, row), evals(cb, row));
-                let ea = eval(*a, row);
-                let eb = eval(*b, row);
-                lemma_and3(ea, eb, tt());
-                lemma_and3(ea, norm(eb), tt());
-                assert(eval(e, row) == and3(ea, eb));
+                lemma_tests_append(ca, cb, row);
+                lemma_fold_append(tests(ca, row), tests(cb, row));
+                assert(ptest(e, row, true) == both(ptest(*a, row, true), ptest(*b, row, true)));
             } else {
-                lemma_fold_single(eval(e, row));
+                lemma_fold_single(ptest(e, row, true));
             }
         },
         _ => {
-            lemma_fold_single(eval(e, row));
+            lemma_fold_single(ptest(e, row, true));
         },
     }
 }
@@ -2433,8 +2369,6 @@ pub proof fn theorem_and_shape(e1: Expr, e2: Expr, row: Seq<Val>)
 {
     lemma_shape(e1, row);
     lemma_shape(e2, row);
-    lemma_and3(eval(e1, row), tt(), tt());
-    lemma_and3(eval(e2, row), tt(), tt());
 }
 
 // ---- Key conjuncts ----
@@ -2485,11 +2419,12 @@ proof fn lemma_key_conj(c: Expr, lw: nat, l: Seq<Val>, r: Seq<Val>)
         l.len() == lw,
     ensures
         key_ok(l, r, (equi_key_spec(c, lw)->Some_0).0, (equi_key_spec(c, lw)->Some_0).1) == (
-        eval(c, l + r) == tt()),
+        ptest(c, l + r, true) == tt()),
 {
     let row = l + r;
     if let Expr::Binary(op, a, b) = c {
         assert(op == BinOp::Eq);
+        assert(ptest(c, row, true) == truth(eval(c, row), true));
         let x = (*a)->Col_0;
         let y = (*b)->Col_0;
         assert(*a == Expr::Col(x));
@@ -2532,7 +2467,7 @@ proof fn lemma_keys_iff(cs: Seq<Expr>, sel: Seq<bool>, lw: nat, l: Seq<Val>, r: 
     ensures
         plan_lk(cs, sel, lw).len() == plan_rk(cs, sel, lw).len(),
         keys_match(l, r, plan_lk(cs, sel, lw), plan_rk(cs, sel, lw)) == (forall|i: int|
-            0 <= i < cs.len() && sel[i] ==> #[trigger] eval(cs[i], l + r) == tt()),
+            0 <= i < cs.len() && sel[i] ==> #[trigger] ptest(cs[i], l + r, true) == tt()),
     decreases cs.len(),
 {
     if cs.len() > 0 {
@@ -2552,9 +2487,9 @@ proof fn lemma_keys_iff(cs: Seq<Expr>, sel: Seq<bool>, lw: nat, l: Seq<Val>, r: 
         let lk = plan_lk(cs, sel, lw);
         let rk = plan_rk(cs, sel, lw);
         let n = cs.len() - 1;
-        let all = forall|i: int| 0 <= i < cs.len() && sel[i] ==> #[trigger] eval(cs[i], l + r)
+        let all = forall|i: int| 0 <= i < cs.len() && sel[i] ==> #[trigger] ptest(cs[i], l + r, true)
             == tt();
-        let all1 = forall|i: int| 0 <= i < cs1.len() && sel1[i] ==> #[trigger] eval(cs1[i], l + r)
+        let all1 = forall|i: int| 0 <= i < cs1.len() && sel1[i] ==> #[trigger] ptest(cs1[i], l + r, true)
             == tt();
         if sel.last() {
             assert(equi_key_spec(cs[n], lw) is Some);
@@ -2573,10 +2508,7 @@ proof fn lemma_keys_iff(cs: Seq<Expr>, sel: Seq<bool>, lw: nat, l: Seq<Val>, r: 
                     assert(key_ok(l, r, lk[k], rk[k]));
                 }
                 assert(key_ok(l, r, lk[lk1.len() as int], rk[lk1.len() as int]));
-                assert forall|i: int| 0 <= i < cs.len() && sel[i] implies #[trigger] eval(
-                    cs[i],
-                    l + r,
-                ) == tt() by {
+                assert forall|i: int| 0 <= i < cs.len() && sel[i] implies #[trigger] ptest(cs[i], l + r, true) == tt() by {
                     if i < n {
                         assert(cs1[i] == cs[i]);
                         assert(sel1[i] == sel[i]);
@@ -2584,14 +2516,11 @@ proof fn lemma_keys_iff(cs: Seq<Expr>, sel: Seq<bool>, lw: nat, l: Seq<Val>, r: 
                 }
             }
             if all {
-                assert forall|i: int| 0 <= i < cs1.len() && sel1[i] implies #[trigger] eval(
-                    cs1[i],
-                    l + r,
-                ) == tt() by {
+                assert forall|i: int| 0 <= i < cs1.len() && sel1[i] implies #[trigger] ptest(cs1[i], l + r, true) == tt() by {
                     assert(cs1[i] == cs[i]);
                     assert(sel1[i] == sel[i]);
                 }
-                assert(eval(cs[n], l + r) == tt());
+                assert(ptest(cs[n], l + r, true) == tt());
                 assert forall|k: int| 0 <= k < lk.len() implies #[trigger] key_ok(
                     l,
                     r,
@@ -2607,19 +2536,13 @@ proof fn lemma_keys_iff(cs: Seq<Expr>, sel: Seq<bool>, lw: nat, l: Seq<Val>, r: 
             assert(lk == lk1);
             assert(rk == rk1);
             if all {
-                assert forall|i: int| 0 <= i < cs1.len() && sel1[i] implies #[trigger] eval(
-                    cs1[i],
-                    l + r,
-                ) == tt() by {
+                assert forall|i: int| 0 <= i < cs1.len() && sel1[i] implies #[trigger] ptest(cs1[i], l + r, true) == tt() by {
                     assert(cs1[i] == cs[i]);
                     assert(sel1[i] == sel[i]);
                 }
             }
             if all1 {
-                assert forall|i: int| 0 <= i < cs.len() && sel[i] implies #[trigger] eval(
-                    cs[i],
-                    l + r,
-                ) == tt() by {
+                assert forall|i: int| 0 <= i < cs.len() && sel[i] implies #[trigger] ptest(cs[i], l + r, true) == tt() by {
                     if i < n {
                         assert(cs1[i] == cs[i]);
                         assert(sel1[i] == sel[i]);
@@ -2634,12 +2557,12 @@ proof fn lemma_keys_iff(cs: Seq<Expr>, sel: Seq<bool>, lw: nat, l: Seq<Val>, r: 
 
 proof fn lemma_fold_push(cs: Seq<Expr>, c: Expr, row: Seq<Val>)
     ensures
-        fold_and(evals(cs.push(c), row)) == and3(fold_and(evals(cs, row)), eval(c, row)),
+        fold_both(tests(cs.push(c), row)) == both(fold_both(tests(cs, row)), ptest(c, row, true)),
 {
-    lemma_evals_push(cs, c, row);
-    let xs = evals(cs, row);
-    assert(xs.push(eval(c, row)).drop_last() =~= xs);
-    assert(xs.push(eval(c, row)).last() == eval(c, row));
+    lemma_tests_push(cs, c, row);
+    let xs = tests(cs, row);
+    assert(xs.push(ptest(c, row, true)).drop_last() =~= xs);
+    assert(xs.push(ptest(c, row, true)).last() == ptest(c, row, true));
 }
 
 proof fn lemma_resid_step(cs: Seq<Expr>, sel: Seq<bool>, types: Seq<ColType>, t: bool)
@@ -2695,12 +2618,13 @@ proof fn lemma_resid_all(
     }
 }
 
-proof fn lemma_fold_bn(rl: Seq<Expr>, types: Seq<ColType>, row: Seq<Val>)
+/// The fold of total conjuncts does not fail.
+proof fn lemma_fold_ok(rl: Seq<Expr>, types: Seq<ColType>, row: Seq<Val>)
     requires
         row_fits(row, types),
         forall|k: int| 0 <= k < rl.len() ==> pred_total_spec(#[trigger] rl[k], types),
     ensures
-        bn(fold_and(evals(rl, row))),
+        fold_both(tests(rl, row)) is Ok,
     decreases rl.len(),
 {
     if rl.len() > 0 {
@@ -2709,45 +2633,46 @@ proof fn lemma_fold_bn(rl: Seq<Expr>, types: Seq<ColType>, row: Seq<Val>)
         assert forall|k: int| 0 <= k < r1.len() implies pred_total_spec(#[trigger] r1[k], types) by {
             assert(r1[k] == rl[k]);
         }
-        lemma_fold_bn(r1, types, row);
+        lemma_fold_ok(r1, types, row);
         assert(rl =~= r1.push(c));
         lemma_fold_push(r1, c, row);
         assert(pred_total_spec(rl[rl.len() - 1], types));
-        lemma_sty_sound(c, types, row);
-        assert(bn(eval(c, row)));
-        lemma_and3(fold_and(evals(r1, row)), eval(c, row), tt());
+        theorem_pred_total_sound(c, types, row);
+        lemma_both(fold_both(tests(r1, row)), ptest(c, row, true), tt());
     }
 }
 
-/// On a pair whose key conjuncts are TRUE, a non-failing fold of all
-/// conjuncts equals AND(fold(total residual), fold(other residual)).
+/// On a pair whose key conjuncts are TRUE, the fold of all conjuncts equals
+/// AND(fold(total residual), fold(other residual)): the total conjuncts do
+/// not fail, so moving them first keeps the first error.
 proof fn lemma_reorder(cs: Seq<Expr>, sel: Seq<bool>, types: Seq<ColType>, row: Seq<Val>)
     requires
         sel.len() == cs.len(),
         row_fits(row, types),
-        forall|i: int| 0 <= i < cs.len() && sel[i] ==> #[trigger] eval(cs[i], row) == tt(),
-        !(fold_and(evals(cs, row)) is Err),
+        forall|i: int| 0 <= i < cs.len() && sel[i] ==> #[trigger] ptest(cs[i], row, true) == tt(),
     ensures
-        fold_and(evals(cs, row)) == and3(
-            fold_and(evals(resid(cs, sel, types, true), row)),
-            fold_and(evals(resid(cs, sel, types, false), row)),
+        fold_both(tests(cs, row)) == both(
+            fold_both(tests(resid(cs, sel, types, true), row)),
+            fold_both(tests(resid(cs, sel, types, false), row)),
         ),
     decreases cs.len(),
 {
     if cs.len() == 0 {
-        lemma_and3(tt(), tt(), tt());
+        lemma_both(tt(), tt(), tt());
     } else {
         let cs1 = cs.drop_last();
         let sel1 = sel.drop_last();
         let c = cs.last();
-        let x = eval(c, row);
+        let x = ptest(c, row, true);
         assert(cs =~= cs1.push(c));
         lemma_fold_push(cs1, c, row);
-        let f1 = fold_and(evals(cs1, row));
-        assert(fold_and(evals(cs, row)) == and3(f1, x));
-        lemma_and3(f1, x, tt());
-        assert forall|i: int| 0 <= i < cs1.len() && sel1[i] implies #[trigger] eval(cs1[i], row)
-            == tt() by {
+        let f1 = fold_both(tests(cs1, row));
+        assert(fold_both(tests(cs, row)) == both(f1, x));
+        assert forall|i: int| 0 <= i < cs1.len() && sel1[i] implies #[trigger] ptest(
+            cs1[i],
+            row,
+            true,
+        ) == tt() by {
             assert(cs1[i] == cs[i]);
             assert(sel1[i] == sel[i]);
         }
@@ -2756,22 +2681,21 @@ proof fn lemma_reorder(cs: Seq<Expr>, sel: Seq<bool>, types: Seq<ColType>, row: 
         lemma_resid_step(cs, sel, types, false);
         let t1 = resid(cs1, sel1, types, true);
         let u1 = resid(cs1, sel1, types, false);
-        let ft = fold_and(evals(t1, row));
-        let fu = fold_and(evals(u1, row));
+        let ft = fold_both(tests(t1, row));
+        let fu = fold_both(tests(u1, row));
         lemma_resid_all(cs1, sel1, types, true, |e: Expr| true);
-        lemma_fold_bn(t1, types, row);
+        lemma_fold_ok(t1, types, row);
         if sel.last() {
-            assert(eval(cs[cs.len() - 1], row) == tt());
-            lemma_fold_norm(evals(cs1, row));
+            assert(ptest(cs[cs.len() - 1], row, true) == tt());
+            lemma_both(f1, tt(), tt());
         } else if pred_total_spec(c, types) {
-            lemma_sty_sound(c, types, row);
-            assert(bn(x));
+            theorem_pred_total_sound(c, types, row);
+            assert(x is Ok);
             lemma_fold_push(t1, c, row);
-            lemma_and3(ft, fu, x);
-            lemma_and3(ft, x, fu);
+            lemma_both(ft, fu, x);
         } else {
             lemma_fold_push(u1, c, row);
-            lemma_and3(ft, fu, x);
+            lemma_both(ft, fu, x);
         }
     }
 }
@@ -2806,38 +2730,37 @@ proof fn lemma_pair_refines(
 {
     let cs = conj_spec(on);
     let row = l + r;
-    let xs = evals(cs, row);
+    let xs = tests(cs, row);
     let lk = plan_lk(cs, sel, lw);
     let rk = plan_rk(cs, sel, lw);
     assert(keys_match(l, r, Seq::empty(), Seq::empty()));
     lemma_shape(on, row);
-    lemma_and3(eval(on, row), tt(), tt());
-    // fold(xs) == norm(eval(on)), which does not fail.
+    // fold(xs) == ptest(on), which does not fail.
     lemma_keys_iff(cs, sel, lw, l, r);
     if keys_match(l, r, lk, rk) {
         lemma_reorder(cs, sel, types, row);
         let t = resid(cs, sel, types, true);
         let u = resid(cs, sel, types, false);
-        lemma_evals_append(t, u, row);
-        lemma_fold_append(evals(t, row), evals(u, row));
+        lemma_tests_append(t, u, row);
+        lemma_fold_append(tests(t, row), tests(u, row));
         if plan_resid(cs, sel, types).len() == 0 {
-            assert(evals(t + u, row) =~= Seq::<Result<Val, EvalError>>::empty());
+            assert(tests(t + u, row) =~= Seq::<Result<bool, EvalError>>::empty());
         } else {
             let re = residual->Some_0;
             lemma_shape(re, row);
-            lemma_and3(eval(re, row), tt(), tt());
         }
     } else {
         // Some key conjunct is not TRUE, so the fold is not TRUE.
-        if fold_and(xs) == tt() {
+        if fold_both(xs) == tt() {
             lemma_fold_true(xs);
-            assert forall|i: int| 0 <= i < cs.len() && sel[i] implies #[trigger] eval(cs[i], row)
-                == tt() by {
-                assert(xs[i] == eval(cs[i], row));
+            assert forall|i: int| 0 <= i < cs.len() && sel[i] implies #[trigger] ptest(
+                cs[i],
+                row,
+                true,
+            ) == tt() by {
+                assert(xs[i] == ptest(cs[i], row, true));
             }
         }
-        lemma_fold_norm(xs);
-        lemma_and3(fold_and(xs), tt(), tt());
     }
 }
 

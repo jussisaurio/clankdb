@@ -206,9 +206,11 @@ pub open spec fn eval_unary(op: UnOp, v: Val) -> Result<Val, EvalError> {
     }
 }
 
-/// THE semantics of expressions. Operands are evaluated left to right; the
-/// first error wins. AND/OR short-circuit on a decisive left operand and use
-/// SQL three-valued logic otherwise.
+/// THE semantics of expressions. Operands are evaluated left to right and
+/// the first error wins, except that AND and OR absorb as the spec's do
+/// (`clank_spec::plan::and`): a decisive operand (FALSE for AND, TRUE for
+/// OR) decides, also when the other one fails; the right operand is not
+/// evaluated after a decisive left one. Otherwise SQL three-valued logic.
 pub open spec fn eval(e: Expr, row: Seq<Val>) -> Result<Val, EvalError>
     decreases e,
 {
@@ -226,7 +228,10 @@ pub open spec fn eval(e: Expr, row: Seq<Val>) -> Result<Val, EvalError>
         Expr::Binary(op, a, b) => {
             if op == BinOp::And {
                 match eval(*a, row) {
-                    Err(x) => Err(x),
+                    Err(x) => match eval(*b, row) {
+                        Ok(Val::Bool(false)) => Ok(Val::Bool(false)),
+                        _ => Err(x),
+                    },
                     Ok(Val::Bool(false)) => Ok(Val::Bool(false)),
                     Ok(Val::Bool(true)) => match eval(*b, row) {
                         Err(x) => Err(x),
@@ -241,11 +246,17 @@ pub open spec fn eval(e: Expr, row: Seq<Val>) -> Result<Val, EvalError>
                         Ok(Val::Null) => Ok(Val::Null),
                         Ok(_) => Err(EvalError::TypeMismatch),
                     },
-                    Ok(_) => Err(EvalError::TypeMismatch),
+                    Ok(_) => match eval(*b, row) {
+                        Ok(Val::Bool(false)) => Ok(Val::Bool(false)),
+                        _ => Err(EvalError::TypeMismatch),
+                    },
                 }
             } else if op == BinOp::Or {
                 match eval(*a, row) {
-                    Err(x) => Err(x),
+                    Err(x) => match eval(*b, row) {
+                        Ok(Val::Bool(true)) => Ok(Val::Bool(true)),
+                        _ => Err(x),
+                    },
                     Ok(Val::Bool(true)) => Ok(Val::Bool(true)),
                     Ok(Val::Bool(false)) => match eval(*b, row) {
                         Err(x) => Err(x),
@@ -260,7 +271,10 @@ pub open spec fn eval(e: Expr, row: Seq<Val>) -> Result<Val, EvalError>
                         Ok(Val::Null) => Ok(Val::Null),
                         Ok(_) => Err(EvalError::TypeMismatch),
                     },
-                    Ok(_) => Err(EvalError::TypeMismatch),
+                    Ok(_) => match eval(*b, row) {
+                        Ok(Val::Bool(true)) => Ok(Val::Bool(true)),
+                        _ => Err(EvalError::TypeMismatch),
+                    },
                 }
             } else {
                 match eval(*a, row) {
@@ -990,6 +1004,35 @@ pub fn unary_ref<'a>(op: UnOp, v: ValRef<'a>) -> (r: Result<ValRef<'a>, EvalErro
     }
 }
 
+/// AND (`d` false) or OR (`d` true) after a left operand that fails with
+/// `x` or is not a boolean: the right operand decides if it is `d`, else
+/// `x` stands. Out of line, so that `eval_in` keeps the size it has without
+/// this path, and with it the inlining of its callers.
+#[inline(never)]
+fn absorb_in<'a, R: RowView>(x: EvalError, d: bool, b: &'a Expr, r: &'a R) -> (res: Result<
+    ValRef<'a>,
+    EvalError,
+>)
+    requires
+        r.wf(),
+    ensures
+        result_ref_view(res) == if eval(*b, r.row()) == Ok::<Val, EvalError>(Val::Bool(d)) {
+            Ok::<Val, EvalError>(Val::Bool(d))
+        } else {
+            Err::<Val, EvalError>(x)
+        },
+    decreases b, 1int,
+{
+    match eval_in(b, r) {
+        Ok(ValRef::Bool(y)) => if y == d {
+            Ok(ValRef::Bool(d))
+        } else {
+            Err(x)
+        },
+        _ => Err(x),
+    }
+}
+
 /// THE evaluator: computes `eval` over any `RowView`, reading only the
 /// columns the expression references, borrowing text where possible.
 pub fn eval_in<'a, R: RowView>(e: &'a Expr, r: &'a R) -> (res: Result<ValRef<'a>, EvalError>)
@@ -997,7 +1040,7 @@ pub fn eval_in<'a, R: RowView>(e: &'a Expr, r: &'a R) -> (res: Result<ValRef<'a>
         r.wf(),
     ensures
         result_ref_view(res) == eval(*e, r.row()),
-    decreases e,
+    decreases e, 0int,
 {
     match e {
         Expr::Col(i) => {
@@ -1014,7 +1057,7 @@ pub fn eval_in<'a, R: RowView>(e: &'a Expr, r: &'a R) -> (res: Result<ValRef<'a>
         },
         Expr::Binary(op, a, b) => match op {
             BinOp::And => match eval_in(a, r) {
-                Err(x) => Err(x),
+                Err(x) => absorb_in(x, false, b, r),
                 Ok(ValRef::Bool(false)) => Ok(ValRef::Bool(false)),
                 Ok(ValRef::Bool(true)) => match eval_in(b, r) {
                     Err(x) => Err(x),
@@ -1029,10 +1072,10 @@ pub fn eval_in<'a, R: RowView>(e: &'a Expr, r: &'a R) -> (res: Result<ValRef<'a>
                     Ok(ValRef::Null) => Ok(ValRef::Null),
                     Ok(_) => Err(EvalError::TypeMismatch),
                 },
-                Ok(_) => Err(EvalError::TypeMismatch),
+                Ok(_) => absorb_in(EvalError::TypeMismatch, false, b, r),
             },
             BinOp::Or => match eval_in(a, r) {
-                Err(x) => Err(x),
+                Err(x) => absorb_in(x, true, b, r),
                 Ok(ValRef::Bool(true)) => Ok(ValRef::Bool(true)),
                 Ok(ValRef::Bool(false)) => match eval_in(b, r) {
                     Err(x) => Err(x),
@@ -1047,7 +1090,7 @@ pub fn eval_in<'a, R: RowView>(e: &'a Expr, r: &'a R) -> (res: Result<ValRef<'a>
                     Ok(ValRef::Null) => Ok(ValRef::Null),
                     Ok(_) => Err(EvalError::TypeMismatch),
                 },
-                Ok(_) => Err(EvalError::TypeMismatch),
+                Ok(_) => absorb_in(EvalError::TypeMismatch, true, b, r),
             },
             _ => match eval_in(a, r) {
                 Err(x) => Err(x),

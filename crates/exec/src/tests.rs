@@ -147,15 +147,28 @@ fn null_logic_tables() {
 }
 
 #[test]
-fn short_circuit() {
+fn absorbing() {
     use BinOp::*;
     let boom = || bin(Div, int(1), int(0));
+    let ovf = || bin(Add, int(i64::MAX), int(1));
     assert_eq!(ev(&bin(And, boolean(false), boom())), Ok(Value::Bool(false)));
     assert_eq!(ev(&bin(Or, boolean(true), boom())), Ok(Value::Bool(true)));
     // a non-decisive left operand evaluates the right one
     assert_eq!(ev(&bin(And, boolean(true), boom())), Err(EvalError::DivByZero));
     assert_eq!(ev(&bin(And, null(), boom())), Err(EvalError::DivByZero));
     assert_eq!(ev(&bin(Or, null(), boom())), Err(EvalError::DivByZero));
+    // a failing left operand: a decisive right one absorbs the error
+    assert_eq!(ev(&bin(And, boom(), boolean(false))), Ok(Value::Bool(false)));
+    assert_eq!(ev(&bin(Or, boom(), boolean(true))), Ok(Value::Bool(true)));
+    assert_eq!(ev(&bin(And, boom(), boolean(true))), Err(EvalError::DivByZero));
+    assert_eq!(ev(&bin(And, boom(), null())), Err(EvalError::DivByZero));
+    assert_eq!(ev(&bin(Or, boom(), boolean(false))), Err(EvalError::DivByZero));
+    assert_eq!(ev(&bin(And, boom(), ovf())), Err(EvalError::DivByZero));
+    assert_eq!(ev(&bin(Or, ovf(), boom())), Err(EvalError::Overflow));
+    // ... and so does it after a non-boolean left operand
+    assert_eq!(ev(&bin(And, int(1), boolean(false))), Ok(Value::Bool(false)));
+    assert_eq!(ev(&bin(Or, text("x"), boolean(true))), Ok(Value::Bool(true)));
+    assert_eq!(ev(&bin(And, int(1), boom())), Err(EvalError::TypeMismatch));
     // first error wins (left to right)
     assert_eq!(ev(&bin(Add, bin(Add, int(i64::MAX), int(1)), boom())), Err(EvalError::Overflow));
     assert_eq!(ev(&bin(Lt, boom(), text("x"))), Err(EvalError::DivByZero));
@@ -177,8 +190,9 @@ fn type_errors() {
     assert_eq!(ev(&bin(And, boolean(true), int(1))), tm);
     assert_eq!(ev(&bin(Or, boolean(false), text("x"))), tm);
     assert_eq!(ev(&bin(Or, null(), int(0))), tm);
-    // ... but a decisive left operand never looks at the right one
+    // ... but a decisive operand on either side decides
     assert_eq!(ev(&bin(And, boolean(false), int(1))), Ok(Value::Bool(false)));
+    assert_eq!(ev(&bin(And, int(1), boolean(false))), Ok(Value::Bool(false)));
     // column references
     let row = [Value::Int(1), tv("x")];
     assert_eq!(eval_row(&col(1), &row), Ok(tv("x")));
@@ -241,15 +255,59 @@ fn plan(pred: Option<Expr>, proj: Vec<Expr>, limit: Option<u64>) -> SelectPlan {
     SelectPlan { pred, proj, limit }
 }
 
-/// WHERE over one row, as `pred_holds`: NULL drops the row.
+/// WHERE over one row, as `pred_holds`: only TRUE keeps the row.
 fn holds(pred: &Option<Expr>, row: &[Value]) -> Result<bool, EvalError> {
     match pred {
         None => Ok(true),
-        Some(e) => match eval_row(e, row)? {
-            Value::Bool(b) => Ok(b),
+        Some(e) => is(e, row, true),
+    }
+}
+
+/// Whether `e` is `t` on `row`, as `ptest`: AND, OR and NOT are taken
+/// apart, so a conjunct that is FALSE or NULL drops the row even when
+/// another one fails.
+fn is(e: &Expr, row: &[Value], t: bool) -> Result<bool, EvalError> {
+    match e {
+        Expr::Binary(op @ (BinOp::And | BinOp::Or), a, b) => {
+            let d = (*op == BinOp::And) != t;
+            match (is(a, row, t), is(b, row, t)) {
+                (Ok(x), _) if x == d => Ok(d),
+                (_, Ok(y)) if y == d => Ok(d),
+                (Err(e), _) => Err(e),
+                (Ok(_), y) => y,
+            }
+        },
+        Expr::Unary(UnOp::Not, a) => is(a, row, !t),
+        _ => match eval_row(e, row)? {
+            Value::Bool(b) => Ok(b == t),
             Value::Null => Ok(false),
             _ => Err(EvalError::TypeMismatch),
         },
+    }
+}
+
+/// WHERE takes AND, OR and NOT apart: FALSE and NULL both drop, whatever
+/// the other side does.
+#[test]
+fn where_tests() {
+    use BinOp::*;
+    let boom = || bin(Div, int(1), int(0));
+    let w = |e: Expr| pred_exec(&Some(e), &ValuesRow { vals: &[] });
+    // NULL AND err evaluates to the error, but drops the row
+    assert_eq!(ev(&bin(And, null(), boom())), Err(EvalError::DivByZero));
+    assert_eq!(w(bin(And, null(), boom())), Ok(false));
+    assert_eq!(w(bin(And, boom(), null())), Ok(false));
+    assert_eq!(w(bin(And, int(1), null())), Ok(false));
+    // NOT (a OR b) keeps a row only where a and b are both FALSE
+    assert_eq!(w(un(UnOp::Not, bin(Or, boolean(true), boom()))), Ok(false));
+    assert_eq!(w(un(UnOp::Not, bin(Or, null(), boom()))), Ok(false));
+    assert_eq!(w(un(UnOp::Not, bin(Or, boolean(false), boom()))), Err(EvalError::DivByZero));
+    assert_eq!(w(un(UnOp::Not, bin(And, boom(), boolean(false)))), Ok(true));
+    assert_eq!(w(bin(Or, boom(), boolean(true))), Ok(true));
+    assert_eq!(w(bin(Or, boom(), null())), Err(EvalError::DivByZero));
+    assert_eq!(w(int(1)), Err(EvalError::TypeMismatch));
+    for e in [bin(And, null(), boom()), bin(Or, boom(), null()), un(UnOp::Not, bin(Or, null(), boom()))] {
+        assert_eq!(w(e.clone()), holds(&Some(e), &[]));
     }
 }
 

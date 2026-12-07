@@ -156,8 +156,6 @@ requires | clank_exec::join::theorem_and_shape | conj_spec(e1) == conj_spec(e2)
 lemma | clank_exec::join::theorem_and_shape | design Query execution (Joins: a check of the conjunct spec, which no code relies on)
 requires | clank_exec::join::theorem_planner_join_refines | sel.len() == conj_spec(on).len(), forall|i: int| 0 <= i < sel.len() && sel[i] ==> (#[trigger] equi_key_spec(conj_spec(on)[i], lw)) is Some, forall|i: int| 0 <= i < ls.len() ==> (#[trigger] ls[i]).len() == lw, forall|i: int, j: int| 0 <= i < ls.len() && 0 <= j < rs.len() ==> row_fits(#[trigger] ls[i] + #[trigger] rs[j], types), ref_join(ls, rs, on, left_outer, w) is Ok
 lemma | clank_exec::join::theorem_planner_join_refines | design Trust ledger (Verified kernels with open obligations: the planner's conjunct split, key selection and column types, the item backlog/logical-plan.md); test large_joins_agree_with_sqlite
-requires | clank_exec::join::theorem_pred_total_sound | pred_total_spec(e, types), row_fits(row, types)
-lemma | clank_exec::join::theorem_pred_total_sound | design Trust ledger (Verified kernels with open obligations: the planner's conjunct split, key selection and column types, the item backlog/logical-plan.md); test large_joins_agree_with_sqlite
 requires | clank_exec::order::lemma_row_lt_trans | row_lt(a, b), row_lt(b, c)
 lemma | clank_exec::order::lemma_row_lt_trans | design Query execution (Order: std's sorts need a total order); test agrees_with_sqlite
 requires | clank_exec::order::lemma_sort_eq_congr | sort_eq(keys, b, c)
