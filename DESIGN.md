@@ -806,7 +806,10 @@ Run `cargo verus verify` in a crate directory (Verus at
   of corrupt read, each failure branch of `commit.rs`, the failure exit of
   each line of `checks/waits.txt`, batches of two or more, and a detected
   corrupt read in each kind of file. An open that a corrupt read fails
-  must count it under its kind, and is tried again. Default 300 seeds;
+  must count it under its kind, and is tried again. Default 3000 seeds
+  (about 5 s), and each counter must be reached at least 5 times
+  (`MIN_REACH`), so that a change that makes a branch rare fails in that
+  change, not later when an unrelated change shifts the random stream;
   `CLANK_SIM_SEEDS=20000` runs about 53K crashes, 813K commits, 14K
   batches of two or more, 90K size-triggered rotations and 15K corrupt
   reads (8K of them fail an open) in 32 s.

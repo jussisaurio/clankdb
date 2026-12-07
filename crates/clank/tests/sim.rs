@@ -61,9 +61,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::sync::{Arc, Mutex, Once};
 
-/// The counters that the default seeds must reach. `cargo xtask lint`
-/// checks that each line of `checks/waits.txt` names its `wait.` counters
-/// here, and that each `wait.` entry here is named there.
+/// The counters that the default seeds must reach, each at least
+/// [`MIN_REACH`] times. `cargo xtask lint` checks that each line of
+/// `checks/waits.txt` names its `wait.` counters here, and that each
+/// `wait.` entry here is named there.
 const MUST_REACH: &[&str] = &[
     // The failure exit of each wait in checks/waits.txt.
     "wait.commit.drained",
@@ -1089,8 +1090,19 @@ fn cycles(seed: u64, st: &mut Stats, past: &Arc<Mutex<Past>>) -> u64 {
     tr.0
 }
 
+/// The seeds of a default run. A run takes about 1.7 ms per seed.
+const DEFAULT_SEEDS: u64 = 3000;
+
+/// How many times the default seeds must reach each counter of
+/// [`MUST_REACH`]. A counter that the seeds reach only once or twice goes to
+/// zero when an unrelated change shifts the random stream, and fails that
+/// change. With this margin, a change that makes a branch rare fails here,
+/// in the change that made it rare. The rarest counter, `wait.published`,
+/// is reached 34 times.
+const MIN_REACH: u64 = 5;
+
 fn seeds() -> u64 {
-    std::env::var("CLANK_SIM_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(300)
+    std::env::var("CLANK_SIM_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_SEEDS)
 }
 
 #[test]
@@ -1131,8 +1143,11 @@ fn simulation_matches_model() {
         uncovered.is_empty(),
         "the database opened kinds of file whose counters are not in MUST_REACH: {uncovered:?}"
     );
-    let missing: Vec<&str> = MUST_REACH.iter().copied().filter(|c| st.counts.get(c).is_none_or(|&v| v == 0)).collect();
-    assert!(missing.is_empty(), "the seeds reach none of {missing:?}");
+    // The margin scales with the number of seeds, and is at least one.
+    let min = (MIN_REACH * n / DEFAULT_SEEDS).max(1);
+    let rare: Vec<(&str, u64)> =
+        MUST_REACH.iter().map(|&c| (c, st.counts.get(c).copied().unwrap_or(0))).filter(|&(_, v)| v < min).collect();
+    assert!(rare.is_empty(), "{n} seeds reach these counters fewer than {min} times: {rare:?}");
 }
 
 #[test]

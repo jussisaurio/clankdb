@@ -74,7 +74,8 @@ the code exactly, so an addition is always a visible, reviewed line.
   answers it, what answers it when the database fails or a lane dies, and
   the simulator counter of that failure exit. Each counter must be counted
   in the line's file and be in `MUST_REACH` in `crates/clank/tests/sim.rs`,
-  which asserts that the default seeds reach it.
+  which asserts that the default seeds reach it at least `MIN_REACH`
+  times.
 * **Glue ratchet** (`checks/ratchet.txt`): counts of `unwrap`, indexing,
   unchecked arithmetic, `as` casts and other restriction lints in the
   unverified `clank` library. They never go up; `cargo xtask lint --bless`
