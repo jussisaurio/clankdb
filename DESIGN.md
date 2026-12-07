@@ -25,9 +25,9 @@ backlog item.
    unverified glue that only calls verified kernels. Where a kernel has a
    precondition the glue cannot prove, a verified *certifying check*
    establishes it at run time, inside verified code where it is cheap
-   (`apply_checked`: `ops_valid`, then `Storage::apply`). Every precondition
-   the glue still meets is listed, with what covers it, in
-   `checks/hypotheses.txt`.
+   (`Keyed::apply_checked`: `ops_pk_ok` and `ops_valid`, then
+   `Storage::apply`). Every precondition the glue still meets is listed,
+   with what covers it, in `checks/hypotheses.txt`.
 3. **One apply function.** Commit, log replay and checkpoint load all advance
    state through `apply_parts`. The commit lane applies the parts of the
    record it logs. Replay groups a decoded record into parts with the
@@ -46,13 +46,17 @@ backlog item.
    range is proven not to change a successful result
    (`lemma_range_restrict`), and dropping the conjuncts that the range
    already decides is proven not to change anything on the remaining rows
-   (`lemma_split_restrict`). Both assume `pk_consistent`: each row's
-   primary-key column equals its tree key. Today the glue keeps that true
-   (trust ledger); a type invariant is in progress (BACKLOG). Join keys and
-   predicate pushdown follow one refinement rule (below). An optimized plan
-   may succeed where the reference evaluation fails, never the reverse, and
-   never with a different result. The rule applies to UPDATE and DELETE as
-   well: their scans use the same key range.
+   (`lemma_split_restrict`). Both need `pk_consistent`: each row's
+   primary-key column equals its tree key. That is the type invariant of a
+   table version (`Keyed::inv`, Storage), which a run-time check of one
+   compare per written row keeps where write batches apply. So the
+   restricted scan that the glue calls, `scan_where`, has no precondition:
+   its `ensures` says that the key range with the residual predicate
+   selects and aggregates as the whole table with the predicate does. Join
+   keys and predicate pushdown follow one refinement rule (below). An
+   optimized plan may succeed where the reference evaluation fails, never
+   the reverse, and never with a different result. The rule applies to
+   UPDATE and DELETE as well: their scans use the same key range.
 6. **The environment is a stated predicate.** The crash model is the spec
    predicate `crash_ok`; recovery is proven correct for every disk image that
    satisfies it.
@@ -135,8 +139,8 @@ image, a waiting caller is answered) are open items in BACKLOG.md.
             │ durability: MANIFEST, log.<g>, ckpt.<i>, recovery, checkpoints, Vfs      │
             │ page cache: buffer pool shards over the page file (a cache only)         │
             └──────────────────────────────────────────────────────────────────────────┘
-  verified:   clank-exec     eval, select, split_key_range, aggregation, join, DISTINCT, order
-              clank-store    Storage interface, PAX leaves, leaf codec, COW B+tree, buffer pool
+  verified:   clank-exec     eval, select, scan_where, aggregation, join, DISTINCT, order
+              clank-store    Storage interface, Keyed, PAX leaves, leaf codec, COW B+tree, buffer pool
               clank-txn      validate_batch, coalesce, OpRuns, theorem_serializable
               clank-durable  log writer, checkpointer, recovery, committer, engine (sans-I/O)
               clank-wal      record codec, block framing, recover, superblock
@@ -154,8 +158,8 @@ types every row fits. The exec methods are proven against that meaning:
 * `get(k)` is `lookup(entries, k)`; `max_key()` is the last key;
 * `apply(ops)` returns a new version whose entries are
   `apply_ops(entries, ops)`, under `ops_sorted` and `ops_fit` (the engine
-  calls `apply_checked`, which establishes both with the certifying check
-  `ops_valid`);
+  calls it through `Keyed::apply_checked`, below, which establishes both
+  with the certifying check `ops_valid`);
 * `scan(lo, hi, alloc)` returns well-formed leaf slices (morsels) whose
   concatenation is exactly `entries_in_range(entries, lo, hi)`, in a
   vector from the caller's allocator (Memory limits);
@@ -175,8 +179,26 @@ contract on `Ok`. A backend proves what it can. The paged tree proves
 The engine converts `StorageError` into its own `Error` (`OutOfMemory`,
 `Io`, `Corrupt`).
 
+**Primary-key column.** The engine holds each table version as a
+`Keyed<S>` (`keyed.rs`): a `Storage` version and the table's primary-key
+column, if it has one. Its type invariant (`Keyed::inv`) is
+`pk_consistent`: the key column of every row holds the row's key. Only
+verified code makes a `Keyed`, and each way keeps the invariant: `new` has
+no rows, `snapshot` shares them, and `Keyed::apply_checked` applies a
+batch only if the key column of every upsert row holds the op's key (the
+certifying check `ops_pk_ok`, one compare per written row) and `ops_valid`
+passes; `lemma_apply_pk` gives the invariant of the result. The check is
+on the write path only. A read costs nothing extra: `Keyed::pk` is a field
+read whose `ensures` gives `pk_consistent` to `scan_where` (Query
+execution). Both places where batches apply refuse a batch that fails the
+check and change nothing: replay (`apply_parts`) with `Error::Corrupt`,
+and a statement (`Txn::apply_batches`) with `Error::Constraint`
+(`tests/keyed.rs`). `Keyed` does not implement `Storage`: its
+`apply_checked` has a stronger contract than `apply`, and with no other
+way to make a version, the glue cannot skip the check.
+
 The engine names the backend in one place, the type alias `state::Table`
-(`Tree<PageCache>`).
+(`Keyed<Tree<PageCache>>`).
 It does not go generic over `S: Storage`: the alias is a one-line change
 per backend, and the type system already keeps the engine on the
 interface, because the backend type has no public operations except the
@@ -442,7 +464,7 @@ can bring back):
 appends exactly `enc_record((epoch, parts_ops(parts)))`, the record of the
 parts' operations in order, and ensures `record_encodable`; that is the
 payload submitted. `apply_parts` applies each batch through
-`Storage::apply` without copying its rows. For a record of at least
+`Keyed::apply_checked` without copying its rows. For a record of at least
 `PAR_OPS` (4096) operations the encoding runs on a rayon task while the
 batches apply; both only read the parts. The commit lane frees the parts
 after it submits the record, while the log lane writes it. Before the
@@ -504,9 +526,9 @@ Spilling to storage comes later.
 
 * **Allocator parameter.** The verified kernels that fill a query's
   collections are generic over the allocator `A` of those vectors:
-  `Storage::scan` (the leaf slices), `select`, `eval_list_exec`,
-  `JoinTable::build` (bucket heads and chains), `probe`, `hash_join` and
-  `distinct_rows`. They grow a vector only through `try_push`/`try_filled`
+  `Storage::scan` and `scan_where` (the leaf slices), `select`,
+  `eval_list_exec`, `JoinTable::build` (bucket heads and chains), `probe`,
+  `hash_join` and `distinct_rows`. They grow a vector only through `try_push`/`try_filled`
   (`clank_spec::mem`, verified): `try_reserve(1)`, then `push`. Rows
   (`concat_row`, `pad_row`, `eval_list_exec`, `Leaf::row`) reserve their
   exact size first. Each kernel's contract allows exactly one extra
@@ -581,9 +603,17 @@ Not under a budget yet (BACKLOG.md, Later):
   transaction, in another connection or earlier in the same text makes the
   next run bind again. There is no global version counter.
   `Connection::plans_built` counts the plans built.
-* **Single-table SELECT**: `split_key_range` narrows the scan to a key
-  range and returns the residual predicate (the conjuncts the range does not
-  decide, in order; for `id BETWEEN ? AND ?` nothing is left); `select`
+* **Single-table SELECT**: `scan_where` narrows the scan to the key range
+  that `split_key_range` extracts from the WHERE clause and returns the
+  residual predicate (the conjuncts the range does not decide, in order;
+  for `id BETWEEN ? AND ?` nothing is left). Its `ensures` says that the
+  slices with the residual give the result of the whole table with the
+  predicate, for `select_spec` and `group_agg_spec`, whenever the latter
+  succeeds; and, per row (`restricts`, which UPDATE, DELETE and the scans
+  of a join use), that no row outside the range satisfies the predicate
+  and that inside it the residual filters as the predicate does. It has no
+  precondition: `pk_consistent` comes from the table's type invariant
+  (`Keyed::pk`, Storage). `select`
   (verified: equal to a left-to-right fold over the scanned rows) does
   filter, projection and limit directly over leaf slices. Scans and
   aggregations run as morsels (8 leaves, or 4096 materialized rows) on all
@@ -681,13 +711,13 @@ evaluating it as a residual on all pairs.
 
 | crate         | verified items | what is proven                                                     |
 |---------------|---------------:|--------------------------------------------------------------------|
-| `clank-spec`  |  35 | value model, `apply_ops`, catalog and key lemmas, fallible growth (`try_push`, `try_filled`) |
-| `clank-store` | 208 | `Storage` interface; PAX leaf and COW B+tree over a page store refine `entries`/`apply_ops`/`entries_in_range`; leaf codec (`decode` accepts exactly the encodings); buffer pool (capacity, no pinned or dirty eviction, refines a map from page to bytes) |
+| `clank-spec`  |  39 | value model, `apply_ops`, catalog and key lemmas, `apply_ops` keeps `pk_consistent` (`lemma_apply_pk`) and its check `ops_pk_ok`, fallible growth (`try_push`, `try_filled`) |
+| `clank-store` | 217 | `Storage` interface; `Keyed` (type invariant `pk_consistent`, kept by `Keyed::apply_checked`); PAX leaf and COW B+tree over a page store refine `entries`/`apply_ops`/`entries_in_range`; leaf codec (`decode` accepts exactly the encodings); buffer pool (capacity, no pinned or dirty eviction, refines a map from page to bytes) |
 | `clank-txn`   |  97 | `validate_batch` (its union of committed writes is a `WriteSet`, whose type invariant is the key order `History::push` needs), `coalesce` and `coalesce_checked`, `OpRuns` (`into_ops` = right-biased union of the batches pushed), `theorem_serializable` |
 | `clank-wal`   | 153 | codec round-trip, `encode_parts` = `enc_record` of the parts' operations, `into_parts` makes well-formed parts with the given operations and well-formed parts are the grouping of their operations (`lemma_into_parts_inv`), block framing, `recover` under `crash_ok`, superblock codec |
 | `clank-durable` | 250 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model; committer (P7, `lemma_seals`); engine machine (P8, `Engine::lemma_safe`, `cut_ok`; log GC through checkpoint plus recovery, `Engine::lemma_gc`); writer/checkpointer IO disjointness (`lemma_ckpt_keeps_writer`, `lemma_writer_keeps_ckpt`); the lift to one disk over every interleaving of their IO (P6, `Engine::lemma_lift`); recovery leaves no newer log generation or checkpoint (`Recovery::finish`); crash images of the log generations meet wal's `crash_ok` with every acknowledged payload durable (`Engine::lemma_crash`); crash images of the manifest name the start or a requested superblock, whose checkpoint survives with exactly its image (`Engine::lemma_crash_ck`); the frames carry the submitted payloads in epoch order (`Engine::lemma_safe`, `frs`, `co_frs`) |
-| `clank-exec`  | 392 | `eval`, `select`, `pred_exec`, `split_key_range`, `lemma_split_restrict`, aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), morsel-parallel SELECT: `select_morsels` = `select_spec`, `project_morsels` = `sel_rows`, `filter_morsels` = `filter_spec`, `join_morsels` = `join_spec`, errors included (`lemma_chunks`, `concat_rows`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound`, the comparators `val_order`/`row_order`/`sort_order` match `val_lt`/`row_lt`/`sort_lt`, each a strict total order, and `keys_fit` checks `sort_order`'s precondition |
-| **total**     | **1135** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
+| `clank-exec`  | 396 | `eval`, `select`, `pred_exec`, `split_key_range`, `lemma_split_restrict`, `scan_where` (the restricted scan selects and aggregates as the whole table), aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), morsel-parallel SELECT: `select_morsels` = `select_spec`, `project_morsels` = `sel_rows`, `filter_morsels` = `filter_spec`, `join_morsels` = `join_spec`, errors included (`lemma_chunks`, `concat_rows`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound`, the comparators `val_order`/`row_order`/`sort_order` match `val_lt`/`row_lt`/`sort_lt`, each a strict total order, and `keys_fit` checks `sort_order`'s precondition |
+| **total**     | **1152** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
 
 Run `cargo verus verify` in a crate directory (Verus at
 `~/.local/verus/verus-arm64-macos`, vstd pinned in the workspace manifest).
@@ -936,13 +966,16 @@ system call, `vfs::barrier_fsync`, the only
   the key that the serial run would allocate (T1 with snapshot maximum 10
   takes 11; T2 inserts 100 and commits first; T1 still commits with 11).
   This is an argument about the glue, not a proof;
-* `pk_consistent` (`keyrange.rs`): each row's primary-key column equals
-  its tree key. `lemma_range_restrict` and `lemma_split_restrict` assume
-  it for every scan that `scan_source` restricts to a key range (SELECT,
-  UPDATE, DELETE and the scans of a join). `Storage::apply` accepts any
-  rows that fit the schema, so only the glue keeps it true: INSERT writes
-  the key into the key column, and UPDATE takes the new key from that
-  column. A type invariant is in progress (BACKLOG);
+* `pk_consistent` (each row's primary-key column equals its tree key) is
+  not trusted: it is the type invariant `Keyed::inv` (Storage), kept by
+  the check `ops_pk_ok` in `Keyed::apply_checked`, and `scan_where` proves
+  from it, with no precondition, that a scan restricted to a key range
+  gives the whole table's successful result (SELECT, UPDATE, DELETE and
+  the scans of a join). What remains is glue: that `scan_source` filters
+  the slices with the residual that `scan_where` returns, which is the
+  composition of kernels (Query results). A glue bug that writes a row
+  whose key column disagrees with its key now fails the statement with
+  `Error::Constraint` instead of corrupting later scans;
 * the preconditions of verified functions that the glue calls, which
   Verus does not check at the call site. `checks/hypotheses.txt` lists
   each call with what covers it, and the lint keeps the list equal to the
@@ -1015,8 +1048,8 @@ system call, `vfs::barrier_fsync`, the only
   that would fail on a row outside the extracted range may succeed when the
   scan is restricted (the same direction as join pushdown). This reaches
   writes: an UPDATE or DELETE whose predicate would fail on a row outside
-  the range commits where the reference evaluation fails. It is sound only
-  under `pk_consistent` (above).
+  the range commits where the reference evaluation fails. The
+  `pk_consistent` it needs is a type invariant (`Keyed::inv`, above).
 * B+tree shape (fill factor, height bound) is not proven; it affects
   performance, not correctness.
 

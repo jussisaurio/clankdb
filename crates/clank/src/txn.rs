@@ -13,8 +13,9 @@ use crate::commit::{CommitJob, Ddl};
 use crate::error::{Error, Result};
 use crate::mem::{Budget, MemLimits};
 use crate::state::{DbState, Table};
+use clank_exec::{scan_where, Expr};
 use clank_spec::{GKey, KeyOp, KeyRange, TableDef, Value, CATALOG_KEY, CATALOG_TABLE};
-use clank_store::{apply_checked, LeafSlice, Storage};
+use clank_store::LeafSlice;
 use clank_txn::{CommitRequest, OpRuns};
 use std::alloc::Allocator;
 use std::collections::{BTreeMap, HashMap};
@@ -108,14 +109,19 @@ impl Txn {
         self.reads.push(KeyRange { table, lo, hi });
     }
 
-    /// Scan `[lo, hi]` of a table and record the read. The slice vector is
-    /// allocated with `alloc`.
-    pub fn scan<A: Allocator>(&mut self, table: u32, lo: i64, hi: i64, alloc: A) -> Result<Vec<LeafSlice, A>> {
+    /// Scan the rows of a table that `pred` may keep, with the verified
+    /// `scan_where`: the key range of `pred` on the primary key, and the
+    /// residual predicate still to apply to the slices. Records the range
+    /// as the read. The slice vector is allocated with `alloc`.
+    pub fn scan_where<A: Allocator>(
+        &mut self,
+        table: u32,
+        pred: Option<Expr>,
+        alloc: A,
+    ) -> Result<(Vec<LeafSlice, A>, Option<Expr>)> {
+        let (slices, rest, lo, hi) = scan_where(self.tree_ref(table), pred, alloc)?;
         self.note_read(table, lo, hi);
-        if lo > hi {
-            return Ok(Vec::new_in(alloc));
-        }
-        Ok(self.tree_ref(table).scan(lo, hi, alloc)?)
+        Ok((slices, rest))
     }
 
     /// Point read (recorded).
@@ -126,7 +132,7 @@ impl Txn {
 
     pub fn create_table(&mut self, mut def: TableDef) -> Result<()> {
         def.id = self.catalog.next_id;
-        let empty = Table::new(&self.snap.pages, def.schema())?;
+        let empty = Table::new(&self.snap.pages, def.schema(), def.pk)?;
         Arc::make_mut(&mut self.catalog).create(def.clone())?;
         self.tables.insert(def.id, TxnTable { cur: Arc::new(empty), ops: OpRuns::empty() });
         self.ddl.push(Ddl::Create(def));
@@ -150,14 +156,15 @@ impl Txn {
     }
 
     /// Install a finished statement's writes, as one batch per table (each
-    /// must be strictly sorted, which `apply_checked` checks).
+    /// must be strictly sorted, fit the schema and hold each row's key in
+    /// its key column, which `Keyed::apply_checked` checks).
     pub fn apply_batches(&mut self, batches: Vec<(u32, Vec<KeyOp>)>) -> Result<()> {
         // Validate everything first so a failing statement changes nothing.
         let mut staged = Vec::new();
         for (table, batch) in batches {
             let base = self.tree(table);
-            let Some(next) = apply_checked(&*base, &batch) else {
-                return Err(Error::Constraint("row does not match the table schema".into()));
+            let Some(next) = base.apply_checked(&batch) else {
+                return Err(Error::Constraint("row does not match the table schema or its key".into()));
             };
             staged.push((table, next?, batch));
         }

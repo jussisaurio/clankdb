@@ -23,7 +23,6 @@ use clank_durable::recovery::{RCmd, RFail, Recovery};
 use clank_durable::writer::LogWriter;
 use clank_durable::{FileId, Io};
 use clank_spec::{TableDef, Value};
-use clank_store::Storage;
 use clank_wal::{encode_record, frame_record_checked, EpochRecord, LogOp};
 use std::collections::HashMap;
 use std::sync::Arc;

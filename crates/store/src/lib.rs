@@ -32,6 +32,7 @@
     clippy::match_like_matches_macro,
     clippy::needless_range_loop
 )]
+pub mod keyed;
 pub mod leaf;
 mod lemmas;
 pub mod pages;
@@ -39,6 +40,7 @@ pub mod pool;
 pub mod storage;
 pub mod tree;
 
+pub use keyed::*;
 pub use leaf::*;
 pub use pages::*;
 pub use pool::*;

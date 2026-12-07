@@ -1,8 +1,14 @@
 use crate::expr::*;
 // Used only by ghost code, which rustc builds erase.
 #[cfg(verus_keep_ghost)]
+use crate::group::*;
+#[cfg(verus_keep_ghost)]
+use crate::scalar::*;
+#[cfg(verus_keep_ghost)]
 use crate::select::*;
 use clank_spec::*;
+use clank_store::*;
+use std::alloc::Allocator;
 use vstd::prelude::*;
 
 verus! {
@@ -14,13 +20,6 @@ pub open spec fn key_range_sound(pred: Expr, key_col: nat, lo: i64, hi: i64) -> 
         key_col < row.len() && row[key_col as int] is Int && #[trigger] eval(pred, row) == Ok(
             Val::Bool(true),
         ) ==> lo <= row[key_col as int]->Int_0 <= hi
-}
-
-/// The key column of every row holds the row's key.
-pub open spec fn pk_consistent(rows: Seq<Entry>, key_col: nat) -> bool {
-    forall|i: int|
-        0 <= i < rows.len() ==> key_col < (#[trigger] rows[i]).1.len() && rows[i].1[key_col as int]
-            == Val::Int(rows[i].0)
 }
 
 // ===================================================================
@@ -303,16 +302,101 @@ proof fn lemma_in_range_empty(rows: Seq<Entry>, lo: i64, hi: i64)
     assert(entries_in_range(rows, lo, hi) =~= Seq::<Entry>::empty());
 }
 
-/// Restricting the scan to a sound key range does not change a successful
-/// result.
+/// `[lo, hi]` and the residual `rest` restrict a scan of `rows` filtered by
+/// `pred`: a row outside the range is never TRUE under `pred`, and on a row
+/// inside it `rest` filters as `pred` does (same truth value, same error).
+pub open spec fn restricts(rows: Seq<Entry>, pred: Option<Expr>, rest: Option<Expr>, lo: i64, hi: i64) -> bool {
+    forall|i: int|
+        0 <= i < rows.len() ==> if in_range(#[trigger] rows[i], lo, hi) {
+            pred_holds(rest, rows[i].1) == pred_holds(pred, rows[i].1)
+        } else {
+            pred_holds(pred, rows[i].1) != Ok::<bool, EvalError>(true)
+        }
+}
+
+/// Scanning only `[lo, hi]` and filtering with `rest` gives the successful
+/// result of filtering all of `rows` with `pred`.
 ///
 /// Why this holds without sortedness and despite LIMIT: the restricted rows
 /// are a subsequence of `rows`. Every out-of-range row that the full scan
-/// reaches evaluates the predicate to `Ok(false)` (not TRUE by soundness, and
-/// not an error because the full select is Ok), so it contributes nothing and
-/// does not consume the limit. Hence both scans produce the same rows in the
-/// same order and exhaust the limit at the same in-range row; whatever comes
-/// after that (in either sequence) is never evaluated by either scan.
+/// reaches evaluates the predicate to `Ok(false)` (not TRUE by `restricts`,
+/// and not an error because the full select is Ok), so it contributes
+/// nothing and does not consume the limit. Hence both scans produce the same
+/// rows in the same order and exhaust the limit at the same in-range row;
+/// whatever comes after that (in either sequence) is never evaluated by
+/// either scan.
+pub proof fn lemma_restricts_select(
+    rows: Seq<Entry>,
+    pred: Option<Expr>,
+    rest: Option<Expr>,
+    lo: i64,
+    hi: i64,
+    proj: Seq<Expr>,
+    limit: Option<nat>,
+)
+    requires
+        restricts(rows, pred, rest, lo, hi),
+        select_spec(rows, pred, proj, limit) is Ok,
+    ensures
+        select_spec(entries_in_range(rows, lo, hi), rest, proj, limit) == select_spec(
+            rows,
+            pred,
+            proj,
+            limit,
+        ),
+    decreases rows.len(),
+{
+    let sub = entries_in_range(rows, lo, hi);
+    if rows.len() == 0 {
+        lemma_in_range_empty(rows, lo, hi);
+    } else if limit == Some(0nat) {
+    } else {
+        let x = rows[0];
+        let tl = rows.drop_first();
+        let sub_tl = entries_in_range(tl, lo, hi);
+        lemma_in_range_cons(rows, lo, hi);
+        assert(restricts(tl, pred, rest, lo, hi)) by {
+            assert forall|i: int| 0 <= i < tl.len() implies if in_range(#[trigger] tl[i], lo, hi) {
+                pred_holds(rest, tl[i].1) == pred_holds(pred, tl[i].1)
+            } else {
+                pred_holds(pred, tl[i].1) != Ok::<bool, EvalError>(true)
+            } by {
+                assert(tl[i] == rows[i + 1]);
+            }
+        }
+        assert(rows[0] == x);
+        if in_range(x, lo, hi) {
+            assert(sub =~= seq![x] + sub_tl);
+            assert(sub[0] == x);
+            assert(sub.drop_first() =~= sub_tl);
+            assert(pred_holds(rest, x.1) == pred_holds(pred, x.1));
+            match pred_holds(pred, x.1) {
+                Ok(false) => {
+                    lemma_restricts_select(tl, pred, rest, lo, hi, proj, limit);
+                },
+                Ok(true) => {
+                    let lim2 = match limit {
+                        Some(n) => Some((n - 1) as nat),
+                        None => None,
+                    };
+                    lemma_restricts_select(tl, pred, rest, lo, hi, proj, lim2);
+                },
+                Err(_) => {},
+            }
+        } else {
+            assert(sub =~= sub_tl);
+            // Out of range: the predicate is not TRUE here (`restricts`),
+            // and not an error (the full select is Ok), so the row is
+            // skipped.
+            assert(pred_holds(pred, x.1) != Ok::<bool, EvalError>(true));
+            assert(pred_holds(pred, x.1) == Ok::<bool, EvalError>(false));
+            lemma_restricts_select(tl, pred, rest, lo, hi, proj, limit);
+        }
+    }
+}
+
+/// Restricting the scan to a sound key range does not change a successful
+/// result (`lemma_restricts_select` with the predicate as its own residual).
 pub proof fn lemma_range_restrict(
     rows: Seq<Entry>,
     pred: Expr,
@@ -333,50 +417,18 @@ pub proof fn lemma_range_restrict(
             proj,
             limit,
         ),
-    decreases rows.len(),
 {
-    let sub = entries_in_range(rows, lo, hi);
-    if rows.len() == 0 {
-        lemma_in_range_empty(rows, lo, hi);
-    } else if limit == Some(0nat) {
+    assert forall|i: int| 0 <= i < rows.len() implies if in_range(#[trigger] rows[i], lo, hi) {
+        pred_holds(Some(pred), rows[i].1) == pred_holds(Some(pred), rows[i].1)
     } else {
-        let x = rows[0];
-        let tl = rows.drop_first();
-        let sub_tl = entries_in_range(tl, lo, hi);
-        lemma_in_range_cons(rows, lo, hi);
-        assert(pk_consistent(tl, key_col)) by {
-            assert forall|i: int| 0 <= i < tl.len() implies key_col < (#[trigger] tl[i]).1.len()
-                && tl[i].1[key_col as int] == Val::Int(tl[i].0) by {
-                assert(tl[i] == rows[i + 1]);
-            }
-        }
-        assert(key_col < x.1.len() && x.1[key_col as int] == Val::Int(x.0));
-        if in_range(x, lo, hi) {
-            assert(sub =~= seq![x] + sub_tl);
-            assert(sub[0] == x);
-            assert(sub.drop_first() =~= sub_tl);
-            match pred_holds(Some(pred), x.1) {
-                Ok(false) => {
-                    lemma_range_restrict(tl, pred, proj, limit, key_col, lo, hi);
-                },
-                Ok(true) => {
-                    let lim2 = match limit {
-                        Some(n) => Some((n - 1) as nat),
-                        None => None,
-                    };
-                    lemma_range_restrict(tl, pred, proj, lim2, key_col, lo, hi);
-                },
-                Err(_) => {},
-            }
-        } else {
-            assert(sub =~= sub_tl);
-            // Out of range: the predicate is not TRUE here (soundness), and
-            // not an error (the full select is Ok), so the row is skipped.
-            assert(eval(pred, x.1) != Ok::<Val, EvalError>(Val::Bool(true)));
-            assert(pred_holds(Some(pred), x.1) == Ok::<bool, EvalError>(false));
-            lemma_range_restrict(tl, pred, proj, limit, key_col, lo, hi);
+        pred_holds(Some(pred), rows[i].1) != Ok::<bool, EvalError>(true)
+    } by {
+        assert(key_col < rows[i].1.len() && rows[i].1[key_col as int] == Val::Int(rows[i].0));
+        if !in_range(rows[i], lo, hi) {
+            assert(eval(pred, rows[i].1) != Ok::<Val, EvalError>(Val::Bool(true)));
         }
     }
+    lemma_restricts_select(rows, Some(pred), Some(pred), lo, hi, proj, limit);
 }
 
 // ===================================================================
@@ -542,41 +594,6 @@ pub fn split_key_range(pred: Expr, key_col: usize) -> (r: (i64, i64, Option<Expr
     split(pred, key_col)
 }
 
-/// `select_spec` sees the predicate only through `pred_holds`.
-pub proof fn lemma_select_pred_ext(
-    rows: Seq<Entry>,
-    p1: Option<Expr>,
-    p2: Option<Expr>,
-    proj: Seq<Expr>,
-    limit: Option<nat>,
-)
-    requires
-        forall|i: int|
-            0 <= i < rows.len() ==> pred_holds(p1, (#[trigger] rows[i]).1) == pred_holds(
-                p2,
-                rows[i].1,
-            ),
-    ensures
-        select_spec(rows, p1, proj, limit) == select_spec(rows, p2, proj, limit),
-    decreases rows.len(),
-{
-    if rows.len() == 0 || limit == Some(0nat) {
-    } else {
-        let tl = rows.drop_first();
-        assert forall|i: int| 0 <= i < tl.len() implies pred_holds(p1, (#[trigger] tl[i]).1)
-            == pred_holds(p2, tl[i].1) by {
-            assert(tl[i] == rows[i + 1]);
-        }
-        assert(pred_holds(p1, rows[0].1) == pred_holds(p2, rows[0].1));
-        let lim2 = match limit {
-            Some(n) => Some((n - 1) as nat),
-            None => None,
-        };
-        lemma_select_pred_ext(tl, p1, p2, proj, limit);
-        lemma_select_pred_ext(tl, p1, p2, proj, lim2);
-    }
-}
-
 /// On an in-range row the residual and the predicate filter alike.
 proof fn lemma_residual_holds(
     pred: Expr,
@@ -594,43 +611,28 @@ proof fn lemma_residual_holds(
 {
 }
 
-/// Every row of a restricted, key-consistent scan has its key in range.
-proof fn lemma_restricted_keys(rows: Seq<Entry>, k: nat, lo: i64, hi: i64)
+/// With every row's key column holding its key, a sound key range and an
+/// exact residual restrict the scan.
+pub proof fn lemma_key_restricts(rows: Seq<Entry>, pred: Expr, rest: Option<Expr>, k: nat, lo: i64, hi: i64)
     requires
         pk_consistent(rows, k),
+        key_range_sound(pred, k, lo, hi),
+        residual_exact(pred, rest, k, lo, hi),
     ensures
-        forall|i: int|
-            0 <= i < entries_in_range(rows, lo, hi).len() ==> #[trigger] key_in(
-                entries_in_range(rows, lo, hi)[i].1,
-                k,
-                lo,
-                hi,
-            ),
-    decreases rows.len(),
+        restricts(rows, Some(pred), rest, lo, hi),
 {
-    if rows.len() == 0 {
-        lemma_in_range_empty(rows, lo, hi);
+    assert forall|i: int| 0 <= i < rows.len() implies if in_range(#[trigger] rows[i], lo, hi) {
+        pred_holds(rest, rows[i].1) == pred_holds(Some(pred), rows[i].1)
     } else {
-        let tl = rows.drop_first();
-        lemma_in_range_cons(rows, lo, hi);
-        assert(pk_consistent(tl, k)) by {
-            assert forall|i: int| 0 <= i < tl.len() implies k < (#[trigger] tl[i]).1.len()
-                && tl[i].1[k as int] == Val::Int(tl[i].0) by {
-                assert(tl[i] == rows[i + 1]);
-            }
-        }
-        lemma_restricted_keys(tl, k, lo, hi);
-        let sub = entries_in_range(rows, lo, hi);
-        let sub_tl = entries_in_range(tl, lo, hi);
-        assert(k < rows[0].1.len() && rows[0].1[k as int] == Val::Int(rows[0].0));
-        if in_range(rows[0], lo, hi) {
-            assert forall|i: int| 0 <= i < sub.len() implies #[trigger] key_in(sub[i].1, k, lo, hi) by {
-                if i > 0 {
-                    assert(sub[i] == sub_tl[i - 1]);
-                }
-            }
+        pred_holds(Some(pred), rows[i].1) != Ok::<bool, EvalError>(true)
+    } by {
+        let row = rows[i].1;
+        assert(k < row.len() && row[k as int] == Val::Int(rows[i].0));
+        if in_range(rows[i], lo, hi) {
+            assert(key_in(row, k, lo, hi));
+            lemma_residual_holds(pred, rest, k, lo, hi, row);
         } else {
-            assert(sub =~= sub_tl);
+            assert(eval(pred, row) != Ok::<Val, EvalError>(Val::Bool(true)));
         }
     }
 }
@@ -662,15 +664,189 @@ pub proof fn lemma_split_restrict(
             limit,
         ),
 {
-    lemma_range_restrict(rows, pred, proj, limit, k, lo, hi);
+    lemma_key_restricts(rows, pred, rest, k, lo, hi);
+    lemma_restricts_select(rows, Some(pred), rest, lo, hi, proj, limit);
+}
+
+// ===================================================================
+// The restricted scan of a keyed table
+// ===================================================================
+
+proof fn lemma_in_range_push(rows: Seq<Entry>, lo: i64, hi: i64)
+    requires
+        rows.len() > 0,
+    ensures
+        entries_in_range(rows, lo, hi) == (if in_range(rows.last(), lo, hi) {
+            entries_in_range(rows.drop_last(), lo, hi).push(rows.last())
+        } else {
+            entries_in_range(rows.drop_last(), lo, hi)
+        }),
+{
+    reveal(Seq::filter);
+}
+
+/// The group query `q` with its WHERE replaced by `p`.
+pub open spec fn with_pred(q: GroupQ, p: Option<Expr>) -> GroupQ {
+    GroupQ { pred: p, args: q.args, nkeys: q.nkeys, cs: q.cs }
+}
+
+proof fn lemma_restricts_tbl(rows: Seq<Entry>, q: GroupQ, rest: Option<Expr>, lo: i64, hi: i64, t: TblAbs)
+    requires
+        restricts(rows, q.pred, rest, lo, hi),
+        tbl_rows_from(q, t, ents_rows(rows)) is Ok,
+    ensures
+        tbl_rows_from(with_pred(q, rest), t, ents_rows(entries_in_range(rows, lo, hi))) == tbl_rows_from(
+            q,
+            t,
+            ents_rows(rows),
+        ),
+    decreases rows.len(),
+{
+    let q2 = with_pred(q, rest);
     let sub = entries_in_range(rows, lo, hi);
-    lemma_restricted_keys(rows, k, lo, hi);
-    assert forall|i: int| 0 <= i < sub.len() implies pred_holds(rest, (#[trigger] sub[i]).1)
-        == pred_holds(Some(pred), sub[i].1) by {
-        assert(key_in(sub[i].1, k, lo, hi));
-        lemma_residual_holds(pred, rest, k, lo, hi, sub[i].1);
+    if rows.len() == 0 {
+        lemma_in_range_empty(rows, lo, hi);
+        assert(ents_rows(sub) =~= Seq::<Seq<Val>>::empty());
+        assert(ents_rows(rows) =~= Seq::<Seq<Val>>::empty());
+    } else {
+        let a = rows.drop_last();
+        let x = rows.last();
+        let sub_a = entries_in_range(a, lo, hi);
+        lemma_in_range_push(rows, lo, hi);
+        assert(restricts(a, q.pred, rest, lo, hi)) by {
+            assert forall|i: int| 0 <= i < a.len() implies if in_range(#[trigger] a[i], lo, hi) {
+                pred_holds(rest, a[i].1) == pred_holds(q.pred, a[i].1)
+            } else {
+                pred_holds(q.pred, a[i].1) != Ok::<bool, EvalError>(true)
+            } by {
+                assert(a[i] == rows[i]);
+            }
+        }
+        assert(ents_rows(rows).drop_last() =~= ents_rows(a));
+        assert(ents_rows(rows).last() == x.1);
+        lemma_restricts_tbl(a, q, rest, lo, hi, t);
+        assert(rows[rows.len() - 1] == x);
+        let u = tbl_rows_from(q, t, ents_rows(a))->Ok_0;
+        if in_range(x, lo, hi) {
+            assert(sub == sub_a.push(x));
+            assert(ents_rows(sub).drop_last() =~= ents_rows(sub_a));
+            assert(ents_rows(sub).last() == x.1);
+            assert(pred_holds(rest, x.1) == pred_holds(q.pred, x.1));
+            assert(tbl_row(q2, u, x.1) == tbl_row(q, u, x.1));
+        } else {
+            assert(sub == sub_a);
+            assert(pred_holds(q.pred, x.1) != Ok::<bool, EvalError>(true));
+            assert(pred_holds(q.pred, x.1) == Ok::<bool, EvalError>(false));
+        }
     }
-    lemma_select_pred_ext(sub, rest, Some(pred), proj, limit);
+}
+
+/// The aggregation of a restricted scan with the residual as its WHERE is
+/// the successful aggregation of all of `rows` with `q`'s WHERE.
+pub proof fn lemma_restricts_group(rows: Seq<Entry>, q: GroupQ, rest: Option<Expr>, lo: i64, hi: i64)
+    requires
+        restricts(rows, q.pred, rest, lo, hi),
+        group_agg_spec(q, ents_rows(rows)) is Ok,
+    ensures
+        group_agg_spec(with_pred(q, rest), ents_rows(entries_in_range(rows, lo, hi))) == group_agg_spec(
+            q,
+            ents_rows(rows),
+        ),
+{
+    assert(tbl_init(with_pred(q, rest)) == tbl_init(q));
+    lemma_restricts_tbl(rows, q, rest, lo, hi, tbl_init(q));
+}
+
+/// What `scan_where` returns: the slices, the residual predicate, and the
+/// key range `[lo, hi]` that was read.
+pub type KeyScan<A> = (Vec<LeafSlice, A>, Option<Expr>, i64, i64);
+
+/// The rows of `t` that `pred` may keep, as morsels, and the residual
+/// predicate `rest` still to apply to them. The range `[lo, hi]` is the key
+/// range of `pred` on the table's primary key (`split_key_range`), or the
+/// full range without a key or a predicate; the scan reads only it.
+///
+/// The table's type invariant (`Keyed::inv`, through `Keyed::pk`) gives
+/// `pk_consistent`, so the slices with `rest` filter, select and aggregate
+/// exactly as all of `t` with `pred` does, whenever the latter succeeds.
+pub fn scan_where<S: Storage, A: Allocator>(t: &Keyed<S>, pred: Option<Expr>, alloc: A) -> (r: Result<
+    KeyScan<A>,
+    StorageError,
+>)
+    ensures
+        r matches Ok((s, rest, lo, hi)) ==> {
+            &&& forall|i: int| 0 <= i < s@.len() ==> (#[trigger] s@[i]).wf()
+            &&& forall|i: int| 0 <= i < s@.len() ==> (#[trigger] s@[i]).leaf.schema() == t.schema()
+            &&& slices_entries(s@) == entries_in_range(t.entries(), lo, hi)
+            &&& restricts(t.entries(), pred, rest, lo, hi)
+            &&& forall|proj: Seq<Expr>, limit: Option<nat>|
+                #![trigger select_spec(t.entries(), pred, proj, limit)]
+                select_spec(t.entries(), pred, proj, limit) is Ok ==> select_spec(
+                    slices_entries(s@),
+                    rest,
+                    proj,
+                    limit,
+                ) == select_spec(t.entries(), pred, proj, limit)
+            &&& forall|q: GroupQ|
+                #![trigger group_agg_spec(q, ents_rows(t.entries()))]
+                q.pred == pred && group_agg_spec(q, ents_rows(t.entries())) is Ok ==> group_agg_spec(
+                    with_pred(q, rest),
+                    leaf_rows(s@),
+                ) == group_agg_spec(q, ents_rows(t.entries()))
+        },
+{
+    let ghost gpred = pred;
+    let pk = t.pk();
+    let (lo, hi, rest) = match pred {
+        Some(p) => match pk {
+            Some(k) => {
+                let ghost gp = p;
+                let r = split_key_range(p, k);
+                proof {
+                    lemma_key_restricts(t.entries(), gp, r.2, k as nat, r.0, r.1);
+                }
+                r
+            },
+            None => (i64::MIN, i64::MAX, Some(p)),
+        },
+        None => (i64::MIN, i64::MAX, None),
+    };
+    proof {
+        if lo == i64::MIN && hi == i64::MAX && rest == gpred {
+            assert forall|i: int| 0 <= i < t.entries().len() implies if in_range(
+                #[trigger] t.entries()[i],
+                lo,
+                hi,
+            ) {
+                pred_holds(rest, t.entries()[i].1) == pred_holds(gpred, t.entries()[i].1)
+            } else {
+                pred_holds(gpred, t.entries()[i].1) != Ok::<bool, EvalError>(true)
+            } by {}
+        }
+        assert(restricts(t.entries(), gpred, rest, lo, hi));
+    }
+    let s = t.scan(lo, hi, alloc)?;
+    proof {
+        assert forall|proj: Seq<Expr>, limit: Option<nat>|
+            #![trigger select_spec(t.entries(), gpred, proj, limit)]
+            select_spec(t.entries(), gpred, proj, limit) is Ok implies select_spec(
+                slices_entries(s@),
+                rest,
+                proj,
+                limit,
+            ) == select_spec(t.entries(), gpred, proj, limit) by {
+            lemma_restricts_select(t.entries(), gpred, rest, lo, hi, proj, limit);
+        }
+        assert forall|q: GroupQ|
+            #![trigger group_agg_spec(q, ents_rows(t.entries()))]
+            q.pred == gpred && group_agg_spec(q, ents_rows(t.entries())) is Ok implies group_agg_spec(
+                with_pred(q, rest),
+                leaf_rows(s@),
+            ) == group_agg_spec(q, ents_rows(t.entries())) by {
+            lemma_restricts_group(t.entries(), q, rest, lo, hi);
+        }
+    }
+    Ok((s, rest, lo, hi))
 }
 
 } // verus!

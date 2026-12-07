@@ -7,8 +7,8 @@
 //!
 //! Single-table queries run directly on the verified kernels:
 //! * the WHERE clause is narrowed to a primary-key range with the verified
-//!   `split_key_range` (sound: restricting the scan never changes a
-//!   successful result, and the conjuncts the range decides are dropped);
+//!   `scan_where` (proven: restricting the scan never changes a successful
+//!   result, and the conjuncts the range decides are dropped);
 //! * filter + project + limit is the verified `select` over leaf slices;
 //! * scans and aggregations are split into morsels (runs of leaves) and run
 //!   on all cores; morsel results are combined in scan order, so the output
@@ -30,7 +30,7 @@ use crate::mem::{push, reserve};
 use crate::txn::Txn;
 use clank_exec::{
     distinct_rows, eval_row, group_agg_leaves, group_agg_rows, keys_fit, project_morsels, row_order, select_morsels,
-    sort_order, split_key_range, AggCall, Expr, GroupAgg, SelectPlan, SortKey,
+    sort_order, AggCall, Expr, GroupAgg, SelectPlan, SortKey,
 };
 use clank_spec::{ColDef, Metered, TableDef, Value};
 use clank_store::LeafSlice;
@@ -177,13 +177,10 @@ pub fn table_scope(def: &TableDef, qual: &str) -> Scope {
 /// the scanned range as the transaction's read. The slices are allocated
 /// with `alloc`.
 pub fn scan_source<'q>(txn: &mut Txn, def: &TableDef, pred: Option<Expr>, alloc: Metered<'q>) -> Result<Source<'q>> {
-    // The residual drops the conjuncts the key range already decides; on
-    // in-range rows it filters exactly as `pred` (`lemma_split_restrict`).
-    let (lo, hi, pred) = match (pred, def.pk) {
-        (Some(p), Some(k)) => split_key_range(p, k as usize),
-        (p, _) => (i64::MIN, i64::MAX, p),
-    };
-    let slices = txn.scan(def.id, lo, hi, alloc)?;
+    // The residual drops the conjuncts the key range already decides; with
+    // it the slices give what `pred` gives on the whole table (the `ensures`
+    // of `scan_where`, from the table's type invariant `Keyed::inv`).
+    let (slices, pred) = txn.scan_where(def.id, pred, alloc)?;
     let rows = slices.iter().map(|s| s.end - s.start).sum();
     Ok(Source::Leaves { slices, pred, rows })
 }

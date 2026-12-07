@@ -1,8 +1,9 @@
 //! INSERT / UPDATE / DELETE / CREATE TABLE / DROP TABLE.
 //!
 //! Every write statement produces a `StmtWrites` (a sorted batch per table)
-//! that the transaction validates with the verified `ops_valid` and applies
-//! with the verified `Storage::apply`; a failing statement changes nothing.
+//! that the transaction validates and applies with the verified
+//! `Keyed::apply_checked` (each row fits the schema and holds its key in the
+//! key column); a failing statement changes nothing.
 //! Key uniqueness under concurrency is enforced by recording a point read
 //! for every key a statement creates: two transactions creating the same key
 //! cannot both commit.
@@ -12,7 +13,6 @@ use crate::error::{Error, Result};
 use crate::txn::{RowIds, StmtWrites, Txn};
 use clank_exec::{eval_list_exec, pred_exec, Expr, LeafRow};
 use clank_spec::{ColDef, ColType, KeyOp, TableDef, Value};
-use clank_store::Storage;
 use sqlparser::ast;
 use std::collections::{BTreeMap, HashSet};
 

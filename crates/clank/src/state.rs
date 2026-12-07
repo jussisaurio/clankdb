@@ -8,21 +8,24 @@
 //! after the verified `parts_valid` check; replay groups a decoded record
 //! into parts with the verified `into_parts`. Well-formed parts are the
 //! grouping of their operations (`lemma_into_parts_inv`), so replay applies
-//! the same parts. Every batch goes through the verified `apply_checked`,
-//! which runs the certifying check `ops_valid` and then `Storage::apply`.
+//! the same parts. Every batch goes through the verified
+//! `Keyed::apply_checked`, which runs the certifying checks `ops_pk_ok`
+//! and `ops_valid` and then `Storage::apply`.
 use crate::catalog::Catalog;
 use crate::error::{Error, Result};
 use crate::pages::PageCache;
 use clank_spec::{KeyOp, TableDef};
-use clank_store::{apply_checked, Storage};
 use clank_wal::{into_parts, LogOp, RecordPart};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// The storage backend. This is the one place the engine names it; every
-/// table operation goes through the verified `Storage` trait, and the
-/// backend has no other public operations.
-pub type Table = clank_store::Tree<PageCache>;
+/// A table version: the storage backend, wrapped in the verified `Keyed`,
+/// whose type invariant is that every row's primary-key column holds its
+/// key. This is the one place the engine names the backend; every table
+/// operation goes through `Keyed`, which reaches the backend only through
+/// the verified `Storage` trait, and the backend has no other public
+/// operations.
+pub type Table = clank_store::Keyed<clank_store::Tree<PageCache>>;
 
 #[derive(Clone)]
 pub struct DbState {
@@ -68,9 +71,9 @@ fn apply_batch(state: &mut DbState, table: u32, run: &[KeyOp]) -> Result<()> {
         return Ok(());
     }
     let tree = state.trees.get(&table).ok_or_else(|| Error::Corrupt(format!("write to unknown table {table}")))?;
-    // The certifying check inside establishes `ops_sorted` and `ops_fit`
-    // for the verified `apply`.
-    let Some(next) = apply_checked(&**tree, run) else {
+    // The certifying checks inside establish `ops_sorted` and `ops_fit` for
+    // the verified `apply`, and that every row holds its key.
+    let Some(next) = tree.apply_checked(run) else {
         return Err(Error::Corrupt(format!("invalid write batch for table {table}")));
     };
     let next = next?;
@@ -91,7 +94,7 @@ pub fn apply_parts(state: &mut DbState, parts: &[RecordPart]) -> Result<()> {
             },
             RecordPart::Op(LogOp::CreateTable(def)) => {
                 let id = def.id;
-                let empty = Table::new(&state.pages, def.schema())?;
+                let empty = Table::new(&state.pages, def.schema(), def.pk)?;
                 Arc::make_mut(&mut state.catalog).create(def.clone()).map_err(|e| Error::Corrupt(e.to_string()))?;
                 state.trees.insert(id, Arc::new(empty));
             },

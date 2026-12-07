@@ -2,7 +2,9 @@
 //!
 //! This layer is ordinary (unverified) glue. It turns SQL into calls on the
 //! verified kernels: `select`/`pred_exec`/`eval_list_exec` for evaluation,
-//! `extract_key_range` for pushdown, `ops_valid` + `Storage::apply` for writes.
+//! `scan_where` and `extract_key_range` for pushdown, and
+//! `Keyed::apply_checked` (`ops_pk_ok`, `ops_valid`, `Storage::apply`) for
+//! writes.
 pub mod bind;
 pub mod dml;
 pub mod join;

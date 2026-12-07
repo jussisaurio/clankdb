@@ -67,6 +67,97 @@ pub open spec fn apply_ops(base: Seq<Entry>, ops: Seq<OpV>) -> Seq<Entry>
     }
 }
 
+/// The key column of every row holds the row's key.
+pub open spec fn pk_consistent(rows: Seq<Entry>, key_col: nat) -> bool {
+    forall|i: int|
+        0 <= i < rows.len() ==> key_col < (#[trigger] rows[i]).1.len() && rows[i].1[key_col as int]
+            == Val::Int(rows[i].0)
+}
+
+/// The key column of every upsert row holds the op's key.
+pub open spec fn ops_pk_consistent(ops: Seq<OpV>, key_col: nat) -> bool {
+    forall|i: int|
+        0 <= i < ops.len() ==> match (#[trigger] ops[i]).1 {
+            Some(r) => key_col < r.len() && r[key_col as int] == Val::Int(ops[i].0),
+            None => true,
+        }
+}
+
+proof fn lemma_pk_concat(a: Seq<Entry>, b: Seq<Entry>, k: nat)
+    requires
+        pk_consistent(a, k),
+        pk_consistent(b, k),
+    ensures
+        pk_consistent(a + b, k),
+{
+    assert forall|i: int| 0 <= i < (a + b).len() implies k < (#[trigger] (a + b)[i]).1.len() && (a
+        + b)[i].1[k as int] == Val::Int((a + b)[i].0) by {
+        if i < a.len() {
+            assert((a + b)[i] == a[i]);
+        } else {
+            assert((a + b)[i] == b[i - a.len()]);
+        }
+    }
+}
+
+/// Applying a batch whose upsert rows hold their keys keeps every row of
+/// the table holding its key.
+pub proof fn lemma_apply_pk(base: Seq<Entry>, ops: Seq<OpV>, k: nat)
+    requires
+        pk_consistent(base, k),
+        ops_pk_consistent(ops, k),
+    ensures
+        pk_consistent(apply_ops(base, ops), k),
+    decreases base.len() + ops.len(),
+{
+    if ops.len() > 0 {
+        let otl = ops.drop_first();
+        assert(ops_pk_consistent(otl, k)) by {
+            assert forall|i: int| 0 <= i < otl.len() implies match (#[trigger] otl[i]).1 {
+                Some(r) => k < r.len() && r[k as int] == Val::Int(otl[i].0),
+                None => true,
+            } by {
+                assert(otl[i] == ops[i + 1]);
+            }
+        }
+        assert(ops[0] == ops[0]);
+        assert(pk_consistent(op_entries(ops[0]), k)) by {
+            match ops[0].1 {
+                Some(r) => {
+                    assert(op_entries(ops[0])[0] == (ops[0].0, r));
+                },
+                None => {},
+            }
+        }
+        if base.len() > 0 {
+            let btl = base.drop_first();
+            assert(pk_consistent(btl, k)) by {
+                assert forall|i: int| 0 <= i < btl.len() implies k < (#[trigger] btl[i]).1.len()
+                    && btl[i].1[k as int] == Val::Int(btl[i].0) by {
+                    assert(btl[i] == base[i + 1]);
+                }
+            }
+            assert(base[0] == base[0]);
+            assert(pk_consistent(seq![base[0]], k)) by {
+                assert(seq![base[0]][0] == base[0]);
+            }
+            if base[0].0 < ops[0].0 {
+                lemma_apply_pk(btl, ops, k);
+                lemma_pk_concat(seq![base[0]], apply_ops(btl, ops), k);
+            } else if ops[0].0 < base[0].0 {
+                lemma_apply_pk(base, otl, k);
+                lemma_pk_concat(op_entries(ops[0]), apply_ops(base, otl), k);
+            } else {
+                lemma_apply_pk(btl, otl, k);
+                lemma_pk_concat(op_entries(ops[0]), apply_ops(btl, otl), k);
+            }
+        } else {
+            lemma_apply_pk(base, otl, k);
+            lemma_pk_concat(op_entries(ops[0]), apply_ops(base, otl), k);
+        }
+    }
+}
+
 /// Entries whose key lies in the inclusive range [lo, hi].
 pub open spec fn in_range(e: Entry, lo: i64, hi: i64) -> bool {
     lo <= e.0 && e.0 <= hi
@@ -217,6 +308,53 @@ pub fn ops_valid(ops: &[KeyOp], schema: &[ColType]) -> (b: bool)
                     }
                 }
             }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Verified runtime check, one compare per upsert row: the key column of
+/// every upsert row holds the op's key (`ops_pk_consistent`).
+pub fn ops_pk_ok(ops: &[KeyOp], k: usize) -> (b: bool)
+    ensures
+        b == ops_pk_consistent(ops_view(ops@), k as nat),
+{
+    let mut i: usize = 0;
+    while i < ops.len()
+        invariant
+            0 <= i <= ops.len(),
+            forall|a: int|
+                0 <= a < i ==> match (#[trigger] ops_view(ops@)[a]).1 {
+                    Some(r) => k < r.len() && r[k as int] == Val::Int(ops_view(ops@)[a].0),
+                    None => true,
+                },
+        decreases ops.len() - i,
+    {
+        let op = &ops[i];
+        proof {
+            assert(ops_view(ops@)[i as int] == op@);
+        }
+        match &op.row {
+            Some(r) => {
+                if k >= r.len() {
+                    return false;
+                }
+                proof {
+                    assert(r.deep_view()[k as int] == r@[k as int]@);
+                }
+                match &r[k] {
+                    Value::Int(v) => {
+                        if *v != op.key {
+                            return false;
+                        }
+                    },
+                    _ => {
+                        return false;
+                    },
+                }
+            },
+            None => {},
         }
         i += 1;
     }

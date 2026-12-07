@@ -5,8 +5,10 @@
 //!   typing), and `eval_row` is proven to compute it.
 //! * `select`: filter + project + limit over leaf slices, proven equal to a
 //!   left-to-right fold over the scanned rows.
-//! * `keyrange`: sound key-range extraction from predicates, and the theorem
-//!   that restricting a scan to the extracted range preserves the result.
+//! * `keyrange`: sound key-range extraction from predicates, the theorem
+//!   that restricting a scan to the extracted range preserves the result,
+//!   and `scan_where`, the restricted scan of a table, which needs no
+//!   precondition because the table's type invariant gives `pk_consistent`.
 //! * `agg`: COUNT/SUM/MIN/MAX accumulators, proven to compute a left fold
 //!   over the argument values, and the merge theorem behind morsel-parallel
 //!   aggregation.
