@@ -26,6 +26,32 @@ unverified; this file lists what to do about it.
 
 ## Next
 
+- **Corrupt reads in the simulator.** The simulator's `Vfs` fails
+  operations and loses unsynced writes, but a read always returns the
+  bytes that were written. Make it also corrupt reads on every file the
+  database opens: flipped bits, a read of another offset, stale data. Each
+  answer the simulator checks must be right or an error, never wrong. Each
+  kind of file gets a detection counter in `MUST_REACH`, so a new kind of
+  file (a shadow-paging superblock) must reach one too. This also shows
+  whether a bad record inside the synced log is reported, or taken for a
+  torn tail and cut off.
+  Done when: no default seed gets a wrong answer under read corruption,
+  the default seeds reach a detection counter for each kind of file, and
+  DESIGN.md says what recovery does with a corrupt record inside the
+  synced log, with a test.
+- **Read sets by construction.** A read is recorded by two calls that the
+  author must pair: `Txn::note_read`, then a read of the table that
+  `Txn::tree` returns. Keyless INSERT's `max_key` read was not recorded.
+  Remove `Txn::tree`: every read goes through a `Txn` method that records
+  it, and key allocation is one `Txn` method that takes the allocated key
+  as an input of the transaction. Then test the hypothesis on the running
+  code: the differential fuzzer re-runs each transaction on a snapshot
+  that differs only outside the ranges it recorded, with the same
+  allocated keys, and asserts the same writes.
+  Done when: the SQL code cannot reach a table except through a `Txn`
+  method that records the read, the fuzzer check runs on the default
+  seeds, and the read-set line of Serializability in
+  `checks/hypotheses.txt` names that test.
 - **Shadow-paging checkpoints.** A checkpoint writes the paged tree's
   dirty pages, then a superblock that names the root. Open reads the root
   and does not load or replay the data. A page is reused only after a newer
@@ -82,13 +108,6 @@ unverified; this file lists what to do about it.
   Done when: 8 writers reach at least 20K durable commits per second with
   full syncs, and the crash tests cover handles that are in flight at the
   crash.
-- **Machine size bounds.** The engine machine buffers at most a configured
-  number of bytes (the writer applies backpressure to commits), and
-  recovery replays a log of any size in bounded memory (a chunked
-  `recover`).
-  After: End-to-end durability theorem (P6).
-  Done when: both bounds are proven, and a test recovers a log larger than
-  the bound.
 
 ## Later
 
@@ -104,10 +123,10 @@ unverified; this file lists what to do about it.
 - **Lower the glue ratchet.** Drive the counts in `checks/ratchet.txt`
   (`unwrap`, indexing, unchecked arithmetic, `as` casts) toward zero, mostly
   by moving logic into verified kernels.
-- **LIMIT with parallelism.** Any LIMIT makes the scan sequential. Run
-  ordered morsels in parallel and stop early.
-- **Tune the morsel constants** (`MORSEL_SLICES`, `MORSEL_ROWS`,
-  `PAR_MIN_ROWS`) on more than one machine.
+- **Morsel parallelism.** Any LIMIT makes the scan sequential: run
+  ordered morsels in parallel and stop early. Tune the morsel constants
+  (`MORSEL_SLICES`, `MORSEL_ROWS`, `PAR_MIN_ROWS`) on more than one
+  machine.
 - **Spill to storage.** When a query's hash tables or sorts exceed its
   budget, spill them instead of failing, as DuckDB does (Kuiper et al.,
   "Robust External Hash Aggregation in the Solid State Age", ICDE 2024;
@@ -148,8 +167,11 @@ unverified; this file lists what to do about it.
   every call meets them. Give `Storage`, `Pages` and the durability
   machines error contracts: an error names its source (the allocator, a
   page read, an I/O call), and a call whose sources all succeed succeeds.
+  `checks/partial.txt` lists these functions with the errors each can
+  return; each one fixed is a line removed.
   Done when: every exec method of `Storage` and `Pages` ensures which
-  errors it can return, and `Tree` proves it.
+  errors it can return, `Tree` proves it, and their lines are gone from
+  `checks/partial.txt`.
 - **In-doubt commits.** An epoch whose log write is durable but whose
   acknowledgment fails (a lane dies after the publish) returns an error,
   although the commit survives a restart. A caller that retries it
@@ -172,6 +194,12 @@ unverified; this file lists what to do about it.
   vacuously true.
 - **One value order.** Prove that `val_cmp` and `val_lt` define the same
   order (today they are linked only for equality).
+- **Machine size bounds.** The engine machine buffers at most a configured
+  number of bytes (the writer applies backpressure to commits), and
+  recovery replays a log of any size in bounded memory (a chunked
+  `recover`). Needs the End-to-end durability theorem (P6) first.
+  Done when: both bounds are proven, and a test recovers a log larger than
+  the bound.
 - **Pool budget in bytes.** The buffer pool counts leaves
   (`Options::pool_pages`), not bytes, and its frames and decoded leaves
   come from the global allocator. Size the pool in bytes and charge its

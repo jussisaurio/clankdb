@@ -783,7 +783,8 @@ each list is exact and every addition is a reviewed line:
 * `ratchet.txt`: counts of restriction lints (`unwrap`, indexing,
   unchecked arithmetic, `as` casts, ...) in the unverified glue. They only
   go down.
-* `deps.txt`: the direct dependencies of every crate.
+* `deps.txt`: the direct dependencies of every crate. A verified crate
+  depends (outside dev-dependencies) only on verified crates.
 * `verified.txt`: the Verus item counts, which must also equal the table
   under Verification status.
 * `hypotheses.txt`: each call from the glue (the `clank` library and its
@@ -804,6 +805,32 @@ each list is exact and every addition is a reviewed line:
   invariant the lint also checks that the type has no public field and no
   derived `Default`, and that each public verified function that returns
   it or borrows it mutably ensures the invariant.
+
+  Two more kinds of line. A `lemma` line lists a proof function with a
+  `requires` that no verified code reaches: Verus checks a lemma's
+  `requires` only at its calls, so an uncalled lemma's hypotheses are
+  checked nowhere. Reachability starts at the verified exec functions and
+  the functions the `statement` lines name, and follows calls by name; only
+  the outermost unreached lemmas need a line. A `statement` line names the
+  Verus function that states a top-level theorem, with its `requires`
+  clause for clause, or says `open` and what is missing. The status table
+  under Verification status and the block between the `theorems` markers
+  in README.md must agree with these lines; the lint prints the README
+  block, which counts each theorem's hypotheses by cover (proven, checked
+  at run time, argued or tested, open).
+* `partial.txt`: each public exec function of a verified crate whose
+  contract holds only on success. It returns a `Result` (or
+  `Option<Result>`), and its `ensures` names the result only under
+  `r matches Ok(..) ==>` or `r is Ok ==>`, so a body that always fails
+  meets it. Each line says which errors the function can return, read
+  from the code. The BACKLOG item Contracts that say which errors occur
+  shrinks the list.
+* `waits.txt`: every blocking call in the database, with what answers it,
+  what answers it when the database fails or a lane dies, and the
+  simulator counter of that failure exit, which the default seeds must
+  reach (the liveness bullet of the Trust ledger).
+* README.md: the Layout table lists every crate and marks exactly the
+  crates of `verified.txt` as verified.
 * Citations: each lemma, theorem and qualified lower-case name (such as
   `Pool::fill`) that DESIGN.md cites in backticks names code that exists.
 * The shape of BACKLOG.md (Now, Next, Later, with limits).

@@ -19,8 +19,15 @@ to win it back.
 * `cargo xtask test`: the release test suite. Deep runs:
   `CLANK_CRASH_SEEDS=2000 CLANK_DIFF_SEEDS=2000 cargo xtask test`.
 * `cargo xtask all`: lint, verify, test (the pre-push hook and CI).
-* `cargo xtask scan`: print the trust markers, lint suppressions and
-  blocking calls in the code, in the format of the lists in `checks/`.
+* `cargo xtask scan`: print what the code has (trust markers,
+  suppressions, blocking calls, partial contracts, glue calls to verified
+  functions), in the format of the lists in `checks/`.
+* `cargo xtask bench`: the scoreboard against SQLite and DuckDB at full
+  size. It writes `crates/bench/results.json`, from which the DESIGN.md
+  benchmark table is generated.
+* `cargo xtask perf [--bless]`: the performance gate. Instruction and
+  allocation counts of fixed workloads under Callgrind, in Docker, against
+  `checks/perf.txt`. `--bless` records decreases; a rise is a hand edit.
 * Enable the hooks once per clone: `git config core.hooksPath .githooks`.
 
 Verus is found through `$VERUS_HOME`, or else `~/.local/verus/verus-*`.
@@ -41,11 +48,21 @@ the code exactly, so an addition is always a visible, reviewed line.
   `ensures` that produced the argument, a type invariant (which the lint
   checks), or a DESIGN.md section. Also each glue `impl` of a verified
   trait method with an `ensures` (Verus does not check it there), and the
-  hypotheses of each top-level theorem. Clippy finds the calls by type. Limits: a call in a
+  hypotheses of each top-level theorem. Also each proof function with a
+  `requires` that no verified code reaches (a `lemma` line: Verus checks a
+  lemma's `requires` only where it is called), and one `statement` line
+  per top-level theorem that names its Verus function or says `open`. The
+  status table in DESIGN.md and the block the lint generates in README.md
+  must agree with the `statement` and `theorem` lines. Clippy finds the
+  calls by type. Limits: a call in a
   `macro_rules!` body is listed at the macro's definition; the tests and
   unverified code in verified crates (listed in `checks/trust.txt`) are
   out of scope; implicit calls cannot reach a `requires`. Remove a
   precondition (a checked variant, a type invariant) before you list it.
+* **Partial contracts** (`checks/partial.txt`): every public exec function
+  in a verified crate that returns a `Result` and whose `ensures` names the
+  result only under `r matches Ok(..) ==>`, with the errors it can return.
+  A body that always fails meets such a contract. Shrink this list.
 * **Suppressions** (`checks/allows.txt`): every `allow`/`expect` attribute.
   Fix the code instead of adding one.
 * **Effects** (`checks/effects.txt`, `clippy.toml`): file system, `Vfs`
@@ -61,9 +78,16 @@ the code exactly, so an addition is always a visible, reviewed line.
   unchecked arithmetic, `as` casts and other restriction lints in the
   unverified `clank` library. They never go up; `cargo xtask lint --bless`
   records decreases.
-* **Dependencies** (`checks/deps.txt`): the exact direct dependencies.
+* **Dependencies** (`checks/deps.txt`): the exact direct dependencies. A
+  verified crate depends (outside dev-dependencies) only on verified
+  crates.
+* **Performance** (`checks/perf.txt`): the lint checks that it names
+  exactly the bench's workloads; `cargo xtask perf` (and CI) fails when an
+  instruction count rises more than 1% or an allocation count rises.
 * **Verified counts** (`checks/verified.txt`): equal to the Verus output and
   to the table in `DESIGN.md`.
+* **README**: the Layout table lists every crate and marks exactly the
+  verified ones; the theorem status block is generated (see Hypotheses).
 * **Citations**: each lemma, theorem and qualified lower-case name (such as
   `Pool::fill`) that `DESIGN.md` cites in backticks exists in the code.
 * **Backlog** (`BACKLOG.md`): Now (at most 3, with `Owner:` and
