@@ -23,6 +23,28 @@ unverified; this file lists what to do about it.
   Owner: durability agent.
   Done when: Theorem 1 in DESIGN.md has no open part except the stated
   environment assumptions.
+- **Faults and batches in the simulator.** Two lane hangs (an epoch the
+  engine refused, a panicking lane) were found by reading, not by a test:
+  the simulator injects power cuts only, and each connection waits for its
+  own commit, so an epoch holds one transaction. Inject panics and single
+  failed writes, syncs and creates at random I/O points of a live
+  database; let a commit return a pending handle, so epochs batch several
+  transactions and conflict within a batch. The oracle is the stall check
+  (no lane can move and a caller still waits) plus the model.
+  Owner: simulator agent.
+  Done when: counters show that each kind of fault, each failure branch of
+  `commit.rs`, the failure exit of each line of `checks/waits.txt`, and
+  batches of two or more occur in the default seeds; the tests assert
+  those counters, and a lint rule fails if a line of `checks/waits.txt`
+  has no counter.
+- **Trusted preconditions listed.** `checks/hypotheses.txt` lists the
+  hypotheses of each top-level theorem and every `requires` of a verified
+  function that the glue calls (today unchecked: `Pool::fill`'s bytes,
+  `History::push`'s sorted keys). Each line names the test or argument
+  that covers it, and a lint rule keeps the list equal to the code, like
+  `checks/trust.txt`. Also check that each lemma DESIGN.md cites exists.
+  Owner: preconditions agent.
+  Done when: the rule is in `cargo xtask lint` and the list is complete.
 
 ## Next
 
@@ -37,19 +59,6 @@ unverified; this file lists what to do about it.
   a table larger than the buffer pool keeps a bounded number of leaves in
   memory (a test counts them), and the crash tests pass with a buffer pool
   smaller than the data.
-- **Faults and batches in the simulator.** Two lane hangs (an epoch the
-  engine refused, a panicking lane) were found by reading, not by a test:
-  the simulator injects power cuts only, and each connection waits for its
-  own commit, so an epoch holds one transaction. Inject panics and single
-  failed writes, syncs and creates at random I/O points of a live
-  database; let a commit return a pending handle, so epochs batch several
-  transactions and conflict within a batch. The oracle is the stall check
-  (no lane can move and a caller still waits) plus the model.
-  Done when: counters show that each kind of fault, each failure branch of
-  `commit.rs`, the failure exit of each line of `checks/waits.txt`, and
-  batches of two or more occur in the default seeds; the tests assert
-  those counters, and a lint rule fails if a line of `checks/waits.txt`
-  has no counter.
 - **Liveness of the engine.** Move the protocol bookkeeping of `commit.rs`
   (pending epoch states and replies, the published head, which checkpoint
   run serves a request) into `engine::Engine` as tickets. Prove that every
@@ -70,13 +79,6 @@ unverified; this file lists what to do about it.
   After: End-to-end durability theorem (P6).
   Done when: both bounds are proven, and a test recovers a log larger than
   the bound.
-- **Trusted preconditions listed.** `checks/hypotheses.txt` lists the
-  hypotheses of each top-level theorem and every `requires` of a verified
-  function that the glue calls (today unchecked: `Pool::fill`'s bytes,
-  `History::push`'s sorted keys). Each line names the test or argument
-  that covers it, and a lint rule keeps the list equal to the code, like
-  `checks/trust.txt`. Also check that each lemma DESIGN.md cites exists.
-  Done when: the rule is in `cargo xtask lint` and the list is complete.
 
 ## Later
 
