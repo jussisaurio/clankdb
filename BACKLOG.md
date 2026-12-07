@@ -37,9 +37,6 @@ unverified; this file lists what to do about it.
   batches of two or more occur in the default seeds; the tests assert
   those counters, and a lint rule fails if a line of `checks/waits.txt`
   has no counter.
-
-## Next
-
 - **Scoreboard and performance ratchet.** Today the bench compares with
   SQLite only, and nothing stops a change from making a query slower. Move
   `clank-bench` into its own crate and add DuckDB beside SQLite, with
@@ -49,18 +46,22 @@ unverified; this file lists what to do about it.
   each engine, with the queries in SQLite's dialect; each query's result
   must equal SQLite's. ClankDB runs 28 of the 43 queries today (the date
   and timestamp columns as TEXT, no primary key); the others report as
-  unsupported. Wall time on shared CI
-  machines is too noisy to gate on, so the gate counts instructions:
-  CI runs each workload at a small size under Callgrind, whose counts
+  unsupported. Wall time on shared CI machines is too noisy to gate on,
+  so the gate counts instructions: CI runs each workload at a small size
+  under Callgrind, whose counts
   repeat exactly and whose per-function costs show where a rise is, and
   compares them with `checks/perf.txt`, as the glue ratchet does
   (`--bless` records decreases). Wall time and the ratios to DuckDB and
   SQLite are a report, run on fixed hardware.
+  Owner: scoreboard agent.
   Done when: the bench runs every workload on ClankDB, SQLite and
   DuckDB; CI fails when a workload's instruction count or a point
   lookup's allocation count goes above `checks/perf.txt`; and the
   benchmark table in DESIGN.md is generated from a committed results file
   that the lint checks it against.
+
+## Next
+
 - **Shadow-paging checkpoints.** A checkpoint writes the paged tree's
   dirty pages, then a superblock that names the root. Open reads the root
   and does not load or replay the data. A page is reused only after a newer
