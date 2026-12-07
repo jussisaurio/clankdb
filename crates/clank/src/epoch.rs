@@ -3,18 +3,20 @@
 //! A batch of commit requests is decided by the verified `validate_batch`
 //! against the commit history. The committed transactions' writes become
 //! one epoch record (DML merged per table by the verified `coalesce`, DDL a
-//! barrier) and the next head state. Nothing here does I/O or blocks: the
-//! commit lane (`commit.rs`) submits the record to the engine machine and
-//! sends the replies.
+//! barrier) and the next head state. The record is kept in parts, which the
+//! verified `encode_parts` encodes and `apply_parts` applies without
+//! copying the rows. Nothing here does I/O or blocks: the commit lane
+//! (`commit.rs`) submits the record to the engine machine and sends the
+//! replies.
 //!
 //! The builder is the only writer of the history and of the head state, so
 //! commit order is a pure function of the order in which requests arrive.
 use crate::commit::{Ack, CommitJob, Ddl};
 use crate::error::Error;
-use crate::state::{apply_log_ops, DbState};
+use crate::state::{apply_parts, DbState};
 use clank_spec::KeyOp;
 use clank_txn::{coalesce, validate_batch, History};
-use clank_wal::{encode_record, EpochRecord, LogOp};
+use clank_wal::{encode_parts, LogOp, RecordPart};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
@@ -38,7 +40,14 @@ pub struct Built {
     /// batch does not apply (a bug if validation is sound). These replies
     /// are owed the error, and the database must stop.
     pub failed: Option<(Error, Vec<Ack>)>,
+    /// The record's parts. The commit lane frees them after it submits the
+    /// record, so that the frees overlap the log write.
+    pub spent: Vec<RecordPart>,
 }
+
+/// Records with at least this many operations are encoded on another
+/// thread while they apply.
+const PAR_OPS: usize = 4096;
 
 /// The head state and the commit history.
 pub struct EpochBuilder {
@@ -78,7 +87,7 @@ impl EpochBuilder {
         // Serial order = batch order. DML of consecutive committed txns is
         // merged per table (verified `coalesce`: later wins); a txn with DDL
         // is a barrier, so the record replays in true serial order.
-        let mut ops: Vec<LogOp> = Vec::new();
+        let mut parts: Vec<RecordPart> = Vec::new();
         let mut acc: BTreeMap<u32, Vec<KeyOp>> = BTreeMap::new();
         let mut acks = Vec::new();
         let mut conflicts = Vec::new();
@@ -88,12 +97,12 @@ impl EpochBuilder {
                 continue;
             }
             if !ddl.is_empty() {
-                flush(&mut acc, &mut ops);
+                flush(&mut acc, &mut parts);
                 for d in ddl {
-                    ops.push(match d {
+                    parts.push(RecordPart::Op(match d {
                         Ddl::Create(def) => LogOp::CreateTable(def),
                         Ddl::Drop(table) => LogOp::DropTable { table },
-                    });
+                    }));
                 }
             }
             for (t, v) in tops {
@@ -106,18 +115,33 @@ impl EpochBuilder {
             }
             acks.push(reply);
         }
-        flush(&mut acc, &mut ops);
+        flush(&mut acc, &mut parts);
         if acks.is_empty() {
-            return Built { epoch: None, conflicts, failed: None };
+            return Built { epoch: None, conflicts, failed: None, spent: Vec::new() };
         }
 
         let epoch = self.head.epoch.saturating_add(1);
-        let rec = EpochRecord { epoch, ops };
-        let mut payload = Vec::new();
-        encode_record(&rec, &mut payload);
+        let n = parts.iter().fold(0usize, |n, p| {
+            n.saturating_add(match p {
+                RecordPart::Op(_) => 1,
+                RecordPart::Writes { ops, .. } => ops.len(),
+            })
+        });
+        // A guess at the size, so that the buffer rarely grows.
+        let mut payload = Vec::with_capacity(n.saturating_mul(96));
         let mut next = (*self.head).clone();
-        if let Err(e) = apply_log_ops(&mut next, rec.ops) {
-            return Built { epoch: None, conflicts, failed: Some((e, acks)) };
+        let applied = if n < PAR_OPS {
+            encode_parts(epoch, &parts, &mut payload);
+            apply_parts(&mut next, &parts)
+        } else {
+            // The encoding and the application only read the parts.
+            rayon::in_place_scope(|s| {
+                s.spawn(|_| encode_parts(epoch, &parts, &mut payload));
+                apply_parts(&mut next, &parts)
+            })
+        };
+        if let Err(e) = applied {
+            return Built { epoch: None, conflicts, failed: Some((e, acks)), spent: Vec::new() };
         }
         next.epoch = epoch;
         self.head = Arc::new(next);
@@ -127,7 +151,12 @@ impl EpochBuilder {
         self.hist_sizes.push_back(n);
         self.hist_keys = self.hist_keys.saturating_add(n);
         self.prune();
-        Built { epoch: Some(Epoch { epoch, payload, state: self.head.clone(), acks }), conflicts, failed: None }
+        Built {
+            epoch: Some(Epoch { epoch, payload, state: self.head.clone(), acks }),
+            conflicts,
+            failed: None,
+            spent: parts,
+        }
     }
 
     fn prune(&mut self) {
@@ -148,13 +177,12 @@ impl EpochBuilder {
     }
 }
 
-fn flush(acc: &mut BTreeMap<u32, Vec<KeyOp>>, ops: &mut Vec<LogOp>) {
-    for (table, v) in std::mem::take(acc) {
-        for op in v {
-            ops.push(match op.row {
-                Some(row) => LogOp::Put { table, key: op.key, row },
-                None => LogOp::Del { table, key: op.key },
-            });
+/// One writes part per table, in table order. (`apply_parts` relies on
+/// two writes parts of one table never being next to each other.)
+fn flush(acc: &mut BTreeMap<u32, Vec<KeyOp>>, parts: &mut Vec<RecordPart>) {
+    for (table, ops) in std::mem::take(acc) {
+        if !ops.is_empty() {
+            parts.push(RecordPart::Writes { table, ops });
         }
     }
 }

@@ -13,7 +13,7 @@ use crate::mem::{Budget, MemLimits};
 use crate::state::{DbState, Table};
 use clank_spec::{ops_valid, GKey, KeyOp, KeyRange, TableDef, Value, CATALOG_KEY, CATALOG_TABLE};
 use clank_store::{LeafSlice, Storage};
-use clank_txn::CommitRequest;
+use clank_txn::{CommitRequest, OpRuns};
 use std::alloc::Allocator;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc::Sender;
@@ -24,7 +24,8 @@ pub type Ops = BTreeMap<i64, Option<Vec<Value>>>;
 pub struct TxnTable {
     /// Snapshot table with this transaction's writes applied.
     pub cur: Arc<Table>,
-    pub ops: Ops,
+    /// The statements' batches, folded into one at commit (verified).
+    pub ops: OpRuns,
 }
 
 pub struct Txn {
@@ -92,9 +93,18 @@ impl Txn {
     }
 
     pub fn note_read(&mut self, table: u32, lo: i64, hi: i64) {
-        if lo <= hi {
-            self.reads.push(KeyRange { table, lo, hi });
+        if lo > hi {
+            return;
         }
+        // A range that overlaps or adjoins the previous one of the same
+        // table extends it: the union is the same set of keys.
+        if let Some(last) = self.reads.last_mut() {
+            if last.table == table && last.lo <= lo && lo <= last.hi.saturating_add(1) {
+                last.hi = last.hi.max(hi);
+                return;
+            }
+        }
+        self.reads.push(KeyRange { table, lo, hi });
     }
 
     /// Scan `[lo, hi]` of a table and record the read. The slice vector is
@@ -117,7 +127,7 @@ impl Txn {
         def.id = self.catalog.next_id;
         let empty = Table::new(&self.snap.pages, def.schema())?;
         Arc::make_mut(&mut self.catalog).create(def.clone())?;
-        self.tables.insert(def.id, TxnTable { cur: Arc::new(empty), ops: Ops::new() });
+        self.tables.insert(def.id, TxnTable { cur: Arc::new(empty), ops: OpRuns::empty() });
         self.ddl.push(Ddl::Create(def));
         Ok(())
     }
@@ -130,11 +140,21 @@ impl Txn {
 
     /// Install a finished statement's writes.
     pub fn apply_stmt(&mut self, w: StmtWrites) -> Result<()> {
+        self.apply_batches(
+            w.tables
+                .into_iter()
+                .map(|(table, ops)| (table, ops.into_iter().map(|(key, row)| KeyOp { key, row }).collect()))
+                .collect(),
+        )
+    }
+
+    /// Install a finished statement's writes, as one batch per table (each
+    /// must be strictly sorted, which `ops_valid` checks).
+    pub fn apply_batches(&mut self, batches: Vec<(u32, Vec<KeyOp>)>) -> Result<()> {
         // Validate everything first so a failing statement changes nothing.
         let mut staged = Vec::new();
-        for (table, ops) in w.tables {
+        for (table, batch) in batches {
             let base = self.tree(table);
-            let batch: Vec<KeyOp> = ops.into_iter().map(|(key, row)| KeyOp { key, row }).collect();
             if !ops_valid(&batch, base.schema_exec()) {
                 return Err(Error::Constraint("row does not match the table schema".into()));
             }
@@ -144,10 +164,14 @@ impl Txn {
             let snap = &self.snap;
             let t = self.tables.entry(table).or_insert_with(|| TxnTable {
                 cur: snap.trees.get(&table).cloned().expect("table exists"),
-                ops: Ops::new(),
+                ops: OpRuns::empty(),
             });
+            // `ops_valid` checked that the batch is sorted, so `push`
+            // accepts it.
+            if !t.ops.push(batch) {
+                return Err(Error::Constraint("write batch is not sorted".into()));
+            }
             t.cur = Arc::new(tree);
-            t.ops.extend(batch.into_iter().map(|op| (op.key, op.row)));
         }
         Ok(())
     }
@@ -175,8 +199,9 @@ impl Txn {
             if t.ops.is_empty() {
                 continue;
             }
-            writes.extend(t.ops.keys().map(|&key| GKey { table, key }));
-            ops.push((table, t.ops.into_iter().map(|(key, row)| KeyOp { key, row }).collect()));
+            let batch = t.ops.into_ops();
+            writes.extend(batch.iter().map(|op| GKey { table, key: op.key }));
+            ops.push((table, batch));
         }
         Some(CommitJob { req: CommitRequest { snapshot: self.snap.epoch, reads, writes }, ddl: self.ddl, ops, reply })
     }

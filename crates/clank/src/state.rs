@@ -2,16 +2,20 @@
 //!
 //! A `DbState` is an immutable snapshot: catalog plus one persistent table
 //! version per table. The committer, log replay and checkpoint load all
-//! advance state through exactly one function, [`apply_log_ops`], so the
-//! in-memory state is by construction the replay of the log. Every batch
-//! handed to the verified `Storage::apply` is first certified by the
-//! verified `ops_valid` check, which establishes its precondition.
+//! advance state through exactly one function, [`apply_parts`], so the
+//! in-memory state is by construction the replay of the log. The committer
+//! applies the parts whose record it logs (the verified `encode_parts`);
+//! replay groups a decoded record into parts with [`into_parts`]. The two
+//! give the same batches, because the committer never puts two writes
+//! parts of one table next to each other. Every batch handed to the
+//! verified `Storage::apply` is first certified by the verified
+//! `ops_valid` check, which establishes its precondition.
 use crate::catalog::Catalog;
 use crate::error::{Error, Result};
 use crate::pages::PageCache;
 use clank_spec::{ops_valid, KeyOp, TableDef};
 use clank_store::Storage;
-use clank_wal::LogOp;
+use clank_wal::{LogOp, RecordPart};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -58,7 +62,8 @@ impl DbState {
     }
 }
 
-fn flush(state: &mut DbState, table: u32, run: &mut Vec<KeyOp>) -> Result<()> {
+/// Apply one batch of writes to `table`.
+fn apply_batch(state: &mut DbState, table: u32, run: &[KeyOp]) -> Result<()> {
     if run.is_empty() {
         return Ok(());
     }
@@ -70,46 +75,66 @@ fn flush(state: &mut DbState, table: u32, run: &mut Vec<KeyOp>) -> Result<()> {
     }
     let next = tree.apply(run)?;
     state.trees.insert(table, Arc::new(next));
-    run.clear();
     Ok(())
 }
 
-/// Apply a sequence of logged operations, in order. Consecutive Put/Del ops
-/// on one table with strictly increasing keys form one batch.
-pub fn apply_log_ops(state: &mut DbState, ops: Vec<LogOp>) -> Result<()> {
-    let mut run: Vec<KeyOp> = Vec::new();
-    let mut run_table = 0u32;
-    for op in ops {
-        match op {
-            LogOp::CreateTable(def) => {
-                flush(state, run_table, &mut run)?;
+/// Apply the operations of an epoch record, given in parts, in order. The
+/// writes of a `Writes` part apply as batches: each maximal run of strictly
+/// increasing keys is one batch.
+pub fn apply_parts(state: &mut DbState, parts: &[RecordPart]) -> Result<()> {
+    for part in parts {
+        match part {
+            RecordPart::Writes { table, ops } => {
+                for run in ops.chunk_by(|a, b| a.key < b.key) {
+                    apply_batch(state, *table, run)?;
+                }
+            },
+            RecordPart::Op(LogOp::CreateTable(def)) => {
                 let id = def.id;
                 let empty = Table::new(&state.pages, def.schema())?;
-                Arc::make_mut(&mut state.catalog).create(def).map_err(|e| Error::Corrupt(e.to_string()))?;
+                Arc::make_mut(&mut state.catalog).create(def.clone()).map_err(|e| Error::Corrupt(e.to_string()))?;
                 state.trees.insert(id, Arc::new(empty));
             },
-            LogOp::DropTable { table } => {
-                flush(state, run_table, &mut run)?;
-                if Arc::make_mut(&mut state.catalog).drop_table(table).is_none() {
+            RecordPart::Op(LogOp::DropTable { table }) => {
+                if Arc::make_mut(&mut state.catalog).drop_table(*table).is_none() {
                     return Err(Error::Corrupt(format!("drop of unknown table {table}")));
                 }
-                state.trees.remove(&table);
+                state.trees.remove(table);
             },
-            LogOp::Put { table, key, row } => {
-                if table != run_table || run.last().is_some_and(|o| o.key >= key) {
-                    flush(state, run_table, &mut run)?;
-                    run_table = table;
-                }
-                run.push(KeyOp { key, row: Some(row) });
+            RecordPart::Op(LogOp::Put { table, key, row }) => {
+                apply_batch(state, *table, &[KeyOp { key: *key, row: Some(row.clone()) }])?;
             },
-            LogOp::Del { table, key } => {
-                if table != run_table || run.last().is_some_and(|o| o.key >= key) {
-                    flush(state, run_table, &mut run)?;
-                    run_table = table;
-                }
-                run.push(KeyOp { key, row: None });
+            RecordPart::Op(LogOp::Del { table, key }) => {
+                apply_batch(state, *table, &[KeyOp { key: *key, row: None }])?;
             },
         }
     }
-    flush(state, run_table, &mut run)
+    Ok(())
+}
+
+/// Group logged operations into parts: each maximal sequence of writes to
+/// one table is one `Writes` part. The parts encode as the same record.
+pub fn into_parts(ops: Vec<LogOp>) -> Vec<RecordPart> {
+    let mut parts: Vec<RecordPart> = Vec::new();
+    for op in ops {
+        let (table, op) = match op {
+            LogOp::Put { table, key, row } => (table, KeyOp { key, row: Some(row) }),
+            LogOp::Del { table, key } => (table, KeyOp { key, row: None }),
+            op => {
+                parts.push(RecordPart::Op(op));
+                continue;
+            },
+        };
+        match parts.last_mut() {
+            Some(RecordPart::Writes { table: t, ops }) if *t == table => ops.push(op),
+            _ => parts.push(RecordPart::Writes { table, ops: vec![op] }),
+        }
+    }
+    parts
+}
+
+/// Apply a sequence of logged operations, in order: the parts that
+/// `into_parts` groups them into.
+pub fn apply_log_ops(state: &mut DbState, ops: Vec<LogOp>) -> Result<()> {
+    apply_parts(state, &into_parts(ops))
 }

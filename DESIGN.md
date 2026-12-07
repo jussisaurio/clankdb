@@ -20,8 +20,10 @@ stated argument) that they preserve results.
    precondition the glue cannot prove, a verified *certifying check*
    establishes it at run time (`ops_valid` before `Storage::apply`).
 3. **One apply function.** Commit, log replay and checkpoint load all advance
-   state through `apply_log_ops`. The in-memory state is by construction the
-   replay of the log.
+   state through `apply_parts`. The commit lane applies the parts of the
+   record it logs; replay groups a decoded record into the same parts
+   (`apply_log_ops`). The in-memory state is by construction the replay of
+   the log.
 4. **Determinism.** Commit order is a pure function of arrival order
    (epoch-batched OCC). Parallel scans, filters, projections and join probes
    concatenate morsel results in input order, and each is proven equal to
@@ -105,7 +107,7 @@ drive them. The status is in brackets; BACKLOG.md has the work.
             └──────────────────────────────────────────────────────────────────────────┘
   verified:   clank-exec     eval, select, split_key_range, aggregation, join, DISTINCT, order
               clank-store    Storage interface, PAX leaves, leaf codec, COW B+tree, buffer pool
-              clank-txn      validate_batch, coalesce, theorem_serializable
+              clank-txn      validate_batch, coalesce, OpRuns, theorem_serializable
               clank-durable  log writer, checkpointer, recovery, committer, engine (sans-I/O)
               clank-wal      record codec, block framing, recover, superblock
               clank-spec     Val/Value, entries + apply_ops, catalog, keys, try_push
@@ -164,7 +166,10 @@ tree holds a `LeafRef`: the store's handle, the first and last key, the row
 count, and ghost copies of the rows and schema. The tree reads a leaf only
 through `Pages::load` and makes a leaf only through `Pages::store`.
 `apply` stores only the leaves that it changes and shares all other leaf
-pages with the old version. When no tree version refers to a page, the
+pages with the old version. It builds a changed leaf from a plan of pieces
+(row ranges of old leaves and new rows), one column at a time, with a
+builder per column type (`build_int`, `build_text`) that keeps the
+column's vectors in locals. When no tree version refers to a page, the
 store deletes it. A checkpoint writes a full image, which the engine
 builds from one `scan` per table.
 
@@ -240,6 +245,20 @@ applying a validated batch gives exactly the state of running the committed
 transactions serially, in batch order, on the latest state. Its hypothesis is
 that each transaction's writes depend only on keys inside its read ranges;
 the engine meets it by recording every scanned range (trust ledger).
+
+A transaction keeps each table's writes as the strictly sorted batches of
+its statements, in a verified `OpRuns`. A batch whose first key is past
+the end of the last run extends that run; runs of similar length merge
+(the verified `merge_owned`, later wins). So a bulk load of ascending keys
+stays one run and is never merged again. `into_ops` folds the runs into
+one sorted batch for the commit request, proven equal to the right-biased
+union of the batches pushed. An INSERT whose VALUES list has only literals
+and parameters reads the list once per prepared statement (`ValuesPlan`)
+and fills in the parameters on each run. When the values name every column
+in order, each input row becomes the stored row in place; when the keys
+ascend, the rows are the statement's batch without a sort. A read range
+that overlaps or adjoins the previous one of the same table extends it
+(the same set of keys), so the keys of a bulk load are one range.
 
 ### Durability (`clank-wal`, `clank-durable`; drivers `durability.rs`, `commit.rs`)
 
@@ -374,6 +393,20 @@ can bring back):
   checkpoint holds exactly its image as far as its reader looks
   (`lemma_ckpt_crash`, `ckpt_survives`). With the lift, this holds on the
   real disk (`compose::lemma_ck_lift`, `Engine::lemma_crash_ck`).
+
+**The epoch record.** The commit lane keeps a batch's record in parts
+(`RecordPart`): a DDL operation, or one table's writes as one sorted batch
+(merged across transactions by `coalesce`). The verified `encode_parts`
+appends exactly `enc_record((epoch, parts_ops(parts)))`, the record of the
+parts' operations in order, and ensures `record_encodable`; that is the
+payload submitted. `apply_parts` applies each batch through
+`Storage::apply` without copying its rows. For a record of at least
+`PAR_OPS` (4096) operations the encoding runs on a rayon task while the
+batches apply; both only read the parts. The commit lane frees the parts
+after it submits the record, while the log lane writes it. Replay groups
+the decoded operations into parts (`into_parts`), which gives the same
+batches, because the commit lane never puts two writes parts of one table
+next to each other.
 
 Writing these proofs found a crash bug in the old driver: a process crash
 during init or rotation, then a power loss after the restart, could leave a
@@ -590,12 +623,12 @@ evaluating it as a residual on all pairs.
 | crate         | verified items | what is proven                                                     |
 |---------------|---------------:|--------------------------------------------------------------------|
 | `clank-spec`  |  35 | value model, `apply_ops`, catalog and key lemmas, fallible growth (`try_push`, `try_filled`) |
-| `clank-store` | 201 | `Storage` interface; PAX leaf and COW B+tree over a page store refine `entries`/`apply_ops`/`entries_in_range`; leaf codec (`decode` accepts exactly the encodings); buffer pool (capacity, no pinned or dirty eviction, refines a map from page to bytes) |
-| `clank-txn`   |  73 | `validate_batch`, `coalesce`, `theorem_serializable`                          |
-| `clank-wal`   | 125 | codec round-trip, block framing, `recover` under `crash_ok`, superblock codec |
+| `clank-store` | 207 | `Storage` interface; PAX leaf and COW B+tree over a page store refine `entries`/`apply_ops`/`entries_in_range`; leaf codec (`decode` accepts exactly the encodings); buffer pool (capacity, no pinned or dirty eviction, refines a map from page to bytes) |
+| `clank-txn`   |  94 | `validate_batch`, `coalesce`, `OpRuns` (`into_ops` = right-biased union of the batches pushed), `theorem_serializable` |
+| `clank-wal`   | 131 | codec round-trip, `encode_parts` = `enc_record` of the parts' operations, block framing, `recover` under `crash_ok`, superblock codec |
 | `clank-durable` | 250 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model; committer (P7, `lemma_seals`); engine machine (P8, `Engine::lemma_safe`, `cut_ok`; log GC through checkpoint plus recovery, `Engine::lemma_gc`); writer/checkpointer IO disjointness (`lemma_ckpt_keeps_writer`, `lemma_writer_keeps_ckpt`); the lift to one disk over every interleaving of their IO (P6, `Engine::lemma_lift`); recovery leaves no newer log generation or checkpoint (`Recovery::finish`); crash images of the log generations meet wal's `crash_ok` with every acknowledged payload durable (`Engine::lemma_crash`); crash images of the manifest name the start or a requested superblock, whose checkpoint survives with exactly its image (`Engine::lemma_crash_ck`); the frames carry the submitted payloads in epoch order (`Engine::lemma_safe`, `frs`, `co_frs`) |
 | `clank-exec`  | 387 | `eval`, `select`, `pred_exec`, `split_key_range`, `lemma_split_restrict`, aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), morsel-parallel SELECT: `select_morsels` = `select_spec`, `project_morsels` = `sel_rows`, `filter_morsels` = `filter_spec`, `join_morsels` = `join_spec`, errors included (`lemma_chunks`, `concat_rows`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound`, the comparators `val_order`/`row_order`/`sort_order` match `val_lt`/`row_lt`/`sort_lt`, each a strict total order |
-| **total**     | **1071** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
+| **total**     | **1104** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
 
 Run `cargo verus verify` in a crate directory (Verus at
 `~/.local/verus/verus-arm64-macos`, vstd pinned in the workspace manifest).
@@ -778,7 +811,10 @@ not durable may vanish, and a removed file may come back).
   between the call that hands it out and the report of its result, one at
   a time per lane, and its result is reported truthfully (a complete
   listing; a read returns the page-cache contents);
-* `checkpoint_image` and `apply_log_ops`;
+* `checkpoint_image`, `apply_parts` and `into_parts` (`apply_log_ops`):
+  that the commit lane's parts and replay's `into_parts` of the decoded
+  record give the same batches (no two writes parts of one table are
+  adjacent);
 * the end-to-end theorem over the disk model (P6). Proven: the lift from
   the machines' ghost disks to the one real disk over every interleaving
   of the two lanes' IO (`Engine::lemma_lift`), from the disk recovery

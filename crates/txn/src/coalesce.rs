@@ -42,7 +42,7 @@ pub open spec fn kv_above<V>(s: Seq<(i64, V)>, lo: i64) -> bool {
     forall|i: int| 0 <= i < s.len() ==> lo < (#[trigger] s[i]).0
 }
 
-proof fn lemma_entries_map_is_kv(s: Seq<Entry>)
+pub(crate) proof fn lemma_entries_map_is_kv(s: Seq<Entry>)
     ensures
         entries_map(s) == kv_map(s),
     decreases s.len(),

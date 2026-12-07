@@ -363,10 +363,7 @@ pub fn push_u32(out: &mut Vec<u8>, x: u32)
         final(out)@ == old(out)@ + spec_u32_to_le_bytes(x),
 {
     let a = u32_le(x);
-    out.push(a[0]);
-    out.push(a[1]);
-    out.push(a[2]);
-    out.push(a[3]);
+    out.extend_from_slice(a.as_slice());
     assert(out@ =~= old(out)@ + a@);
 }
 
@@ -377,14 +374,18 @@ pub fn push_u64(out: &mut Vec<u8>, x: u64)
     proof {
         spec_u64_to_le_bytes_to_open(x);
     }
-    out.push((x & 0xff) as u8);
-    out.push(((x >> 8) & 0xff) as u8);
-    out.push(((x >> 16) & 0xff) as u8);
-    out.push(((x >> 24) & 0xff) as u8);
-    out.push(((x >> 32) & 0xff) as u8);
-    out.push(((x >> 40) & 0xff) as u8);
-    out.push(((x >> 48) & 0xff) as u8);
-    out.push(((x >> 56) & 0xff) as u8);
+    // One copy of eight bytes, not eight pushes.
+    let a: [u8; 8] = [
+        (x & 0xff) as u8,
+        ((x >> 8) & 0xff) as u8,
+        ((x >> 16) & 0xff) as u8,
+        ((x >> 24) & 0xff) as u8,
+        ((x >> 32) & 0xff) as u8,
+        ((x >> 40) & 0xff) as u8,
+        ((x >> 48) & 0xff) as u8,
+        ((x >> 56) & 0xff) as u8,
+    ];
+    out.extend_from_slice(a.as_slice());
     assert(out@ =~= old(out)@ + spec_u64_to_le_bytes(x));
 }
 
@@ -1116,6 +1117,181 @@ pub fn encode_record(r: &EpochRecord, out: &mut Vec<u8>)
     }
     assert(dv.take(i as int) =~= dv);
     assert(out@ =~= old(out)@ + enc_record(r@));
+}
+
+/// A part of an epoch record: one operation, or writes to one table. A
+/// record in parts encodes as the record of all their operations in order,
+/// so the commit lane encodes its writes without turning them into
+/// `LogOp`s.
+pub enum RecordPart {
+    Op(LogOp),
+    Writes { table: u32, ops: Vec<KeyOp> },
+}
+
+/// The logged operation of the write `op` to `table`.
+pub open spec fn write_op(table: u32, op: OpV) -> LogOpV {
+    match op.1 {
+        Some(r) => LogOpV::Put(table, op.0, r),
+        None => LogOpV::Del(table, op.0),
+    }
+}
+
+/// The operations of one part.
+pub open spec fn part_ops(p: RecordPart) -> Seq<LogOpV> {
+    match p {
+        RecordPart::Op(op) => seq![op@],
+        RecordPart::Writes { table, ops } => ops@.map_values(|o: KeyOp| write_op(table, o@)),
+    }
+}
+
+/// The operations of a sequence of parts, in order.
+pub open spec fn parts_ops(ps: Seq<RecordPart>) -> Seq<LogOpV>
+    decreases ps.len(),
+{
+    if ps.len() == 0 {
+        Seq::empty()
+    } else {
+        parts_ops(ps.drop_last()) + part_ops(ps.last())
+    }
+}
+
+/// Append the encoding of the write `op` to `table`.
+fn encode_write(table: u32, op: &KeyOp, out: &mut Vec<u8>)
+    ensures
+        final(out)@ == old(out)@ + enc_op(write_op(table, op@)),
+        op_encodable(write_op(table, op@)),
+{
+    let ghost o = out@;
+    match &op.row {
+        Some(row) => {
+            out.push(3u8);
+            push_u32(out, table);
+            push_u64(out, i64_to_bits(op.key));
+            encode_row(row, out);
+            assert(out@ =~= o + enc_op(write_op(table, op@)));
+        },
+        None => {
+            out.push(4u8);
+            push_u32(out, table);
+            push_u64(out, i64_to_bits(op.key));
+            assert(out@ =~= o + enc_op(write_op(table, op@)));
+        },
+    }
+}
+
+/// Overwrite the eight bytes at `at` with the encoding of `x`.
+fn set_u64(out: &mut Vec<u8>, at: usize, x: u64)
+    requires
+        at + 8 <= old(out)@.len(),
+    ensures
+        final(out)@ == old(out)@.subrange(0, at as int) + spec_u64_to_le_bytes(x) + old(
+            out,
+        )@.subrange(at + 8, old(out)@.len() as int),
+{
+    proof {
+        spec_u64_to_le_bytes_to_open(x);
+        // The length of a vector fits in a usize.
+        assert(out@.len() == out.len());
+    }
+    out.set(at, (x & 0xff) as u8);
+    out.set(at + 1, ((x >> 8) & 0xff) as u8);
+    out.set(at + 2, ((x >> 16) & 0xff) as u8);
+    out.set(at + 3, ((x >> 24) & 0xff) as u8);
+    out.set(at + 4, ((x >> 32) & 0xff) as u8);
+    out.set(at + 5, ((x >> 40) & 0xff) as u8);
+    out.set(at + 6, ((x >> 48) & 0xff) as u8);
+    out.set(at + 7, ((x >> 56) & 0xff) as u8);
+    assert(out@ =~= old(out)@.subrange(0, at as int) + spec_u64_to_le_bytes(x) + old(
+        out,
+    )@.subrange(at + 8, old(out)@.len() as int));
+}
+
+/// Append the encoding of the record of `parts` at `epoch`: the bytes that
+/// `encode_record` appends for that record. The operation count comes
+/// first in the encoding, so it is written last.
+pub fn encode_parts(epoch: u64, parts: &[RecordPart], out: &mut Vec<u8>)
+    ensures
+        final(out)@ == old(out)@ + enc_record((epoch, parts_ops(parts@))),
+        record_encodable((epoch, parts_ops(parts@))),
+{
+    push_u64(out, epoch);
+    let ghost head = out@;
+    let at = out.len();
+    push_u64(out, 0);
+    let ghost o = out@;
+    let ghost mut acc: Seq<LogOpV> = Seq::empty();
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    assert(parts@.take(0) =~= Seq::<RecordPart>::empty());
+    while i < parts.len()
+        invariant
+            i <= parts@.len(),
+            head.len() == at,
+            o == head + spec_u64_to_le_bytes(0),
+            acc == parts_ops(parts@.take(i as int)),
+            n == acc.len(),
+            out@ == o + enc_ops(acc),
+            forall|j: int| 0 <= j < acc.len() ==> op_encodable(#[trigger] acc[j]),
+        decreases parts@.len() - i,
+    {
+        let ghost acc0 = acc;
+        assert(parts@.take(i + 1).drop_last() =~= parts@.take(i as int));
+        match &parts[i] {
+            RecordPart::Op(op) => {
+                encode_op(op, out);
+                proof {
+                    assert(acc.push(op@).drop_last() =~= acc);
+                    acc = acc.push(op@);
+                    lemma_ops_len(acc);
+                    assert(out@.len() == out.len());
+                    assert(part_ops(parts@[i as int]) =~= seq![op@]);
+                    assert(acc =~= acc0 + part_ops(parts@[i as int]));
+                }
+                n = n + 1;
+            },
+            RecordPart::Writes { table, ops } => {
+                let ghost f = |o: KeyOp| write_op(*table, o@);
+                let mut k: usize = 0;
+                assert(ops@.take(0).map_values(f) =~= Seq::<LogOpV>::empty());
+                assert(acc =~= acc0 + ops@.take(0).map_values(f));
+                while k < ops.len()
+                    invariant
+                        k <= ops@.len(),
+                        f == (|o: KeyOp| write_op(*table, o@)),
+                        o == head + spec_u64_to_le_bytes(0),
+                        acc == acc0 + ops@.take(k as int).map_values(f),
+                        n == acc.len(),
+                        out@ == o + enc_ops(acc),
+                        forall|j: int| 0 <= j < acc.len() ==> op_encodable(#[trigger] acc[j]),
+                    decreases ops@.len() - k,
+                {
+                    encode_write(*table, &ops[k], out);
+                    proof {
+                        let w = write_op(*table, ops@[k as int]@);
+                        assert(acc.push(w).drop_last() =~= acc);
+                        assert(ops@.take(k + 1).map_values(f) =~= ops@.take(k as int).map_values(
+                            f,
+                        ).push(w));
+                        acc = acc.push(w);
+                        lemma_ops_len(acc);
+                        assert(out@.len() == out.len());
+                    }
+                    n = n + 1;
+                    k += 1;
+                }
+                proof {
+                    assert(ops@.take(k as int) =~= ops@);
+                }
+            },
+        }
+        i += 1;
+    }
+    assert(parts@.take(i as int) =~= parts@);
+    let ghost body = out@;
+    set_u64(out, at, n as u64);
+    assert(body.subrange(0, at as int) =~= head);
+    assert(body.subrange(at + 8, body.len() as int) =~= enc_ops(acc));
+    assert(out@ =~= old(out)@ + enc_record((epoch, parts_ops(parts@))));
 }
 
 // ---------------------------------------------------------------- decoder

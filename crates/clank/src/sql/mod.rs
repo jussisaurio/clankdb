@@ -46,11 +46,25 @@ pub fn parse(sql: &str) -> Result<Vec<Statement>> {
 pub struct Prepared {
     pub ast: Statement,
     plan: Option<query::QueryPlan>,
+    /// The VALUES list of an INSERT, read once.
+    values: Option<bind::ValuesPlan>,
 }
 
 /// Parse a SQL string into statements without plans.
 pub fn prepare(sql: &str) -> Result<Vec<Prepared>> {
-    Ok(parse(sql)?.into_iter().map(|ast| Prepared { ast, plan: None }).collect())
+    Ok(parse(sql)?
+        .into_iter()
+        .map(|ast| {
+            let values = match &ast {
+                Statement::Insert(ast::Insert { source: Some(q), .. }) => match &*q.body {
+                    ast::SetExpr::Values(v) => bind::ValuesPlan::new(v),
+                    _ => None,
+                },
+                _ => None,
+            };
+            Prepared { ast, plan: None, values }
+        })
+        .collect())
 }
 
 /// What a statement produced.
@@ -94,7 +108,7 @@ pub fn exec_stmt(
     let mut cx = dml::Ctx { txn, params, rowids };
     match &p.ast {
         Statement::Query(q) => Ok(Output::Rows(query::run_cached(cx.txn, q, &mut p.plan, params, built)?)),
-        Statement::Insert(i) => Ok(Output::Affected(dml::insert(&mut cx, i)?)),
+        Statement::Insert(i) => Ok(Output::Affected(dml::insert(&mut cx, i, p.values.as_ref())?)),
         Statement::Update(u) => Ok(Output::Affected(dml::update(&mut cx, u)?)),
         Statement::Delete(d) => Ok(Output::Affected(dml::delete(&mut cx, d)?)),
         Statement::CreateTable(ct) => dml::create_table(&mut cx, ct).map(|_| Output::Ok),

@@ -3,6 +3,8 @@
 //! * `validate`: the commit decision procedure (exact spec `decisions`).
 //! * `coalesce`: merging write batches (right wins), and its agreement with
 //!   sequential application under `apply_ops`.
+//! * `runs`: a transaction's pending writes as a log of sorted runs, folded
+//!   into one batch at commit (`lemma_apply_runs`).
 //! * `theory`: the serializability theorem — committing a validated batch
 //!   whose transactions each computed their writes from their own snapshot
 //!   yields exactly the state of running the committed transactions serially,
@@ -27,9 +29,11 @@
     clippy::needless_range_loop
 )]
 pub mod coalesce;
+pub mod runs;
 pub mod theory;
 pub mod validate;
 
 pub use coalesce::*;
+pub use runs::*;
 pub use theory::*;
 pub use validate::*;

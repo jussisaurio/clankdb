@@ -11,7 +11,7 @@ use super::query::{object_name, run_query, scan_source, scope_of, values_rows, S
 use crate::error::{Error, Result};
 use crate::txn::{RowIds, StmtWrites, Txn};
 use clank_exec::{eval_list_exec, pred_exec, Expr, LeafRow};
-use clank_spec::{ColDef, ColType, TableDef, Value};
+use clank_spec::{ColDef, ColType, KeyOp, TableDef, Value};
 use clank_store::Storage;
 use sqlparser::ast;
 use std::collections::{BTreeMap, HashSet};
@@ -71,7 +71,8 @@ fn unique_err(def: &TableDef) -> Error {
     Error::Constraint(format!("UNIQUE constraint failed: {}.{col}", def.name_str()))
 }
 
-pub fn insert(cx: &mut Ctx, ins: &ast::Insert) -> Result<u64> {
+/// Run an INSERT. `values` is the plan of its VALUES list, if it has one.
+pub fn insert(cx: &mut Ctx, ins: &ast::Insert, values: Option<&ValuesPlan>) -> Result<u64> {
     if ins.or.is_some() || ins.on.is_some() || ins.returning.is_some() || ins.overwrite || ins.table_alias.is_some() {
         return Err(Error::Unsupported(format!("INSERT form: {ins}")));
     }
@@ -98,12 +99,17 @@ pub fn insert(cx: &mut Ctx, ins: &ast::Insert) -> Result<u64> {
     let source = ins.source.as_ref().ok_or_else(|| Error::Unsupported("INSERT without VALUES or SELECT".into()))?;
     let input = match &*source.body {
         ast::SetExpr::Values(v) if source.order_by.is_none() && source.limit_clause.is_none() => {
-            values_rows(v, cx.params)?
+            match values.and_then(|p| p.rows(cx.params)) {
+                Some(rows) => rows,
+                None => values_rows(v, cx.params)?,
+            }
         },
         _ => run_query(cx.txn, source, cx.params)?.rows,
     };
 
-    // Build full rows; collect explicit keys.
+    // Build full rows; collect explicit keys. When the values name every
+    // column in order, each input row becomes the stored row in place.
+    let in_order = targets.len() == ncols && targets.iter().enumerate().all(|(i, &c)| i == c);
     let mut rows: Vec<(Option<i64>, Vec<Value>)> = Vec::with_capacity(input.len());
     let mut max_explicit: Option<i64> = None;
     for vals in input {
@@ -115,10 +121,19 @@ pub fn insert(cx: &mut Ctx, ins: &ast::Insert) -> Result<u64> {
                 vals.len()
             )));
         }
-        let mut row = vec![Value::Null; ncols];
-        for (&c, v) in targets.iter().zip(vals) {
-            row[c] = coerce(v, &def, c)?;
-        }
+        let row = if in_order {
+            let mut row = vals;
+            for (c, v) in row.iter_mut().enumerate() {
+                *v = coerce(std::mem::replace(v, Value::Null), &def, c)?;
+            }
+            row
+        } else {
+            let mut row = vec![Value::Null; ncols];
+            for (&c, v) in targets.iter().zip(vals) {
+                row[c] = coerce(v, &def, c)?;
+            }
+            row
+        };
         for (c, col) in def.cols.iter().enumerate() {
             if col.not_null && def.pk != Some(c as u32) && matches!(row[c], Value::Null) {
                 return Err(Error::Constraint(format!(
@@ -151,14 +166,16 @@ pub fn insert(cx: &mut Ctx, ins: &ast::Insert) -> Result<u64> {
     } else {
         0
     };
-    let mut w = StmtWrites::default();
+    // An explicit key is never handed out (`observe` keeps a maximum).
+    if let Some(m) = max_explicit {
+        cx.rowids.observe(def.id, m);
+    }
     let n = rows.len() as u64;
+    let mut batch: Vec<KeyOp> = Vec::with_capacity(rows.len());
+    let mut ascending = true;
     for (key, mut row) in rows {
         let k = match key {
-            Some(k) => {
-                cx.rowids.observe(def.id, k);
-                k
-            },
+            Some(k) => k,
             None => {
                 let k = next;
                 next = next.wrapping_add(1);
@@ -169,12 +186,25 @@ pub fn insert(cx: &mut Ctx, ins: &ast::Insert) -> Result<u64> {
             row[c as usize] = Value::Int(k);
         }
         cx.txn.note_read(def.id, k, k);
-        if w.get(def.id, k).is_some() || (tree_max.is_some_and(|m| k <= m) && tree.get(k)?.is_some()) {
+        if tree_max.is_some_and(|m| k <= m) && tree.get(k)?.is_some() {
             return Err(unique_err(&def));
         }
-        w.put(def.id, k, Some(row));
+        ascending &= batch.last().is_none_or(|p| p.key < k);
+        batch.push(KeyOp { key: k, row: Some(row) });
     }
-    cx.txn.apply_stmt(w)?;
+    if ascending {
+        // Strictly ascending keys are distinct and already a sorted batch.
+        cx.txn.apply_batches(vec![(def.id, batch)])?;
+    } else {
+        let mut w = StmtWrites::default();
+        for op in batch {
+            if w.get(def.id, op.key).is_some() {
+                return Err(unique_err(&def));
+            }
+            w.put(def.id, op.key, op.row);
+        }
+        cx.txn.apply_stmt(w)?;
+    }
     Ok(n)
 }
 

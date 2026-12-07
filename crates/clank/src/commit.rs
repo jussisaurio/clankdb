@@ -402,7 +402,7 @@ impl Pipeline {
             reply_all(jobs.into_iter().map(|j| j.reply).collect(), &e);
             return;
         }
-        let Built { epoch, conflicts, failed } = b.build(jobs);
+        let Built { epoch, conflicts, failed, spent } = b.build(jobs);
         {
             let mut g = lock(&self.sh);
             if let Some(ep) = epoch {
@@ -425,6 +425,8 @@ impl Pipeline {
                 self.fail(&mut g, why);
             }
         }
+        // Free the applied rows outside the lock, while the log lane writes.
+        drop(spent);
         // Conflicts are reported after the head advances, so a conflicted
         // client can wait for everything it conflicted with to be published.
         self.signal.validated.store(b.head_epoch(), Ordering::Release);

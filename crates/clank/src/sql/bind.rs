@@ -264,6 +264,63 @@ pub fn literal_value(v: &ast::Value, params: &[Value]) -> Result<Value> {
     }
 }
 
+/// A VALUES list of literals and parameters, read once per prepared
+/// statement, so that each run fills in the parameters without walking the
+/// syntax tree. It gives the rows that `literal_value` gives for each term.
+pub struct ValuesPlan {
+    width: usize,
+    /// The terms of every row, row after row.
+    terms: Vec<Term>,
+}
+
+enum Term {
+    /// The parameter at this index of `params`.
+    Param(usize),
+    Const(Value),
+}
+
+impl ValuesPlan {
+    /// The plan of `v`, if its rows have one width and every term is a
+    /// literal or a parameter. Any other list runs through the binder.
+    pub fn new(v: &ast::Values) -> Option<ValuesPlan> {
+        let width = v.rows.first()?.content.len();
+        if width == 0 {
+            return None;
+        }
+        let mut terms = Vec::with_capacity(v.rows.len().saturating_mul(width));
+        for r in &v.rows {
+            if r.content.len() != width {
+                return None;
+            }
+            for e in &r.content {
+                let ast::Expr::Value(x) = e else { return None };
+                terms.push(match &x.value {
+                    ast::Value::Placeholder(p) => Term::Param(param_number(p).ok()?.checked_sub(1)?),
+                    other => Term::Const(const_value(other).ok()?),
+                });
+            }
+        }
+        Some(ValuesPlan { width, terms })
+    }
+
+    /// The rows with `params` filled in, or `None` if a parameter is
+    /// missing (the binder then reports it).
+    pub fn rows(&self, params: &[Value]) -> Option<Vec<Vec<Value>>> {
+        let mut out = Vec::with_capacity(self.terms.len().checked_div(self.width).unwrap_or(0));
+        for terms in self.terms.chunks(self.width) {
+            let mut row = Vec::with_capacity(self.width);
+            for t in terms {
+                row.push(match t {
+                    Term::Param(i) => params.get(*i)?.clone(),
+                    Term::Const(v) => v.clone(),
+                });
+            }
+            out.push(row);
+        }
+        Some(out)
+    }
+}
+
 impl<'a> Binder<'a> {
     pub fn new(scope: &'a Scope) -> Self {
         Binder { scope }

@@ -1,0 +1,515 @@
+//! A transaction's pending writes, kept as a short log of sorted runs.
+//!
+//! Each statement of a transaction produces one sorted batch. `OpRuns`
+//! collects them for the commit: a batch whose keys all follow the newest
+//! run is appended to it (a move, no copy), and otherwise it starts a new
+//! run; neighbouring runs of similar size are merged, so there are at most
+//! about `log2(n)` runs. Pushing batches `b1, ..., bn` onto `new()` gives
+//! the map view `runs_map(seq![b1, ..., bn])`, the right-biased union, and
+//! `into_ops` folds the runs into one sorted batch with that map view. So
+//! by `lemma_apply_runs`, applying it to the snapshot equals applying the
+//! statements' batches in order.
+use crate::coalesce::*;
+use clank_spec::*;
+use vstd::prelude::*;
+
+verus! {
+
+/// Map view of a sequence of batches: later batches win.
+pub open spec fn runs_map(rs: Seq<Seq<OpV>>) -> Map<i64, Option<Seq<Val>>>
+    decreases rs.len(),
+{
+    if rs.len() == 0 {
+        Map::empty()
+    } else {
+        runs_map(rs.drop_last()).union_prefer_right(ops_map(rs.last()))
+    }
+}
+
+/// Apply a sequence of batches in order.
+pub open spec fn apply_runs(base: Seq<Entry>, rs: Seq<Seq<OpV>>) -> Seq<Entry>
+    decreases rs.len(),
+{
+    if rs.len() == 0 {
+        base
+    } else {
+        apply_ops(apply_runs(base, rs.drop_last()), rs.last())
+    }
+}
+
+/// Every batch is strictly sorted.
+pub open spec fn batches_sorted(rs: Seq<Seq<OpV>>) -> bool {
+    forall|i: int| 0 <= i < rs.len() ==> ops_sorted(#[trigger] rs[i])
+}
+
+/// The views of a sequence of runs.
+pub open spec fn runs_view(rs: Seq<Vec<KeyOp>>) -> Seq<Seq<OpV>> {
+    rs.map_values(|r: Vec<KeyOp>| ops_view(r@))
+}
+
+proof fn lemma_union_assoc(
+    a: Map<i64, Option<Seq<Val>>>,
+    b: Map<i64, Option<Seq<Val>>>,
+    c: Map<i64, Option<Seq<Val>>>,
+)
+    ensures
+        a.union_prefer_right(b).union_prefer_right(c) == a.union_prefer_right(
+            b.union_prefer_right(c),
+        ),
+{
+    assert(a.union_prefer_right(b).union_prefer_right(c) =~= a.union_prefer_right(
+        b.union_prefer_right(c),
+    ));
+}
+
+proof fn lemma_union_empty(a: Map<i64, Option<Seq<Val>>>)
+    ensures
+        a.union_prefer_right(Map::empty()) == a,
+        Map::empty().union_prefer_right(a) == a,
+{
+    assert(a.union_prefer_right(Map::empty()) =~= a);
+    assert(Map::empty().union_prefer_right(a) =~= a);
+}
+
+/// The map view of a concatenation is the right-biased union.
+pub proof fn lemma_ops_map_cat(x: Seq<OpV>, y: Seq<OpV>)
+    ensures
+        ops_map(x + y) == ops_map(x).union_prefer_right(ops_map(y)),
+    decreases y.len(),
+{
+    if y.len() == 0 {
+        assert(x + y =~= x);
+        lemma_union_empty(ops_map(x));
+    } else {
+        let y1 = y.drop_last();
+        lemma_ops_map_cat(x, y1);
+        assert((x + y).drop_last() =~= x + y1);
+        assert((x + y).last() == y.last());
+        assert(ops_map(x).union_prefer_right(ops_map(y1)).insert(y.last().0, y.last().1)
+            =~= ops_map(x).union_prefer_right(ops_map(y1).insert(y.last().0, y.last().1)));
+    }
+}
+
+/// Two sorted batches, the first wholly below the second, concatenate to a
+/// sorted batch.
+proof fn lemma_sorted_cat(x: Seq<OpV>, y: Seq<OpV>)
+    requires
+        ops_sorted(x),
+        ops_sorted(y),
+        x.len() > 0,
+        y.len() > 0,
+        x.last().0 < y[0].0,
+    ensures
+        ops_sorted(x + y),
+{
+    let z = x + y;
+    assert forall|i: int, j: int| 0 <= i < j < z.len() implies (#[trigger] z[i]).0 < (
+    #[trigger] z[j]).0 by {
+        if j < x.len() {
+            assert(z[i] == x[i] && z[j] == x[j]);
+        } else if i >= x.len() {
+            assert(z[i] == y[i - x.len()] && z[j] == y[j - x.len()]);
+        } else {
+            assert(z[i] == x[i] && z[j] == y[j - x.len()]);
+            if i < x.len() - 1 {
+                assert(x[i].0 < x[x.len() - 1].0);
+            }
+            if j > x.len() {
+                assert(y[0].0 < y[j - x.len()].0);
+            }
+        }
+    }
+}
+
+/// `apply_runs` on map views.
+proof fn lemma_apply_runs_map(base: Seq<Entry>, rs: Seq<Seq<OpV>>)
+    requires
+        keys_sorted(base),
+        batches_sorted(rs),
+    ensures
+        keys_sorted(apply_runs(base, rs)),
+        entries_map(apply_runs(base, rs)) == apply_ops_map(entries_map(base), runs_map(rs)),
+    decreases rs.len(),
+{
+    if rs.len() == 0 {
+        lemma_aom_empty(entries_map(base));
+    } else {
+        let p = rs.drop_last();
+        assert forall|i: int| 0 <= i < p.len() implies ops_sorted(#[trigger] p[i]) by {
+            assert(p[i] == rs[i]);
+        }
+        lemma_apply_runs_map(base, p);
+        assert(ops_sorted(rs[rs.len() - 1]));
+        lemma_apply_ops_map(apply_runs(base, p), rs.last());
+        lemma_aom_compose(entries_map(base), runs_map(p), ops_map(rs.last()));
+    }
+}
+
+/// Applying a batch whose map view is `runs_map(rs)` equals applying the
+/// batches of `rs` in order: a transaction's statements may be committed as
+/// one storage update per table.
+pub proof fn lemma_apply_runs(base: Seq<Entry>, rs: Seq<Seq<OpV>>, c: Seq<OpV>)
+    requires
+        keys_sorted(base),
+        batches_sorted(rs),
+        ops_sorted(c),
+        ops_map(c) == runs_map(rs),
+    ensures
+        apply_ops(base, c) == apply_runs(base, rs),
+{
+    lemma_apply_runs_map(base, rs);
+    lemma_apply_ops_map(base, c);
+    let l = apply_ops(base, c);
+    let r = apply_runs(base, rs);
+    lemma_entries_map_is_kv(l);
+    lemma_entries_map_is_kv(r);
+    assert(kv_sorted(l));
+    assert(kv_sorted(r));
+    lemma_kv_map_injective(l, r);
+}
+
+/// Every run is strictly sorted and not empty.
+pub open spec fn runs_ok(rs: Seq<Vec<KeyOp>>) -> bool {
+    forall|i: int|
+        0 <= i < rs.len() ==> ops_sorted(ops_view((#[trigger] rs[i])@)) && rs[i]@.len() > 0
+}
+
+proof fn lemma_runs_view_push(rs: Seq<Vec<KeyOp>>, r: Vec<KeyOp>)
+    ensures
+        runs_view(rs.push(r)) == runs_view(rs).push(ops_view(r@)),
+{
+    assert(runs_view(rs.push(r)) =~= runs_view(rs).push(ops_view(r@)));
+}
+
+/// Pushing a run adds its map view on the right.
+proof fn lemma_runs_map_push(rs: Seq<Vec<KeyOp>>, r: Vec<KeyOp>)
+    ensures
+        runs_map(runs_view(rs.push(r))) == runs_map(runs_view(rs)).union_prefer_right(
+            ops_map(ops_view(r@)),
+        ),
+{
+    lemma_runs_view_push(rs, r);
+    assert(runs_view(rs).push(ops_view(r@)).drop_last() =~= runs_view(rs));
+}
+
+/// The runs of `runs_ok` sequences, viewed, are sorted.
+proof fn lemma_runs_ok_sorted(rs: Seq<Vec<KeyOp>>)
+    requires
+        runs_ok(rs),
+    ensures
+        batches_sorted(runs_view(rs)),
+{
+    assert forall|i: int| 0 <= i < runs_view(rs).len() implies ops_sorted(
+        #[trigger] runs_view(rs)[i],
+    ) by {
+        assert(ops_sorted(ops_view(rs[i]@)));
+    }
+}
+
+/// A sorted batch with a non-empty map view is not empty.
+proof fn lemma_nonempty(s: Seq<OpV>, k: i64)
+    requires
+        ops_map(s).contains_key(k),
+    ensures
+        s.len() > 0,
+{
+    if s.len() == 0 {
+        assert(ops_map(s) == Map::<i64, Option<Seq<Val>>>::empty());
+    }
+}
+
+/// Verified runtime check that a batch is strictly sorted.
+pub fn ops_are_sorted(b: &[KeyOp]) -> (r: bool)
+    ensures
+        r == ops_sorted(ops_view(b@)),
+{
+    let ghost v = ops_view(b@);
+    if b.len() == 0 {
+        return true;
+    }
+    let mut i: usize = 1;
+    while i < b.len()
+        invariant
+            v == ops_view(b@),
+            1 <= i <= b.len(),
+            forall|s: int, t: int| 0 <= s < t < i ==> (#[trigger] v[s]).0 < (#[trigger] v[t]).0,
+        decreases b.len() - i,
+    {
+        if b[i - 1].key >= b[i].key {
+            proof {
+                assert(v[i - 1].0 == b@[i - 1].key && v[i as int].0 == b@[i as int].key);
+            }
+            return false;
+        }
+        proof {
+            assert(v[i - 1].0 < v[i as int].0);
+            assert forall|s: int, t: int| 0 <= s < t < i + 1 implies (#[trigger] v[s]).0 < (
+            #[trigger] v[t]).0 by {
+                if t == i && s < i - 1 {
+                    assert(v[s].0 < v[i - 1].0);
+                }
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Merge two sorted batches, the newer winning on equal keys. A newer batch
+/// wholly above the older one is appended by moving, without copies.
+pub fn merge_owned(a: Vec<KeyOp>, b: Vec<KeyOp>) -> (r: Vec<KeyOp>)
+    requires
+        ops_sorted(ops_view(a@)),
+        ops_sorted(ops_view(b@)),
+    ensures
+        ops_sorted(ops_view(r@)),
+        ops_map(ops_view(r@)) == ops_map(ops_view(a@)).union_prefer_right(ops_map(ops_view(b@))),
+{
+    let ghost av = ops_view(a@);
+    let ghost bv = ops_view(b@);
+    if a.len() == 0 {
+        proof {
+            assert(av =~= Seq::<OpV>::empty());
+            lemma_union_empty(ops_map(bv));
+        }
+        return b;
+    }
+    if b.len() == 0 {
+        proof {
+            assert(bv =~= Seq::<OpV>::empty());
+            lemma_union_empty(ops_map(av));
+        }
+        return a;
+    }
+    if a[a.len() - 1].key < b[0].key {
+        let mut a = a;
+        let mut b = b;
+        a.append(&mut b);
+        proof {
+            assert(ops_view(a@) =~= av + bv);
+            assert(av.last().0 == av[av.len() - 1].0);
+            lemma_sorted_cat(av, bv);
+            lemma_ops_map_cat(av, bv);
+        }
+        a
+    } else {
+        coalesce(&a, &b)
+    }
+}
+
+/// The pending writes of one table in a transaction.
+pub struct OpRuns {
+    runs: Vec<Vec<KeyOp>>,
+}
+
+impl OpRuns {
+    /// The pending writes: the right-biased union of the batches pushed.
+    pub closed spec fn map(&self) -> Map<i64, Option<Seq<Val>>> {
+        runs_map(runs_view(self.runs@))
+    }
+
+    #[verifier::type_invariant]
+    spec fn inv(&self) -> bool {
+        runs_ok(self.runs@)
+    }
+
+    /// No writes.
+    pub fn empty() -> (r: Self)
+        ensures
+            r.map() == Map::<i64, Option<Seq<Val>>>::empty(),
+    {
+        let r = OpRuns { runs: Vec::new() };
+        proof {
+            assert(runs_view(r.runs@) =~= Seq::<Seq<OpV>>::empty());
+        }
+        r
+    }
+
+    /// Nothing was written: no batch has a key.
+    pub fn is_empty(&self) -> (r: bool)
+        ensures
+            r ==> self.map() == Map::<i64, Option<Seq<Val>>>::empty(),
+    {
+        proof {
+            use_type_invariant(self);
+        }
+        let r = self.runs.len() == 0;
+        proof {
+            if r {
+                assert(runs_view(self.runs@) =~= Seq::<Seq<OpV>>::empty());
+            }
+        }
+        r
+    }
+
+    /// Add the next statement's batch. A batch that is not strictly sorted
+    /// is refused and changes nothing.
+    pub fn push(&mut self, batch: Vec<KeyOp>) -> (ok: bool)
+        ensures
+            ok == ops_sorted(ops_view(batch@)),
+            ok ==> final(self).map() == old(self).map().union_prefer_right(
+                ops_map(ops_view(batch@)),
+            ),
+            !ok ==> final(self).map() == old(self).map(),
+    {
+        if !ops_are_sorted(&batch) {
+            return false;
+        }
+        let mut me = OpRuns::empty();
+        core::mem::swap(&mut me, self);
+        proof {
+            use_type_invariant(&me);
+        }
+        let ghost bv = ops_view(batch@);
+        let ghost target = me.map().union_prefer_right(ops_map(bv));
+        let mut runs = me.runs;
+        if batch.len() == 0 {
+            proof {
+                assert(bv =~= Seq::<OpV>::empty());
+                lemma_union_empty(runs_map(runs_view(runs@)));
+            }
+            *self = OpRuns { runs };
+            return true;
+        }
+        let n = runs.len();
+        let append = n > 0 && {
+            let last = &runs[n - 1];
+            proof {
+                assert(runs@[n - 1]@.len() > 0);
+            }
+            last[last.len() - 1].key < batch[0].key
+        };
+        if append {
+            let ghost rs0 = runs@;
+            let mut last = runs.pop().unwrap();
+            let ghost lv = ops_view(last@);
+            proof {
+                assert(rs0 =~= runs@.push(last));
+                lemma_runs_map_push(runs@, last);
+                assert(ops_sorted(ops_view(rs0[rs0.len() - 1]@)));
+                assert(lv.last().0 == last@[last@.len() - 1].key);
+                assert(bv[0].0 == batch@[0].key);
+                lemma_sorted_cat(lv, bv);
+                lemma_ops_map_cat(lv, bv);
+                lemma_union_assoc(runs_map(runs_view(runs@)), ops_map(lv), ops_map(bv));
+            }
+            let mut b = batch;
+            last.append(&mut b);
+            proof {
+                assert(ops_view(last@) =~= lv + bv);
+                lemma_runs_map_push(runs@, last);
+                assert forall|i: int| 0 <= i < runs@.push(last).len() implies ops_sorted(
+                    ops_view((#[trigger] runs@.push(last)[i])@),
+                ) && runs@.push(last)[i]@.len() > 0 by {
+                    if i < runs@.len() {
+                        assert(runs@.push(last)[i] == rs0[i]);
+                    }
+                }
+            }
+            runs.push(last);
+        } else {
+            proof {
+                lemma_runs_map_push(runs@, batch);
+                assert forall|i: int| 0 <= i < runs@.push(batch).len() implies ops_sorted(
+                    ops_view((#[trigger] runs@.push(batch)[i])@),
+                ) && runs@.push(batch)[i]@.len() > 0 by {
+                    if i < runs@.len() {
+                        assert(runs@.push(batch)[i] == runs@[i]);
+                    }
+                }
+            }
+            runs.push(batch);
+        }
+        while runs.len() >= 2 && runs[runs.len() - 2].len() / 2 <= runs[runs.len() - 1].len()
+            invariant
+                runs_ok(runs@),
+                runs_map(runs_view(runs@)) == target,
+            decreases runs.len(),
+        {
+            let ghost rs0 = runs@;
+            let b = runs.pop().unwrap();
+            let a = runs.pop().unwrap();
+            let ghost av = ops_view(a@);
+            let ghost bv2 = ops_view(b@);
+            proof {
+                assert(rs0 =~= runs@.push(a).push(b));
+                assert(rs0[rs0.len() - 2] == a && rs0[rs0.len() - 1] == b);
+                lemma_runs_map_push(runs@.push(a), b);
+                lemma_runs_map_push(runs@, a);
+                lemma_union_assoc(runs_map(runs_view(runs@)), ops_map(av), ops_map(bv2));
+            }
+            let m = merge_owned(a, b);
+            proof {
+                let k = bv2.last().0;
+                assert(ops_map(bv2) == ops_map(bv2.drop_last()).insert(k, bv2.last().1));
+                assert(ops_map(av).union_prefer_right(ops_map(bv2)).contains_key(k));
+                lemma_nonempty(ops_view(m@), k);
+                lemma_runs_map_push(runs@, m);
+                assert forall|i: int| 0 <= i < runs@.push(m).len() implies ops_sorted(
+                    ops_view((#[trigger] runs@.push(m)[i])@),
+                ) && runs@.push(m)[i]@.len() > 0 by {
+                    if i < runs@.len() {
+                        assert(runs@.push(m)[i] == rs0[i]);
+                    }
+                }
+            }
+            runs.push(m);
+        }
+        *self = OpRuns { runs };
+        true
+    }
+
+    /// One sorted batch with the map view of the pending writes.
+    pub fn into_ops(self) -> (r: Vec<KeyOp>)
+        ensures
+            ops_sorted(ops_view(r@)),
+            ops_map(ops_view(r@)) == self.map(),
+    {
+        proof {
+            use_type_invariant(&self);
+        }
+        let ghost target = self.map();
+        let mut runs = self.runs;
+        proof {
+            lemma_runs_ok_sorted(runs@);
+        }
+        let mut acc: Vec<KeyOp> = Vec::new();
+        proof {
+            assert(ops_view(acc@) =~= Seq::<OpV>::empty());
+            lemma_union_empty(runs_map(runs_view(runs@)));
+        }
+        while runs.len() > 0
+            invariant
+                runs_ok(runs@),
+                ops_sorted(ops_view(acc@)),
+                runs_map(runs_view(runs@)).union_prefer_right(ops_map(ops_view(acc@))) == target,
+            decreases runs.len(),
+        {
+            let ghost rs0 = runs@;
+            let r = runs.pop().unwrap();
+            proof {
+                assert(rs0 =~= runs@.push(r));
+                lemma_runs_map_push(runs@, r);
+                assert(ops_sorted(ops_view(rs0[rs0.len() - 1]@)));
+                assert forall|i: int| 0 <= i < runs@.len() implies ops_sorted(
+                    ops_view((#[trigger] runs@[i])@),
+                ) && runs@[i]@.len() > 0 by {
+                    assert(runs@[i] == rs0[i]);
+                }
+                lemma_union_assoc(
+                    runs_map(runs_view(runs@)),
+                    ops_map(ops_view(r@)),
+                    ops_map(ops_view(acc@)),
+                );
+            }
+            acc = merge_owned(r, acc);
+        }
+        proof {
+            assert(runs_view(runs@) =~= Seq::<Seq<OpV>>::empty());
+            lemma_union_empty(ops_map(ops_view(acc@)));
+        }
+        acc
+    }
+}
+
+} // verus!
