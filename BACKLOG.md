@@ -37,14 +37,6 @@ unverified; this file lists what to do about it.
   batches of two or more occur in the default seeds; the tests assert
   those counters, and a lint rule fails if a line of `checks/waits.txt`
   has no counter.
-- **Trusted preconditions listed.** `checks/hypotheses.txt` lists the
-  hypotheses of each top-level theorem and every `requires` of a verified
-  function that the glue calls (today unchecked: `Pool::fill`'s bytes,
-  `History::push`'s sorted keys). Each line names the test or argument
-  that covers it, and a lint rule keeps the list equal to the code, like
-  `checks/trust.txt`. Also check that each lemma DESIGN.md cites exists.
-  Owner: preconditions agent.
-  Done when: the rule is in `cargo xtask lint` and the list is complete.
 
 ## Next
 

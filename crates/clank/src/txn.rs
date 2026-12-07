@@ -11,8 +11,8 @@ use crate::commit::{CMsg, CommitJob, Ddl};
 use crate::error::{Error, Result};
 use crate::mem::{Budget, MemLimits};
 use crate::state::{DbState, Table};
-use clank_spec::{ops_valid, GKey, KeyOp, KeyRange, TableDef, Value, CATALOG_KEY, CATALOG_TABLE};
-use clank_store::{LeafSlice, Storage};
+use clank_spec::{GKey, KeyOp, KeyRange, TableDef, Value, CATALOG_KEY, CATALOG_TABLE};
+use clank_store::{apply_checked, LeafSlice, Storage};
 use clank_txn::{CommitRequest, OpRuns};
 use std::alloc::Allocator;
 use std::collections::{BTreeMap, HashMap};
@@ -149,16 +149,16 @@ impl Txn {
     }
 
     /// Install a finished statement's writes, as one batch per table (each
-    /// must be strictly sorted, which `ops_valid` checks).
+    /// must be strictly sorted, which `apply_checked` checks).
     pub fn apply_batches(&mut self, batches: Vec<(u32, Vec<KeyOp>)>) -> Result<()> {
         // Validate everything first so a failing statement changes nothing.
         let mut staged = Vec::new();
         for (table, batch) in batches {
             let base = self.tree(table);
-            if !ops_valid(&batch, base.schema_exec()) {
+            let Some(next) = apply_checked(&*base, &batch) else {
                 return Err(Error::Constraint("row does not match the table schema".into()));
-            }
-            staged.push((table, base.apply(&batch)?, batch));
+            };
+            staged.push((table, next?, batch));
         }
         for (table, tree, batch) in staged {
             let snap = &self.snap;
@@ -166,7 +166,7 @@ impl Txn {
                 cur: snap.trees.get(&table).cloned().expect("table exists"),
                 ops: OpRuns::empty(),
             });
-            // `ops_valid` checked that the batch is sorted, so `push`
+            // `apply_checked` checked that the batch is sorted, so `push`
             // accepts it.
             if !t.ops.push(batch) {
                 return Err(Error::Constraint("write batch is not sorted".into()));

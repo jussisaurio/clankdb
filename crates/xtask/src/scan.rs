@@ -13,11 +13,17 @@
 //! * every `allow`/`expect` lint attribute ([`Allow`]);
 //! * in files scanned for waits, every blocking call ([`Wait`]): a call
 //!   named `wait`, `recv`, `park` or one of their variants, or `join()`
-//!   with no arguments (a thread join; a string join takes a separator).
+//!   with no arguments (a thread join; a string join takes a separator);
+//! * in verified crates, every function with a `requires` clause
+//!   ([`Requires`]), with the clause's text;
+//! * every item definition ([`Def`]): functions, types, modules and struct
+//!   fields, with the inline module and the impl or trait they belong to;
+//! * the lines each function and `macro_rules!` macro spans ([`Extent`]).
 //!
-//! Items under `#[cfg(test)]` and files named `tests.rs` produce no markers
-//! and no waits.
-use proc_macro2::{Delimiter, TokenStream, TokenTree};
+//! Items under `#[cfg(test)]` and files named `tests.rs` produce no markers,
+//! no waits and no `requires`; their definitions are marked `test`.
+use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
+use std::collections::BTreeSet;
 
 /// Calls that block until another thread acts.
 const BLOCKING: &[&str] = &[
@@ -71,18 +77,95 @@ pub struct Wait {
     pub line: usize,
 }
 
+/// A function in a verified crate with a `requires` clause.
+#[derive(Debug, Clone)]
+pub struct Requires {
+    /// The inline modules it is in, outermost first.
+    pub path: Vec<String>,
+    /// The self type of its impl, or its trait.
+    pub owner: Option<String>,
+    pub name: String,
+    /// A `spec` or `proof` function.
+    pub ghost: bool,
+    /// Visible to other crates: `pub` without a restriction, or a method of
+    /// a public trait.
+    pub public: bool,
+    /// The clause without comments, whitespace collapsed ([`normalize`]).
+    pub clause: String,
+    pub line: usize,
+}
+
+/// An item definition.
+#[derive(Debug, Clone)]
+pub struct Def {
+    /// `fn`, `struct`, `enum`, `union`, `trait`, `type`, `const`, `static`,
+    /// `mod` or `field`.
+    pub kind: &'static str,
+    /// The inline modules it is in, outermost first.
+    pub path: Vec<String>,
+    /// The impl self type or trait of a function, or the struct of a field.
+    pub owner: Option<String>,
+    pub name: String,
+    /// `pub` without a restriction.
+    pub public: bool,
+    /// Under `#[cfg(test)]` or in a test file.
+    pub test: bool,
+    /// A `spec` or `proof` function.
+    pub ghost: bool,
+    /// A function with an `ensures` or `returns` clause.
+    pub ensures: bool,
+    /// The `ensures` clause, split at its top-level commas ([`normalize`]d).
+    pub post: Vec<String>,
+    /// The parameters it borrows mutably ([`mut_params`]).
+    pub muts: Vec<(String, BTreeSet<String>)>,
+    /// The traits a type derives.
+    pub derives: Vec<String>,
+    /// The identifiers in a function's return type.
+    pub ret: BTreeSet<String>,
+    pub line: usize,
+}
+
+/// The lines of a function with a body, or of a `macro_rules!` macro
+/// (named `name!`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Extent {
+    pub name: String,
+    pub first: usize,
+    pub last: usize,
+}
+
 #[derive(Debug, Default)]
 pub struct FileScan {
     pub markers: Vec<Marker>,
     pub allows: Vec<Allow>,
     pub waits: Vec<Wait>,
+    pub requires: Vec<Requires>,
+    pub defs: Vec<Def>,
+    pub extents: Vec<Extent>,
 }
 
 pub fn scan(src: &str, verified: bool, waits: bool, test_file: bool) -> Result<FileScan, String> {
     let ts: TokenStream = src.parse().map_err(|e| format!("lex error: {e:?}"))?;
-    let mut w = Walker { verified, waits, out: FileScan::default() };
-    w.level(&ts.into_iter().collect::<Vec<_>>(), &Ctx { in_verus: false, enclosing: None, test: test_file });
+    let mut w = Walker { src, verified, waits, out: FileScan::default() };
+    let ctx =
+        Ctx { in_verus: false, enclosing: None, test: test_file, path: Vec::new(), owner: None, implied_pub: false };
+    w.level(&ts.into_iter().collect::<Vec<_>>(), &ctx);
     Ok(w.out)
+}
+
+/// Clause text as the lists hold it: `//` comments dropped, whitespace
+/// collapsed to single spaces and removed inside brackets and before commas.
+pub fn normalize(text: &str) -> String {
+    let mut out = String::new();
+    for l in text.lines() {
+        out.push(' ');
+        out.push_str(l.split("//").next().unwrap_or(""));
+    }
+    let mut s = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    for (from, to) in [("( ", "("), ("[ ", "["), (" )", ")"), (" ]", "]"), (" ,", ",")] {
+        s = s.replace(from, to);
+    }
+    s.trim_end_matches(',').to_string()
 }
 
 #[derive(Clone)]
@@ -91,9 +174,30 @@ struct Ctx {
     /// The function whose body we are in.
     enclosing: Option<String>,
     test: bool,
+    /// Inline modules, outermost first.
+    path: Vec<String>,
+    /// The impl self type or trait whose body we are in.
+    owner: Option<String>,
+    /// Functions here are public without `pub`: the body of a public trait
+    /// or of a trait implementation.
+    implied_pub: bool,
 }
 
-struct Walker {
+/// What the next brace group at this level is the body of.
+enum Scope {
+    Mod(String),
+    /// The self type, and whether it is a trait implementation.
+    Impl(String, bool),
+    Trait(String, bool),
+    Fields(String),
+}
+
+/// Specification clauses of a function signature.
+const CLAUSES: &[&str] =
+    &["requires", "ensures", "returns", "recommends", "decreases", "opens_invariants", "no_unwind", "default_ensures"];
+
+struct Walker<'a> {
+    src: &'a str,
     verified: bool,
     waits: bool,
     out: FileScan,
@@ -178,7 +282,127 @@ fn impl_name(toks: &[TokenTree], i: usize) -> String {
     format!("impl {last}")
 }
 
-impl Walker {
+/// `impl<..> Trait for Type<..>`, from just after `impl`.
+fn trait_impl(toks: &[TokenTree], i: usize) -> bool {
+    let mut j = skip_generics(toks, i);
+    while let Some(t) = toks.get(j) {
+        match t {
+            TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => return false,
+            TokenTree::Ident(id) if id == "where" => return false,
+            TokenTree::Ident(id) if id == "for" => return true,
+            _ => {},
+        }
+        j += 1;
+    }
+    false
+}
+
+/// The parameters of a parameter list that borrow mutably: each one's
+/// name (`self` for a receiver) and the identifiers of its type (`Self`
+/// for a receiver), if they include `mut`.
+fn mut_params(ts: &[TokenTree]) -> Vec<(String, BTreeSet<String>)> {
+    // Split at commas outside `<..>`; the `>` of `->` closes nothing.
+    let mut params: Vec<&[TokenTree]> = Vec::new();
+    let (mut depth, mut start) = (0usize, 0);
+    for (k, t) in ts.iter().enumerate() {
+        if let TokenTree::Punct(p) = t {
+            match p.as_char() {
+                '<' => depth += 1,
+                '>' if !is_punct(ts.get(k.wrapping_sub(1)), '-') => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    params.extend(ts.get(start..k));
+                    start = k + 1;
+                },
+                _ => {},
+            }
+        }
+    }
+    params.extend(ts.get(start..));
+    let mut out = Vec::new();
+    for p in params {
+        // The pattern ends at the first lone `:` (not `::`).
+        let colon = p.iter().enumerate().position(|(k, t)| {
+            matches!(t, TokenTree::Punct(c) if c.as_char() == ':' && c.spacing() == Spacing::Alone)
+                && !is_punct(p.get(k.wrapping_sub(1)), ':')
+        });
+        let (pat, ty) = match colon {
+            Some(k) => (p.get(..k).unwrap_or(&[]), p.get(k + 1..).unwrap_or(&[])),
+            None => (p, p),
+        };
+        let mut ids = Vec::new();
+        idents_deep(ty.iter().cloned().collect(), &mut ids);
+        let name = pat.iter().filter_map(|t| ident(Some(t))).find(|n| n != "mut" && n != "ref");
+        let Some(name) = name else { continue };
+        if colon.is_none() {
+            // A receiver: only `&mut self` (or `&'a mut self`) borrows.
+            if name != "self" || !is_punct(p.first(), '&') || !ids.iter().any(|i| i == "mut") {
+                continue;
+            }
+            ids = vec![String::from("Self"), String::from("mut")];
+        }
+        if ids.iter().any(|i| i == "mut") {
+            out.push((name, ids.into_iter().collect()));
+        }
+    }
+    out
+}
+
+/// `pub` without a `(crate)`-style restriction.
+fn unrestricted(header: &[String]) -> bool {
+    header.iter().any(|h| h == "pub") && !header.iter().any(|h| h == RESTRICTED)
+}
+
+/// Pushed onto the header after `pub(..)`.
+const RESTRICTED: &str = "pub(..)";
+/// Pushed onto the header, before the trait's name, for each derived trait.
+const DERIVE: &str = "derive ";
+
+impl Walker<'_> {
+    fn def(&mut self, kind: &'static str, name: &str, header: &[String], ctx: &Ctx, test: bool, line: usize) {
+        self.out.defs.push(Def {
+            kind,
+            path: ctx.path.clone(),
+            owner: ctx.owner.clone(),
+            name: name.to_string(),
+            public: unrestricted(header),
+            test: ctx.test || test,
+            ghost: false,
+            ensures: false,
+            post: Vec::new(),
+            muts: Vec::new(),
+            derives: header.iter().filter_map(|h| h.strip_prefix(DERIVE)).map(str::to_string).collect(),
+            ret: BTreeSet::new(),
+            line,
+        });
+    }
+
+    /// The named fields of a struct or union body.
+    fn fields(&mut self, body: &proc_macro2::Group, owner: &str, ctx: &Ctx, test: bool) {
+        let toks: Vec<TokenTree> = body.stream().into_iter().collect();
+        for (k, t) in toks.iter().enumerate() {
+            let colon = matches!(toks.get(k + 1), Some(TokenTree::Punct(p)) if p.as_char() == ':' && p.spacing() == Spacing::Alone);
+            if let (TokenTree::Ident(id), true) = (t, colon) {
+                if !is_punct(toks.get(k.wrapping_sub(1)), ':') {
+                    let ctx = Ctx { owner: Some(owner.to_string()), ..ctx.clone() };
+                    let public = ident(toks.get(k.wrapping_sub(1))).as_deref() == Some("pub");
+                    let header = if public { vec![String::from("pub")] } else { Vec::new() };
+                    self.def("field", &id.to_string(), &header, &ctx, test, line(t));
+                }
+            }
+        }
+    }
+
+    /// The source text from the start of `first` to the end of `last`.
+    fn text(&self, first: &TokenTree, last: &TokenTree) -> String {
+        let (a, b) = (first.span().byte_range().start, last.span().byte_range().end);
+        normalize(self.src.get(a..b).unwrap_or(""))
+    }
+
+    /// The texts of `toks`, split at its commas.
+    fn parts(&self, toks: &[TokenTree]) -> Vec<String> {
+        toks.split(|t| is_punct(Some(t), ',')).filter_map(|p| Some(self.text(p.first()?, p.last()?))).collect()
+    }
+
     fn mark(&mut self, ctx: &Ctx, test: bool, kind: &str, item: &str, line: usize) {
         if self.verified && !ctx.test && !test {
             self.out.markers.push(Marker { kind: kind.to_string(), item: item.to_string(), line });
@@ -197,6 +421,7 @@ impl Walker {
         let mut header: Vec<String> = Vec::new();
         // The current item is under `#[cfg(test)]`.
         let mut test_item = false;
+        let mut scope: Option<Scope> = None;
         let mut i = 0;
         while i < toks.len() {
             let t = &toks[i];
@@ -206,6 +431,12 @@ impl Walker {
                 let inner = is_punct(toks.get(i + 1), '!');
                 let j = if inner { i + 2 } else { i + 1 };
                 if let Some(g) = group(toks.get(j), Delimiter::Bracket) {
+                    let a: Vec<TokenTree> = g.stream().into_iter().collect();
+                    if let (Some("derive"), Some(TokenTree::Group(d))) = (ident(a.first()).as_deref(), a.get(1)) {
+                        let mut ids = Vec::new();
+                        idents_deep(d.stream(), &mut ids);
+                        header.extend(ids.into_iter().map(|id| format!("{DERIVE}{id}")));
+                    }
                     self.attr(g.stream(), inner, line(t), &mut pending, &mut test_item);
                     i = j + 1;
                     continue;
@@ -219,11 +450,12 @@ impl Walker {
                     match s.as_str() {
                         "verus" if is_punct(next, '!') => {
                             if let Some(g) = group(toks.get(i + 2), Delimiter::Brace) {
-                                let inner = Ctx { in_verus: true, enclosing: ctx.enclosing.clone(), test };
+                                let inner = Ctx { in_verus: true, test, ..ctx.clone() };
                                 self.level(&g.stream().into_iter().collect::<Vec<_>>(), &inner);
                                 i += 3;
                                 header.clear();
                                 test_item = false;
+                                scope = None;
                                 continue;
                             }
                         },
@@ -233,7 +465,14 @@ impl Walker {
                                 i = self.func(toks, i + 2, &name, &header, ctx, test);
                                 header.clear();
                                 test_item = false;
+                                scope = None;
                                 continue;
+                            }
+                        },
+                        "macro_rules" if is_punct(next, '!') => {
+                            if let (Some(name), Some(TokenTree::Group(g))) = (ident(toks.get(i + 2)), toks.get(i + 3)) {
+                                let last = g.span().end().line;
+                                self.out.extents.push(Extent { name: format!("{name}!"), first: line(t), last });
                             }
                         },
                         "struct" | "enum" | "union" | "trait" | "type" | "const" | "static" | "mod"
@@ -241,11 +480,30 @@ impl Walker {
                         {
                             if let Some(name) = ident(next).filter(|n| n != "fn") {
                                 self.flush(ctx, test, &mut pending, &name);
+                                let kind = match s.as_str() {
+                                    "struct" => "struct",
+                                    "enum" => "enum",
+                                    "union" => "union",
+                                    "trait" => "trait",
+                                    "type" => "type",
+                                    "const" => "const",
+                                    "static" => "static",
+                                    _ => "mod",
+                                };
+                                self.def(kind, &name, &header, ctx, test, line(t));
+                                scope = match kind {
+                                    "mod" => Some(Scope::Mod(name)),
+                                    "trait" => Some(Scope::Trait(name, unrestricted(&header))),
+                                    "struct" | "union" => Some(Scope::Fields(name)),
+                                    _ => None,
+                                };
                             }
                         },
                         "impl" => {
                             let name = impl_name(toks, i + 1);
                             self.flush(ctx, test, &mut pending, &name);
+                            let of_trait = trait_impl(toks, i + 1);
+                            scope = name.strip_prefix("impl ").map(|n| Scope::Impl(n.to_string(), of_trait));
                         },
                         "assume_specification" => {
                             let j = skip_generics(toks, i + 1);
@@ -282,7 +540,30 @@ impl Walker {
                     header.push(s);
                 },
                 TokenTree::Group(g) => {
-                    let inner = Ctx { test, ..ctx.clone() };
+                    let mut inner = Ctx { test, ..ctx.clone() };
+                    if g.delimiter() == Delimiter::Brace {
+                        match scope.take() {
+                            Some(Scope::Mod(name)) => {
+                                inner.path.push(name);
+                                inner.owner = None;
+                                inner.implied_pub = false;
+                            },
+                            Some(Scope::Impl(name, of_trait)) => {
+                                inner.owner = Some(name);
+                                inner.implied_pub = of_trait;
+                            },
+                            Some(Scope::Trait(name, public)) => {
+                                inner.owner = Some(name);
+                                inner.implied_pub = public;
+                            },
+                            Some(Scope::Fields(name)) => self.fields(g, &name, ctx, test),
+                            None => {},
+                        }
+                    } else if g.delimiter() == Delimiter::Parenthesis
+                        && ident(toks.get(i.wrapping_sub(1))).as_deref() == Some("pub")
+                    {
+                        header.push(String::from(RESTRICTED));
+                    }
                     self.level(&g.stream().into_iter().collect::<Vec<_>>(), &inner);
                     if g.delimiter() == Delimiter::Brace {
                         header.clear();
@@ -293,6 +574,7 @@ impl Walker {
                     if p.as_char() == ';' {
                         header.clear();
                         test_item = false;
+                        scope = None;
                     }
                 },
                 TokenTree::Literal(_) => {},
@@ -325,13 +607,42 @@ impl Walker {
         // specification clause is not the body.
         let mut clause_brace = false;
         let mut body = None;
+        // The open specification clause and its first token; the `requires`
+        // and `ensures` parts.
+        let mut open: Option<(String, usize)> = None;
+        let (mut pre, mut post) = (Vec::new(), Vec::new());
+        let mut end_clause = |open: &mut Option<(String, usize)>, end: usize| {
+            if let Some((c, a)) = open.take() {
+                let parts = self.parts(toks.get(a..end).unwrap_or(&[]));
+                match c.as_str() {
+                    "requires" => pre.extend(parts),
+                    "ensures" => post.extend(parts),
+                    _ => {},
+                }
+            }
+        };
+        // Past the parameter list; the depth in the generics before it.
+        let (mut params, mut angle) = (false, 0usize);
+        let mut muts = Vec::new();
+        // In the return type, and its identifiers.
+        let mut in_ret = false;
+        let mut ret = Vec::new();
         while j < toks.len() {
             match &toks[j] {
                 TokenTree::Punct(p) if p.as_char() == ';' => {
+                    end_clause(&mut open, j);
                     j += 1;
                     break;
                 },
-                TokenTree::Punct(p) if p.as_char() == '-' && is_punct(toks.get(j + 1), '>') => returns_value = true,
+                TokenTree::Punct(p) if !params && p.as_char() == '<' => angle += 1,
+                TokenTree::Punct(p) if !params && p.as_char() == '>' && !is_punct(toks.get(j.wrapping_sub(1)), '-') => {
+                    angle = angle.saturating_sub(1);
+                },
+                TokenTree::Punct(p) if p.as_char() == '-' && is_punct(toks.get(j + 1), '>') => {
+                    returns_value = true;
+                    // An arrow in the generics or a clause is a closure type's.
+                    in_ret = params && open.is_none();
+                },
                 TokenTree::Punct(p) if p.as_char() == '&' && ident(toks.get(j + 1)).as_deref() == Some("mut") => {
                     returns_value = true
                 },
@@ -342,11 +653,20 @@ impl Walker {
                         "match" | "if" | "else" => clause_brace = true,
                         _ => {},
                     }
+                    // `f.requires(..)` and `f.ensures(..)` are expressions.
+                    if (CLAUSES.contains(&s.as_str()) && !is_punct(toks.get(j.wrapping_sub(1)), '.')) || s == "where" {
+                        in_ret = false;
+                        end_clause(&mut open, j);
+                        open = Some((s, j + 1));
+                    } else if in_ret {
+                        ret.push(s);
+                    }
                 },
                 TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => {
                     if clause_brace {
                         clause_brace = false;
                     } else {
+                        end_clause(&mut open, j);
                         body = Some(g.clone());
                         j += 1;
                         break;
@@ -358,16 +678,60 @@ impl Walker {
                     if ts.windows(2).any(|w| is_punct(w.first(), '&') && ident(w.get(1)).as_deref() == Some("mut")) {
                         returns_value = true;
                     }
+                    if !params && angle == 0 && g.delimiter() == Delimiter::Parenthesis {
+                        params = true;
+                        muts = mut_params(&ts);
+                    }
+                    if in_ret {
+                        idents_deep(g.stream(), &mut ret);
+                    }
                 },
                 _ => {},
             }
             j += 1;
         }
+        end_clause(&mut open, j);
         if ctx.in_verus && !ghost && public && returns_value && !has_ensures {
             self.mark(ctx, test, "no_ensures", name, line0);
         }
+        let test = ctx.test || test;
+        let reachable = unrestricted(header) || ctx.implied_pub;
+        if self.verified && ctx.in_verus && !test && !pre.is_empty() {
+            self.out.requires.push(Requires {
+                path: ctx.path.clone(),
+                owner: ctx.owner.clone(),
+                name: name.to_string(),
+                ghost,
+                public: reachable,
+                clause: pre.join(", "),
+                line: line0,
+            });
+        }
+        self.out.defs.push(Def {
+            kind: "fn",
+            path: ctx.path.clone(),
+            owner: ctx.owner.clone(),
+            name: name.to_string(),
+            public: reachable,
+            test,
+            ghost,
+            ensures: has_ensures,
+            post,
+            muts,
+            derives: Vec::new(),
+            ret: ret.into_iter().collect(),
+            line: line0,
+        });
         if let Some(b) = body {
-            let inner = Ctx { in_verus: ctx.in_verus, enclosing: Some(name.to_string()), test: ctx.test || test };
+            self.out.extents.push(Extent { name: name.to_string(), first: line0, last: b.span().end().line });
+            let inner = Ctx {
+                in_verus: ctx.in_verus,
+                enclosing: Some(name.to_string()),
+                test,
+                path: ctx.path.clone(),
+                owner: None,
+                implied_pub: false,
+            };
             self.level(&b.stream().into_iter().collect::<Vec<_>>(), &inner);
         }
         j
@@ -512,5 +876,94 @@ mod tests {
         let got: Vec<(String, String)> = s.waits.into_iter().map(|w| (w.item, w.call)).collect();
         let want = [("a", "recv()"), ("a", "wait()"), ("a", "join()"), ("a", "park()")];
         assert_eq!(got, want.map(|(i, c)| (i.to_string(), c.to_string())));
+    }
+
+    #[test]
+    fn finds_requires_with_owner_path_and_visibility() {
+        let src = r#"
+            verus! {
+                pub fn a(x: u8)
+                    requires
+                        x < 10, // a comment
+                        f.requires((x,)),
+                    ensures true
+                { }
+                pub(crate) fn b(x: u8) requires x > 0 { }
+                pub proof fn lemma_c(x: int) requires x > 0 ensures x >= 1 { }
+                fn d(f: F) { assert(f.requires((1u8,))); }
+                mod m {
+                    impl Pool { pub fn fill(&mut self, p: u64) requires old(self).wf() { } }
+                    impl Storage for Tree { fn apply(&self) requires self.wf() { } }
+                }
+                #[cfg(test)]
+                mod tests { pub fn t(x: u8) requires x > 0 { } }
+            }
+        "#;
+        let s = scan(src, true, false, false).unwrap();
+        // Module path, owner, name, ghost, public, clause.
+        type Row<'a> = (Vec<String>, Option<String>, &'a str, bool, bool, &'a str);
+        let got: Vec<Row> = s
+            .requires
+            .iter()
+            .map(|r| (r.path.clone(), r.owner.clone(), r.name.as_str(), r.ghost, r.public, r.clause.as_str()))
+            .collect();
+        let m = vec![String::from("m")];
+        assert_eq!(
+            got,
+            vec![
+                (vec![], None, "a", false, true, "x < 10, f.requires((x,))"),
+                (vec![], None, "b", false, false, "x > 0"),
+                (vec![], None, "lemma_c", true, true, "x > 0"),
+                (m.clone(), Some("Pool".into()), "fill", false, true, "old(self).wf()"),
+                (m, Some("Tree".into()), "apply", false, true, "self.wf()"),
+            ]
+        );
+        // Outside a verified crate nothing is a `requires`.
+        assert!(scan(src, false, false, false).unwrap().requires.is_empty());
+    }
+
+    #[test]
+    fn records_contracts_borrows_and_return_types() {
+        let src = r#"
+            verus! {
+                #[derive(Clone, Default)]
+                pub struct Pool { pub cap: usize, frames: Vec<u8> }
+                impl Pool {
+                    pub fn new() -> (r: Self) ensures r.wf(), r.size() == 0 { }
+                    pub fn len(&self) -> (r: usize) ensures r == 0 { }
+                    pub fn victim<F: Fn(&Arc<Leaf>) -> bool>(&mut self, f: &F) -> (r: Option<usize>)
+                        ensures final(self).wf(),
+                    { }
+                    pub fn swap(a: &mut Pool, b: &mut Vec<Pool>, c: &Pool) where F: Fn() -> Pool { }
+                }
+            }
+        "#;
+        let s = scan(src, true, false, false).unwrap();
+        let def = |name: &str| s.defs.iter().find(|d| d.name == name).unwrap();
+        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<BTreeSet<String>>();
+        assert_eq!(def("Pool").derives, vec!["Clone", "Default"]);
+        assert!(def("cap").public && def("cap").kind == "field" && !def("frames").public);
+        assert_eq!(def("new").post, vec!["r.wf()", "r.size() == 0"]);
+        assert_eq!(def("new").ret, set(&["r", "Self"]));
+        assert!(def("len").muts.is_empty());
+        // The generics' parameter list and arrow are not the function's.
+        assert_eq!(def("victim").muts, vec![(String::from("self"), set(&["Self", "mut"]))]);
+        assert_eq!(def("victim").ret, set(&["r", "Option", "usize"]));
+        assert_eq!(def("victim").post, vec!["final(self).wf()"]);
+        let swap = def("swap");
+        assert_eq!(
+            swap.muts,
+            vec![(String::from("a"), set(&["mut", "Pool"])), (String::from("b"), set(&["mut", "Vec", "Pool"]))]
+        );
+        // The arrow in a `where` clause is not a return type.
+        assert!(swap.ret.is_empty());
+    }
+
+    #[test]
+    fn records_function_and_macro_extents() {
+        let src = "fn a() {\n    b();\n}\nmacro_rules! m {\n    () => {};\n}\nfn c() {}\n";
+        let s = scan(src, false, false, false).unwrap();
+        let ext = |n: &str, f: usize, l: usize| Extent { name: n.to_string(), first: f, last: l };
+        assert_eq!(s.extents, vec![ext("a", 1, 3), ext("m!", 4, 6), ext("c", 7, 7)]);
     }
 }

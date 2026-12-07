@@ -29,8 +29,8 @@ use crate::error::{Error, Result};
 use crate::mem::{push, reserve};
 use crate::txn::Txn;
 use clank_exec::{
-    distinct_rows, eval_row, group_agg_leaves, group_agg_rows, pred_exec, project_morsels, row_order, select_morsels,
-    sort_order, split_key_range, AggCall, Expr, GroupAgg, SelectPlan, SortKey, ValuesRow,
+    distinct_rows, eval_row, group_agg_leaves, group_agg_rows, keys_fit, project_morsels, row_order, select_morsels,
+    sort_order, split_key_range, AggCall, Expr, GroupAgg, SelectPlan, SortKey,
 };
 use clank_spec::{ColDef, Metered, TableDef, Value};
 use clank_store::LeafSlice;
@@ -110,9 +110,9 @@ pub fn project<'q>(src: Source<'q>, proj: Vec<Expr>, limit: Option<u64>, alloc: 
 ///
 /// The rows and the error come from the verified driver
 /// (`clank_exec::group`): proven equal to `group_agg_spec`, the left fold
-/// over the scanned rows, for every morsel size. Its precondition
-/// `GroupAgg::wf` (argument indices in range) holds by construction. The
-/// driver returns the groups in first-occurrence order; std's sort puts
+/// over the scanned rows, for every morsel size. It checks `GroupAgg::wf`
+/// (argument indices in range) at run time and refuses an ill-formed plan.
+/// The driver returns the groups in first-occurrence order; std's sort puts
 /// them into key order with the verified comparator `row_order`.
 ///
 /// `args` are the group-key expressions, then the aggregate arguments.
@@ -643,12 +643,11 @@ impl QueryPlan {
 
         // Source.
         let src = match self.from.as_slice() {
+            // One empty row, filtered by `pred`.
             [] => {
                 let mut one = Vec::new_in(alloc);
-                if pred_exec(&pred, &ValuesRow { vals: &[] })? {
-                    push(&mut one, Vec::new())?;
-                }
-                Source::Rows(one)
+                push(&mut one, Vec::new())?;
+                Source::Rows(filter_rows(one, &pred, alloc)?)
             },
             [t] => scan_source(txn, &t.def, pred, alloc)?,
             from => Source::Rows(run_joins(txn, from, ons, pred, alloc)?),
@@ -678,7 +677,11 @@ impl QueryPlan {
             let scratch = rows.len().checked_mul(size_of::<Vec<Value>>()).ok_or(Error::OutOfMemory)?;
             let _held = budget.hold(scratch)?;
             // Each key's column indexes `proj`, and each row holds one value per
-            // column of `proj`: `sort_order` asks for exactly that.
+            // column of `proj`. The verified `keys_fit` checks that this gives
+            // `sort_order` its precondition.
+            if !keys_fit(&self.keys, &rows) {
+                return Err(Error::Bind("internal: ORDER BY key outside the row".into()));
+            }
             let cmp = |a: &Vec<Value>, b: &Vec<Value>| sort_order(&self.keys, a, b);
             if rows.len() >= PAR_MIN_ROWS {
                 rows.par_sort_by(cmp);

@@ -596,4 +596,45 @@ pub fn sort_order(keys: &[SortKey], a: &[Value], b: &[Value]) -> (o: Ordering)
     Ordering::Equal
 }
 
+/// `sort_order`'s precondition for every two of `rows`, checked at run
+/// time: every key's column is in every row.
+pub fn keys_fit(keys: &[SortKey], rows: &[Vec<Value>]) -> (b: bool)
+    ensures
+        b == (forall|r: int, i: int|
+            0 <= r < rows@.len() && 0 <= i < keys@.len() ==> #[trigger] keys@[i].col < (
+            #[trigger] rows@[r])@.len()),
+{
+    let mut r: usize = 0;
+    while r < rows.len()
+        invariant
+            r <= rows@.len(),
+            forall|q: int, i: int|
+                0 <= q < r && 0 <= i < keys@.len() ==> #[trigger] keys@[i].col < (
+                #[trigger] rows@[q])@.len(),
+        decreases rows@.len() - r,
+    {
+        let mut i: usize = 0;
+        while i < keys.len()
+            invariant
+                r < rows@.len(),
+                i <= keys@.len(),
+                forall|q: int, k: int|
+                    0 <= q < r && 0 <= k < keys@.len() ==> #[trigger] keys@[k].col < (
+                    #[trigger] rows@[q])@.len(),
+                forall|k: int| 0 <= k < i ==> #[trigger] keys@[k].col < rows@[r as int]@.len(),
+            decreases keys@.len() - i,
+        {
+            if keys[i].col >= rows[r].len() {
+                proof {
+                    assert(!(keys@[i as int].col < rows@[r as int]@.len()));
+                }
+                return false;
+            }
+            i += 1;
+        }
+        r += 1;
+    }
+    true
+}
+
 } // verus!

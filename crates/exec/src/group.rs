@@ -59,6 +59,33 @@ impl GroupAgg {
         &&& self.nkeys <= self.args@.len()
         &&& forall|i: int| 0 <= i < self.calls@.len() ==> call_wf(#[trigger] self.calls@[i], self.args@.len() as int)
     }
+
+    /// `wf`, checked at run time.
+    pub fn check_wf(&self) -> (b: bool)
+        ensures
+            b == self.wf(),
+    {
+        if self.nkeys > self.args.len() {
+            return false;
+        }
+        let mut i: usize = 0;
+        while i < self.calls.len()
+            invariant
+                i <= self.calls@.len(),
+                self.nkeys <= self.args@.len(),
+                forall|j: int| 0 <= j < i ==> call_wf(#[trigger] self.calls@[j], self.args@.len() as int),
+            decreases self.calls@.len() - i,
+        {
+            if let Some(k) = self.calls[i].arg {
+                if k >= self.args.len() {
+                    assert(!call_wf(self.calls@[i as int], self.args@.len() as int));
+                    return false;
+                }
+            }
+            i += 1;
+        }
+        true
+    }
 }
 
 // ===================================================================
@@ -2789,18 +2816,21 @@ fn combine(
 
 /// Aggregate a scan, with or without GROUP BY: morsels of `morsel` slices
 /// run in parallel and merge in scan order. Proven equal to the spec. The
-/// rows come in first-occurrence order of their groups.
+/// rows come in first-occurrence order of their groups. A plan that is not
+/// `wf` (an argument index out of range) is refused with `BadColumn`.
 pub fn group_agg_leaves(slices: &[LeafSlice], plan: &GroupAgg, morsel: usize) -> (r: Result<
     Vec<Vec<Value>>,
     EvalError,
 >)
     requires
         forall|i: int| 0 <= i < slices@.len() ==> (#[trigger] slices@[i]).wf(),
-        plan.wf(),
-        morsel > 0,
     ensures
-        rows_view(r) == group_agg_spec(plan.q(), leaf_rows(slices@)),
+        plan.wf() ==> rows_view(r) == group_agg_spec(plan.q(), leaf_rows(slices@)),
+        !plan.wf() ==> r matches Err(EvalError::BadColumn),
 {
+    if !plan.check_wf() {
+        return Err(EvalError::BadColumn);
+    }
     let nsets = nsets_for(&plan.calls);
     let total = count_rows(slices);
     if total.is_none() {
@@ -2859,17 +2889,18 @@ pub fn group_agg_leaves(slices: &[LeafSlice], plan: &GroupAgg, morsel: usize) ->
 
 /// Aggregate materialized rows, with or without GROUP BY: morsels of
 /// `morsel` rows run in parallel and merge in order. Proven equal to the
-/// spec.
+/// spec. A plan that is not `wf` is refused with `BadColumn`.
 pub fn group_agg_rows(rows: &[Vec<Value>], plan: &GroupAgg, morsel: usize) -> (r: Result<
     Vec<Vec<Value>>,
     EvalError,
 >)
-    requires
-        plan.wf(),
-        morsel > 0,
     ensures
-        rows_view(r) == group_agg_spec(plan.q(), vals_rows(rows@)),
+        plan.wf() ==> rows_view(r) == group_agg_spec(plan.q(), vals_rows(rows@)),
+        !plan.wf() ==> r matches Err(EvalError::BadColumn),
 {
+    if !plan.check_wf() {
+        return Err(EvalError::BadColumn);
+    }
     let nsets = nsets_for(&plan.calls);
     if rows.len() as u64 > i64::MAX as u64 {
         let t = match tbl_scan_rows(rows, plan, nsets) {

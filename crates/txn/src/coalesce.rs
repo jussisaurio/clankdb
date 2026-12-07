@@ -1,11 +1,13 @@
 //! Coalescing sorted write batches, and the algebra of `apply_ops`.
 //!
 //! * `coalesce`: a linear merge of two strictly sorted batches, the newer op
-//!   winning on equal keys, proven against the `ops_map` view.
+//!   winning on equal keys, proven against the `ops_map` view;
+//!   `coalesce_checked` checks its precondition first.
 //! * `lemma_apply_ops_map`: `apply_ops` on sorted sequences is
 //!   `apply_ops_map` on their map views.
 //! * `lemma_apply_coalesce`: applying two batches in sequence equals applying
 //!   any batch whose map view is their right-biased union.
+use crate::runs::ops_are_sorted;
 use clank_spec::*;
 use vstd::prelude::*;
 
@@ -793,6 +795,25 @@ pub fn coalesce(older: &[KeyOp], newer: &[KeyOp]) -> (r: Vec<KeyOp>)
         lemma_ops_map_is_kv(b);
     }
     out
+}
+
+/// `coalesce` behind the certifying check `ops_are_sorted`, which
+/// establishes its precondition: `None` when either batch is not strictly
+/// sorted. The glue calls this, so it has no precondition to meet.
+pub fn coalesce_checked(older: &[KeyOp], newer: &[KeyOp]) -> (r: Option<Vec<KeyOp>>)
+    ensures
+        r is Some <==> ops_sorted(ops_view(older@)) && ops_sorted(ops_view(newer@)),
+        r matches Some(v) ==> {
+            &&& ops_sorted(ops_view(v@))
+            &&& ops_map(ops_view(v@)) == ops_map(ops_view(older@)).union_prefer_right(
+                ops_map(ops_view(newer@)),
+            )
+        },
+{
+    if !ops_are_sorted(older) || !ops_are_sorted(newer) {
+        return None;
+    }
+    Some(coalesce(older, newer))
 }
 
 /// Applying two batches in sequence equals applying their coalescence:

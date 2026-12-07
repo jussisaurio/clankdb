@@ -35,6 +35,16 @@ the code exactly, so an addition is always a visible, reviewed line.
   verifier attribute, `assume`, `admit`, `unsafe`, function outside
   `verus!`, and public exec function without `ensures` in a verified crate,
   with a reason. Shrink this list; do not grow it to make a proof pass.
+* **Hypotheses** (`checks/hypotheses.txt`): every call from the glue (the
+  `clank` library and its bins) to a verified function with a `requires`,
+  with the clause and what covers it: a test, a run-time check, the
+  `ensures` that produced the argument, a type invariant (which the lint
+  checks), or a DESIGN.md section. Also the hypotheses of each top-level
+  theorem. Clippy finds the calls by type. Limits: a call in a
+  `macro_rules!` body is listed at the macro's definition; the tests and
+  unverified code in verified crates (listed in `checks/trust.txt`) are
+  out of scope; implicit calls cannot reach a `requires`. Remove a
+  precondition (a checked variant, a type invariant) before you list it.
 * **Suppressions** (`checks/allows.txt`): every `allow`/`expect` attribute.
   Fix the code instead of adding one.
 * **Effects** (`checks/effects.txt`, `clippy.toml`): file system, `Vfs`
@@ -50,6 +60,8 @@ the code exactly, so an addition is always a visible, reviewed line.
 * **Dependencies** (`checks/deps.txt`): the exact direct dependencies.
 * **Verified counts** (`checks/verified.txt`): equal to the Verus output and
   to the table in `DESIGN.md`.
+* **Citations**: each lemma, theorem and qualified lower-case name (such as
+  `Pool::fill`) that `DESIGN.md` cites in backticks exists in the code.
 * **Backlog** (`BACKLOG.md`): Now (at most 3, with `Owner:` and
   `Done when:`), Next (at most 7, ranked, with `Done when:`), Later (at most
   20).

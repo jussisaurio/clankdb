@@ -16,7 +16,7 @@ use crate::commit::{Ack, CommitJob, Ddl};
 use crate::error::Error;
 use crate::state::{apply_parts, DbState};
 use clank_spec::KeyOp;
-use clank_txn::{coalesce, validate_batch, History};
+use clank_txn::{coalesce_checked, validate_batch, History};
 use clank_wal::{encode_parts, parts_valid, LogOp, RecordPart};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -38,9 +38,10 @@ pub struct Built {
     /// Replies owed `Error::Conflict`.
     pub conflicts: Vec<Ack>,
     /// Applying the epoch failed: a page write failed (`Error::Io`), the
-    /// batch does not apply (a bug if validation is sound), or its record's
-    /// parts are not well-formed (a bug; nothing is logged). These replies
-    /// are owed the error, and the database must stop.
+    /// batch does not apply (a bug if validation is sound), its record's
+    /// parts are not well-formed (a bug; nothing is logged), or the epoch
+    /// numbers have run out. These replies are owed the error, and the
+    /// database must stop.
     pub failed: Option<(Error, Vec<Ack>)>,
     /// The record's parts. The commit lane frees them after it submits the
     /// record, so that the frees overlap the log write.
@@ -93,6 +94,7 @@ impl EpochBuilder {
         let mut acc: BTreeMap<u32, Vec<KeyOp>> = BTreeMap::new();
         let mut acks = Vec::new();
         let mut conflicts = Vec::new();
+        let mut unsorted = false;
         for ((ddl, tops, reply), ok) in rest.into_iter().zip(decided) {
             if !ok {
                 conflicts.push(reply);
@@ -109,7 +111,12 @@ impl EpochBuilder {
             }
             for (t, v) in tops {
                 match acc.get_mut(&t) {
-                    Some(prev) => *prev = coalesce(prev, &v),
+                    // `None` only for a batch that is not sorted, which
+                    // `into_ops` rules out.
+                    Some(prev) => match coalesce_checked(prev, &v) {
+                        Some(m) => *prev = m,
+                        None => unsorted = true,
+                    },
                     None => {
                         acc.insert(t, v);
                     },
@@ -120,6 +127,10 @@ impl EpochBuilder {
         flush(&mut acc, &mut parts);
         if acks.is_empty() {
             return Built { epoch: None, conflicts, failed: None, spent: Vec::new() };
+        }
+        if unsorted {
+            let e = Error::Corrupt("internal: unsorted write batch".to_owned());
+            return Built { epoch: None, conflicts, failed: Some((e, acks)), spent: Vec::new() };
         }
 
         // Verified check (`parts_wf`): replay's `into_parts` of the logged
@@ -151,11 +162,16 @@ impl EpochBuilder {
         if let Err(e) = applied {
             return Built { epoch: None, conflicts, failed: Some((e, acks)), spent: Vec::new() };
         }
+        // The verified history refuses the write set when its latest epoch
+        // is `u64::MAX`: the epoch numbers have run out.
+        let n = union.len();
+        if !self.history.push(union) {
+            let e = Error::Corrupt("epoch numbers exhausted".to_owned());
+            return Built { epoch: None, conflicts, failed: Some((e, acks)), spent: Vec::new() };
+        }
         next.epoch = epoch;
         self.head = Arc::new(next);
 
-        let n = union.len();
-        self.history.push(union);
         self.hist_sizes.push_back(n);
         self.hist_keys = self.hist_keys.saturating_add(n);
         self.prune();
