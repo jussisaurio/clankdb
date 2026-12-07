@@ -24,6 +24,9 @@
 //! * `join`: hash equi-join (proven equal to a nested-loop spec, and key
 //!   extraction proven to refine the whole-ON reference join), DISTINCT, and
 //!   the static totality check used for predicate pushdown (proven sound).
+//! * `morsel`: morsel-parallel SELECT (the scan, WHERE and projection over
+//!   materialized rows, the join probe), each proven equal to its
+//!   sequential spec, errors included.
 // Verus-friendly idioms that clippy flags: an explicit `match` instead of
 // `matches!`/`Option::map`, `x = x + 1`, `&Vec` parameters (their view is
 // what the specs talk about).
@@ -39,6 +42,7 @@ pub mod expr;
 pub mod group;
 pub mod join;
 pub mod keyrange;
+pub mod morsel;
 pub mod order;
 pub mod par;
 pub mod scalar;
@@ -49,6 +53,7 @@ pub use expr::*;
 pub use group::*;
 pub use join::*;
 pub use keyrange::*;
+pub use morsel::*;
 pub use order::*;
 pub use par::*;
 pub use scalar::*;

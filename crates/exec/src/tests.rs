@@ -240,6 +240,18 @@ fn plan(pred: Option<Expr>, proj: Vec<Expr>, limit: Option<u64>) -> SelectPlan {
     SelectPlan { pred, proj, limit }
 }
 
+/// WHERE over one row, as `pred_holds`: NULL drops the row.
+fn holds(pred: &Option<Expr>, row: &[Value]) -> Result<bool, EvalError> {
+    match pred {
+        None => Ok(true),
+        Some(e) => match eval_row(e, row)? {
+            Value::Bool(b) => Ok(b),
+            Value::Null => Ok(false),
+            _ => Err(EvalError::TypeMismatch),
+        },
+    }
+}
+
 /// Reference implementation: a direct transcription of `select_spec` over
 /// materialized rows.
 fn select_ref(slices: &[LeafSlice], p: &SelectPlan) -> Result<Vec<Vec<Value>>, EvalError> {
@@ -255,15 +267,7 @@ fn select_ref(slices: &[LeafSlice], p: &SelectPlan) -> Result<Vec<Vec<Value>>, E
         if left == Some(0) {
             break;
         }
-        let keep = match &p.pred {
-            None => true,
-            Some(e) => match eval_row(e, &row)? {
-                Value::Bool(b) => b,
-                Value::Null => false,
-                _ => return Err(EvalError::TypeMismatch),
-            },
-        };
-        if keep {
+        if holds(&p.pred, &row)? {
             let mut o = Vec::new();
             for e in &p.proj {
                 o.push(eval_row(e, &row)?);
@@ -275,6 +279,21 @@ fn select_ref(slices: &[LeafSlice], p: &SelectPlan) -> Result<Vec<Vec<Value>>, E
         }
     }
     Ok(out)
+}
+
+/// Slices over two leaves, with empty slices between: keys 3..17, 40..50
+/// and 100..140.
+fn mixed_slices() -> Vec<LeafSlice> {
+    let a = leaf(&(0..50).collect::<Vec<_>>());
+    let b = leaf(&(100..140).collect::<Vec<_>>());
+    let empty = leaf(&[]);
+    vec![
+        LeafSlice { leaf: a.clone(), start: 3, end: 17 },
+        LeafSlice { leaf: empty, start: 0, end: 0 },
+        LeafSlice { leaf: a.clone(), start: 30, end: 30 },
+        LeafSlice { leaf: a, start: 40, end: 50 },
+        whole(&b),
+    ]
 }
 
 #[test]
@@ -347,16 +366,7 @@ fn select_errors() {
 #[test]
 fn select_multi_slice_matches_reference() {
     use BinOp::*;
-    let a = leaf(&(0..50).collect::<Vec<_>>());
-    let b = leaf(&(100..140).collect::<Vec<_>>());
-    let empty = leaf(&[]);
-    let slices = vec![
-        LeafSlice { leaf: a.clone(), start: 3, end: 17 },
-        LeafSlice { leaf: empty.clone(), start: 0, end: 0 },
-        LeafSlice { leaf: a.clone(), start: 30, end: 30 },
-        LeafSlice { leaf: a.clone(), start: 40, end: 50 },
-        whole(&b),
-    ];
+    let slices = mixed_slices();
     let preds = vec![
         None,
         Some(bin(Ne, col(2), int(2))),
@@ -547,16 +557,7 @@ fn group_ref(rows: &[Vec<Value>], q: &GroupAgg) -> Result<Vec<Vec<Value>>, EvalE
 fn group_agg_morsels_agree() {
     use AggFn::*;
     use BinOp::*;
-    let a = leaf(&(0..50).collect::<Vec<_>>());
-    let b = leaf(&(100..140).collect::<Vec<_>>());
-    let empty = leaf(&[]);
-    let slices = vec![
-        LeafSlice { leaf: a.clone(), start: 3, end: 17 },
-        LeafSlice { leaf: empty.clone(), start: 0, end: 0 },
-        LeafSlice { leaf: a.clone(), start: 30, end: 30 },
-        LeafSlice { leaf: a.clone(), start: 40, end: 50 },
-        whole(&b),
-    ];
+    let slices = mixed_slices();
     let rows: Vec<Vec<Value>> = slices.iter().flat_map(|s| (s.start..s.end).map(|i| s.leaf.row(i).unwrap())).collect();
     let calls = |fs: &[(AggFn, Option<usize>, bool)]| {
         fs.iter().map(|&(f, arg, distinct)| AggCall { f, arg, distinct }).collect::<Vec<_>>()
@@ -648,6 +649,148 @@ fn group_agg_morsels_agree() {
     assert!(got.iter().all(|r| r[1] == Value::Int(7)), "{got:?}");
 }
 
+// ===================================================================
+// morsel-parallel SELECT
+// ===================================================================
+
+/// Morsel sizes for `n` inputs: every size up to `n + 1`, and a large one.
+fn morsels(n: usize) -> impl Iterator<Item = usize> {
+    (1..=n + 1).chain([1000])
+}
+
+/// The projection list over the first `limit` rows, as `sel_rows`.
+fn project_ref(rows: &[Vec<Value>], proj: &[Expr], limit: Option<u64>) -> Result<Vec<Vec<Value>>, EvalError> {
+    let n = limit.map_or(rows.len(), |l| rows.len().min(usize::try_from(l).unwrap_or(usize::MAX)));
+    rows[..n].iter().map(|r| proj.iter().map(|e| eval_row(e, r)).collect()).collect()
+}
+
+/// The rows WHERE holds on, as `filter_spec`.
+fn filter_ref(rows: &[Vec<Value>], pred: &Option<Expr>) -> Result<Vec<Vec<Value>>, EvalError> {
+    let mut out = Vec::new();
+    for r in rows {
+        if holds(pred, r)? {
+            out.push(r.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// `(k < at) OR ("r<k>" + 1)`: TypeMismatch on every row from `k = at` on.
+fn fails_from(at: i64) -> Expr {
+    use BinOp::*;
+    bin(Or, bin(Lt, col(0), int(at)), bin(Add, col(1), int(1)))
+}
+
+/// `100 / (k - at) > -1000`: DivByZero on the row `k = at`.
+fn fails_at(at: i64) -> Expr {
+    use BinOp::*;
+    bin(Gt, bin(Div, int(100), bin(Sub, col(0), int(at))), int(-1000))
+}
+
+/// Every morsel split gives the reference result. When several morsels
+/// fail, the first error in scan order wins.
+#[test]
+fn select_morsels_agree() {
+    use BinOp::*;
+    let slices = mixed_slices();
+    // 100 / c fails at k = 4 (c = 0), in the first slice.
+    let div = || bin(Div, int(100), col(2));
+    let preds = vec![None, Some(bin(Ne, col(2), int(2))), Some(boolean(false)), Some(null()), Some(fails_from(120))];
+    let projs = vec![vec![], vec![col(0), col(1)], vec![col(0), div()]];
+    for pred in &preds {
+        for proj in &projs {
+            for limit in [None, Some(0), Some(3), Some(1000)] {
+                let p = plan(pred.clone(), proj.clone(), limit);
+                let want = select_ref(&slices, &p);
+                for m in morsels(slices.len()) {
+                    assert_eq!(select_morsels(&slices, &p, m, Global), want, "m={m} {pred:?} {proj:?} {limit:?}");
+                }
+            }
+        }
+    }
+    // The first slice fails with DivByZero, the last with TypeMismatch.
+    let p = plan(Some(fails_from(120)), vec![div()], None);
+    assert_eq!(select_ref(&slices, &p), Err(EvalError::DivByZero));
+    let p = plan(Some(fails_from(120)), vec![col(0)], None);
+    assert_eq!(select_ref(&slices, &p), Err(EvalError::TypeMismatch));
+}
+
+#[test]
+fn project_morsels_agree() {
+    use BinOp::*;
+    let rows = sample_rows(&(0..60).collect::<Vec<_>>());
+    // Rows 30 to 59 fail with TypeMismatch, but row 41 fails first with
+    // DivByZero: a later morsel reports a different error.
+    let projs = vec![vec![], vec![col(1), bin(Mul, col(0), col(2))], vec![fails_at(41), fails_from(30)]];
+    for proj in &projs {
+        for limit in [None, Some(0), Some(1), Some(30), Some(31), Some(59), Some(1000)] {
+            let want = project_ref(&rows, proj, limit);
+            for m in morsels(rows.len()) {
+                assert_eq!(project_morsels(&rows, proj, limit, m, Global), want, "m={m} {proj:?} {limit:?}");
+            }
+        }
+    }
+    assert_eq!(project_ref(&rows, &projs[2], None), Err(EvalError::TypeMismatch));
+    assert_eq!(project_ref(&rows, &projs[2], Some(30)).map(|r| r.len()), Ok(30));
+}
+
+#[test]
+fn filter_morsels_agree() {
+    use BinOp::*;
+    let rows = sample_rows(&(0..60).collect::<Vec<_>>());
+    let preds = vec![
+        None,
+        Some(boolean(false)),
+        Some(boolean(true)),
+        Some(null()),
+        Some(bin(Ne, col(2), int(2))),
+        Some(un(UnOp::IsNull, col(2))),
+        // TypeMismatch from row 30 on; DivByZero at row 41.
+        Some(bin(And, fails_at(41), fails_from(30))),
+        Some(fails_from(59)),
+    ];
+    for pred in &preds {
+        let want = filter_ref(&rows, pred);
+        for m in morsels(rows.len()) {
+            assert_eq!(filter_morsels(rows.clone(), pred, m, Global), want, "m={m} {pred:?}");
+        }
+    }
+    assert_eq!(filter_ref(&rows, &preds[6]), Err(EvalError::TypeMismatch));
+    assert_eq!(filter_ref(&rows, &preds[5]).map(|r| r.len()), Ok(12));
+}
+
+/// Every split of the left rows into morsels gives the sequential join.
+#[test]
+fn join_morsels_agree() {
+    let left = sample_rows(&(0..40).collect::<Vec<_>>());
+    let right = sample_rows(&(0..12).collect::<Vec<_>>());
+    // Over `left ++ right`. With key c, left row 26 (c = 2) is the first
+    // row from 26 on with a match: TypeMismatch. Row 31 (c = 3) fails with
+    // DivByZero.
+    let late = bin(BinOp::And, fails_at(31), fails_from(26));
+    let residuals = [None, Some(bin(BinOp::Lt, col(0), col(3))), Some(null()), Some(late)];
+    for (ri, residual) in residuals.iter().enumerate() {
+        for left_outer in [false, true] {
+            for keys in [vec![], vec![2], vec![2, 0]] {
+                let jp = JoinPlan {
+                    left_keys: keys.clone(),
+                    right_keys: keys.clone(),
+                    residual: residual.clone(),
+                    left_outer,
+                    right_width: 3,
+                };
+                let want = hash_join(&left, &right, &jp, Global);
+                for m in morsels(left.len()) {
+                    assert_eq!(join_morsels(&left, &right, &jp, m, Global), want, "m={m} {jp:?}");
+                }
+                if ri == 3 && keys == [2] {
+                    assert_eq!(want, Err(EvalError::TypeMismatch));
+                }
+            }
+        }
+    }
+}
+
 /// A meter that refuses charges above `cap` bytes in total.
 struct Cap {
     cap: usize,
@@ -681,6 +824,12 @@ fn metered_kernels_fail_cleanly() {
     let want = select(&slices, &p, Global).unwrap();
     let want_d = distinct_rows(select(&slices, &pd, Global).unwrap(), Global).unwrap();
     let want_j = hash_join(&rows[..12], &rows, &jp, Global).unwrap();
+    let sliced: Vec<LeafSlice> =
+        (0..15).map(|i| LeafSlice { leaf: l.clone(), start: i * 20, end: i * 20 + 20 }).collect();
+    let proj = vec![col(0), bin(Mul, col(2), int(2))];
+    let fp = Some(bin(Ne, col(2), int(3)));
+    let want_p = project_ref(&rows, &proj, None).unwrap();
+    let want_f = filter_ref(&rows, &fp).unwrap();
     let (mut ok, mut oom) = (0, 0);
     for cap in (0..40_000).step_by(211) {
         let m = Cap { cap, used: std::sync::atomic::AtomicUsize::new(0) };
@@ -689,6 +838,19 @@ fn metered_kernels_fail_cleanly() {
             select(&slices, &p, a).map(|r| assert_eq!(r[..], want[..])),
             select(&slices, &pd, a).and_then(|r| distinct_rows(r, a)).map(|r| assert_eq!(r[..], want_d[..])),
             hash_join(&rows[..12], &rows, &jp, a).map(|r| assert_eq!(r[..], want_j[..])),
+            select_morsels(&sliced, &p, 4, a).map(|r| assert_eq!(r[..], want[..])),
+            project_morsels(&rows, &proj, None, 13, a).map(|r| assert_eq!(r[..], want_p[..])),
+            join_morsels(&rows[..12], &rows, &jp, 5, a).map(|r| assert_eq!(r[..], want_j[..])),
+            {
+                let mut v = Vec::new_in(a);
+                v.try_reserve_exact(rows.len())
+                    .map_err(|_| EvalError::OutOfMemory)
+                    .and_then(|()| {
+                        v.extend(rows.iter().cloned());
+                        filter_morsels(v, &fp, 17, a)
+                    })
+                    .map(|r| assert_eq!(r[..], want_f[..]))
+            },
         ];
         for r in rs {
             match r {

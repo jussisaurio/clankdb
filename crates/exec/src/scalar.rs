@@ -10,11 +10,13 @@
 //!   `agg_spec(f_i, column_i)`, the aggregate of its argument over the rows
 //!   that pass WHERE.
 //! * `leaf_rows` / `vals_rows`: the rows of a scan and of materialized rows.
-//!   `morsel_bounds` cuts them into morsels; `count_rows` checks the
-//!   capacity bound.
+//!   `morsel_bounds` (and `morsel_bounds_in`, drawn from an allocator)
+//!   cuts them into morsels; `count_rows` checks the capacity bound.
 use crate::agg::*;
 use crate::expr::*;
+use clank_spec::try_push;
 use clank_store::*;
+use std::alloc::Allocator;
 use vstd::prelude::*;
 
 verus! {
@@ -379,6 +381,47 @@ pub fn morsel_bounds(n: usize, m: usize) -> (b: Vec<(usize, usize)>)
         lo = hi;
     }
     b
+}
+
+/// Cut `0..n` into ranges of at most `m`, drawn from `alloc`.
+pub fn morsel_bounds_in<A: Allocator>(n: usize, m: usize, alloc: A) -> (r: Result<
+    Vec<(usize, usize), A>,
+    EvalError,
+>)
+    requires
+        m > 0,
+    ensures
+        r matches Ok(b) ==> bounds_ok(b@, n as int),
+        r matches Err(e) ==> e == EvalError::OutOfMemory,
+{
+    let mut b: Vec<(usize, usize), A> = Vec::new_in(alloc);
+    let mut lo: usize = 0;
+    while lo < n
+        invariant
+            lo <= n,
+            m > 0,
+            forall|i: int| 0 <= i < b@.len() ==> (#[trigger] b@[i]).0 <= b@[i].1 <= lo,
+            forall|i: int| 0 <= i < b@.len() ==> #[trigger] bstart(b@, i) == b@[i].0,
+            bstart(b@, b@.len() as int) == lo,
+        decreases n - lo,
+    {
+        let hi = if n - lo > m {
+            lo + m
+        } else {
+            n
+        };
+        let ghost old_b = b@;
+        if try_push(&mut b, (lo, hi)).is_err() {
+            return Err(EvalError::OutOfMemory);
+        }
+        assert forall|i: int| 0 <= i < b@.len() implies #[trigger] bstart(b@, i) == b@[i].0 by {
+            if i < old_b.len() {
+                assert(bstart(old_b, i) == old_b[i].0);
+            }
+        }
+        lo = hi;
+    }
+    Ok(b)
 }
 
 /// Concatenation of a sequence of row sequences.
