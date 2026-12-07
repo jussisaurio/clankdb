@@ -17,6 +17,18 @@ pruning), each proven to keep the meaning; and a proof that the executor
 refines it. This takes in the planner obligations of
 `theorem_planner_join_refines`.
 
+Done so far: the rewrites, each proven (`clank_spec::rewrite`,
+`clank_spec::congr`), and `Planned` in `crates/exec/src/lplan.rs`, which
+only `Planned::apply` changes. No glue calls them yet, and `run` does not
+go through a plan.
+
+Open: the evaluator in `crates/exec/src/expr.rs` returns the first error
+from the left, so `x AND FALSE` with a failing `x` is an error, where the
+spec (`and`) gives FALSE. Make the executor absorb as the spec does (a
+failing side is decided by the other side being FALSE, or TRUE for OR);
+this costs nothing on the paths that do not fail, and it is what lets
+the planner reorder conjuncts.
+
 Builds: DESIGN.md, The storage and query cores, Q1 (values and errors) and Q2 (plans and rewrites).
 Area: query
 Done when: the planner chooses the join order and build side and pushes
