@@ -766,10 +766,10 @@ Run `cargo verus verify` in a crate directory (Verus at
 
 ## Deterministic checks
 
-`cargo xtask lint | verify | test | all` (commands in CLAUDE.md). The rules
-are data in `checks/`. A rule fails when the code and its list differ in
-either direction, so each list is exact and every addition is a reviewed
-line:
+`cargo xtask lint | verify | test | all` (commands in CLAUDE.md), and
+`cargo xtask perf | bench` (Benchmarks). The rules are data in `checks/`.
+A rule fails when the code and its list differ in either direction, so
+each list is exact and every addition is a reviewed line:
 
 * `trust.txt`: everything Verus trusts in a verified crate (trusted
   verifier attributes, `assume`, `admit`, `unsafe`, functions outside
@@ -807,61 +807,151 @@ line:
 * Citations: each lemma, theorem and qualified lower-case name (such as
   `Pool::fill`) that DESIGN.md cites in backticks names code that exists.
 * The shape of BACKLOG.md (Now, Next, Later, with limits).
+* `perf.txt`: the instruction and allocation counts of the performance
+  gate (see Benchmarks). The lint checks only that it lists exactly the
+  bench's workloads; `cargo xtask perf` runs the gate, in Docker.
+* The benchmark table under Benchmarks is the one
+  `crates/bench/results.json` gives.
 
 Also: rustfmt, and clippy with warnings as errors. CI
 (`.github/workflows/ci.yml`) and the git hooks in `.githooks` run them.
 
 ## Benchmarks
 
-`cargo run --release --bin clank-bench -- --rows 1000000 --threads 8`
-on an Apple M4 Pro (14 cores). Both databases fully durable: ClankDB uses
-F_FULLFSYNC per group commit; SQLite runs WAL with `synchronous=FULL`,
-`fullfsync=ON`. Both hold all data in memory: SQLite gets a 1 GB page
-cache, and ClankDB's buffer pool holds all leaves. Memory use is not
-measured. Four runs; each column is the median over the runs, and the
-ratio column is the median of the per-run ratios with their range (more
-than 1 means ClankDB is better).
+Each workload is measured against the fastest in-process engine for it.
+`clank-bench` (the `crates/bench` crate) runs every workload on ClankDB,
+SQLite (through `rusqlite`) and DuckDB (through the `duckdb` crate), all
+three in process and built from bundled source, and checks that they
+give the same answers. `cargo xtask bench` runs it at full size and
+writes `crates/bench/results.json`. The table below is generated from
+that file, and `cargo xtask lint` fails if they differ.
 
-| workload (1M rows)                 | ClankDB        | SQLite        | ratio              |
-|------------------------------------|----------------|---------------|--------------------|
-| bulk load (one transaction)        | 4.59M rows/s   | 3.69M rows/s  | 1.25× (1.23–1.40)  |
-| bulk load + checkpoint             | 2.73M rows/s   | 3.69M rows/s  | 0.75× (0.72–0.84)  |
-| point lookup, 1 thread             | 1.23M q/s      | 1.03M q/s     | 1.24× (0.82–1.27)  |
-| point lookup, 8 threads            | 7.45M q/s      | 828K q/s      | 8.90× (8.27–10.78) |
-| range sum (100 rows)               | 471K q/s       | 362K q/s      | 1.30× (1.27–1.36)  |
-| scan + filter + aggregate          | 370M rows/s    | 38.3M rows/s  | 9.68× (9.16–10.40) |
-| GROUP BY (1000 groups)             | 24.1M rows/s   | 2.92M rows/s  | 8.32× (7.56–9.35)  |
-| durable 1-row commits, 1 thread    | 239 commits/s  | 244 commits/s | 0.97× (0.88–1.02)  |
-| durable 1-row commits, 8 threads   | 965 commits/s  | 233 commits/s | 4.18× (4.12–4.21)  |
-| close, reopen, first query         | 228 ms         | 18.6 ms       | 0.08× (0.07–0.10)  |
+The workloads are in `crates/bench/src/bin/clank-bench/workloads.rs`.
+Each TPC-style workload says there how it differs from the real one. The
+SQL stays inside what ClankDB implements: INTEGER-family and TEXT
+columns, count, sum, min and max, and single-column primary keys.
 
-What the numbers say:
-* A single durable commit costs one fsync on both sides. ClankDB wins
-  with concurrent writers only because group commit shares one fsync.
-* SQLite's checkpoint runs inside its commit (WAL auto-checkpoint), so
-  its two load rows are the same. ClankDB's checkpoint writes a full image
-  of the database: about 0.15 s, two thirds of the load time, whatever
-  changed. In a profile, about 70% of it builds the 68 MB image on one
-  thread (each row is copied out of its leaf, encoded and freed); the
-  rest writes and syncs the files.
-* Reopen is 10 to 14 times slower: ClankDB decodes the whole checkpoint
-  and rebuilds the tree before the first query. In a profile, decoding
-  rows and freeing them is about 60% of open, and its fsyncs about 20%.
-  Shadow-paging checkpoints (BACKLOG.md) open without loading the data.
-* Read-only analytics (scan, GROUP BY, parallel lookups) is where the
-  morsel-parallel engine is far ahead. A repeated query reuses its cached
-  plan (see Plans), so a point lookup on one thread is ahead too, except
-  in one of the four runs (862K q/s, 0.82×).
+* Micro, on one table of `rows` rows: bulk load, checkpoint, point
+  lookups, 100-row range sums, a scan with a filter and an aggregate,
+  GROUP BY over 1000 groups, durable 1-row commits, and close, reopen
+  and first query.
+* TPC-H-style Q1, Q6 and Q3. Money is integer cents, discount and tax are
+  integer percents, and dates are integer days since 1992-01-01. Q1
+  returns sums and counts without its three averages. Q3 adds
+  `l_orderkey` to its ORDER BY, so that ties have one answer. `lineitem`
+  has a surrogate key, the tables have only the columns the queries
+  read, and the data is uniform random, not dbgen's.
+* YCSB-style A (50% updates), B (5% updates), C (reads only) and E (95%
+  short scans, 5% inserts), on ten 100-byte text fields per record. The
+  keys are scrambled zipfian (constant 0.99), as integers instead of
+  `user<hash>` strings.
+* TPC-C-style: New-Order and Payment, half each, one home warehouse per
+  thread. There are no other transactions, no remote warehouses or
+  customers, no customers by last name and no 1% rollback; there are 10
+  times fewer items and customers, no think time, and composite keys are
+  encoded in one integer.
+* ClickBench, as Turso runs it in its CI: the first 1M lines of
+  ClickBench's `hits.csv` (999 977 records), with ClickBench's SQLite
+  schema and queries (DuckDB runs its own). ClankDB's schema stores the
+  Date, TIMESTAMP, CHAR and VARCHAR columns as TEXT and has no composite
+  primary key. The 15 queries that ClankDB cannot run are reported as
+  unsupported (BACKLOG.md, ClickBench SQL). Each ClankDB result must
+  equal SQLite's, row for row. The exceptions are the 7 queries whose
+  answer is not unique on this data (ties under ORDER BY ... LIMIT, and
+  Q18, which has a LIMIT without ORDER BY); `clickbench::compare`
+  defines what a correct answer is for them. The source and license of
+  the query files are in `crates/bench/clickbench/NOTICE`.
 
-Against DuckDB (1.5.5, its command-line shell, one run on 2026-12-07 at
-20M rows of the same shape, while other builds ran on the machine; not
-yet part of the bench): scan + filter + aggregate took about 3.5 ms
-(about 5.7B rows/s, 17 times ClankDB's 335M), and the GROUP BY about
-15 ms (about 1.3B rows/s, 55 times ClankDB's 23.7M). A point lookup
-through DuckDB's shell took 0.3 to 0.5 ms, where ClankDB serves 639K per
-second on one thread. ClankDB interprets each row as `Value`s; DuckDB
-runs vectorized kernels over typed columns. BACKLOG.md's scoreboard and
-vectorized-execution items close this.
+All three engines are durable at each commit and hold the data in memory
+(the bench's `main.rs` gives the settings). Wall time comes from one run
+on a machine that other jobs share, so it is provisional. A ratio is
+ClankDB against that engine: more than 1 means ClankDB is better.
+
+<!-- bench:begin: generated by `cargo xtask bench` from crates/bench/results.json -->
+Results of `cargo xtask bench` (2026-12-07, Apple M4 Pro, 14 cores, 48 GB, macos aarch64): ClankDB 0.1.0 (04d2e58-dirty), SQLite 3.54.1, DuckDB v2.0.1. 1 000 000 rows, T = 8 threads, sync `full`. Wall time on a machine that other jobs shared while this ran: provisional. Ratios are ClankDB against each engine; more than 1 means ClankDB is better.
+
+| workload | unit | ClankDB | SQLite | DuckDB | vs SQLite | vs DuckDB |
+|---|---|---|---|---|---|---|
+| bulk load, one transaction | rows/s | 3.87M | 3.28M | 1.23M | 1.18× | 3.15× |
+| checkpoint after the load | ms | 162 | 0.67 | 18.9 | 0.00× | 0.12× |
+| point lookup, 1 thread | q/s | 1.26M | 875K | 3.14K | 1.44× | 401× |
+| point lookup, T threads | q/s | 7.23M | 765K | 18.1K | 9.45× | 399× |
+| range sum (100 rows) | q/s | 503K | 336K | 927 | 1.50× | 543× |
+| scan + filter + aggregate | ms | 2.42 | 25.6 | 1.52 | 10.6× | 0.63× |
+| GROUP BY (1000 groups) | ms | 41.2 | 306 | 6.62 | 7.43× | 0.16× |
+| durable 1-row commits, 1 thread | commits/s | 205 | 231 | 172 | 0.89× | 1.19× |
+| durable 1-row commits, T threads | commits/s | 926 | 217 | 208 | 4.27× | 4.45× |
+| close, reopen, first query | ms | 223 | 0.54 | 32.7 | 0.00× | 0.15× |
+| TPC-H-style Q1 | ms | 72.9 | 1.72K | 22.7 | 23.6× | 0.31× |
+| TPC-H-style Q6 | ms | 21.9 | 150 | 6.15 | 6.85× | 0.28× |
+| TPC-H-style Q3 | ms | 489 | 230 | 21.3 | 0.47× | 0.04× |
+| YCSB-style A (50% updates), T threads | ops/s | 1.82K | 439 | 475 | 4.15× | 3.83× |
+| YCSB-style B (5% updates), T threads | ops/s | 17.7K | 4.35K | 3.01K | 4.07× | 5.88× |
+| YCSB-style C (reads), T threads | ops/s | 3.13M | 665K | 6.74K | 4.71× | 464× |
+| YCSB-style E (short scans), T threads | ops/s | 19.5K | 3.76K | 1.15K | 5.19× | 17.0× |
+| TPC-C-style New-Order + Payment, T threads | txn/s | 918 | 213 | 221 | 4.31× | 4.15× |
+| ClickBench load (999 977 rows) | s | 14.4 | 13.3 | 13.9 | 0.92× | 0.96× |
+| ClickBench, sum of the 28 queries all three run | ms | 1.27K | 4.46K | 225 | 3.51× | 0.18× |
+
+ClickBench: ClankDB runs 28 of 43 queries, each with the same result as SQLite's (`clickbench::compare`). Over the 28 queries all three engines run, the geometric mean of the per-query ratios is 6.95× against SQLite and 0.38× against DuckDB. Per-query times are in `crates/bench/results.json`.
+<!-- bench:end -->
+
+What the numbers say (one run; each gap is a backlog item):
+
+* Against SQLite, ClankDB is ahead on every workload except four. A
+  checkpoint after the load (162 ms against under 1 ms) and close, reopen
+  and first query (223 ms against 0.5 ms) are slow because a checkpoint
+  writes the whole table and an open reads it all back (Shadow-paging
+  checkpoints). TPC-H-style Q3, a join of three tables, is at 0.47×
+  (Faster joins). A durable commit on one thread is at 0.89×, because
+  each one waits for its own sync (Pipelined commits). The ClickBench load
+  is within 10% of both engines.
+* Against DuckDB, ClankDB is ahead on point reads, range sums, short
+  scans and every write mix (YCSB-style A, B and E, TPC-C-style, commits
+  from 8 threads). It is behind on analytics: scan + filter + aggregate
+  at 0.63×, GROUP BY at 0.16×, TPC-H-style Q1 and Q6 at about 0.3×, Q3
+  at 0.04×, and ClickBench at 0.18× in sum and 0.38× in geometric mean
+  (Vectorized execution, Compressed leaves, Faster joins).
+* The three engines are equally durable: under `--sync full` each commit
+  waits for F_FULLFSYNC on macOS. DuckDB's default sync is fsync, which
+  on macOS does not flush the drive's cache. With that default, DuckDB
+  made 1.6K commits per second on one thread instead of 172, so the bench
+  sets its `fsync_mode` to FULL.
+
+### The performance gate
+
+Wall time on shared machines changes by more than the regressions the
+gate must find, so the gate counts instructions and allocations instead.
+`cargo xtask perf` builds the bench in the Docker image that
+`crates/bench/Dockerfile` defines, and runs each workload of the bench's
+`perf` module under Callgrind, at a small fixed size (20 000 rows, 2 000
+TPC-H orders, 5 000 YCSB records and 1 000 operations, 100 TPC-C
+transactions), on one thread, with fixed seeds. Callgrind counts only
+the workload's region function (`--toggle-collect` on one
+`#[inline(never)]` function per workload), so the setup is not counted.
+Per workload, `checks/perf.txt` holds two counts:
+
+* instructions: Callgrind's total (`Ir`) in the region;
+* allocations: the calls into glibc's allocation functions (`malloc`,
+  `calloc`, `realloc`, `posix_memalign` and the other aligned forms) from
+  code outside them, in the region. No counting allocator is installed.
+
+The gate fails when an instruction count rises more than 1% above its
+line, or an allocation count rises at all. `--bless` writes decreases;
+an intended rise is a hand edit of the line, reviewed like any other.
+The CI job `perf` runs the same command on an arm64 runner (the
+architecture of Docker on Apple silicon) and uploads the Callgrind files,
+whose per-function self costs show where a rise comes from.
+
+The counts repeat exactly from run to run. ClankDB runs in simulation
+mode (no background threads), the workloads draw from seeded generators,
+`fixed-random.so` (in `LD_PRELOAD`) fixes the seeds of the standard
+library's HashMap hashing, and `glibc.cpu.name=generic` stops glibc from
+choosing string routines by host CPU. The image pins the base image by
+digest, Valgrind and glibc by version, and the Rust toolchain through
+`rust-toolchain.toml`. The 1% is for what can still differ between hosts
+(Valgrind passes some CPU details through); allocations do not depend on
+the CPU, so they have no tolerance.
 
 ## Trust ledger
 

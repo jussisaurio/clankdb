@@ -55,6 +55,7 @@ fails when it differs.
 | `crates/exec`    | expressions, scans, key ranges, joins, aggregation, sort   | yes       |
 | `crates/clank`   | SQL front end, planner, drivers for the machines, VFS      | no (glue) |
 | `crates/xtask`   | `cargo xtask`: lint, verify, test                          | no (tool) |
+| `crates/bench`   | scoreboard against SQLite and DuckDB, performance gate     | no (tool) |
 
 ## Usage
 
@@ -76,7 +77,8 @@ cargo xtask verify    # Verus on each verified crate
 cargo xtask test      # release tests: unit, crash, concurrency, differential
 CLANK_CRASH_SEEDS=2000 CLANK_DIFF_SEEDS=2000 cargo xtask test
 cargo xtask all       # lint, verify, test
-cargo run --release --bin clank-bench -- --rows 1000000 --threads 8
+cargo xtask bench     # ClankDB, SQLite and DuckDB; writes crates/bench/results.json
+cargo xtask perf      # instruction and allocation gate (Docker), checks/perf.txt
 ```
 
 Verus is found through `$VERUS_HOME`, or else `~/.local/verus/verus-*`.

@@ -13,8 +13,12 @@ clank | normal | clank-store
 clank | normal | clank-txn
 clank | normal | clank-wal
 clank | normal | rayon
-clank | normal | rusqlite
 clank | normal | sqlparser
+clank-bench | normal | clank
+clank-bench | normal | duckdb
+clank-bench | normal | rayon
+clank-bench | normal | rusqlite
+clank-bench | normal | serde_json
 clank-durable | normal | clank-wal
 clank-durable | normal | vstd
 clank-exec | normal | clank-spec

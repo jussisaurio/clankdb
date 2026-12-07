@@ -12,10 +12,6 @@ path = "src/lib.rs"
 name = "clank"
 path = "src/main.rs"
 
-[[bin]]
-name = "clank-bench"
-path = "src/bin/bench.rs"
-
 [dependencies]
 clank-spec = { workspace = true }
 clank-store = { workspace = true }
@@ -26,11 +22,6 @@ clank-exec = { workspace = true }
 arc-swap = "1.9.5"
 rayon = "1.12.0"
 sqlparser = "0.64.0"
-rusqlite = { version = "0.43.0", features = ["bundled"], optional = true }
-
-[features]
-default = ["sqlite-bench"]
-sqlite-bench = ["dep:rusqlite"]
 
 [lints]
 workspace = true

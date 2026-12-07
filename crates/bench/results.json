@@ -1,0 +1,542 @@
+{
+  "clickbench": {
+    "load_s": {
+      "clank": 14.428,
+      "duckdb": 13.914,
+      "sqlite": 13.343
+    },
+    "per_query": [
+      {
+        "clank_ms": 0.740834,
+        "clank_result": "exact",
+        "duckdb_ms": 0.3725,
+        "q": 1,
+        "sqlite_ms": 0.418375
+      },
+      {
+        "clank_ms": 1.575667,
+        "clank_result": "exact",
+        "duckdb_ms": 1.448917,
+        "q": 2,
+        "sqlite_ms": 80.14475
+      },
+      {
+        "clank_ms": null,
+        "clank_result": "unsupported: AVG",
+        "duckdb_ms": 1.175333,
+        "q": 3,
+        "sqlite_ms": 72.570834
+      },
+      {
+        "clank_ms": null,
+        "clank_result": "unsupported: AVG",
+        "duckdb_ms": 1.2335,
+        "q": 4,
+        "sqlite_ms": 22.849167
+      },
+      {
+        "clank_ms": 9.762125,
+        "clank_result": "exact",
+        "duckdb_ms": 9.0595,
+        "q": 5,
+        "sqlite_ms": 59.441041999999996
+      },
+      {
+        "clank_ms": 7.708208,
+        "clank_result": "exact",
+        "duckdb_ms": 3.823875,
+        "q": 6,
+        "sqlite_ms": 197.714167
+      },
+      {
+        "clank_ms": 6.65475,
+        "clank_result": "exact",
+        "duckdb_ms": 0.547792,
+        "q": 7,
+        "sqlite_ms": 32.633708
+      },
+      {
+        "clank_ms": 1.6381670000000002,
+        "clank_result": "exact",
+        "duckdb_ms": 2.17525,
+        "q": 8,
+        "sqlite_ms": 84.06875
+      },
+      {
+        "clank_ms": 20.200875,
+        "clank_result": "exact",
+        "duckdb_ms": 10.185209,
+        "q": 9,
+        "sqlite_ms": 199.99741600000002
+      },
+      {
+        "clank_ms": null,
+        "clank_result": "unsupported: AVG",
+        "duckdb_ms": 16.796917,
+        "q": 10,
+        "sqlite_ms": 225.906209
+      },
+      {
+        "clank_ms": 2.438542,
+        "clank_result": "equal up to ties",
+        "duckdb_ms": 5.472834000000001,
+        "q": 11,
+        "sqlite_ms": 90.631167
+      },
+      {
+        "clank_ms": 2.578166,
+        "clank_result": "exact",
+        "duckdb_ms": 5.4915,
+        "q": 12,
+        "sqlite_ms": 91.150334
+      },
+      {
+        "clank_ms": 14.797041,
+        "clank_result": "exact",
+        "duckdb_ms": 5.269916,
+        "q": 13,
+        "sqlite_ms": 103.803041
+      },
+      {
+        "clank_ms": 22.456917,
+        "clank_result": "exact",
+        "duckdb_ms": 7.953040999999999,
+        "q": 14,
+        "sqlite_ms": 105.256875
+      },
+      {
+        "clank_ms": 15.892875,
+        "clank_result": "exact",
+        "duckdb_ms": 5.970958,
+        "q": 15,
+        "sqlite_ms": 110.922209
+      },
+      {
+        "clank_ms": 24.736459,
+        "clank_result": "exact",
+        "duckdb_ms": 8.776000000000002,
+        "q": 16,
+        "sqlite_ms": 85.64120899999999
+      },
+      {
+        "clank_ms": 38.22225,
+        "clank_result": "exact",
+        "duckdb_ms": 11.301084,
+        "q": 17,
+        "sqlite_ms": 209.073583
+      },
+      {
+        "clank_ms": 34.55325,
+        "clank_result": "exact",
+        "duckdb_ms": 10.509041999999999,
+        "q": 18,
+        "sqlite_ms": 174.965
+      },
+      {
+        "clank_ms": null,
+        "clank_result": "unsupported: strftime",
+        "duckdb_ms": 22.129541,
+        "q": 19,
+        "sqlite_ms": 414.180542
+      },
+      {
+        "clank_ms": 1.349834,
+        "clank_result": "exact",
+        "duckdb_ms": 1.79175,
+        "q": 20,
+        "sqlite_ms": 15.864916
+      },
+      {
+        "clank_ms": null,
+        "clank_result": "unsupported: LIKE",
+        "duckdb_ms": 8.34475,
+        "q": 21,
+        "sqlite_ms": 100.226708
+      },
+      {
+        "clank_ms": null,
+        "clank_result": "unsupported: LIKE",
+        "duckdb_ms": 6.026167,
+        "q": 22,
+        "sqlite_ms": 101.197833
+      },
+      {
+        "clank_ms": null,
+        "clank_result": "unsupported: LIKE",
+        "duckdb_ms": 10.494333999999998,
+        "q": 23,
+        "sqlite_ms": 116.028375
+      },
+      {
+        "clank_ms": null,
+        "clank_result": "unsupported: LIKE",
+        "duckdb_ms": 19.514875,
+        "q": 24,
+        "sqlite_ms": 118.75675
+      },
+      {
+        "clank_ms": 14.393834,
+        "clank_result": "exact",
+        "duckdb_ms": 2.2279999999999998,
+        "q": 25,
+        "sqlite_ms": 101.524166
+      },
+      {
+        "clank_ms": 10.317333,
+        "clank_result": "exact",
+        "duckdb_ms": 2.3870839999999998,
+        "q": 26,
+        "sqlite_ms": 111.379041
+      },
+      {
+        "clank_ms": 13.792375000000002,
+        "clank_result": "exact",
+        "duckdb_ms": 2.309458,
+        "q": 27,
+        "sqlite_ms": 96.793375
+      },
+      {
+        "clank_ms": null,
+        "clank_result": "unsupported: AVG, length",
+        "duckdb_ms": 8.013792,
+        "q": 28,
+        "sqlite_ms": 128.4525
+      },
+      {
+        "clank_ms": null,
+        "clank_result": "unsupported: IIF, SUBSTR, INSTR, length",
+        "duckdb_ms": 63.207708000000004,
+        "q": 29,
+        "sqlite_ms": 999.365541
+      },
+      {
+        "clank_ms": 83.755375,
+        "clank_result": "exact",
+        "duckdb_ms": 17.122584,
+        "q": 30,
+        "sqlite_ms": 674.6937079999999
+      },
+      {
+        "clank_ms": null,
+        "clank_result": "unsupported: AVG",
+        "duckdb_ms": 6.2521249999999995,
+        "q": 31,
+        "sqlite_ms": 99.93358300000001
+      },
+      {
+        "clank_ms": null,
+        "clank_result": "unsupported: AVG",
+        "duckdb_ms": 8.471667,
+        "q": 32,
+        "sqlite_ms": 100.097042
+      },
+      {
+        "clank_ms": null,
+        "clank_result": "unsupported: AVG",
+        "duckdb_ms": 30.195583000000003,
+        "q": 33,
+        "sqlite_ms": 411.1035
+      },
+      {
+        "clank_ms": 321.8745,
+        "clank_result": "exact",
+        "duckdb_ms": 25.832833,
+        "q": 34,
+        "sqlite_ms": 457.63966700000003
+      },
+      {
+        "clank_ms": 336.439916,
+        "clank_result": "exact",
+        "duckdb_ms": 28.465166,
+        "q": 35,
+        "sqlite_ms": 558.8966250000001
+      },
+      {
+        "clank_ms": 32.071333,
+        "clank_result": "exact",
+        "duckdb_ms": 8.011959000000001,
+        "q": 36,
+        "sqlite_ms": 262.633125
+      },
+      {
+        "clank_ms": 188.155084,
+        "clank_result": "exact",
+        "duckdb_ms": 20.400250000000003,
+        "q": 37,
+        "sqlite_ms": 202.727375
+      },
+      {
+        "clank_ms": 28.689,
+        "clank_result": "exact",
+        "duckdb_ms": 8.877125,
+        "q": 38,
+        "sqlite_ms": 150.813625
+      },
+      {
+        "clank_ms": 11.109209,
+        "clank_result": "equal up to ties",
+        "duckdb_ms": 7.59275,
+        "q": 39,
+        "sqlite_ms": 52.423416
+      },
+      {
+        "clank_ms": null,
+        "clank_result": "unsupported: CASE",
+        "duckdb_ms": 38.53874999999999,
+        "q": 40,
+        "sqlite_ms": 413.197
+      },
+      {
+        "clank_ms": 14.953167,
+        "clank_result": "exact",
+        "duckdb_ms": 6.150667,
+        "q": 41,
+        "sqlite_ms": 69.670375
+      },
+      {
+        "clank_ms": 7.987583,
+        "clank_result": "exact",
+        "duckdb_ms": 5.313959,
+        "q": 42,
+        "sqlite_ms": 74.863417
+      },
+      {
+        "clank_ms": null,
+        "clank_result": "unsupported: strftime",
+        "duckdb_ms": 6.348625,
+        "q": 43,
+        "sqlite_ms": 257.959
+      }
+    ],
+    "queries": 43,
+    "rows": 999977,
+    "supported": 28
+  },
+  "date": "2026-12-07",
+  "engines": [
+    "clank",
+    "sqlite",
+    "duckdb"
+  ],
+  "machine": "Apple M4 Pro, 14 cores, 48 GB, macos aarch64",
+  "note": "Wall time on a machine that other jobs shared while this ran: provisional. Ratios are ClankDB against each engine; more than 1 means ClankDB is better.",
+  "schema": 1,
+  "settings": {
+    "commits": 2000,
+    "lookups": 200000,
+    "ranges": 20000,
+    "rows": 1000000,
+    "seconds_per_loop": 5.0,
+    "sync": "full",
+    "threads": 8,
+    "tpcc_warehouses": 8,
+    "tpch_orders": 1500000,
+    "ycsb_ops": 400000,
+    "ycsb_records": 250000
+  },
+  "versions": {
+    "clank": "0.1.0 (04d2e58-dirty)",
+    "duckdb": "v2.0.1",
+    "sqlite": "3.54.1"
+  },
+  "workloads": [
+    {
+      "clank": 3870000.0,
+      "duckdb": 1230000.0,
+      "higher_is_better": true,
+      "label": "bulk load, one transaction",
+      "name": "load",
+      "sqlite": 3280000.0,
+      "unit": "rows/s",
+      "vs_duckdb": 3.15,
+      "vs_sqlite": 1.18
+    },
+    {
+      "clank": 162.0,
+      "duckdb": 18.9,
+      "higher_is_better": false,
+      "label": "checkpoint after the load",
+      "name": "checkpoint",
+      "sqlite": 0.665,
+      "unit": "ms",
+      "vs_duckdb": 0.117,
+      "vs_sqlite": 0.0041
+    },
+    {
+      "clank": 1260000.0,
+      "duckdb": 3140.0,
+      "higher_is_better": true,
+      "label": "point lookup, 1 thread",
+      "name": "lookup",
+      "sqlite": 875000.0,
+      "unit": "q/s",
+      "vs_duckdb": 401.0,
+      "vs_sqlite": 1.44
+    },
+    {
+      "clank": 7230000.0,
+      "duckdb": 18100.0,
+      "higher_is_better": true,
+      "label": "point lookup, T threads",
+      "name": "lookup_par",
+      "sqlite": 765000.0,
+      "unit": "q/s",
+      "vs_duckdb": 399.0,
+      "vs_sqlite": 9.45
+    },
+    {
+      "clank": 503000.0,
+      "duckdb": 927.0,
+      "higher_is_better": true,
+      "label": "range sum (100 rows)",
+      "name": "range",
+      "sqlite": 336000.0,
+      "unit": "q/s",
+      "vs_duckdb": 543.0,
+      "vs_sqlite": 1.5
+    },
+    {
+      "clank": 2.42,
+      "duckdb": 1.52,
+      "higher_is_better": false,
+      "label": "scan + filter + aggregate",
+      "name": "scan",
+      "sqlite": 25.6,
+      "unit": "ms",
+      "vs_duckdb": 0.628,
+      "vs_sqlite": 10.6
+    },
+    {
+      "clank": 41.2,
+      "duckdb": 6.62,
+      "higher_is_better": false,
+      "label": "GROUP BY (1000 groups)",
+      "name": "group",
+      "sqlite": 306.0,
+      "unit": "ms",
+      "vs_duckdb": 0.161,
+      "vs_sqlite": 7.43
+    },
+    {
+      "clank": 205.0,
+      "duckdb": 172.0,
+      "higher_is_better": true,
+      "label": "durable 1-row commits, 1 thread",
+      "name": "commit",
+      "sqlite": 231.0,
+      "unit": "commits/s",
+      "vs_duckdb": 1.19,
+      "vs_sqlite": 0.887
+    },
+    {
+      "clank": 926.0,
+      "duckdb": 208.0,
+      "higher_is_better": true,
+      "label": "durable 1-row commits, T threads",
+      "name": "commit_par",
+      "sqlite": 217.0,
+      "unit": "commits/s",
+      "vs_duckdb": 4.45,
+      "vs_sqlite": 4.27
+    },
+    {
+      "clank": 223.0,
+      "duckdb": 32.7,
+      "higher_is_better": false,
+      "label": "close, reopen, first query",
+      "name": "reopen",
+      "sqlite": 0.541,
+      "unit": "ms",
+      "vs_duckdb": 0.147,
+      "vs_sqlite": 0.00243
+    },
+    {
+      "clank": 72.9,
+      "duckdb": 22.7,
+      "higher_is_better": false,
+      "label": "TPC-H-style Q1",
+      "name": "tpch_q1",
+      "sqlite": 1720.0,
+      "unit": "ms",
+      "vs_duckdb": 0.311,
+      "vs_sqlite": 23.6
+    },
+    {
+      "clank": 21.9,
+      "duckdb": 6.15,
+      "higher_is_better": false,
+      "label": "TPC-H-style Q6",
+      "name": "tpch_q6",
+      "sqlite": 150.0,
+      "unit": "ms",
+      "vs_duckdb": 0.281,
+      "vs_sqlite": 6.85
+    },
+    {
+      "clank": 489.0,
+      "duckdb": 21.3,
+      "higher_is_better": false,
+      "label": "TPC-H-style Q3",
+      "name": "tpch_q3",
+      "sqlite": 230.0,
+      "unit": "ms",
+      "vs_duckdb": 0.0436,
+      "vs_sqlite": 0.47
+    },
+    {
+      "clank": 1820.0,
+      "duckdb": 475.0,
+      "higher_is_better": true,
+      "label": "YCSB-style A (50% updates), T threads",
+      "name": "ycsb_a",
+      "sqlite": 439.0,
+      "unit": "ops/s",
+      "vs_duckdb": 3.83,
+      "vs_sqlite": 4.15
+    },
+    {
+      "clank": 17700.0,
+      "duckdb": 3010.0,
+      "higher_is_better": true,
+      "label": "YCSB-style B (5% updates), T threads",
+      "name": "ycsb_b",
+      "sqlite": 4350.0,
+      "unit": "ops/s",
+      "vs_duckdb": 5.88,
+      "vs_sqlite": 4.07
+    },
+    {
+      "clank": 3130000.0,
+      "duckdb": 6740.0,
+      "higher_is_better": true,
+      "label": "YCSB-style C (reads), T threads",
+      "name": "ycsb_c",
+      "sqlite": 665000.0,
+      "unit": "ops/s",
+      "vs_duckdb": 464.0,
+      "vs_sqlite": 4.71
+    },
+    {
+      "clank": 19500.0,
+      "duckdb": 1150.0,
+      "higher_is_better": true,
+      "label": "YCSB-style E (short scans), T threads",
+      "name": "ycsb_e",
+      "sqlite": 3760.0,
+      "unit": "ops/s",
+      "vs_duckdb": 17.0,
+      "vs_sqlite": 5.19
+    },
+    {
+      "clank": 918.0,
+      "duckdb": 221.0,
+      "higher_is_better": true,
+      "label": "TPC-C-style New-Order + Payment, T threads",
+      "name": "tpcc",
+      "sqlite": 213.0,
+      "unit": "txn/s",
+      "vs_duckdb": 4.15,
+      "vs_sqlite": 4.31
+    }
+  ]
+}

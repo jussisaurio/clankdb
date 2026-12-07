@@ -1,0 +1,21 @@
+The four .sql files in this directory are unmodified copies of files from
+ClickBench, https://github.com/ClickHouse/ClickBench, at commit
+0145e3db03ce2d0d07a94ffc3892616e2749f559:
+
+  sqlite-create.sql   sqlite/create.sql
+  sqlite-queries.sql  sqlite/queries.sql
+  duckdb-create.sql   duckdb/create.sql
+  duckdb-queries.sql  duckdb/queries.sql
+
+ClickBench is copyright ClickHouse, Inc. and its contributors, and is
+licensed under the Creative Commons Attribution-NonCommercial-ShareAlike
+4.0 International License (CC BY-NC-SA 4.0),
+https://creativecommons.org/licenses/by-nc-sa/4.0/. These files keep that
+license; the rest of ClankDB is MIT-licensed.
+
+The bench derives the ClankDB schema from sqlite-create.sql at run time
+(see `clank-bench`'s clickbench module); it does not change these files.
+The data, the first 1,000,000 lines of
+https://datasets.clickhouse.com/hits_compatible/hits.csv.gz (999,977
+records, because some quoted fields hold line breaks), is downloaded by
+`cargo xtask bench` into target/clickbench/ and is not committed.

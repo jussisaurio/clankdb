@@ -1,0 +1,34 @@
+# The performance gate: `cargo xtask perf` (crates/xtask/src/perf.rs).
+#
+# Each workload of `clank-bench perf` (crates/bench/src/bin/clank-bench/
+# perf.rs) runs at a small fixed size, on one thread, with fixed seeds,
+# under Callgrind in the image crates/bench/Dockerfile defines. Callgrind
+# counts only the workload's region function. Per workload:
+#   instructions: Callgrind's Ir total;
+#   allocations: calls into glibc's allocation functions (malloc, calloc,
+#     realloc, posix_memalign, aligned_alloc, memalign, valloc, pvalloc)
+#     from code outside them.
+#
+# The gate fails when an instruction count rises more than 1% above its
+# line, or an allocation count rises at all. In the image the counts repeat
+# exactly (fixed hash seeds, glibc.cpu.name=generic); the 1% is for a host
+# CPU that differs from the one that recorded the counts. `cargo xtask perf
+# --bless` writes decreases; a rise is a hand edit, reviewed like any other
+# line. Numbers may use `_` between digits.
+#
+# workload | instructions | allocations
+load    |   101_122_075 |   119_748
+lookup  |    14_147_735 |    83_316
+scan    |    11_074_670 |    57_429
+group   |    24_090_798 |    88_181
+range   |    16_097_912 |    70_363
+commit  |    69_074_858 |    87_949
+reopen  |    43_519_605 |   121_204
+tpch_q1 |    23_961_298 |   117_938
+tpch_q6 |     8_511_252 |   101_411
+tpch_q3 |    17_709_165 |   117_337
+ycsb_a  |   770_306_401 |   145_802
+ycsb_b  |    90_320_318 |    59_740
+ycsb_c  |    15_415_245 |    44_855
+ycsb_e  |   357_290_642 |   387_059
+tpcc    |    90_950_320 |   190_029
