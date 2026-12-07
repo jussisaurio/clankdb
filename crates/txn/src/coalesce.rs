@@ -342,15 +342,6 @@ proof fn lemma_sorted_drop_first<V>(s: Seq<(i64, V)>)
     }
 }
 
-proof fn lemma_above_weaken<V>(s: Seq<(i64, V)>, lo: i64, lo2: i64)
-    requires
-        kv_above(s, lo),
-        lo2 <= lo,
-    ensures
-        kv_above(s, lo2),
-{
-}
-
 proof fn lemma_above_drop_first<V>(s: Seq<(i64, V)>, lo: i64)
     requires
         kv_above(s, lo),

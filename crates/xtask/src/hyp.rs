@@ -241,7 +241,8 @@ fn enclosing(sources: &[Source], file: &str, line: usize) -> String {
 ///   argument the property;
 /// * `invariant TYPE::PRED`: `PRED` holds of every `TYPE` the glue holds
 ///   ([`invariant_errors`]);
-/// * `design HEADING`: a DESIGN.md section that argues it.
+/// * `design HEADING`: a DESIGN.md section that argues it (a heading that
+///   ends in a parenthetical may be named without it).
 ///
 /// Items are separated by `;`, and each may end with a comment in
 /// parentheses.
@@ -266,7 +267,10 @@ fn cover_errors(sources: &[Source], design: &str, cover: &str) -> Vec<String> {
                 errs.extend(bad.iter().flatten().map(|e| format!("`{item}`: {e}")));
                 bad.is_some_and(|b| b.is_empty())
             },
-            "design" => design.lines().any(|l| l.starts_with('#') && l.trim_start_matches('#').trim() == target),
+            "design" => design.lines().filter(|l| l.starts_with('#')).any(|l| {
+                let h = l.trim_start_matches('#').trim();
+                h == target || h.split_once(" (").is_some_and(|(h, _)| h == target)
+            }),
             _ => {
                 errs.push(format!(
                     "`{item}`: a cover is `test`, `check`, `ensures`, `invariant` or `design`, then a name"
@@ -384,6 +388,210 @@ pub fn impl_obligations(sources: &[Source]) -> (Impls, Vec<String>) {
     (out, renames)
 }
 
+/// A proof function with a `requires` that no verified exec code reaches.
+#[derive(Debug)]
+pub struct Lemma {
+    /// Its path by definition site, e.g. `clank_exec::join::theorem_and_shape`.
+    pub id: String,
+    pub clause: String,
+    /// `file:line` of its definition.
+    pub at: String,
+}
+
+/// The proof functions with a `requires` that nothing calls: no verified
+/// exec function, no `verus!` code outside a function body (`broadcast
+/// use` and `broadcast group`), no function in `roots` (those that state
+/// the top-level theorems), and no other proof function, directly or
+/// through others. Verus proves a `requires` where the function is called,
+/// so the `requires` of such a lemma holds nowhere in the running code;
+/// whatever cites the lemma relies on an argument outside Verus. A lemma
+/// called only by such a lemma is not listed: its `requires` is proven
+/// from the caller's.
+///
+/// A body calls every function it names. Names are not resolved: a use of
+/// any function with the same name counts, so the rule can miss a lemma,
+/// never flag one that is called. The tests call nothing. Of two lemmas
+/// that only call each other, both are listed.
+pub fn unreached_lemmas(sources: &[Source], roots: &BTreeSet<String>) -> Vec<Lemma> {
+    let verified = || sources.iter().filter(|s| s.verified);
+    let fns = || verified().flat_map(|s| s.scan.defs.iter()).filter(|d| d.kind == "fn" && !d.test);
+    let mut uses: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for d in fns() {
+        uses.entry(d.name.as_str()).or_default().extend(d.uses.iter().map(String::as_str));
+    }
+    fn reach<'a>(uses: &BTreeMap<&'a str, BTreeSet<&'a str>>, mut todo: Vec<&'a str>) -> BTreeSet<&'a str> {
+        let mut seen = BTreeSet::new();
+        while let Some(n) = todo.pop() {
+            if seen.insert(n) {
+                todo.extend(uses.get(n).into_iter().flatten().copied().filter(|m| *m != n));
+            }
+        }
+        seen
+    }
+    let mut start: Vec<&str> = verified().flat_map(|s| s.scan.top_uses.iter().map(String::as_str)).collect();
+    start.extend(fns().filter(|d| !d.ghost).map(|d| d.name.as_str()));
+    start.extend(roots.iter().map(String::as_str));
+    let reached = reach(&uses, start);
+    // The ghost functions nothing reaches, and what each of them reaches
+    // (itself excluded unless a cycle leads back).
+    let loose: BTreeSet<&str> =
+        fns().filter(|d| d.ghost && !reached.contains(d.name.as_str())).map(|d| d.name.as_str()).collect();
+    let from: BTreeMap<&str, BTreeSet<&str>> =
+        loose.iter().map(|&m| (m, reach(&uses, uses.get(m).into_iter().flatten().copied().collect()))).collect();
+    // A lemma is called if another loose function reaches it and it does
+    // not reach that function back.
+    let called =
+        |l: &str| from.iter().any(|(m, r)| *m != l && r.contains(l) && !from.get(l).is_some_and(|b| b.contains(m)));
+    let mut out = Vec::new();
+    for s in verified() {
+        for r in s.scan.requires.iter().filter(|r| r.ghost && loose.contains(r.name.as_str()) && !called(&r.name)) {
+            let segs: Vec<String> = s.module.iter().chain(&r.path).cloned().collect();
+            out.push(Lemma {
+                id: join(&s.krate, &segs, r.owner.as_ref(), &r.name),
+                clause: r.clause.clone(),
+                at: format!("{}:{}", s.rel, r.line),
+            });
+        }
+    }
+    out
+}
+
+/// A `statement` line: the Verus function that states a top-level theorem,
+/// or `open`.
+#[derive(Debug, Clone)]
+pub struct Statement {
+    pub theorem: String,
+    /// The function's path by definition site; `None` for `open`.
+    pub target: Option<String>,
+    /// The function's `requires` (`none` if it has none), or for `open`,
+    /// what is missing.
+    pub text: String,
+    pub line: usize,
+}
+
+/// The `statement` lines of the list.
+pub fn statements(list: &str) -> Vec<Statement> {
+    let mut out = Vec::new();
+    for (n, line) in list.lines().enumerate().map(|(n, l)| (n + 1, l.trim())) {
+        if let [kind, theorem, target, text] = fields(line, 4).as_slice() {
+            if kind == "statement" {
+                out.push(Statement {
+                    theorem: theorem.clone(),
+                    target: Some(target.clone()).filter(|t| t != "open"),
+                    text: text.clone(),
+                    line: n,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// The public proof functions of the verified crates by path, with their
+/// `requires` (`none` if they have none) and `file:line`.
+fn proof_fns(sources: &[Source]) -> BTreeMap<String, (String, String)> {
+    let mut out = BTreeMap::new();
+    for s in sources.iter().filter(|s| s.verified) {
+        for d in s.scan.defs.iter().filter(|d| d.kind == "fn" && d.ghost && d.public && !d.test) {
+            let segs: Vec<String> = s.module.iter().chain(&d.path).cloned().collect();
+            let pre = s.scan.requires.iter().find(|r| r.line == d.line && r.name == d.name);
+            out.insert(
+                join(&s.krate, &segs, d.owner.as_ref(), &d.name),
+                (pre.map_or_else(|| String::from("none"), |r| r.clause.clone()), format!("{}:{}", s.rel, d.line)),
+            );
+        }
+    }
+    out
+}
+
+/// The rows of the status table under DESIGN.md's top-level theorems:
+/// `| 1. Durability | stated | connected |` as (name, stated).
+fn status_rows(design: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let mut inside = false;
+    for l in design.lines() {
+        if let Some(h) = l.strip_prefix("## ") {
+            inside = h.trim() == "Top-level theorems";
+            continue;
+        }
+        let cells: Vec<&str> = l.split('|').map(str::trim).collect();
+        if let (true, Some(""), Some(name), Some(stated)) = (inside, cells.first().copied(), cells.get(1), cells.get(2))
+        {
+            if let Some((num, name)) = name.split_once(". ") {
+                if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+                    out.insert(name.to_string(), stated.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Where README.md keeps the generated status of the top-level theorems.
+pub const README_BEGIN: &str = "<!-- theorems: generated from checks/hypotheses.txt; `cargo xtask lint` prints it -->";
+pub const README_END: &str = "<!-- /theorems -->";
+
+/// The status block README.md must hold, from the `statement` and `theorem`
+/// lines: for each top-level theorem, the function that states it in Verus
+/// (or what is missing), and its hypotheses by how they are covered. A
+/// hypothesis marked `(open)` is open; otherwise one covered by `ensures`
+/// or `invariant` with no `design` item is proven, one covered by `check`
+/// with no `design` item is checked at run time, and the rest are argued
+/// in DESIGN.md or tested.
+pub fn readme_block(list: &str, design: &str) -> String {
+    let stated: BTreeMap<String, Statement> = statements(list).into_iter().map(|s| (s.theorem.clone(), s)).collect();
+    let mut hyps: BTreeMap<String, [usize; 4]> = BTreeMap::new();
+    for line in list.lines().map(str::trim) {
+        if let [kind, name, hyp, cover] = fields(line, 4).as_slice() {
+            if kind == "theorem" {
+                let kinds: Vec<&str> =
+                    cover.split(';').map(|i| i.trim().split(' ').next().unwrap_or_default()).collect();
+                let has = |k: &str| kinds.contains(&k);
+                let bucket = if hyp.ends_with("(open)") {
+                    3
+                } else if has("design") {
+                    2
+                } else if has("ensures") || has("invariant") {
+                    0
+                } else if has("check") {
+                    1
+                } else {
+                    2
+                };
+                if let Some(c) = hyps.entry(name.clone()).or_default().get_mut(bucket) {
+                    *c += 1;
+                }
+            }
+        }
+    }
+    let mut out = format!(
+        "{README_BEGIN}\n| Top-level theorem | Stated in Verus as | Hypotheses proven | checked at run time | argued or tested | open |\n|---|---|---|---|---|---|\n"
+    );
+    for t in theorems(design) {
+        let s = match stated.get(&t) {
+            Some(Statement { target: Some(f), .. }) => format!("`{}`", f.rsplit("::").next().unwrap_or(f)),
+            Some(Statement { text, .. }) => format!("not yet: {text}"),
+            None => String::from("?"),
+        };
+        let [proven, checked, argued, open] = hyps.get(&t).copied().unwrap_or_default();
+        out.push_str(&format!("| {t} | {s} | {proven} | {checked} | {argued} | {open} |\n"));
+    }
+    out.push_str(README_END);
+    out
+}
+
+/// Why README.md does not hold [`readme_block`].
+pub fn readme_errors(list: &str, design: &str, readme: &str) -> Vec<String> {
+    let want = readme_block(list, design);
+    let have = readme.split_once(README_BEGIN).and_then(|(_, r)| r.split_once(README_END)).map(|(b, _)| b);
+    match have {
+        Some(b) if format!("{README_BEGIN}{b}{README_END}") == want => Vec::new(),
+        _ => vec![format!(
+            "README.md: the status of the top-level theorems must be the block generated from {LIST}:\n{want}"
+        )],
+    }
+}
+
 /// The calls the glue makes, keyed `(file, function, callee)`.
 pub fn calls(
     sources: &[Source],
@@ -423,6 +631,15 @@ pub fn check(sources: &[Source], callees: &[Callee], clippy: &Clippy, list: &str
     let clause: BTreeMap<&str, &str> = callees.iter().map(|c| (c.id.as_str(), c.clause.as_str())).collect();
     let called: BTreeSet<&str> = found.keys().map(|(_, _, c)| c.as_str()).collect();
     let theorems = theorems(design);
+    let stmts = statements(list);
+    let roots: BTreeSet<String> = stmts
+        .iter()
+        .filter_map(|s| s.target.as_ref())
+        .map(|t| t.rsplit("::").next().unwrap_or(t).to_string())
+        .collect();
+    let unreached = unreached_lemmas(sources, &roots);
+    let lemmas: BTreeMap<&str, &Lemma> = unreached.iter().map(|l| (l.id.as_str(), l)).collect();
+    let mut lemmas_listed: BTreeSet<String> = BTreeSet::new();
 
     let mut listed: BTreeMap<(String, String, String), Vec<usize>> = BTreeMap::new();
     let mut requires: BTreeMap<String, usize> = BTreeMap::new();
@@ -447,17 +664,62 @@ pub fn check(sources: &[Source], callees: &[Callee], clippy: &Clippy, list: &str
                 if requires.insert(callee.clone(), n).is_some() {
                     fail(format!("{LIST}:{n}: `{callee}` is listed twice"));
                 }
-                match clause.get(callee.as_str()) {
-                    Some(_) if !called.contains(callee.as_str()) => {
+                let lemma = lemmas.get(callee.as_str()).map(|l| l.clause.as_str());
+                match clause.get(callee.as_str()).copied().or(lemma) {
+                    Some(_) if lemma.is_none() && !called.contains(callee.as_str()) => {
                         fail(format!("{LIST}:{n}: the glue no longer calls `{callee}`; remove the line"));
                     },
                     Some(code) if squash(code) != squash(text) => fail(format!(
-                        "{LIST}:{n}: the `requires` of `{callee}` is now `{code}`; check each of its `call` lines, then update the line"
+                        "{LIST}:{n}: the `requires` of `{callee}` is now `{code}`; check each of its `call` or `lemma` lines, then update the line"
                     )),
                     Some(_) => {},
                     None => fail(format!(
-                        "{LIST}:{n}: `{callee}` is not a public exec function with a `requires` in a verified crate"
+                        "{LIST}:{n}: `{callee}` is neither a public exec function with a `requires` in a verified crate \
+                         nor a proof function with a `requires` that no verified code reaches; remove the line"
                     )),
+                }
+                continue;
+            },
+            "lemma" => {
+                let f = fields(line, 3);
+                let [_, id, cover] = f.as_slice() else {
+                    fail(format!("{LIST}:{n}: expected `lemma | function | covered by`"));
+                    continue;
+                };
+                if !lemmas.contains_key(id.as_str()) {
+                    fail(format!(
+                        "{LIST}:{n}: `{id}` is not a proof function with a `requires` that no verified code reaches; remove the line"
+                    ));
+                }
+                if !lemmas_listed.insert(id.clone()) {
+                    fail(format!("{LIST}:{n}: listed twice"));
+                }
+                (cover.clone(), f.clone())
+            },
+            "statement" => {
+                let Some(st) = stmts.iter().find(|s| s.line == n) else {
+                    fail(format!(
+                        "{LIST}:{n}: expected `statement | theorem | function | its requires (or none)` or `statement | theorem | open | what is missing`"
+                    ));
+                    continue;
+                };
+                if !theorems.contains(&st.theorem) {
+                    fail(format!(
+                        "{LIST}:{n}: `{}` is not a top-level theorem in DESIGN.md ({theorems:?})",
+                        st.theorem
+                    ));
+                }
+                if let Some(t) = &st.target {
+                    match proof_fns(sources).get(t) {
+                        None => fail(format!("{LIST}:{n}: `{t}` is not a public proof function in a verified crate")),
+                        Some((pre, at)) if squash(pre) != squash(&st.text) => fail(format!(
+                            "{LIST}:{n}: the `requires` of `{t}` ({at}) is now `{pre}`; check the theorem's `theorem` lines, then update the line"
+                        )),
+                        Some(_) => {},
+                    }
+                }
+                if st.text.is_empty() {
+                    fail(format!("{LIST}:{n}: a field is empty"));
                 }
                 continue;
             },
@@ -500,7 +762,9 @@ pub fn check(sources: &[Source], callees: &[Callee], clippy: &Clippy, list: &str
                 (cover.clone(), f.clone())
             },
             _ => {
-                fail(format!("{LIST}:{n}: a line starts with `requires`, `call`, `impl` or `theorem`"));
+                fail(format!(
+                    "{LIST}:{n}: a line starts with `requires`, `call`, `impl`, `lemma`, `statement` or `theorem`"
+                ));
                 continue;
             },
         };
@@ -547,7 +811,46 @@ pub fn check(sources: &[Source], callees: &[Callee], clippy: &Clippy, list: &str
             ));
         }
     }
+    for l in &unreached {
+        if !requires.contains_key(&l.id) {
+            fail(format!(
+                "{}: no verified code reaches `{}`, so nothing proves its `requires`; call it from the code whose proof needs it, \
+                 delete it, or add `requires | {} | {}`",
+                l.at, l.id, l.id, l.clause
+            ));
+        }
+        if !lemmas_listed.contains(&l.id) {
+            fail(format!(
+                "{}: no verified code reaches `{}`, so nothing proves its `requires`; call it from the code whose proof needs it, \
+                 delete it, or add `lemma | {} | <what covers it>`",
+                l.at, l.id, l.id
+            ));
+        }
+    }
+    let rows = status_rows(design);
     for t in &theorems {
+        let mine: Vec<&Statement> = stmts.iter().filter(|s| &s.theorem == t).collect();
+        match mine.as_slice() {
+            [] => fail(format!(
+                "DESIGN.md's top-level theorem `{t}` has no `statement` line; add `statement | {t} | <proof function> | <its requires>` or `statement | {t} | open | <what is missing>`"
+            )),
+            [st] => {
+                let short = st.target.as_ref().map(|f| f.rsplit("::").next().unwrap_or(f).to_string());
+                match (rows.get(t), &short) {
+                    (None, _) => fail(format!("DESIGN.md: the status table under Top-level theorems has no row for `{t}`")),
+                    (Some(cell), Some(f)) if !cell.starts_with("yes") || !cell.contains(&format!("`{f}`")) => fail(format!(
+                        "DESIGN.md: the status of `{t}` is `{cell}`; {LIST}:{} states it as `{f}`, so the cell starts with `yes` and cites `{f}`",
+                        st.line
+                    )),
+                    (Some(cell), None) if !cell.starts_with("no") => fail(format!(
+                        "DESIGN.md: the status of `{t}` is `{cell}`; {LIST}:{} says it is open, so the cell starts with `no`",
+                        st.line
+                    )),
+                    _ => {},
+                }
+            },
+            _ => fail(format!("{LIST}: `{t}` has more than one `statement` line")),
+        }
         if !stated.contains(t) {
             fail(format!(
                 "DESIGN.md's top-level theorem `{t}` has no hypotheses; add `theorem | {t} | <hypothesis> | <what covers it>`"
@@ -666,7 +969,7 @@ mod tests {
                 pub closed spec fn wf(&self) -> bool { true }
                 pub fn new() -> (r: Pool) ensures r.wf() { Pool { frames: Vec::new() } }
                 pub fn get(&mut self) requires old(self).wf() ensures final(self).wf() { }
-                pub fn len(&self) -> (r: usize) requires self.wf() ensures r == 0 { 0 }
+                pub fn len(&self) -> (r: usize) requires self.wf() ensures r == 0 { proof { self.lemma_len(); } 0 }
                 pub proof fn lemma_len(&self) requires self.wf() ensures true { }
             }
         }"#;
@@ -697,7 +1000,8 @@ mod tests {
         Clippy { hits, unresolved }
     }
 
-    const DESIGN: &str = "## Top-level theorems\n\n1. **Durability.** Text.\n\n## Trust ledger\n";
+    const DESIGN: &str = "## Top-level theorems\n\n1. **Durability.** Text.\n\n\
+        | Theorem | Stated in Verus |\n|---|---|\n| 1. Durability | no: composed in prose |\n\n## Trust ledger\n";
 
     const LIST: &str = "# comment
 requires | clank_store::pool::Pool::get | old(self).wf()
@@ -705,6 +1009,7 @@ requires | clank_store::pool::Pool::len | self.wf()
 call | crates/clank/src/pages.rs | load | clank_store::pool::Pool::get | invariant Pool::wf
 call | crates/clank/src/pages.rs | load | clank_store::pool::Pool::get | invariant Pool::wf (twice)
 call | crates/clank/src/pages.rs | size | clank_store::pool::Pool::len | invariant Pool::wf; test pool_works
+statement | Durability | open | the composition
 theorem | Durability | the disk works | design Trust ledger (a comment); check load
 ";
 
@@ -816,12 +1121,14 @@ theorem | Durability | the disk works | design Trust ledger (a comment); check l
         let long =
             format!("{LIST}call | crates/clank/src/pages.rs | size | clank_store::pool::Pool::get | check load\n")
                 .replace("| self.wf()", "| self.wf() && true")
-                .replace("theorem | Durability | the disk works | design Trust ledger (a comment); check load\n", "");
+                .replace("theorem | Durability | the disk works | design Trust ledger (a comment); check load\n", "")
+                .replace("statement | Durability | open | the composition\n", "");
         let e = errs(&long);
-        assert_eq!(e.len(), 3, "{e:?}");
+        assert_eq!(e.len(), 4, "{e:?}");
         assert!(e[0].contains("the `requires` of `clank_store::pool::Pool::len` is now `self.wf()`"), "{e:?}");
         assert!(e[1].contains("lists `crates/clank/src/pages.rs | size | clank_store::pool::Pool::get` 1 time(s)"));
-        assert!(e[2].contains("`Durability` has no hypotheses"), "{e:?}");
+        assert!(e[2].contains("`Durability` has no `statement` line"), "{e:?}");
+        assert!(e[3].contains("`Durability` has no hypotheses"), "{e:?}");
         // A callee clippy cannot name, and clippy output that is not read.
         let mut blind = clippy();
         blind.unresolved = ["clank_store::pool::Pool::len".to_string()].into_iter().collect();
@@ -865,6 +1172,96 @@ theorem | Durability | the disk works | design Trust ledger (a comment); check l
         assert_eq!(invariant_errors(&s, "Pool", "inv").len(), 6);
         assert!(invariant_errors(&s, "Leaf", "wf")[0].contains("not a struct"));
         assert!(invariant_errors(&sources(), "Pool", "wf").is_empty());
+    }
+
+    /// Lemmas with a `requires`: one an exec function calls, one only a
+    /// loose lemma calls, two that only call each other, and one a
+    /// `statement` line names.
+    fn lemma_sources() -> Vec<Source> {
+        let lemmas = r#"verus! {
+            pub fn run() ensures true { proof { lemma_used(1); } }
+            pub proof fn lemma_used(x: u8) requires x > 0 ensures true { }
+            pub proof fn lemma_top(x: u8) requires x > 1 ensures true { lemma_inner(x); lemma_top(x); }
+            pub proof fn lemma_inner(x: u8) requires x > 1 ensures true { }
+            pub proof fn lemma_ping(x: u8) requires x > 2 ensures true { lemma_pong(x); }
+            pub proof fn lemma_pong(x: u8) requires x > 2 ensures true { lemma_ping(x); }
+            pub proof fn theorem_main(x: u8) requires x > 3 ensures true { }
+            spec fn helper(x: u8) -> bool recommends x > 0 { true }
+        }"#;
+        vec![source("crates/store/src/lemmas.rs", "clank_store", true, lemmas)]
+    }
+
+    #[test]
+    fn finds_lemmas_no_verified_code_reaches() {
+        let s = lemma_sources();
+        let ids = |roots: &[&str]| -> Vec<String> {
+            let roots = roots.iter().map(|r| r.to_string()).collect();
+            unreached_lemmas(&s, &roots).into_iter().map(|l| l.id).collect()
+        };
+        let all =
+            ["clank_store::lemmas::lemma_top", "clank_store::lemmas::lemma_ping", "clank_store::lemmas::lemma_pong"];
+        assert_eq!(ids(&["theorem_main"]), all);
+        let mut more = vec!["clank_store::lemmas::theorem_main"];
+        more.splice(0..0, all);
+        assert_eq!(ids(&[]), more);
+        let l = &unreached_lemmas(&s, &BTreeSet::new())[0];
+        assert_eq!((l.clause.as_str(), l.at.as_str()), ("x > 1", "crates/store/src/lemmas.rs:4"));
+    }
+
+    #[test]
+    fn unreached_lemmas_and_statements_must_be_listed() {
+        let s = lemma_sources();
+        let design = "## Top-level theorems\n\n1. **Durability.** a\n\n| T | S |\n|---|---|\n| 1. Durability | yes: `theorem_main` |\n\n## Trust ledger\n";
+        let list = "requires | clank_store::lemmas::lemma_top | x > 1
+lemma | clank_store::lemmas::lemma_top | design Trust ledger
+requires | clank_store::lemmas::lemma_ping | x > 2
+lemma | clank_store::lemmas::lemma_ping | design Trust ledger
+requires | clank_store::lemmas::lemma_pong | x > 2
+lemma | clank_store::lemmas::lemma_pong | design Trust ledger
+statement | Durability | clank_store::lemmas::theorem_main | x > 3
+theorem | Durability | x is large | design Trust ledger
+";
+        let mut c = clippy();
+        c.hits.clear();
+        let errs = |list: &str, design: &str| check(&s, &[], &c, list, design);
+        assert_eq!(errs(list, design), Vec::<String>::new());
+        // An unlisted lemma, a lemma line for a reached lemma, a stale statement.
+        let e = errs(&list.replace("lemma | clank_store::lemmas::lemma_ping | design Trust ledger\n", ""), design);
+        assert!(e.len() == 1 && e[0].contains("add `lemma | clank_store::lemmas::lemma_ping"), "{e:?}");
+        let e = errs(&format!("{list}lemma | clank_store::lemmas::lemma_used | design Trust ledger\n"), design);
+        assert!(e.len() == 1 && e[0].contains("`clank_store::lemmas::lemma_used` is not a proof function"), "{e:?}");
+        let e = errs(&list.replace("| x > 3", "| x > 4"), design);
+        assert!(e.len() == 1 && e[0].contains("the `requires` of `clank_store::lemmas::theorem_main`"), "{e:?}");
+        // The status table must agree with the statement.
+        let e = errs(list, &design.replace("yes: `theorem_main`", "no: open"));
+        assert!(e.len() == 1 && e[0].contains("starts with `yes` and cites `theorem_main`"), "{e:?}");
+        let open = list.replace("clank_store::lemmas::theorem_main | x > 3", "open | the proof");
+        let e = errs(&open, design);
+        // `theorem_main` is no longer a root, so it is an unreached lemma too.
+        assert!(e.iter().any(|e| e.contains("says it is open, so the cell starts with `no`")), "{e:?}");
+        assert!(e.iter().any(|e| e.contains("add `lemma | clank_store::lemmas::theorem_main")), "{e:?}");
+    }
+
+    #[test]
+    fn the_readme_block_counts_hypotheses_by_cover() {
+        let design = "## Top-level theorems\n\n1. **Durability.** a\n2. **Resources.** b\n## Trust ledger\n";
+        let list = "statement | Durability | clank_store::lemmas::theorem_main | x > 3
+statement | Resources | open | the bound
+theorem | Durability | a | ensures f
+theorem | Durability | b | invariant T::wf; test t
+theorem | Durability | c | check g
+theorem | Durability | d | check g; design X
+theorem | Durability | e | test t
+theorem | Resources | f (open) | design X
+";
+        let b = readme_block(list, design);
+        assert!(b.starts_with(README_BEGIN) && b.ends_with(README_END), "{b}");
+        assert!(b.contains("| Durability | `theorem_main` | 2 | 1 | 2 | 0 |"), "{b}");
+        assert!(b.contains("| Resources | not yet: the bound | 0 | 0 | 0 | 1 |"), "{b}");
+        assert!(readme_errors(list, design, &format!("# R\n\n{b}\n\nmore\n")).is_empty());
+        let stale = b.replace("| 2 | 1 |", "| 1 | 1 |");
+        assert_eq!(readme_errors(list, design, &stale).len(), 1);
+        assert_eq!(readme_errors(list, design, "no block").len(), 1);
     }
 
     #[test]

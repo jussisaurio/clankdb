@@ -43,11 +43,11 @@ backlog item.
    So results, including which error is reported, do not depend on
    scheduling.
 5. **Optimizations carry theorems.** Restricting a scan to the extracted key
-   range is proven not to change a successful result
-   (`lemma_range_restrict`), and dropping the conjuncts that the range
-   already decides is proven not to change anything on the remaining rows
-   (`lemma_split_restrict`). Both need `pk_consistent`: each row's
-   primary-key column equals its tree key. That is the type invariant of a
+   range, and dropping the conjuncts that the range already decides, are
+   proven not to change a successful result (`lemma_key_restricts`, then
+   `lemma_restricts_select` and `lemma_restricts_group`). These need
+   `pk_consistent`: each row's primary-key column equals its tree key.
+   That is the type invariant of a
    table version (`Keyed::inv`, Storage), which a run-time check of one
    compare per written row keeps where write batches apply. So the
    restricted scan that the glue calls, `scan_where`, has no precondition:
@@ -73,8 +73,8 @@ None of the four is one Verus statement about the running engine yet:
 |---|---|---|
 | 1. Durability | no: lemmas over each machine and their composition; recovery on a crash image is open (P6) | the drivers that run the machines and `checkpoint_image`/`apply_parts` are glue |
 | 2. Serializability | yes, for the kernel: `theorem_serializable` over `decisions` | its hypothesis (read-set recording) is an argument in the trust ledger |
-| 3. Query results | per kernel: `select`, aggregation, join, DISTINCT, the comparators | binding, planning and the composition of kernels are glue |
-| 4. Resources | per kernel: the spec result or `OutOfMemory` | partial (Memory limits) |
+| 3. Query results | no: per kernel: `select`, aggregation, join, DISTINCT, the comparators | binding, planning and the composition of kernels are glue |
+| 4. Resources | no: per kernel: the spec result or `OutOfMemory` | partial (Memory limits) |
 
 Most contracts are partial: they say what holds if the call succeeds.
 `Storage` methods may return any error, and recovery may fail on any
@@ -267,7 +267,7 @@ and the lookup did not show in the profile after that.
 The page file is a cache for one process only. `open` truncates it, and
 nothing syncs it. Durability stays with the log and the checkpoint: the
 checkpoint is built from `Storage::scan`, and recovery rebuilds every
-table through `Storage::apply`. A crash loses only the cache. But a wrong
+table through `Keyed::apply_checked`. A crash loses only the cache. But a wrong
 page that reached a checkpoint would outlive the log that could repair it,
 so every page is checked when it is read: it starts with its page number,
 the extent map keeps the crc32c of the bytes written, and `load` returns
@@ -712,12 +712,12 @@ evaluating it as a residual on all pairs.
 | crate         | verified items | what is proven                                                     |
 |---------------|---------------:|--------------------------------------------------------------------|
 | `clank-spec`  |  39 | value model, `apply_ops`, catalog and key lemmas, `apply_ops` keeps `pk_consistent` (`lemma_apply_pk`) and its check `ops_pk_ok`, fallible growth (`try_push`, `try_filled`) |
-| `clank-store` | 217 | `Storage` interface; `Keyed` (type invariant `pk_consistent`, kept by `Keyed::apply_checked`); PAX leaf and COW B+tree over a page store refine `entries`/`apply_ops`/`entries_in_range`; leaf codec (`decode` accepts exactly the encodings); buffer pool (capacity, no pinned or dirty eviction, refines a map from page to bytes) |
-| `clank-txn`   |  97 | `validate_batch` (its union of committed writes is a `WriteSet`, whose type invariant is the key order `History::push` needs), `coalesce` and `coalesce_checked`, `OpRuns` (`into_ops` = right-biased union of the batches pushed), `theorem_serializable` |
-| `clank-wal`   | 153 | codec round-trip, `encode_parts` = `enc_record` of the parts' operations, `into_parts` makes well-formed parts with the given operations and well-formed parts are the grouping of their operations (`lemma_into_parts_inv`), block framing, `recover` under `crash_ok`, superblock codec |
-| `clank-durable` | 250 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model; committer (P7, `lemma_seals`); engine machine (P8, `Engine::lemma_safe`, `cut_ok`; log GC through checkpoint plus recovery, `Engine::lemma_gc`); writer/checkpointer IO disjointness (`lemma_ckpt_keeps_writer`, `lemma_writer_keeps_ckpt`); the lift to one disk over every interleaving of their IO (P6, `Engine::lemma_lift`); recovery leaves no newer log generation or checkpoint (`Recovery::finish`); crash images of the log generations meet wal's `crash_ok` with every acknowledged payload durable (`Engine::lemma_crash`); crash images of the manifest name the start or a requested superblock, whose checkpoint survives with exactly its image (`Engine::lemma_crash_ck`); the frames carry the submitted payloads in epoch order (`Engine::lemma_safe`, `frs`, `co_frs`) |
-| `clank-exec`  | 396 | `eval`, `select`, `pred_exec`, `split_key_range`, `lemma_split_restrict`, `scan_where` (the restricted scan selects and aggregates as the whole table), aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), morsel-parallel SELECT: `select_morsels` = `select_spec`, `project_morsels` = `sel_rows`, `filter_morsels` = `filter_spec`, `join_morsels` = `join_spec`, errors included (`lemma_chunks`, `concat_rows`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound`, the comparators `val_order`/`row_order`/`sort_order` match `val_lt`/`row_lt`/`sort_lt`, each a strict total order, and `keys_fit` checks `sort_order`'s precondition |
-| **total**     | **1152** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
+| `clank-store` | 212 | `Storage` interface; `Keyed` (type invariant `pk_consistent`, kept by `Keyed::apply_checked`); PAX leaf and COW B+tree over a page store refine `entries`/`apply_ops`/`entries_in_range`; leaf codec (`decode` accepts exactly the encodings); buffer pool (capacity, no pinned or dirty eviction, refines a map from page to bytes) |
+| `clank-txn`   |  96 | `validate_batch` (its union of committed writes is a `WriteSet`, whose type invariant is the key order `History::push` needs), `coalesce` and `coalesce_checked`, `OpRuns` (`into_ops` = right-biased union of the batches pushed), `theorem_serializable` |
+| `clank-wal`   | 151 | codec round-trip, `encode_parts` = `enc_record` of the parts' operations, `into_parts` makes well-formed parts with the given operations and well-formed parts are the grouping of their operations (`lemma_into_parts_inv`), block framing, `recover` under `crash_ok`, superblock codec |
+| `clank-durable` | 249 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model; committer (P7, `lemma_seals`); engine machine (P8, `Engine::lemma_safe`, `cut_ok`; log GC through checkpoint plus recovery, `Engine::lemma_gc`); writer/checkpointer IO disjointness (`lemma_ckpt_keeps_writer`, `lemma_writer_keeps_ckpt`); the lift to one disk over every interleaving of their IO (P6, `Engine::lemma_lift`); recovery leaves no newer log generation or checkpoint (`Recovery::finish`); crash images of the log generations meet wal's `crash_ok` with every acknowledged payload durable (`Engine::lemma_crash`); crash images of the manifest name the start or a requested superblock, whose checkpoint survives with exactly its image (`Engine::lemma_crash_ck`); the frames carry the submitted payloads in epoch order (`Engine::lemma_safe`, `frs`, `co_frs`) |
+| `clank-exec`  | 393 | `eval`, `select`, `pred_exec`, `split_key_range`, `scan_where` (the restricted scan selects and aggregates as the whole table), aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), morsel-parallel SELECT: `select_morsels` = `select_spec`, `project_morsels` = `sel_rows`, `filter_morsels` = `filter_spec`, `join_morsels` = `join_spec`, errors included (`lemma_chunks`, `concat_rows`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound`, the comparators `val_order`/`row_order`/`sort_order` match `val_lt`/`row_lt`/`sort_lt`, each a strict total order, and `keys_fit` checks `sort_order`'s precondition |
+| **total**     | **1140** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
 
 Run `cargo verus verify` in a crate directory (Verus at
 `~/.local/verus/verus-arm64-macos`, vstd pinned in the workspace manifest).

@@ -377,26 +377,6 @@ proof fn lemma_fold_err(f: AggFn, s: AggAbs, vs: Seq<Val>)
     }
 }
 
-/// Merging is commutative on reachable states (so the order in which morsel
-/// results, or DISTINCT values, are combined does not matter).
-pub proof fn lemma_merge_comm(f: AggFn, a: AggAbs, b: AggAbs)
-    requires
-        agg_wf(f, a),
-        agg_wf(f, b),
-    ensures
-        agg_merge(f, a, b) == agg_merge(f, b, a),
-{
-    if let (Some(x), Some(y)) = (a.ext, b.ext) {
-        lemma_val_lt_total(x, y);
-        if val_lt(x, y) {
-            lemma_val_lt_asym(x, y);
-        }
-        if val_lt(y, x) {
-            lemma_val_lt_asym(y, x);
-        }
-    }
-}
-
 /// The MIN (MAX) of `vs` is one of its non-NULL values and no non-NULL value
 /// is smaller (larger).
 pub proof fn lemma_fold_ext(f: AggFn, vs: Seq<Val>)

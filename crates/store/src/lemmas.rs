@@ -119,17 +119,6 @@ pub proof fn lemma_cat_split3<A>(s: Seq<A>, i: int, j: int, f: spec_fn(A) -> Seq
     lemma_cat_add(p, m, f);
 }
 
-/// `cat(s) == cat(s[0..i]) + cat(s[i..])`.
-pub proof fn lemma_cat_split2<A>(s: Seq<A>, i: int, f: spec_fn(A) -> Seq<Entry>)
-    requires
-        0 <= i <= s.len(),
-    ensures
-        cat(s, f) == cat(s.subrange(0, i), f) + cat(s.subrange(i, s.len() as int), f),
-{
-    assert(s =~= s.subrange(0, i) + s.subrange(i, s.len() as int));
-    lemma_cat_add(s.subrange(0, i), s.subrange(i, s.len() as int), f);
-}
-
 /// `cat(s[a..c]) == cat(s[a..b]) + cat(s[b..c])`.
 pub proof fn lemma_cat_range_split<A>(s: Seq<A>, a: int, b: int, c: int, f: spec_fn(A) -> Seq<Entry>)
     requires
@@ -207,18 +196,6 @@ pub proof fn lemma_keys_in_add(a: Seq<Entry>, b: Seq<Entry>, lo: int, hi: int)
         assert forall|i: int| 0 <= i < b.len() implies lo <= (#[trigger] b[i]).0 < hi by {
             assert((a + b)[a.len() + i] == b[i]);
         }
-    }
-}
-
-pub proof fn lemma_keys_in_sub(s: Seq<Entry>, a: int, b: int, lo: int, hi: int)
-    requires
-        keys_in(s, lo, hi),
-        0 <= a <= b <= s.len(),
-    ensures
-        keys_in(s.subrange(a, b), lo, hi),
-{
-    assert forall|i: int| 0 <= i < b - a implies lo <= (#[trigger] s.subrange(a, b)[i]).0 < hi by {
-        assert(s.subrange(a, b)[i] == s[a + i]);
     }
 }
 
@@ -360,21 +337,6 @@ pub proof fn lemma_ops_sorted_sub(o: Seq<OpV>, a: int, b: int)
     }
 }
 
-pub proof fn lemma_ops_fit_sub(o: Seq<OpV>, a: int, b: int, sch: Seq<ColType>)
-    requires
-        ops_fit(o, sch),
-        0 <= a <= b <= o.len(),
-    ensures
-        ops_fit(o.subrange(a, b), sch),
-{
-    assert forall|i: int| 0 <= i < b - a implies match (#[trigger] o.subrange(a, b)[i]).1 {
-        Some(r) => row_fits(r, sch),
-        None => true,
-    } by {
-        assert(o.subrange(a, b)[i] == o[a + i]);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // apply_ops
 // ---------------------------------------------------------------------------
@@ -494,46 +456,6 @@ pub proof fn lemma_apply_sorted(base: Seq<Entry>, ops: Seq<OpV>)
             }
             lemma_apply_keys_in(b2, o2, k + 1, kmax());
             lemma_sorted_cons(op_entries(ops[0]), apply_ops(b2, o2), k);
-        }
-    }
-}
-
-pub proof fn lemma_apply_fit(base: Seq<Entry>, ops: Seq<OpV>, sch: Seq<ColType>)
-    requires
-        entries_fit(base, sch),
-        ops_fit(ops, sch),
-    ensures
-        entries_fit(apply_ops(base, ops), sch),
-    decreases base.len() + ops.len(),
-{
-    if ops.len() == 0 {
-    } else {
-        let b2 = base.drop_first();
-        let o2 = ops.drop_first();
-        lemma_ops_fit_sub(ops, 1, ops.len() as int, sch);
-        assert(o2 =~= ops.subrange(1, ops.len() as int));
-        assert(entries_fit(op_entries(ops[0]), sch)) by {
-            assert(match ops[0].1 {
-                Some(r) => row_fits(r, sch),
-                None => true,
-            });
-        }
-        if base.len() == 0 {
-            lemma_apply_fit(base, o2, sch);
-            lemma_fit_add(op_entries(ops[0]), apply_ops(base, o2), sch);
-        } else {
-            lemma_fit_sub(base, 1, base.len() as int, sch);
-            assert(b2 =~= base.subrange(1, base.len() as int));
-            if base[0].0 < ops[0].0 {
-                lemma_apply_fit(b2, ops, sch);
-                lemma_fit_add(seq![base[0]], apply_ops(b2, ops), sch);
-            } else if ops[0].0 < base[0].0 {
-                lemma_apply_fit(base, o2, sch);
-                lemma_fit_add(op_entries(ops[0]), apply_ops(base, o2), sch);
-            } else {
-                lemma_apply_fit(b2, o2, sch);
-                lemma_fit_add(op_entries(ops[0]), apply_ops(b2, o2), sch);
-            }
         }
     }
 }
@@ -710,15 +632,6 @@ pub proof fn lemma_apply_run(base: Seq<Entry>, ops: Seq<OpV>, k: int)
             ops,
         ));
     }
-}
-
-/// `apply_ops(empty, ops)` = the upserts of `ops`.
-pub proof fn lemma_apply_empty_step(ops: Seq<OpV>)
-    requires
-        ops.len() > 0,
-    ensures
-        apply_ops(Seq::empty(), ops) == op_entries(ops[0]) + apply_ops(Seq::empty(), ops.drop_first()),
-{
 }
 
 // ---------------------------------------------------------------------------

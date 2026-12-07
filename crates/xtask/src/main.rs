@@ -80,6 +80,11 @@ fn main() -> ExitCode {
                     println!("wait: {f} | {i} | {c} |  |  |  (line {l})");
                 }
             }
+            for ((f, n), lines) in &s.partial {
+                for l in lines {
+                    println!("partial: {f} | {n} |  (line {l})");
+                }
+            }
             for (f, inner, l) in &s.effects {
                 println!("effect: {f}:{l}{}", if *inner { " (crate/module-wide)" } else { "" });
             }
@@ -148,6 +153,9 @@ struct Found {
     effects: Vec<(String, bool, usize)>,
     /// (file, function, call) -> lines
     waits: BTreeMap<(String, String, String), Vec<usize>>,
+    /// (file, function) -> lines: verified functions whose contract holds
+    /// only on success ([`scan::partial`]).
+    partial: BTreeMap<(String, String), Vec<usize>>,
 }
 
 struct Verified {
@@ -195,6 +203,7 @@ impl Cx {
         self.sources();
         self.deps();
         self.design_counts();
+        self.readme_layout();
         self.backlog();
         let mut fmt = self.cargo();
         fmt.args(["fmt", "--all", "--check"]);
@@ -225,6 +234,12 @@ impl Cx {
                     continue;
                 },
             };
+            if in_verified && !test_file {
+                for d in scanned.defs.iter().filter(|d| scan::partial(d)) {
+                    let name = d.owner.as_ref().map_or_else(|| d.name.clone(), |o| format!("{o}::{}", d.name));
+                    found.partial.entry((rel.clone(), name)).or_default().push(d.line);
+                }
+            }
             for w in scanned.waits {
                 found.waits.entry((rel.clone(), w.item, w.call)).or_default().push(w.line);
             }
@@ -247,7 +262,7 @@ impl Cx {
 
     /// Trust markers, lint suppressions and effect permissions.
     fn sources(&mut self) {
-        let Found { markers, allows, effects, waits } = self.collect();
+        let Found { markers, allows, effects, waits, partial } = self.collect();
 
         // Trust allowlist: exact multiset match.
         let mut listed: BTreeMap<(String, String, String), usize> = BTreeMap::new();
@@ -291,6 +306,19 @@ impl Cx {
         }
         self.compare_multiset("wait", "checks/waits.txt", &waits, &listed, |(f, i, c)| format!("{f} | {i} | {c}"));
         self.wait_counters(&lines);
+
+        // Contracts that hold only on success: exact match, each with the
+        // errors the function can return.
+        let mut listed: BTreeMap<(String, String), usize> = BTreeMap::new();
+        for (n, f) in read_list(&self.root, "partial.txt") {
+            match f.as_slice() {
+                [file, func, errors] if !errors.is_empty() => {
+                    *listed.entry((file.clone(), func.clone())).or_default() += 1;
+                },
+                _ => self.fail(format!("checks/partial.txt:{n}: expected `file | function | errors it can return`")),
+            }
+        }
+        self.compare_multiset("partial", "checks/partial.txt", &partial, &listed, |(f, n)| format!("{f} | {n}"));
 
         // Effects: permissions only in listed driver files, never crate-wide
         // in a library root.
@@ -382,13 +410,30 @@ impl Cx {
             _ => return self.fail("deps: cargo metadata failed".into()),
         };
         let meta: serde_json::Value = serde_json::from_slice(&out.stdout).expect("cargo metadata json");
+        let packages = meta["packages"].as_array().cloned().unwrap_or_default();
+        let workspace: BTreeSet<&str> = packages.iter().filter_map(|p| p["name"].as_str()).collect();
+        let verified: BTreeSet<String> = self.verified().into_iter().map(|v| v.name).collect();
         let mut have = BTreeSet::new();
-        for p in meta["packages"].as_array().into_iter().flatten() {
+        let mut upward = Vec::new();
+        for p in &packages {
             let pkg = p["name"].as_str().unwrap_or("?");
             for d in p["dependencies"].as_array().into_iter().flatten() {
                 let kind = d["kind"].as_str().unwrap_or("normal");
-                have.insert(format!("{pkg} | {kind} | {}", d["name"].as_str().unwrap_or("?")));
+                let dep = d["name"].as_str().unwrap_or("?");
+                have.insert(format!("{pkg} | {kind} | {dep}"));
+                // Verified code builds only on verified workspace code.
+                // (Verus rejects a call into unverified code that has no
+                // trusted specification, and trust.txt lists those; this
+                // keeps the layering visible.) Tests are out of scope.
+                if verified.contains(pkg) && kind != "dev" && workspace.contains(dep) && !verified.contains(dep) {
+                    upward.push(format!(
+                        "deps: the verified crate `{pkg}` depends on `{dep}`, which is not verified (checks/verified.txt)"
+                    ));
+                }
             }
+        }
+        for e in upward {
+            self.fail(e);
         }
         let want: BTreeSet<String> =
             read_list(&self.root, "deps.txt").into_iter().map(|(_, f)| f.join(" | ")).collect();
@@ -437,6 +482,40 @@ impl Cx {
         }
         if total != Some(sum) {
             self.fail(format!("design: DESIGN.md's verification table total must be {sum}"));
+        }
+    }
+
+    /// README.md's layout table has one row per crate directory, and its
+    /// last cell says `yes` exactly for the crates in verified.txt.
+    fn readme_layout(&mut self) {
+        let readme = std::fs::read_to_string(self.root.join("README.md")).expect("README.md");
+        let mut rows: BTreeMap<String, bool> = BTreeMap::new();
+        for l in readme.lines() {
+            let cells: Vec<&str> = l.split('|').map(str::trim).collect();
+            let dir = cells.get(1).and_then(|c| c.strip_prefix("`crates/")).and_then(|c| c.strip_suffix('`'));
+            if let (Some(dir), Some(last)) = (dir, cells.iter().rev().nth(1)) {
+                rows.insert(dir.to_string(), last.starts_with("yes"));
+            }
+        }
+        let verified: BTreeSet<String> = self.verified().into_iter().map(|v| v.dir).collect();
+        let dirs: BTreeSet<String> = std::fs::read_dir(self.root.join("crates"))
+            .expect("crates/")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().join("Cargo.toml").exists())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        for d in &dirs {
+            match rows.get(d) {
+                None => self.fail(format!("readme: README.md's layout table has no row for `crates/{d}`")),
+                Some(&yes) if yes != verified.contains(&format!("crates/{d}")) => self.fail(format!(
+                    "readme: README.md's layout table must say `crates/{d}` is {}verified (checks/verified.txt)",
+                    if yes { "not " } else { "" }
+                )),
+                Some(_) => {},
+            }
+        }
+        for d in rows.keys().filter(|d| !dirs.contains(*d)) {
+            self.fail(format!("readme: README.md's layout table lists `crates/{d}`, which is not a crate"));
         }
     }
 
@@ -547,8 +626,12 @@ impl Cx {
         for e in hyp::citations(&sources, &design) {
             self.fail(e);
         }
-        let Some((callees, clippy)) = self.glue_calls(&sources) else { return };
         let list = std::fs::read_to_string(self.root.join("checks/hypotheses.txt")).expect("checks/hypotheses.txt");
+        let readme = std::fs::read_to_string(self.root.join("README.md")).expect("README.md");
+        for e in hyp::readme_errors(&list, &design, &readme) {
+            self.fail(e);
+        }
+        let Some((callees, clippy)) = self.glue_calls(&sources) else { return };
         for e in hyp::check(&sources, &callees, &clippy, &list, &design) {
             self.fail(e);
         }
@@ -568,6 +651,16 @@ impl Cx {
             for l in lines {
                 println!("hypotheses: call | {f} | {func} | {c} |  (line {l})");
             }
+        }
+        let list = std::fs::read_to_string(self.root.join("checks/hypotheses.txt")).unwrap_or_default();
+        let roots = hyp::statements(&list)
+            .into_iter()
+            .filter_map(|s| s.target)
+            .map(|t| t.rsplit("::").next().unwrap_or(&t).to_string())
+            .collect();
+        for l in hyp::unreached_lemmas(&sources, &roots) {
+            println!("hypotheses: requires | {} | {}", l.id, l.clause);
+            println!("hypotheses: lemma | {} |  ({})", l.id, l.at);
         }
     }
 

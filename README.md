@@ -24,16 +24,37 @@ ledger lists everything not proven.
 See [DESIGN.md](DESIGN.md) for the principles, architecture, verification
 status, benchmarks and the trust ledger.
 
+## Status
+
+The four top-level theorems, and how each hypothesis is covered: proven in
+Verus, checked at run time, argued in DESIGN.md or tested, or open.
+`cargo xtask lint` generates this table from `checks/hypotheses.txt` and
+fails when it differs.
+
+<!-- theorems: generated from checks/hypotheses.txt; `cargo xtask lint` prints it -->
+| Top-level theorem | Stated in Verus as | Hypotheses proven | checked at run time | argued or tested | open |
+|---|---|---|---|---|---|
+| Durability | not yet: lemmas per machine, composed in prose; recovery on a crash image is open | 2 | 0 | 4 | 1 |
+| Serializability | `theorem_serializable` | 2 | 0 | 2 | 0 |
+| Query results | not yet: a theorem per kernel; binding, planning and their composition are glue | 2 | 1 | 4 | 0 |
+| Resources | not yet: a theorem per kernel (the spec result or `OutOfMemory`); the bound itself is open | 0 | 0 | 3 | 1 |
+<!-- /theorems -->
+
 ## Layout
 
-| crate          | role                                                    | verified |
-|----------------|---------------------------------------------------------|----------|
-| `crates/spec`  | value model, table semantics (`apply_ops`), catalog     | yes      |
-| `crates/store` | PAX leaves, persistent B+tree                           | yes      |
-| `crates/txn`   | OCC validation, serializability theorem                 | yes      |
-| `crates/wal`   | record codec, block framing, recovery, superblock       | yes      |
-| `crates/exec`  | expression evaluation, scans, key-range extraction      | yes      |
-| `crates/clank` | SQL front end, planner, commit pipeline, durability, VFS | no (glue) |
+`cargo xtask lint` checks that this table names every crate, and that
+"yes" marks exactly the crates in `checks/verified.txt`.
+
+| crate            | role                                                       | verified  |
+|------------------|------------------------------------------------------------|-----------|
+| `crates/spec`    | value model, table semantics (`apply_ops`), catalog        | yes       |
+| `crates/store`   | PAX leaves, persistent B+tree, primary-key invariant       | yes       |
+| `crates/txn`     | OCC validation, serializability theorem                    | yes       |
+| `crates/wal`     | record codec, block framing, recovery, superblock          | yes       |
+| `crates/durable` | commit, checkpoint and recovery state machines, crash model | yes       |
+| `crates/exec`    | expressions, scans, key ranges, joins, aggregation, sort   | yes       |
+| `crates/clank`   | SQL front end, planner, drivers for the machines, VFS      | no (glue) |
+| `crates/xtask`   | `cargo xtask`: lint, verify, test                          | no (tool) |
 
 ## Usage
 
@@ -49,11 +70,13 @@ assert_eq!(r.rows[0][0], "one".into());
 ## Building and testing
 
 ```sh
-cargo test --release --workspace                  # unit, crash, concurrency, differential
-CLANK_CRASH_SEEDS=2000 CLANK_DIFF_SEEDS=2000 cargo test --release --workspace
+git config core.hooksPath .githooks   # once per clone: lint before commit, all before push
+cargo xtask lint      # formatting, clippy, and the rules in checks/
+cargo xtask verify    # Verus on each verified crate
+cargo xtask test      # release tests: unit, crash, concurrency, differential
+CLANK_CRASH_SEEDS=2000 CLANK_DIFF_SEEDS=2000 cargo xtask test
+cargo xtask all       # lint, verify, test
 cargo run --release --bin clank-bench -- --rows 1000000 --threads 8
-
-# Verification (per crate)
-export PATH="$HOME/.local/verus/verus-arm64-macos:$PATH"
-(cd crates/store && cargo verus verify)
 ```
+
+Verus is found through `$VERUS_HOME`, or else `~/.local/verus/verus-*`.

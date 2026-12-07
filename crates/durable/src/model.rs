@@ -390,20 +390,6 @@ pub proof fn lemma_prefix_push(a: Seq<Fact>, x: Fact)
     assert(a =~= a.push(x).subrange(0, a.len() as int));
 }
 
-pub proof fn lemma_prefix_trans(a: Seq<Fact>, b: Seq<Fact>, c: Seq<Fact>)
-    requires
-        a.is_prefix_of(b),
-        b.is_prefix_of(c),
-    ensures
-        a.is_prefix_of(c),
-{
-    assert forall|i: int| 0 <= i < a.len() implies #[trigger] a[i] == c.subrange(0, a.len() as int)[i] by {
-        assert(a[i] == b.subrange(0, a.len() as int)[i]);
-        assert(b[i] == c.subrange(0, b.len() as int)[i]);
-    }
-    assert(a =~= c.subrange(0, a.len() as int));
-}
-
 pub open spec fn is_failure(x: Fact) -> bool {
     match x {
         Fact::Done(_, ResV::Err) => true,

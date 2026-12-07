@@ -395,42 +395,6 @@ pub proof fn lemma_restricts_select(
     }
 }
 
-/// Restricting the scan to a sound key range does not change a successful
-/// result (`lemma_restricts_select` with the predicate as its own residual).
-pub proof fn lemma_range_restrict(
-    rows: Seq<Entry>,
-    pred: Expr,
-    proj: Seq<Expr>,
-    limit: Option<nat>,
-    key_col: nat,
-    lo: i64,
-    hi: i64,
-)
-    requires
-        pk_consistent(rows, key_col),
-        key_range_sound(pred, key_col, lo, hi),
-        select_spec(rows, Some(pred), proj, limit) is Ok,
-    ensures
-        select_spec(entries_in_range(rows, lo, hi), Some(pred), proj, limit) == select_spec(
-            rows,
-            Some(pred),
-            proj,
-            limit,
-        ),
-{
-    assert forall|i: int| 0 <= i < rows.len() implies if in_range(#[trigger] rows[i], lo, hi) {
-        pred_holds(Some(pred), rows[i].1) == pred_holds(Some(pred), rows[i].1)
-    } else {
-        pred_holds(Some(pred), rows[i].1) != Ok::<bool, EvalError>(true)
-    } by {
-        assert(key_col < rows[i].1.len() && rows[i].1[key_col as int] == Val::Int(rows[i].0));
-        if !in_range(rows[i], lo, hi) {
-            assert(eval(pred, rows[i].1) != Ok::<Val, EvalError>(Val::Bool(true)));
-        }
-    }
-    lemma_restricts_select(rows, Some(pred), Some(pred), lo, hi, proj, limit);
-}
-
 // ===================================================================
 // Exact key ranges: dropping the conjuncts the range already decides
 // ===================================================================
@@ -635,37 +599,6 @@ pub proof fn lemma_key_restricts(rows: Seq<Entry>, pred: Expr, rest: Option<Expr
             assert(eval(pred, row) != Ok::<Val, EvalError>(Val::Bool(true)));
         }
     }
-}
-
-/// Scanning only the key range and filtering with the residual gives the
-/// result of filtering the full scan with `pred`, whenever the latter
-/// succeeds. On the rows that remain, the residual reports the same errors
-/// as `pred`, so this adds no caveat beyond `lemma_range_restrict`'s.
-pub proof fn lemma_split_restrict(
-    rows: Seq<Entry>,
-    pred: Expr,
-    rest: Option<Expr>,
-    proj: Seq<Expr>,
-    limit: Option<nat>,
-    k: nat,
-    lo: i64,
-    hi: i64,
-)
-    requires
-        pk_consistent(rows, k),
-        key_range_sound(pred, k, lo, hi),
-        residual_exact(pred, rest, k, lo, hi),
-        select_spec(rows, Some(pred), proj, limit) is Ok,
-    ensures
-        select_spec(entries_in_range(rows, lo, hi), rest, proj, limit) == select_spec(
-            rows,
-            Some(pred),
-            proj,
-            limit,
-        ),
-{
-    lemma_key_restricts(rows, pred, rest, k, lo, hi);
-    lemma_restricts_select(rows, Some(pred), rest, lo, hi, proj, limit);
 }
 
 // ===================================================================

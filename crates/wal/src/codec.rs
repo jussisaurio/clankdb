@@ -295,21 +295,6 @@ pub proof fn lemma_prefix_byte(b: Seq<u8>, p: int, t: u8)
     }
 }
 
-/// An occurrence of `x` contains an occurrence of each prefix of `x`.
-pub proof fn lemma_prefix_take(b: Seq<u8>, p: int, x: Seq<u8>, n: int)
-    requires
-        prefix_at(b, p, x),
-        0 <= n <= x.len(),
-    ensures
-        prefix_at(b, p, x.subrange(0, n)),
-{
-    assert(b.subrange(p, p + n) =~= x.subrange(0, n)) by {
-        assert forall|i: int| 0 <= i < n implies b.subrange(p, p + n)[i] == x.subrange(0, n)[i] by {
-            assert(b.subrange(p, p + x.len())[i] == x[i]);
-        }
-    }
-}
-
 pub proof fn lemma_prefix_first(b: Seq<u8>, p: int, x: Seq<u8>)
     requires
         prefix_at(b, p, x),
@@ -1649,19 +1634,6 @@ pub proof fn lemma_into_parts_inv(p: Seq<RecordPart>)
 {
     lemma_parts_ops_view(p);
     lemma_into_parts_pvs(parts_view(p));
-}
-
-/// Well-formed parts with the same operations are the same parts.
-pub proof fn lemma_parts_unique(p: Seq<RecordPart>, q: Seq<RecordPart>)
-    requires
-        parts_wf(p),
-        parts_wf(q),
-        parts_ops(p) == parts_ops(q),
-    ensures
-        parts_view(p) == parts_view(q),
-{
-    lemma_into_parts_inv(p);
-    lemma_into_parts_inv(q);
 }
 
 /// Whether `parts` are well-formed: O(number of parts).

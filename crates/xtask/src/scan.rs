@@ -122,6 +122,10 @@ pub struct Def {
     pub derives: Vec<String>,
     /// The identifiers in a function's return type.
     pub ret: BTreeSet<String>,
+    /// The name of a function's result in `-> (r: T)`.
+    pub ret_name: Option<String>,
+    /// The identifiers in a function's body: what it may call.
+    pub uses: BTreeSet<String>,
     pub line: usize,
 }
 
@@ -157,6 +161,43 @@ pub struct FileScan {
     /// `A as B` with identifiers on both sides: renaming imports, and
     /// casts. `(A, line)`.
     pub renames: Vec<(String, usize)>,
+    /// The identifiers in `verus!` code of a verified crate outside every
+    /// function body (`broadcast use`, `broadcast group`, constants).
+    pub top_uses: BTreeSet<String>,
+}
+
+/// A public exec function of a verified crate that returns a `Result`, has
+/// an `ensures`, and whose `ensures` says nothing about its errors: no item
+/// names the result `r` except under `r matches Ok(..) ==>` (or
+/// `r matches Some(Ok(..)) ==>`, `r is Ok ==>`, `r.is_ok() ==>`), so a body
+/// that always fails meets the contract. Names are compared as words;
+/// `r == spec(..)` or `or_oom(view(r), ..)` says which errors occur. A
+/// function with no `ensures` is in `checks/trust.txt` or implements a
+/// trait whose contract is listed here.
+pub fn partial(d: &Def) -> bool {
+    let words = |p: &str| -> Vec<String> {
+        p.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).map(String::from).collect()
+    };
+    let says_errors = |r: &str| {
+        d.post.iter().any(|p| {
+            let guarded = [
+                format!("{r} matches Ok"),
+                format!("{r} matches Some(Ok"),
+                format!("{r} is Ok ==>"),
+                format!("{r}.is_ok() ==>"),
+            ]
+            .iter()
+            .any(|g| p.starts_with(g.as_str()) && p.contains("==>"));
+            !guarded && words(p).iter().any(|w| w == r)
+        })
+    };
+    d.kind == "fn"
+        && d.public
+        && !d.ghost
+        && !d.test
+        && d.ensures
+        && d.ret.contains("Result")
+        && !d.ret_name.as_deref().is_some_and(says_errors)
 }
 
 pub fn scan(src: &str, verified: bool, waits: bool, test_file: bool) -> Result<FileScan, String> {
@@ -394,6 +435,8 @@ impl Walker<'_> {
             muts: Vec::new(),
             derives: header.iter().filter_map(|h| h.strip_prefix(DERIVE)).map(str::to_string).collect(),
             ret: BTreeSet::new(),
+            ret_name: None,
+            uses: BTreeSet::new(),
             line,
         });
     }
@@ -467,6 +510,9 @@ impl Walker<'_> {
             match t {
                 TokenTree::Ident(id) => {
                     let s = id.to_string();
+                    if self.verified && ctx.in_verus && ctx.enclosing.is_none() {
+                        self.out.top_uses.insert(s.clone());
+                    }
                     let next = toks.get(i + 1);
                     let after_lifetime = is_punct(toks.get(i.wrapping_sub(1)), '\'');
                     match s.as_str() {
@@ -662,6 +708,7 @@ impl Walker<'_> {
         // In the return type, and its identifiers.
         let mut in_ret = false;
         let mut ret = Vec::new();
+        let mut ret_name = None;
         while j < toks.len() {
             match &toks[j] {
                 TokenTree::Punct(p) if p.as_char() == ';' => {
@@ -698,9 +745,16 @@ impl Walker<'_> {
                     }
                 },
                 TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => {
+                    // After an operator (`==> { &&& .. }`) a brace is a block
+                    // in the clause. The body follows a comma or an operand.
+                    let operand = match toks.get(j.wrapping_sub(1)) {
+                        Some(TokenTree::Punct(p)) => p.as_char() == ',',
+                        _ => true,
+                    };
+                    let in_clause = !operand && open.as_ref().is_some_and(|(c, _)| c != "where");
                     if clause_brace {
                         clause_brace = false;
-                    } else {
+                    } else if !in_clause {
                         end_clause(&mut open, j);
                         body = Some(g.clone());
                         j += 1;
@@ -718,6 +772,14 @@ impl Walker<'_> {
                         muts = mut_params(&ts);
                     }
                     if in_ret {
+                        let ts: Vec<TokenTree> = g.stream().into_iter().collect();
+                        if ret.is_empty()
+                            && g.delimiter() == Delimiter::Parenthesis
+                            && is_punct(ts.get(1), ':')
+                            && !is_punct(ts.get(2), ':')
+                        {
+                            ret_name = ident(ts.first());
+                        }
                         idents_deep(g.stream(), &mut ret);
                     }
                 },
@@ -755,9 +817,16 @@ impl Walker<'_> {
             muts,
             derives: Vec::new(),
             ret: ret.into_iter().collect(),
+            ret_name,
+            uses: BTreeSet::new(),
             line: line0,
         });
         if let Some(b) = body {
+            if let Some(d) = self.out.defs.last_mut() {
+                let mut ids = Vec::new();
+                idents_deep(b.stream(), &mut ids);
+                d.uses = ids.into_iter().collect();
+            }
             self.out.extents.push(Extent { name: name.to_string(), first: line0, last: b.span().end().line });
             let inner = Ctx {
                 in_verus: ctx.in_verus,
@@ -966,6 +1035,7 @@ mod tests {
                 impl Pool {
                     pub fn new() -> (r: Self) ensures r.wf(), r.size() == 0 { }
                     pub fn len(&self) -> (r: usize) ensures r == 0 { }
+                    pub fn get(&self) -> (r: Result<u8, E>) ensures r matches Ok(v) ==> { &&& v > 0 &&& v < 9 }, r is Ok { }
                     pub fn victim<F: Fn(&Arc<Leaf>) -> bool>(&mut self, f: &F) -> (r: Option<usize>)
                         ensures final(self).wf(),
                     { }
@@ -981,6 +1051,9 @@ mod tests {
         assert_eq!(def("new").post, vec!["r.wf()", "r.size() == 0"]);
         assert_eq!(def("new").ret, set(&["r", "Self"]));
         assert!(def("len").muts.is_empty());
+        // A block after an operator belongs to the clause, not the body.
+        assert_eq!(def("get").post.len(), 2);
+        assert_eq!(def("get").post.last().map(String::as_str), Some("r is Ok"));
         // The generics' parameter list and arrow are not the function's.
         assert_eq!(def("victim").muts, vec![(String::from("self"), set(&["Self", "mut"]))]);
         assert_eq!(def("victim").ret, set(&["r", "Option", "usize"]));
@@ -992,6 +1065,30 @@ mod tests {
         );
         // The arrow in a `where` clause is not a return type.
         assert!(swap.ret.is_empty());
+        assert_eq!(def("new").ret_name.as_deref(), Some("r"));
+        assert_eq!(swap.ret_name, None);
+    }
+
+    #[test]
+    fn finds_contracts_that_hold_only_on_success() {
+        let src = r#"
+            verus! {
+                pub fn a(x: u8) -> (r: Result<u8, E>) ensures r matches Ok(v) ==> v > x, x > 0 { }
+                pub fn b(x: u8) -> (r: Option<Result<u8, E>>) ensures r matches Some(Ok(v)) ==> v > x { }
+                pub fn c(x: u8) -> (r: Result<u8, E>) ensures r == spec(x) { }
+                pub fn d(x: u8) -> (r: Result<u8, E>) ensures or_oom(view(r), spec(x)) { }
+                pub fn e(x: u8) -> (r: Result<u8, E>) ensures r matches Ok(v) ==> v > x, r is Ok { }
+                pub fn f(x: u8) -> (rr: Result<u8, E>) ensures rr matches Ok(v) ==> v == r { }
+                pub fn g(x: u8) -> Result<u8, E> ensures x > 0 { }
+                pub fn h(x: u8) -> (r: Option<u8>) ensures r matches Some(v) ==> v > x { }
+                pub fn i(x: u8) -> (r: Result<u8, E>) { }
+                fn j(x: u8) -> (r: Result<u8, E>) ensures r matches Ok(v) ==> v > x { }
+                pub proof fn k(x: u8) -> (r: Result<u8, E>) ensures r matches Ok(v) ==> v > x { }
+            }
+        "#;
+        let s = scan(src, true, false, false).unwrap();
+        let got: Vec<&str> = s.defs.iter().filter(|d| partial(d)).map(|d| d.name.as_str()).collect();
+        assert_eq!(got, vec!["a", "b", "f", "g"]);
     }
 
     #[test]

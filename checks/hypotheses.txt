@@ -11,11 +11,15 @@
 # too: verified code relies on the `ensures` of the trait methods it calls,
 # and Verus does not check an `ensures` in a glue `impl`, so each glue impl
 # of such a method has an `impl` line. The list also holds the hypotheses
-# of each top-level theorem in DESIGN.md.
+# of each top-level theorem in DESIGN.md, the Verus function that states
+# it, and the proof functions whose `requires` no verified code reaches.
 #
-# requires | callee | clause
+# requires | callee or lemma | clause
 # call | file | function | callee | covered by
 # impl | file | type | Trait::method | covered by
+# lemma | lemma | covered by
+# statement | theorem | function | its requires (or none)
+# statement | theorem | open | what is missing
 # theorem | name | hypothesis | covered by
 #
 # A cover is one or more items separated by `;`. Each item may end with a
@@ -121,7 +125,59 @@ call | crates/clank/src/sql/query.rs | project | clank_exec::morsel::select_mors
 # The trait methods the glue implements for verified code.
 impl | crates/clank/src/pages.rs | PageCache | Pages::load | check PageCache::load (the checksum and page number of the bytes, and the row count and first and last keys of the `LeafRef`); test flipped_page_bit_is_detected; test misdirected_page_read_is_detected; test checkpoint_from_a_wrong_page_fails; design Trust ledger (the page cache bullet)
 
-# The hypotheses of DESIGN.md's top-level theorems.
+# Proof functions with a `requires` that no verified code reaches. Verus
+# proves a `requires` only where the function is called, so a claim that
+# cites such a lemma rests on an argument outside Verus, or the lemma only
+# checks a spec. The lint finds them (`unreached_lemmas` in
+# crates/xtask/src/hyp.rs says how); each has its clause and a `lemma` line
+# with what covers it. Call the lemma from the code whose proof needs it, or
+# delete it, and its lines go.
+requires | clank_durable::compose::lemma_ckpt_keeps_writer | ckpt_ok(sb0, d0, t, Fact::Issue(io)), h >= cur_sb(sb0, t).log_gen
+lemma | clank_durable::compose::lemma_ckpt_keeps_writer | design Durability (P6: composed in prose, and the end-to-end theorem is the open BACKLOG item)
+requires | clank_durable::compose::lemma_writer_keeps_ckpt | writer_ok(d0, g0, e0, t, Fact::Issue(io))
+lemma | clank_durable::compose::lemma_writer_keeps_ckpt | design Durability (P6: composed in prose, and the end-to-end theorem is the open BACKLOG item)
+requires | clank_durable::engine::Engine::lemma_crash | self.inv(), self.fresh_start(), side(it, true).is_prefix_of(with_owed(self.writer().trace(), self.writer().owed(), rw)), side(it, false).is_prefix_of(with_owed(self.checkpointer().trace(), self.checkpointer().owed(), rc),), crash_disk(disk_of(self.writer().d0(), crate::compose::real(it)), c)
+lemma | clank_durable::engine::Engine::lemma_crash | design Durability (P6: composed in prose, and the end-to-end theorem is the open BACKLOG item)
+requires | clank_durable::engine::Engine::lemma_crash_ck | self.inv(), self.fresh_start(), side(it, true).is_prefix_of(with_owed(self.writer().trace(), self.writer().owed(), rw)), side(it, false).is_prefix_of(with_owed(self.checkpointer().trace(), self.checkpointer().owed(), rc),), crash_disk(disk_of(self.writer().d0(), crate::compose::real(it)), c)
+lemma | clank_durable::engine::Engine::lemma_crash_ck | design Durability (P6: composed in prose, and the end-to-end theorem is the open BACKLOG item)
+requires | clank_durable::engine::Engine::lemma_gc | self.inv()
+lemma | clank_durable::engine::Engine::lemma_gc | design Durability (P6: composed in prose, and the end-to-end theorem is the open BACKLOG item)
+requires | clank_durable::model::lemma_pl_crash_ok | pl_crash_ok(gen, enc_records(recs), s, disk), forall|i: int| 0 <= i < recs.len() ==> record_encodable(#[trigger] recs[i]), log_blocks(gen, recs).len() <= u64::MAX
+lemma | clank_durable::model::lemma_pl_crash_ok | design Durability (P6: composed in prose, and the end-to-end theorem is the open BACKLOG item)
+requires | clank_exec::agg::lemma_fold_ext | is_ext(f), agg_fold(f, vs) is Ok
+lemma | clank_exec::agg::lemma_fold_ext | design Query execution (Aggregation: a check of the MIN/MAX spec, which no code relies on)
+requires | clank_exec::agg::lemma_fold_merge | agg_fold(f, a) is Ok, a.len() + b.len() <= i64::MAX
+lemma | clank_exec::agg::lemma_fold_merge | design Query execution (Aggregation: a check that `merge` combines two folds, which no code relies on: the parallel path uses `lemma_group_merge`)
+requires | clank_exec::group::lemma_group_scalar | q.nkeys == 0, all_plain(q.cs)
+lemma | clank_exec::group::lemma_group_scalar | design Query execution (Aggregation: the glue runs an aggregate without GROUP BY as a query with no keys); test agrees_with_sqlite
+requires | clank_exec::join::lemma_sty_prefix | cols_below(e, n), n <= types.len()
+lemma | clank_exec::join::lemma_sty_prefix | design Trust ledger (Verified kernels with open obligations: the planner's conjunct split, key selection and column types, the BACKLOG item Join planner obligations); test large_joins_agree_with_sqlite
+requires | clank_exec::join::theorem_and_shape | conj_spec(e1) == conj_spec(e2)
+lemma | clank_exec::join::theorem_and_shape | design Query execution (Joins: a check of the conjunct spec, which no code relies on)
+requires | clank_exec::join::theorem_planner_join_refines | sel.len() == conj_spec(on).len(), forall|i: int| 0 <= i < sel.len() && sel[i] ==> (#[trigger] equi_key_spec(conj_spec(on)[i], lw)) is Some, forall|i: int| 0 <= i < ls.len() ==> (#[trigger] ls[i]).len() == lw, forall|i: int, j: int| 0 <= i < ls.len() && 0 <= j < rs.len() ==> row_fits(#[trigger] ls[i] + #[trigger] rs[j], types), ref_join(ls, rs, on, left_outer, w) is Ok
+lemma | clank_exec::join::theorem_planner_join_refines | design Trust ledger (Verified kernels with open obligations: the planner's conjunct split, key selection and column types, the BACKLOG item Join planner obligations); test large_joins_agree_with_sqlite
+requires | clank_exec::join::theorem_pred_total_sound | pred_total_spec(e, types), row_fits(row, types)
+lemma | clank_exec::join::theorem_pred_total_sound | design Trust ledger (Verified kernels with open obligations: the planner's conjunct split, key selection and column types, the BACKLOG item Join planner obligations); test large_joins_agree_with_sqlite
+requires | clank_exec::order::lemma_row_lt_trans | row_lt(a, b), row_lt(b, c)
+lemma | clank_exec::order::lemma_row_lt_trans | design Query execution (Order: std's sorts need a total order); test agrees_with_sqlite
+requires | clank_exec::order::lemma_sort_eq_congr | sort_eq(keys, b, c)
+lemma | clank_exec::order::lemma_sort_eq_congr | design Query execution (Order: std's sorts need a total order); test agrees_with_sqlite
+requires | clank_exec::order::lemma_sort_lt_trans | sort_lt(keys, a, b), sort_lt(keys, b, c)
+lemma | clank_exec::order::lemma_sort_lt_trans | design Query execution (Order: std's sorts need a total order); test agrees_with_sqlite
+requires | clank_txn::coalesce::lemma_apply_coalesce | keys_sorted(base), ops_sorted(a), ops_sorted(b), ops_sorted(c), ops_map(c) == ops_map(a).union_prefer_right(ops_map(b))
+lemma | clank_txn::coalesce::lemma_apply_coalesce | design Transactions (the epoch commit merges the committed write sets of a batch); test bank_transfers_preserve_total; test concurrent_inserts
+requires | clank_txn::runs::lemma_apply_runs | keys_sorted(base), batches_sorted(rs), ops_sorted(c), ops_map(c) == runs_map(rs)
+lemma | clank_txn::runs::lemma_apply_runs | design Transactions (a transaction's statements commit as one batch per table); test bank_transfers_preserve_total
+requires | clank_wal::codec::lemma_into_parts_inv | parts_wf(p)
+lemma | clank_wal::codec::lemma_into_parts_inv | check parts_valid (the committer checks `parts_wf` of the parts it logs); design Durability (one apply function); test crash_recovery_matches_model
+
+# DESIGN.md's top-level theorems: the Verus function that states each one
+# (or what is missing; the lint checks DESIGN.md's status table and
+# README.md against these lines), then its hypotheses, open ones marked.
+statement | Durability | open | lemmas per machine, composed in prose; recovery on a crash image is open
+statement | Serializability | clank_txn::theory::theorem_serializable | history_explains(h, states, ws), progs.len() == reqs.len(), forall|i: int| 0 <= i < reqs.len() ==> program_wf(#[trigger] progs[i]) && reqs[i].1 == progs[i].reads && reqs[i].2 == progs[i].writes
+statement | Query results | open | a theorem per kernel; binding, planning and their composition are glue
+statement | Resources | open | a theorem per kernel (the spec result or `OutOfMemory`); the bound itself is open
 theorem | Durability | the disk and the OS behave as `crash_ok` and `DiskM` say: synced blocks read back, fsync and directory fsync are honoured, a failed operation has no effect, a power loss leaves a disk that `crash_disk` allows | design Trust ledger (Environment assumptions); test crash_recovery_matches_model
 theorem | Durability | the drivers execute each `Io` command as issued, once, and report its result truthfully, with a complete directory listing | design Trust ledger (the durability drivers bullet); test crash_recovery_matches_model
 theorem | Durability | the glue keeps the invariants of the engine and recovery machines between calls | invariant Engine::inv; invariant Recovery::inv
