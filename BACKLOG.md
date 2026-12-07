@@ -16,26 +16,6 @@ unverified; this file lists what to do about it.
 
 ## Now
 
-- **Vectorized execution.** Scans, filters, expressions and aggregation
-  work on typed column batches taken from the PAX leaves, with selection
-  vectors, instead of a `Value` per row: today each expression tree is
-  interpreted per row and `to_value` copies text. Kernels are plain loops
-  that the compiler vectorizes. They keep today's contracts (`select`
-  equals `select_spec`, aggregation equals the group spec), so no caller's
-  proof changes. A batch in which any lane fails re-runs on the verified
-  per-row path, so the vector proof covers only the case without errors,
-  and the first error in row order, LIMIT and short-circuit stay exact.
-  AND and OR evaluate their right side only on the lanes the left side
-  leaves open, so guards like `x <> 0 AND y / x > 1` do not fall back. A small group domain
-  uses direct indexing instead of hashing. Join output keeps the column
-  layout, so `Source::Leaves` and `Source::Rows` become one shape. One
-  candidate trusted line: a slice read without a bounds check whose
-  `requires` (index in range) Verus proves at every call.
-  Owner: vectorized-execution agent.
-  Done when: at 20M rows on the scoreboard, scan + filter + aggregate and
-  GROUP BY over 1000 groups are within 2× of DuckDB (17× and 55× behind
-  on 2026-12-07), with every new kernel verified.
-
 ## Next
 
 - **Detect a corrupt record in the synced log.** Recovery takes a bad
@@ -60,6 +40,17 @@ unverified; this file lists what to do about it.
   Done when: `manifest_rollback_keeps_the_newer_checkpoint` runs by
   default, and the simulator no longer accepts a database that cannot be
   opened after a rollback.
+- **Vector scan within 2× of DuckDB.** The vector path (`clank_exec::vector`)
+  brought GROUP BY over 1000 groups at 20M rows from 844 ms to 77.3 ms
+  (DuckDB 78.7 ms), but scan + filter + aggregate only from 60.2 ms to
+  30.7 ms (DuckDB 12.9 ms; medians of three runs on 2026-12-07). The
+  batch fold walks every lane and, for each lane the WHERE mask keeps,
+  finds the group and updates every aggregate (`tbl_lane_exec`). Fold over a selection vector of the kept lanes
+  instead, one aggregate at a time, so a scalar SUM is a plain loop. Each
+  kernel also zero-fills and returns a new 2.5 KB lane array: write into
+  lane arrays that the scan reuses from batch to batch.
+  Done when: at 20M rows on the scoreboard, scan + filter + aggregate is
+  within 2× of DuckDB, with every new kernel verified.
 - **Shadow-paging checkpoints.** A checkpoint writes the paged tree's
   dirty pages, then a superblock that names the root. Open reads the root
   and does not load or replay the data. A page is reused only after a newer
