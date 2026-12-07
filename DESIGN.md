@@ -8,6 +8,12 @@ columnar snapshots, deterministic batch commit, morsel parallelism, and
 optimizations that are admitted only with a theorem (or, in the glue, a
 stated argument) that they preserve results.
 
+The bar is both halves at once: proof-first, and the fastest in-process
+database in the world. On each workload ClankDB is measured against the
+fastest in-process engine for it (DuckDB for analytics, SQLite for
+transactions; see Benchmarks), and a workload where it is behind is a
+backlog item.
+
 ## Principles
 
 1. **The spec is the semantics.** SQL scalar semantics is the spec function
@@ -746,6 +752,16 @@ What the numbers say:
   morsel-parallel engine is far ahead. A repeated query reuses its cached
   plan (see Plans), so a point lookup on one thread is ahead too, except
   in one of the four runs (862K q/s, 0.82×).
+
+Against DuckDB (1.5.5, its command-line shell, one run on 2026-12-07 at
+20M rows of the same shape, while other builds ran on the machine; not
+yet part of the bench): scan + filter + aggregate took about 3.5 ms
+(about 5.7B rows/s, 17 times ClankDB's 335M), and the GROUP BY about
+15 ms (about 1.3B rows/s, 55 times ClankDB's 23.7M). A point lookup
+through DuckDB's shell took 0.3 to 0.5 ms, where ClankDB serves 639K per
+second on one thread. ClankDB interprets each row as `Value`s; DuckDB
+runs vectorized kernels over typed columns. BACKLOG.md's scoreboard and
+vectorized-execution items close this.
 
 ## Trust ledger
 

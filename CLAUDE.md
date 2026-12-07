@@ -3,6 +3,13 @@
 A proof-first in-process SQL database. Read `DESIGN.md` (architecture,
 top-level theorems, trust ledger) and `BACKLOG.md` (what to work on).
 
+The bar: a proof-first database that is the fastest in-process database
+in the world. Each workload is measured against the fastest in-process
+engine for it (today DuckDB for analytics, SQLite for transactions). Do
+not trade one half for the other: an optimization comes with a proof or a
+listed trust line, and a proof does not cost speed without a backlog item
+to win it back.
+
 ## Commands
 
 * `cargo xtask lint`: formatting, clippy with warnings as errors, and every

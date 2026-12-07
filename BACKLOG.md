@@ -54,10 +54,11 @@ unverified; this file lists what to do about it.
   TPC-H-style queries, a YCSB-style key-value mix and a TPC-C-style
   transaction mix next to the current workloads. Wall time on shared CI
   machines is too noisy to gate on, so the gate counts instructions:
-  CI runs each workload at a small size under Cachegrind, whose counts
-  repeat exactly, and compares them with `checks/perf.txt`, as the glue
-  ratchet does (`--bless` records decreases). Wall time and the ratios
-  to DuckDB and SQLite are a report, run on fixed hardware.
+  CI runs each workload at a small size under Callgrind, whose counts
+  repeat exactly and whose per-function costs show where a rise is, and
+  compares them with `checks/perf.txt`, as the glue ratchet does
+  (`--bless` records decreases). Wall time and the ratios to DuckDB and
+  SQLite are a report, run on fixed hardware.
   Done when: the bench runs every workload on ClankDB, SQLite and
   DuckDB; CI fails when a workload's instruction count or a point
   lookup's allocation count goes above `checks/perf.txt`; and the

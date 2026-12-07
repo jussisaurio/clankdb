@@ -1,7 +1,8 @@
 # ClankDB
 
 An in-process SQL database built proof-first in Rust and
-[Verus](https://github.com/verus-lang/verus). Storage, transactions, the
+[Verus](https://github.com/verus-lang/verus), with the aim of being the
+fastest in-process database in the world. Storage, transactions, the
 write-ahead log with crash recovery, and expression and scan evaluation are
 verified against specifications. The engine glue on top is kept thin, and
 everything not proven is listed in the trust ledger.
