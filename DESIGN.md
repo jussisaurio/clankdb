@@ -18,7 +18,10 @@ stated argument) that they preserve results.
 2. **Small verified kernels, thin glue.** The engine crate (`clank`) is
    unverified glue that only calls verified kernels. Where a kernel has a
    precondition the glue cannot prove, a verified *certifying check*
-   establishes it at run time (`ops_valid` before `Storage::apply`).
+   establishes it at run time, inside verified code where it is cheap
+   (`apply_checked`: `ops_valid`, then `Storage::apply`). Every precondition
+   the glue still meets is listed, with what covers it, in
+   `checks/hypotheses.txt`.
 3. **One apply function.** Commit, log replay and checkpoint load all advance
    state through `apply_parts`. The commit lane applies the parts of the
    record it logs. Replay groups a decoded record into parts with the
@@ -125,7 +128,8 @@ types every row fits. The exec methods are proven against that meaning:
 * `get(k)` is `lookup(entries, k)`; `max_key()` is the last key;
 * `apply(ops)` returns a new version whose entries are
   `apply_ops(entries, ops)`, under `ops_sorted` and `ops_fit` (the engine
-  establishes both with the certifying check `ops_valid`);
+  calls `apply_checked`, which establishes both with the certifying check
+  `ops_valid`);
 * `scan(lo, hi, alloc)` returns well-formed leaf slices (morsels) whose
   concatenation is exactly `entries_in_range(entries, lo, hi)`, in a
   vector from the caller's allocator (Memory limits);
@@ -245,7 +249,11 @@ snapshot wrote into a range it read. `theorem_serializable` proves that
 applying a validated batch gives exactly the state of running the committed
 transactions serially, in batch order, on the latest state. Its hypothesis is
 that each transaction's writes depend only on keys inside its read ranges;
-the engine meets it by recording every scanned range (trust ledger).
+the engine meets it by recording every scanned range (trust ledger). The
+union of the committed writes comes back as a `WriteSet`, whose type
+invariant is its key order, and `History::push` takes it with no
+precondition beyond the history's own invariant; when the latest epoch is
+`u64::MAX`, `push` refuses and the commit lane stops the database.
 
 A transaction keeps each table's writes as the strictly sorted batches of
 its statements, in a verified `OpRuns`. A batch whose first key is past
@@ -634,12 +642,12 @@ evaluating it as a residual on all pairs.
 | crate         | verified items | what is proven                                                     |
 |---------------|---------------:|--------------------------------------------------------------------|
 | `clank-spec`  |  35 | value model, `apply_ops`, catalog and key lemmas, fallible growth (`try_push`, `try_filled`) |
-| `clank-store` | 207 | `Storage` interface; PAX leaf and COW B+tree over a page store refine `entries`/`apply_ops`/`entries_in_range`; leaf codec (`decode` accepts exactly the encodings); buffer pool (capacity, no pinned or dirty eviction, refines a map from page to bytes) |
-| `clank-txn`   |  94 | `validate_batch`, `coalesce`, `OpRuns` (`into_ops` = right-biased union of the batches pushed), `theorem_serializable` |
-| `clank-wal`   | 152 | codec round-trip, `encode_parts` = `enc_record` of the parts' operations, `into_parts` makes well-formed parts with the given operations and well-formed parts are the grouping of their operations (`lemma_into_parts_inv`), block framing, `recover` under `crash_ok`, superblock codec |
+| `clank-store` | 208 | `Storage` interface; PAX leaf and COW B+tree over a page store refine `entries`/`apply_ops`/`entries_in_range`; leaf codec (`decode` accepts exactly the encodings); buffer pool (capacity, no pinned or dirty eviction, refines a map from page to bytes) |
+| `clank-txn`   |  97 | `validate_batch` (its union of committed writes is a `WriteSet`, whose type invariant is the key order `History::push` needs), `coalesce` and `coalesce_checked`, `OpRuns` (`into_ops` = right-biased union of the batches pushed), `theorem_serializable` |
+| `clank-wal`   | 153 | codec round-trip, `encode_parts` = `enc_record` of the parts' operations, `into_parts` makes well-formed parts with the given operations and well-formed parts are the grouping of their operations (`lemma_into_parts_inv`), block framing, `recover` under `crash_ok`, superblock codec |
 | `clank-durable` | 250 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model; committer (P7, `lemma_seals`); engine machine (P8, `Engine::lemma_safe`, `cut_ok`; log GC through checkpoint plus recovery, `Engine::lemma_gc`); writer/checkpointer IO disjointness (`lemma_ckpt_keeps_writer`, `lemma_writer_keeps_ckpt`); the lift to one disk over every interleaving of their IO (P6, `Engine::lemma_lift`); recovery leaves no newer log generation or checkpoint (`Recovery::finish`); crash images of the log generations meet wal's `crash_ok` with every acknowledged payload durable (`Engine::lemma_crash`); crash images of the manifest name the start or a requested superblock, whose checkpoint survives with exactly its image (`Engine::lemma_crash_ck`); the frames carry the submitted payloads in epoch order (`Engine::lemma_safe`, `frs`, `co_frs`) |
-| `clank-exec`  | 387 | `eval`, `select`, `pred_exec`, `split_key_range`, `lemma_split_restrict`, aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), morsel-parallel SELECT: `select_morsels` = `select_spec`, `project_morsels` = `sel_rows`, `filter_morsels` = `filter_spec`, `join_morsels` = `join_spec`, errors included (`lemma_chunks`, `concat_rows`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound`, the comparators `val_order`/`row_order`/`sort_order` match `val_lt`/`row_lt`/`sort_lt`, each a strict total order |
-| **total**     | **1125** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
+| `clank-exec`  | 392 | `eval`, `select`, `pred_exec`, `split_key_range`, `lemma_split_restrict`, aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), morsel-parallel SELECT: `select_morsels` = `select_spec`, `project_morsels` = `sel_rows`, `filter_morsels` = `filter_spec`, `join_morsels` = `join_spec`, errors included (`lemma_chunks`, `concat_rows`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound`, the comparators `val_order`/`row_order`/`sort_order` match `val_lt`/`row_lt`/`sort_lt`, each a strict total order, and `keys_fit` checks `sort_order`'s precondition |
+| **total**     | **1135** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
 
 Run `cargo verus verify` in a crate directory (Verus at
 `~/.local/verus/verus-arm64-macos`, vstd pinned in the workspace manifest).
@@ -700,6 +708,23 @@ line:
 * `deps.txt`: the direct dependencies of every crate.
 * `verified.txt`: the Verus item counts, which must also equal the table
   under Verification status.
+* `hypotheses.txt`: each call from the glue (the `clank` library and its
+  bins) to a verified function with a `requires`, with the clause and what
+  covers it, and the hypotheses of each top-level theorem. Clippy finds
+  the calls by type: the lint gives it every such function as a disallowed
+  method, so rustc's name resolution reports each call, also through a
+  function value, a generic or a trait object. Limits: a call in a
+  `macro_rules!` body is reported at the macro's definition; the tests are
+  out of scope (they are not part of the database), and so is unverified
+  code in verified crates (`trust.txt` lists it); implicit calls
+  (operators, `Drop`, `Deref`) cannot reach a `requires`, because Verus
+  allows none on a trait implementation's method. Each cover must name a
+  test, function, DESIGN.md section or type invariant that exists. For an
+  invariant the lint also checks that the type has no public field and no
+  derived `Default`, and that each public verified function that returns
+  it or borrows it mutably ensures the invariant.
+* Citations: each lemma, theorem and qualified lower-case name (such as
+  `Pool::fill`) that DESIGN.md cites in backticks names code that exists.
 * The shape of BACKLOG.md (Now, Next, Later, with limits).
 
 Also: rustfmt, and clippy with warnings as errors. CI
@@ -826,8 +851,6 @@ system call, `vfs::barrier_fsync`, the only
   binding afresh makes (tested in `tests/prepared.rs` and differentially);
 * LIMIT/OFFSET, DISTINCT placement, HAVING and the projection over the
   aggregation output;
-* that each ORDER BY key names a column of the sorted rows
-  (`sort_order`'s precondition; it holds by construction);
 * the sort elision: `ORDER BY` the primary key, ascending, over one
   table's scan skips the sort. The store's `scan` is proven to return the
   entries in the key range of a key-sorted tree, so the scan is in key
@@ -840,11 +863,15 @@ system call, `vfs::barrier_fsync`, the only
   transaction reads it and every DDL writes it, so validation orders DDL
   against the transactions that ran concurrently with it;
 * the preconditions of verified functions that the glue calls, which
-  Verus does not check at the call site: `Pool::fill` (below),
-  `History::push` (the write set comes unchanged from `validate_batch`,
-  which ensures it is sorted, and the epoch counter stays below
-  `u64::MAX`). The complete list is BACKLOG.md "Trusted preconditions
-  listed";
+  Verus does not check at the call site. `checks/hypotheses.txt` lists
+  each call with what covers it, and the lint keeps the list equal to the
+  code (Deterministic checks). Most rest on a type invariant that the lint
+  checks (`Pool::wf`, `History::wf`, `Engine::inv`, `Recovery::inv`), on
+  the `ensures` of the function that made the argument, or on a run-time
+  check (`keys_fit` before `sort_order`). Two rest on this ledger: `fill`'s
+  bytes (the page cache bullet below), and `pinned.requires` for `victim`
+  and `evict`, which every argument meets because `pinned` is a plain
+  function with no precondition;
 * the commit drivers (`commit.rs`, `epoch.rs`): that each published or
   acknowledged epoch's state and replies are the ones submitted with it,
   that the state kept at a rotation is the state at the boundary (checked

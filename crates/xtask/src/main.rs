@@ -3,19 +3,22 @@
 //! * `lint [--bless]`: formatting; clippy with warnings as errors; the glue
 //!   lint ratchet; the trust allowlist; lint suppressions; effects; blocking
 //!   calls; direct dependencies; verified-item counts in DESIGN.md;
-//!   BACKLOG.md structure.
+//!   BACKLOG.md structure; the glue's calls to verified functions with a
+//!   `requires` (`checks/hypotheses.txt`); the code DESIGN.md cites.
 //!   `--bless` writes lower ratchet counts back to `checks/ratchet.txt`.
 //! * `verify`: `cargo verus verify` in each verified crate; the counts must
 //!   equal `checks/verified.txt`.
 //! * `test`: `cargo test --release --workspace`.
 //! * `all`: lint, then verify, then test; stops at the first failing stage.
-//! * `scan`: print every trust marker, lint suppression and blocking call
-//!   the source scan finds, in the format of the lists in `checks/`.
+//! * `scan`: print every trust marker, lint suppression, blocking call and
+//!   glue call to a verified function with a `requires`, in the format of
+//!   the lists in `checks/`.
 //!
 //! Every rule reads its data from `checks/`. A rule fails when the code and
 //! its list differ in either direction, so the lists are always exact.
 #![expect(clippy::disallowed_methods, reason = "build tool: runs commands and reads files")]
 
+mod hyp;
 mod scan;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -78,6 +81,7 @@ fn main() -> ExitCode {
             for (f, inner, l) in &s.effects {
                 println!("effect: {f}:{l}{}", if *inner { " (crate/module-wide)" } else { "" });
             }
+            cx.scan_hypotheses();
         },
         Some("all") => {
             cx.lint(false);
@@ -197,6 +201,7 @@ impl Cx {
         clippy.args(["clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"]);
         self.run("cargo clippy (warnings are errors)", clippy);
         self.ratchet(bless);
+        self.hypotheses();
     }
 
     fn collect(&mut self) -> Found {
@@ -449,6 +454,89 @@ impl Cx {
                         self.fail(format!("backlog: {name}: `{title}` needs `{n}`"));
                     }
                 }
+            }
+        }
+    }
+
+    /// Every source file, scanned, for the hypotheses and citations rules.
+    fn scan_all(&mut self) -> Vec<hyp::Source> {
+        let verified = self.verified();
+        let mut files = Vec::new();
+        rs_files(&self.root.join("crates"), &mut files);
+        let mut out = Vec::new();
+        for path in &files {
+            let rel = path.strip_prefix(&self.root).unwrap_or(path).to_string_lossy().replace('\\', "/");
+            let src = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{rel}: {e}"));
+            let Some((dir, in_crate)) = rel.strip_prefix("crates/").and_then(|r| r.split_once('/')) else { continue };
+            let v = verified.iter().find(|v| rel.starts_with(&format!("{}/", v.dir)));
+            let test_file = rel.ends_with("/tests.rs") || rel.contains("/tests/");
+            match scan::scan(&src, v.is_some(), false, test_file) {
+                Ok(scan) => out.push(hyp::Source {
+                    krate: v.map_or_else(|| dir.to_string(), |v| v.name.replace('-', "_")),
+                    verified: v.is_some(),
+                    module: in_crate.strip_prefix("src/").map(hyp::module_of).unwrap_or_default(),
+                    rel,
+                    scan,
+                }),
+                Err(e) => self.fail(format!("{rel}: {e}")),
+            }
+        }
+        out
+    }
+
+    /// Calls from the glue to verified functions with a `requires`: clippy
+    /// reports each, with every such function configured as disallowed.
+    fn glue_calls(&mut self, sources: &[hyp::Source]) -> Option<(Vec<hyp::Callee>, hyp::Clippy)> {
+        let callees = hyp::callees(sources);
+        let dir = self.root.join("target/xtask/hypotheses");
+        let path = dir.join("clippy.toml");
+        let conf = hyp::clippy_config(&callees);
+        // Rewriting an unchanged file would make cargo lint the glue again.
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(conf.as_str()) {
+            std::fs::create_dir_all(&dir).expect("create target/xtask/hypotheses");
+            std::fs::write(&path, conf).expect("write the generated clippy.toml");
+        }
+        let mut cmd = self.cargo();
+        cmd.env("CLIPPY_CONF_DIR", &dir);
+        cmd.args(["clippy", "-p", GLUE, "--lib", "--bins", "--locked", "--no-deps", "--message-format=json", "--"]);
+        cmd.args(["-A", "clippy::all", "--force-warn", "clippy::disallowed_methods"]);
+        match cmd.stderr(Stdio::null()).output() {
+            Ok(o) if o.status.success() => Some((callees, hyp::parse_clippy(&o.stdout))),
+            _ => {
+                self.fail("hypotheses: clippy failed".into());
+                None
+            },
+        }
+    }
+
+    /// `checks/hypotheses.txt` and the code DESIGN.md cites (see hyp.rs).
+    fn hypotheses(&mut self) {
+        eprintln!("xtask: hypotheses and citations");
+        let sources = self.scan_all();
+        let design = std::fs::read_to_string(self.root.join("DESIGN.md")).expect("DESIGN.md");
+        for e in hyp::citations(&sources, &design) {
+            self.fail(e);
+        }
+        let Some((callees, clippy)) = self.glue_calls(&sources) else { return };
+        let list = std::fs::read_to_string(self.root.join("checks/hypotheses.txt")).expect("checks/hypotheses.txt");
+        for e in hyp::check(&sources, &callees, &clippy, &list, &design) {
+            self.fail(e);
+        }
+    }
+
+    /// Print the glue's calls and their callees' preconditions in the
+    /// format of `checks/hypotheses.txt`.
+    fn scan_hypotheses(&mut self) {
+        let sources = self.scan_all();
+        let Some((callees, clippy)) = self.glue_calls(&sources) else { return };
+        let calls = hyp::calls(&sources, &callees, &clippy);
+        let called: BTreeSet<&str> = calls.keys().map(|(_, _, c)| c.as_str()).collect();
+        for c in callees.iter().filter(|c| called.contains(c.id.as_str())) {
+            println!("hypotheses: requires | {} | {}", c.id, c.clause);
+        }
+        for ((f, func, c), lines) in &calls {
+            for l in lines {
+                println!("hypotheses: call | {f} | {func} | {c} |  (line {l})");
             }
         }
     }

@@ -59,6 +59,45 @@ impl View for History {
     }
 }
 
+/// A strictly sorted set of written keys: the union of a batch's committed
+/// write sets, as `validate_batch` returns it and `History::push` takes it.
+/// Only this module builds one, and its type invariant carries the order,
+/// so `push` has no precondition on it.
+pub struct WriteSet {
+    keys: Vec<GKey>,
+}
+
+impl View for WriteSet {
+    type V = Seq<GKey>;
+
+    closed spec fn view(&self) -> Seq<GKey> {
+        self.keys@
+    }
+}
+
+impl WriteSet {
+    #[verifier::type_invariant]
+    spec fn inv(&self) -> bool {
+        gkeys_sorted(self.keys@)
+    }
+
+    /// The number of keys.
+    pub fn len(&self) -> (n: usize)
+        ensures
+            n == self@.len(),
+    {
+        self.keys.len()
+    }
+
+    /// No keys.
+    pub fn is_empty(&self) -> (r: bool)
+        ensures
+            r == (self@.len() == 0),
+    {
+        self.keys.len() == 0
+    }
+}
+
 /// `r` may commit with respect to history `h`: its write set is well formed,
 /// its snapshot is covered by the retained history, and nothing committed
 /// after its snapshot wrote into any range it read.
@@ -810,19 +849,27 @@ impl History {
         self.base + self.sets.len() as u64
     }
 
-    /// Record the (sorted) write set of epoch `latest + 1`.
-    pub fn push(&mut self, writes: Vec<GKey>)
+    /// Record the write set of epoch `latest + 1`. When the latest epoch is
+    /// `u64::MAX` there is no next epoch: the set is refused and nothing
+    /// changes.
+    pub fn push(&mut self, writes: WriteSet) -> (ok: bool)
         requires
             old(self).wf(),
-            gkeys_sorted(writes@),
-            old(self)@.latest() < u64::MAX,
         ensures
             final(self).wf(),
+            ok == (old(self)@.latest() < u64::MAX),
             final(self)@.base == old(self)@.base,
-            final(self)@.sets == old(self)@.sets.push(writes@),
+            ok ==> final(self)@.sets == old(self)@.sets.push(writes@),
+            !ok ==> final(self)@ == old(self)@,
     {
+        proof {
+            use_type_invariant(&writes);
+        }
+        if self.base + self.sets.len() as u64 == u64::MAX {
+            return false;
+        }
         let ghost w = writes@;
-        self.sets.push_back(writes);
+        self.sets.push_back(writes.keys);
         proof {
             assert(self@.sets =~= old(self)@.sets.push(w));
             assert forall|i: int| 0 <= i < self.sets@.len() implies gkeys_sorted(
@@ -833,6 +880,7 @@ impl History {
                 }
             }
         }
+        true
     }
 
     /// Forget epochs `<= upto` (requests with older snapshots will abort).
@@ -944,7 +992,7 @@ fn hist_ok(h: &History, r: &CommitRequest) -> (b: bool)
 /// per history epoch after its snapshot, and O(|reads| log^2 W) against the
 /// runs of earlier committed writes; maintaining the runs and the final union
 /// costs O(W log W) for W committed keys.
-pub fn validate_batch(h: &History, reqs: &[CommitRequest]) -> (r: (Vec<bool>, Vec<GKey>))
+pub fn validate_batch(h: &History, reqs: &[CommitRequest]) -> (r: (Vec<bool>, WriteSet))
     requires
         h.wf(),
     ensures
@@ -1008,7 +1056,7 @@ pub fn validate_batch(h: &History, reqs: &[CommitRequest]) -> (r: (Vec<bool>, Ve
         dec.push(ok);
         i += 1;
     }
-    let all = runs_union(runs);
+    let all = WriteSet { keys: runs_union(runs) };
     proof {
         assert(rv.take(reqs@.len() as int) =~= rv);
     }
@@ -1033,11 +1081,15 @@ mod tests {
         CommitRequest { snapshot, reads, writes }
     }
 
+    fn ws(keys: Vec<GKey>) -> WriteSet {
+        WriteSet { keys }
+    }
+
     /// History at base 10 with epochs 11 (writes t1:5) and 12 (writes t2:7).
     fn hist() -> History {
         let mut h = History::new(10);
-        h.push(vec![k(1, 5)]);
-        h.push(vec![k(2, 7)]);
+        assert!(h.push(ws(vec![k(1, 5)])));
+        assert!(h.push(ws(vec![k(2, 7)])));
         h
     }
 
@@ -1075,7 +1127,7 @@ mod tests {
         h.prune(100);
         assert_eq!((h.base(), h.latest()), (12, 12));
         assert!(h.sets.is_empty());
-        h.push(vec![k(3, 1)]);
+        assert!(h.push(ws(vec![k(3, 1)])));
         assert_eq!(h.latest(), 13);
     }
 
@@ -1094,7 +1146,7 @@ mod tests {
         ];
         let (dec, all) = validate_batch(&h, &reqs);
         assert_eq!(dec, vec![false, true, false, true]);
-        assert_eq!(all, vec![k(9, 2)]);
+        assert_eq!(all.keys, vec![k(9, 2)]);
     }
 
     #[test]
@@ -1115,7 +1167,7 @@ mod tests {
         ];
         let (dec, all) = validate_batch(&h, &reqs);
         assert_eq!(dec, vec![false, false, false, false, true]);
-        assert_eq!(all, vec![k(1, 4)]);
+        assert_eq!(all.keys, vec![k(1, 4)]);
     }
 
     #[test]
@@ -1134,7 +1186,7 @@ mod tests {
         ];
         let (dec, all) = validate_batch(&h, &reqs);
         assert_eq!(dec, vec![true, false, true, true, false]);
-        assert_eq!(all, vec![k(0, 0), k(1, 5), k(1, 6), k(3, 0)]);
+        assert_eq!(all.keys, vec![k(0, 0), k(1, 5), k(1, 6), k(3, 0)]);
     }
 
     #[test]
@@ -1164,7 +1216,7 @@ mod tests {
         if miss.is_some() {
             assert!(dec[201]);
         }
-        assert_eq!(all, expected);
+        assert_eq!(all.keys, expected);
     }
 
     #[test]

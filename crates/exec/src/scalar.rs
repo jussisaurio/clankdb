@@ -348,13 +348,16 @@ pub open spec fn bounds_ok(b: Seq<(usize, usize)>, n: int) -> bool {
     &&& bstart(b, b.len() as int) == n
 }
 
-/// Cut `0..n` into ranges of at most `m`.
+/// Cut `0..n` into ranges of at most `m` (of one when `m` is zero).
 pub fn morsel_bounds(n: usize, m: usize) -> (b: Vec<(usize, usize)>)
-    requires
-        m > 0,
     ensures
         bounds_ok(b@, n as int),
 {
+    let m = if m == 0 {
+        1
+    } else {
+        m
+    };
     let mut b: Vec<(usize, usize)> = Vec::new();
     let mut lo: usize = 0;
     while lo < n
@@ -383,17 +386,21 @@ pub fn morsel_bounds(n: usize, m: usize) -> (b: Vec<(usize, usize)>)
     b
 }
 
-/// Cut `0..n` into ranges of at most `m`, drawn from `alloc`.
+/// Cut `0..n` into ranges of at most `m` (of one when `m` is zero), drawn
+/// from `alloc`.
 pub fn morsel_bounds_in<A: Allocator>(n: usize, m: usize, alloc: A) -> (r: Result<
     Vec<(usize, usize), A>,
     EvalError,
 >)
-    requires
-        m > 0,
     ensures
         r matches Ok(b) ==> bounds_ok(b@, n as int),
         r matches Err(e) ==> e == EvalError::OutOfMemory,
 {
+    let m = if m == 0 {
+        1
+    } else {
+        m
+    };
     let mut b: Vec<(usize, usize), A> = Vec::new_in(alloc);
     let mut lo: usize = 0;
     while lo < n

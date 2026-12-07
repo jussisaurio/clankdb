@@ -415,7 +415,6 @@ pub fn select_morsels<A: Allocator + Copy + Send + Sync>(
 ) -> (r: Result<Vec<Vec<Value>, A>, EvalError>)
     requires
         forall|i: int| 0 <= i < slices@.len() ==> (#[trigger] slices@[i]).wf(),
-        morsel > 0,
     ensures
         or_oom(
             rows_view(r),
@@ -491,8 +490,6 @@ pub fn project_morsels<A: Allocator + Copy + Send + Sync>(
     morsel: usize,
     alloc: A,
 ) -> (r: Result<Vec<Vec<Value>, A>, EvalError>)
-    requires
-        morsel > 0,
     ensures
         or_oom(rows_view(r), sel_rows(vals_rows(rows@), None, proj@, limit_view(limit))),
 {
@@ -573,8 +570,6 @@ pub fn join_morsels<A: Allocator + Copy + Send + Sync>(
     morsel: usize,
     alloc: A,
 ) -> (r: Result<Vec<Vec<Value>, A>, EvalError>)
-    requires
-        morsel > 0,
     ensures
         or_oom(
             rows_view(r),
@@ -978,8 +973,6 @@ pub fn filter_morsels<A: Allocator + Copy + Send + Sync>(
     morsel: usize,
     alloc: A,
 ) -> (r: Result<Vec<Vec<Value>, A>, EvalError>)
-    requires
-        morsel > 0,
     ensures
         or_oom(rows_view(r), filter_spec(vals_rows(rows@), *pred)),
 {

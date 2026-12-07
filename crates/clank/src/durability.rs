@@ -24,7 +24,7 @@ use clank_durable::writer::LogWriter;
 use clank_durable::{FileId, Io};
 use clank_spec::{TableDef, Value};
 use clank_store::Storage;
-use clank_wal::{encode_record, frame_record, EpochRecord, LogOp};
+use clank_wal::{encode_record, frame_record_checked, EpochRecord, LogOp};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -242,13 +242,17 @@ pub fn checkpoint_image(state: &DbState, id: u64) -> Result<(Vec<u8>, u64)> {
     let mut out = Vec::new();
     let mut blocks = 0u64;
     let mut payload = Vec::new();
-    let mut emit = |ops: Vec<LogOp>, out: &mut Vec<u8>, blocks: &mut u64| {
+    let mut emit = |ops: Vec<LogOp>, out: &mut Vec<u8>, blocks: &mut u64| -> Result<()> {
         payload.clear();
         encode_record(&EpochRecord { epoch: state.epoch, ops }, &mut payload);
-        *blocks += frame_record(id, *blocks, &payload, out);
+        // Refused only past `u64::MAX` blocks, so the sum cannot overflow.
+        let n = frame_record_checked(id, *blocks, &payload, out)
+            .ok_or_else(|| Error::Io("checkpoint image too large".into()))?;
+        *blocks += n;
+        Ok(())
     };
     let defs: Vec<TableDef> = state.catalog.tables().map(|d| (**d).clone()).collect();
-    emit(defs.iter().cloned().map(LogOp::CreateTable).collect(), &mut out, &mut blocks);
+    emit(defs.iter().cloned().map(LogOp::CreateTable).collect(), &mut out, &mut blocks)?;
     for def in &defs {
         let tree = &state.trees[&def.id];
         let mut ops = Vec::with_capacity(CKPT_CHUNK);
@@ -257,12 +261,12 @@ pub fn checkpoint_image(state: &DbState, id: u64) -> Result<(Vec<u8>, u64)> {
                 let row: Vec<Value> = s.leaf.row(i)?;
                 ops.push(LogOp::Put { table: def.id, key: s.leaf.key(i), row });
                 if ops.len() == CKPT_CHUNK {
-                    emit(std::mem::take(&mut ops), &mut out, &mut blocks);
+                    emit(std::mem::take(&mut ops), &mut out, &mut blocks)?;
                 }
             }
         }
         if !ops.is_empty() {
-            emit(ops, &mut out, &mut blocks);
+            emit(ops, &mut out, &mut blocks)?;
         }
     }
     Ok((out, blocks))

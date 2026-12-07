@@ -926,6 +926,35 @@ pub fn frame_record(gen: u64, first_block: u64, payload: &[u8], out: &mut Vec<u8
     k as u64
 }
 
+/// `frame_record` behind a check that the block numbers fit in a `u64`:
+/// `None`, with `out` unchanged, when they do not. The glue calls this, so
+/// it has no precondition to meet.
+pub fn frame_record_checked(gen: u64, first_block: u64, payload: &[u8], out: &mut Vec<u8>) -> (r: Option<u64>)
+    ensures
+        r matches Some(n) ==> {
+            &&& n == nblocks(payload@.len())
+            &&& final(out)@ == old(out)@ + flatten(frame(gen, first_block as nat, payload@))
+        },
+        r is None ==> final(out)@ == old(out)@,
+{
+    let len = payload.len();
+    proof {
+        lemma_nblocks(len as nat);
+        if len > 0 {
+            lemma_nblocks_exec(len as nat);
+        }
+    }
+    let k: usize = if len == 0 {
+        1
+    } else {
+        (len - 1) / PAYLOAD_MAX + 1
+    };
+    if k as u64 > u64::MAX - first_block {
+        return None;
+    }
+    Some(frame_record(gen, first_block, payload, out))
+}
+
 /// Recover the records of generation `gen` from a raw file image.
 ///
 /// Returns the records and the number of blocks they occupy (the valid log

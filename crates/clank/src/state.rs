@@ -8,14 +8,13 @@
 //! after the verified `parts_valid` check; replay groups a decoded record
 //! into parts with the verified `into_parts`. Well-formed parts are the
 //! grouping of their operations (`lemma_into_parts_inv`), so replay applies
-//! the same parts. Every batch handed to the verified `Storage::apply` is
-//! first certified by the verified `ops_valid` check, which establishes its
-//! precondition.
+//! the same parts. Every batch goes through the verified `apply_checked`,
+//! which runs the certifying check `ops_valid` and then `Storage::apply`.
 use crate::catalog::Catalog;
 use crate::error::{Error, Result};
 use crate::pages::PageCache;
-use clank_spec::{ops_valid, KeyOp, TableDef};
-use clank_store::Storage;
+use clank_spec::{KeyOp, TableDef};
+use clank_store::{apply_checked, Storage};
 use clank_wal::{into_parts, LogOp, RecordPart};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -69,12 +68,12 @@ fn apply_batch(state: &mut DbState, table: u32, run: &[KeyOp]) -> Result<()> {
         return Ok(());
     }
     let tree = state.trees.get(&table).ok_or_else(|| Error::Corrupt(format!("write to unknown table {table}")))?;
-    // Certifying check: establishes `ops_sorted` and `ops_fit` for the
-    // verified `apply`.
-    if !ops_valid(run, tree.schema_exec()) {
+    // The certifying check inside establishes `ops_sorted` and `ops_fit`
+    // for the verified `apply`.
+    let Some(next) = apply_checked(&**tree, run) else {
         return Err(Error::Corrupt(format!("invalid write batch for table {table}")));
-    }
-    let next = tree.apply(run)?;
+    };
+    let next = next?;
     state.trees.insert(table, Arc::new(next));
     Ok(())
 }
