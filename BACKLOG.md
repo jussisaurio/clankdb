@@ -25,39 +25,10 @@ unverified; this file lists what to do about it.
   synced log length when the block was written catches a bad block before
   the last synced batch at no cost. The last batch needs a mark written
   after its sync, or a trust line.
-  Owner: durability agent (then the manifest rollback).
+  Owner: durability agent.
   Done when: `corrupt_synced_log_record_is_not_cut` runs by default, the
   simulator corrupts reads of every log, and Corrupt reads in DESIGN.md
   lists no silent loss that a trust line does not state.
-- **Keep a manifest rollback from deleting the newer checkpoint.** A bad
-  read of the newer manifest slot makes recovery take the older
-  superblock. If its checkpoint and logs are still there, the open
-  succeeds, but recovery removes the newer checkpoint, and every later
-  open fails with "checkpoint missing". One fix: recovery writes the
-  superblock it took, with the next sequence number, before it removes a
-  file, so that the bad slot is overwritten.
-  Owner: durability agent (after the corrupt log record).
-  Done when: `manifest_rollback_keeps_the_newer_checkpoint` runs by
-  default, and the simulator no longer accepts a database that cannot be
-  opened after a rollback.
-
-## Next
-
-- **A failed sync leaves the file unknown.** The disk model says a failed
-  operation has no effect (`model.rs`, and the environment assumptions in
-  DESIGN.md). On Linux a failed fsync can drop dirty pages or mark them
-  clean while the page cache still holds them (PostgreSQL's fsyncgate,
-  2018): a reopen in the same boot reads bytes that never reached the
-  device, and recovery's `Sync` of a file it has only read returns
-  success without writing them. Model a failed write or sync as leaving
-  the file's unsynced range unknown, both what later reads return and what
-  a power loss keeps, and make recovery write again, then sync, every
-  block it relies on that it did not write itself since the open.
-  After: the two durability items in Now.
-  Done when: `DiskM` models it, `theorem_durable` holds with the
-  assumption gone from the trust ledger, and the simulator injects a
-  failed sync that keeps the page-cache bytes and then reopens in the same
-  boot.
 - **Recovery's replay rebuilds the committed state.** Theorem 1 stops at
   the records recovery hands out; `apply_parts`, which replays them into
   the tables, is glue. Move replay into a verified crate, with an
@@ -65,6 +36,7 @@ unverified; this file lists what to do about it.
   writes give, epoch by epoch, and connect it to `theorem_durable`'s
   records. The checkpoint side (`checkpoint_image`) goes with
   Shadow-paging checkpoints, which replaces it.
+  Owner: replay agent.
   Done when: the glue replays only through the verified function, and the
   Theorem 1 row in DESIGN.md reaches the table state for the log.
 - **Covers that check what they claim.** The lint accepts a cover in
@@ -76,8 +48,39 @@ unverified; this file lists what to do about it.
   same function, on every path, before the guarded call (or make it a
   checked type). Count the `design` covers in a ratchet that only goes
   down.
+  Owner: covers agent.
   Done when: the three rules run in `cargo xtask lint` or CI, and every
   current cover passes them or is replaced.
+
+## Next
+
+- **Keep a manifest rollback from deleting the newer checkpoint.** A bad
+  read of the newer manifest slot makes recovery take the older
+  superblock. If its checkpoint and logs are still there, the open
+  succeeds, but recovery removes the newer checkpoint, and every later
+  open fails with "checkpoint missing". One fix: recovery writes the
+  superblock it took, with the next sequence number, before it removes a
+  file, so that the bad slot is overwritten.
+  After: Detect a corrupt record in the synced log (the durability agent
+  takes it next).
+  Done when: `manifest_rollback_keeps_the_newer_checkpoint` runs by
+  default, and the simulator no longer accepts a database that cannot be
+  opened after a rollback.
+- **A failed sync leaves the file unknown.** The disk model says a failed
+  operation has no effect (`model.rs`, and the environment assumptions in
+  DESIGN.md). On Linux a failed fsync can drop dirty pages or mark them
+  clean while the page cache still holds them (PostgreSQL's fsyncgate,
+  2018): a reopen in the same boot reads bytes that never reached the
+  device, and recovery's `Sync` of a file it has only read returns
+  success without writing them. Model a failed write or sync as leaving
+  the file's unsynced range unknown, both what later reads return and what
+  a power loss keeps, and make recovery write again, then sync, every
+  block it relies on that it did not write itself since the open.
+  After: the corrupt log record and the manifest rollback.
+  Done when: `DiskM` models it, `theorem_durable` holds with the
+  assumption gone from the trust ledger, and the simulator injects a
+  failed sync that keeps the page-cache bytes and then reopens in the same
+  boot.
 - **Shadow-paging checkpoints.** A checkpoint writes the paged tree's
   dirty pages, then a superblock that names the root. Open reads the root
   and does not load or replay the data. A page is reused only after a newer
@@ -102,12 +105,19 @@ unverified; this file lists what to do about it.
   line of `checks/waits.txt` names the ticket and lemma that answer it,
   and the trust ledger's liveness entry lists only scheduling fairness,
   I/O calls that return, and the wait loops in `commit.rs`.
-- **Point lookups at scale.** A prepared point lookup on one thread falls
-  from 1.23M per second at 1M rows to 639K at 20M rows (one run on a
-  loaded machine): cache misses probably dominate. Wider inner nodes, a faster search in a leaf, prefetching for
-  batched lookups, and no allocation per lookup.
-  Done when: at least 2M lookups per second on one thread at 20M rows,
-  with zero allocations per lookup (the ratchet gates both).
+- **Point lookups at scale.** SQLite, with 1000 lookups to a read
+  transaction, makes 2.2M point lookups a second on one thread at 1M
+  rows; ClankDB makes 1.24M, and 639K at 20M rows (single runs on a
+  loaded machine). Callgrind on the perf gate's `lookup`: 5.7K
+  instructions and 11 allocations a lookup, 28% of the instructions in
+  malloc and free, because each execution binds and plans the statement
+  again (`bind::lower`, catalog lookups by name, SipHash maps). Keep a
+  statement's plan in the connection; then no allocation per lookup,
+  wider inner nodes, a faster search in a leaf, and prefetching for
+  batched lookups.
+  Done when: in the scoreboard, ClankDB is ahead of the faster engine
+  (`vs best` above 1) on both 1-thread point-lookup rows, at 1M rows and
+  at 20M, and the perf gate's `lookup` makes no allocation per lookup.
 - **Pipelined commits.** A connection waits for one sync per
   transaction, so 8 writers reach 965 durable commits per second (4.9K
   with barrier syncs). `Connection::commit_pending` lets a writer keep
