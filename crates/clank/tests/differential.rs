@@ -896,6 +896,16 @@ fn large_joins_agree_with_sqlite() {
         ("SELECT count(*), sum(t2.a), count(t2.id) FROM t JOIN u ON t.id = u.tid LEFT JOIN t AS t2 ON t2.id = u.c", true),
         ("SELECT DISTINCT a, s FROM t WHERE b IS NOT NULL", false),
         ("SELECT a % 4, count(*) FROM t GROUP BY a % 4 HAVING sum(b) > 0 OR count(*) < 15000 ORDER BY 1", true),
+        // The vector path (`clank_exec::vector`): guards that keep a division
+        // off the lanes where it would fail, NULLs, text, LIMIT, and GROUP BY
+        // over small (direct-indexed), negative, NULL and 1000 keys.
+        ("SELECT id, b / a FROM t WHERE a <> 0 AND b / a > 1", false),
+        ("SELECT count(*), sum(b), min(s), max(a) FROM t WHERE a = 0 OR b % a = 0 OR s = 'ab'", true),
+        ("SELECT id, a, s FROM t WHERE s >= 'b' AND (a IS NULL OR -a > 10) LIMIT 37", true),
+        ("SELECT id, b FROM t WHERE b > 40 AND NOT a < 0 LIMIT 300", true),
+        ("SELECT a, count(*), count(b), sum(b), min(s), max(s) FROM t WHERE a > -20 OR b IS NULL GROUP BY a ORDER BY 1", true),
+        ("SELECT id % 1000, count(*), sum(a), max(b) FROM t WHERE s <> 'zz' GROUP BY id % 1000 ORDER BY 1", true),
+        ("SELECT b, s, count(*), sum(a + b) FROM t WHERE a IS NOT NULL AND a <> 0 AND 100 / a < 50 GROUP BY b, s ORDER BY 1, 2", true),
     ];
     let mut rows_seen = 0;
     for &(sql, ordered) in queries {

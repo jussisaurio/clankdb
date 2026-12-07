@@ -116,8 +116,11 @@ unverified; this file lists what to do about it.
   by moving logic into verified kernels.
 - **Morsel parallelism.** Any LIMIT makes the scan sequential: run
   ordered morsels in parallel and stop early. Tune the morsel constants
-  (`MORSEL_SLICES`, `MORSEL_ROWS`, `PAR_MIN_ROWS`) on more than one
-  machine.
+  (`MORSEL_SLICES`, `MORSEL_ROWS`, `PAR_MIN_ROWS`,
+  `AGG_MORSELS_PER_THREAD`) on more than one machine. The morsel tables of
+  an aggregation merge one after another on one thread, which bounds
+  GROUP BY over many groups: merge them in parallel, one hash partition of
+  the keys per thread (`lemma_group_merge` per partition).
 - **Spill to storage.** When a query's hash tables or sorts exceed its
   budget, spill them instead of failing, as DuckDB does (Kuiper et al.,
   "Robust External Hash Aggregation in the Solid State Age", ICDE 2024;
@@ -199,7 +202,12 @@ unverified; this file lists what to do about it.
 - **Faster joins.** TPC-H-style Q3, a join of three tables, takes 2.1
   times as long on ClankDB as on SQLite and 23 times as long as on DuckDB
   (the scoreboard, 2026-12-07). Find where the time goes (Callgrind on
-  the perf gate's `tpch_q3`) before choosing a fix.
+  the perf gate's `tpch_q3`) before choosing a fix. Split from Vectorized
+  execution: join output keeps the column layout, so `Source::Leaves` and
+  `Source::Rows` become one shape and the vector path (`clank_exec::vector`)
+  runs WHERE and aggregation over join output too.
+  Done when: Q3 is within 2× of DuckDB at the scoreboard's size, and an
+  aggregation over a join runs the vector kernels (a test).
 - **ClickBench SQL.** The 15 ClickBench queries that ClankDB rejects need
   AVG (Q3, Q4, Q10, Q28, Q31 to Q33), LIKE with a substring kernel (Q21
   to Q24), `length` (Q28), `strftime` (Q19, Q43), CASE (Q40), GROUP BY
