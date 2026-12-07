@@ -9,11 +9,14 @@ has only read returns success without writing them. Model a failed write
 or sync as leaving the file's unsynced range unknown, both what later
 reads return and what a power loss keeps, and make recovery write again,
 then sync, every block it relies on that it did not write itself since
-the open. Today recovery's manifest, checkpoint and log syncs each
-sync bytes that recovery only read, and the checkpointer's retry after a
-failure relies on the same rule.
+the open. Today recovery's manifest, checkpoint and log syncs each sync
+bytes that recovery only read, and the checkpointer's retry after a
+failure relies on the same rule. Do this over the page checkpointer
+(`backlog/pages-checkpoint.md`), so that it is proven once and not also
+for the `CkptImage` checkpointer that item removes.
 
 Area: durability
+After: pages-checkpoint
 Done when: `DiskM` models it, `theorem_durable` holds with the
 assumption gone from the trust ledger, and the simulator injects a
 failed sync that keeps the page-cache bytes and then reopens in the same

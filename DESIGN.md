@@ -265,7 +265,8 @@ the sorted sequence of entries it reaches. No ghost copy of the rows
 exists beside the pages (VeriBetrKV does the same). The codec proves
 decode(encode(p)) = p. The buffer pool is a cache of pages, and a scan
 reads through it, so no operation needs a whole table in memory. Builds:
-`backlog/pages-are-the-truth.md`.
+`backlog/pages-checkpoint.md` (pages and their codec) and
+`backlog/pages-are-the-truth.md` (the buffer pool).
 
 ### S3. Leaves and deltas
 
@@ -323,7 +324,7 @@ superblock recovery picks. `images_hold`, `CkptImage` and
 `checkpoint_image` go. The disk model, the log writer, the committer, the
 engine's lanes and their composition, recovery's manifest pick, log
 replay and `Tables::replay` carry over. Builds:
-`backlog/pages-are-the-truth.md`.
+`backlog/pages-checkpoint.md`.
 
 ### S6. Secondary indexes
 
@@ -672,8 +673,8 @@ more than 10% slower than the memory backend (3 interleaved A/B pairs). Two
 backends would need two sets of proofs and tests. The `Storage` interface
 is the same, so the engine changed only the `state::Table` alias.
 
-**Next: pages as the source of truth** (`backlog/pages-are-the-truth.md`;
-the design is S2, S4 and S5 above). A checkpoint writes the
+**Next: pages as the source of truth** (`backlog/pages-checkpoint.md`,
+then `backlog/pages-are-the-truth.md`; the design is S2, S4 and S5 above). A checkpoint writes the
 changed pages bottom-up, then switches the root in the manifest. Open
 reads the root and replays the log tail through `Tables::replay`; it does
 not load the data. A page is used again only after the next checkpoint is

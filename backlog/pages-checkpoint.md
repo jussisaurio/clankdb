@@ -1,0 +1,36 @@
+# Checkpoints write pages
+
+Every 64 MiB of log, `checkpoint_image` serializes every table into one
+buffer, so for a 10 GB database each 64 MB of writes costs a 10 GB
+rewrite. Open truncates the page file, inner nodes live only in memory,
+and open replays everything. Theorem 1 and the checkpointer machine are
+proofs of this replay design. This is the durability half of
+`backlog/pages-are-the-truth.md`.
+
+Give each node of the copy-on-write tree a page. A checkpoint writes the
+pages changed since the last one, syncs, then writes a superblock that
+names the roots into the older manifest slot. The log keeps only the
+epochs after the last checkpoint. Open reads the superblock and the
+pages it reaches, and replays only that log suffix. A page is reused only
+after a newer superblock is durable and no open snapshot reads it, and
+never while a valid superblock in either manifest slot reaches it (the
+`unnamed` rule of recovery today; the checkpointer does not follow it
+yet). Each page has a checksum, its page number and its epoch, so a torn
+or misplaced page fails to decode. Open may still load every page it
+reaches; loading on demand is the store half.
+
+What carries over from `clank-durable`: the disk model, the log writer
+(group commit, rotation, marks), the committer, the engine's lanes and
+composition, recovery's manifest pick, log replay and `unnamed` rule,
+the log half of `theorem_restart`, and `Tables::replay`. What goes:
+`CkptImage`, the checkpoint file per run, `Replay(Ckpt)`. The store
+gives the checkpointer a node's page number, whether it changed, and its
+image as bytes; the codec of a node stays behind that interface, so that
+`backlog/byte-key-leaves.md` can change the leaf.
+
+Builds: DESIGN.md, The storage and query cores, S2 (pages) and S5 (checkpoint and restart).
+Area: durability
+Done when: a checkpoint writes only the pages changed since the last one
+(a test); open replays only the log after the last checkpoint (a test);
+Theorem 1 is proven over page images plus a log suffix;
+`checkpoint_image` and `CkptImage` are gone.
