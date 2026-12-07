@@ -87,18 +87,19 @@ unverified; this file lists what to do about it.
   already keeps every table operation on the `Storage` trait), and (b)
   verified crates grow vectors on query paths only through
   `try_push`/`try_reserve`, so a new kernel cannot bring back an aborting
-  `push`.
+  `push`. The group path still calls the aborting `morsel_bounds`
+  (`group.rs`); switch it to `morsel_bounds_in` first.
 - **Byte compare as fast as memcmp.** With the verified `bytes_cmp_exec`,
   `sort_unstable_by` on 100k distinct text keys takes 1.6 to 2.1 times as
   long as with `memcmp`. Inlined, the last compare is a branch that
   mispredicts; the result of the opaque `memcmp` call stays data. ORDER BY
   on 1M rows is within noise, because memory traffic bounds that sort.
-- **Query state under the budget.** Rows (`Vec<Value>`), text payloads
-  and the aggregation driver's tables come from the global allocator (the
-  driver also grows them infallibly), so the budget counts collection
-  spines, not row contents. Give rows and the
-  aggregation driver the statement's allocator, and make `Column::get` and
-  `concat_bytes` fallible. `Arc` control blocks stay global until
+- **Query state under the budget.** Rows (`Vec<Value>`), text payloads,
+  the aggregation driver's tables and `par_map`'s result list come from the
+  global allocator (the driver also grows them infallibly), so the budget
+  counts collection spines, not row contents. Give rows, the aggregation
+  driver and `par_map` the statement's allocator, and make `Column::get`
+  and `concat_bytes` fallible. `Arc` control blocks stay global until
   `Arc::new_in` is stable.
 - **Chunked database charges.** A transaction takes database budget in
   chunks and keeps the rest locally, so a database limit does not make
