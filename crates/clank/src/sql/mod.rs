@@ -121,6 +121,7 @@ pub fn exec_stmt(
         Statement::Update(u) => Ok(Output::Affected(dml::update(&mut cx, u)?)),
         Statement::Delete(d) => Ok(Output::Affected(dml::delete(&mut cx, d)?)),
         Statement::CreateTable(ct) => dml::create_table(&mut cx, ct).map(|_| Output::Ok),
+        Statement::CreateIndex(ci) => dml::create_index(&mut cx, ci).map(|_| Output::Ok),
         Statement::Drop { object_type: ast::ObjectType::Table, if_exists, names, cascade: false, .. } => {
             dml::drop_tables(&mut cx, *if_exists, names).map(|_| Output::Ok)
         },

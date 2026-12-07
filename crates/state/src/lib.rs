@@ -124,13 +124,17 @@ impl<S: Storage> Tables<S> {
     pub fn indexed(&self, id: u32) -> (r: Option<&Indexed<S>>)
         ensures
             r is Some <==> self@.contains_key(id),
-            r matches Some(t) ==> t.table() == self@[id],
+            r matches Some(t) ==> t.table() == self@[id] && t.ok(),
     {
         proof {
             use_type_invariant(self);
             lemma_inv(&self.map);
         }
-        self.map.get(&id)
+        let r = self.map.get(&id);
+        if let Some(t) = r {
+            t.prove_ok();
+        }
+        r
     }
 
     /// Apply the parts of one epoch record, in order. `alloc` holds the
@@ -566,8 +570,8 @@ fn apply_op_exec<S: Storage, A: Allocator>(m: &mut HashMap<u32, Indexed<S>>, ctx
                 return Err(ReplayError::Invalid);
             }
             if def.on == 0 {
-                let t = match Keyed::<S>::new(ctx, schema_of(def), def.key_def()) {
-                    Ok(t) => Indexed::new(t),
+                let t = match Indexed::<S>::empty(ctx, schema_of(def), def.key_def()) {
+                    Ok(t) => t,
                     Err(e) => return Err(ReplayError::Storage(e)),
                 };
                 m.insert(def.id, t);
@@ -738,7 +742,7 @@ fn apply_run<S: Storage>(m: &mut HashMap<u32, Indexed<S>>, t: u32, run: &[KeyOp]
             match tree.apply(run) {
                 None => return Err(ReplayError::Invalid),
                 Some(Err(e)) => return Err(ReplayError::Storage(e)),
-                Some(Ok(n)) => n,
+                Some(Ok((n, _))) => n,
             }
         },
     };

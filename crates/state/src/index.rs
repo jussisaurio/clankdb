@@ -27,6 +27,10 @@ verus! {
 
 broadcast use group_bytes_lt;
 
+/// The changes of a batch to the indexes of a table: for each index, its
+/// id and its batch.
+pub type IndexOps = Vec<(u32, Vec<KeyOp>)>;
+
 /// One index of a table.
 pub struct IndexTree<S: Storage> {
     /// The index's id, in the id space of tables.
@@ -86,7 +90,7 @@ impl<S: Storage> Indexed<S> {
     }
 
     /// A table without indexes.
-    pub fn new(rows: Keyed<S>) -> (r: Indexed<S>)
+    fn new(rows: Keyed<S>) -> (r: Indexed<S>)
         requires
             rows.inv(),
         ensures
@@ -95,6 +99,37 @@ impl<S: Storage> Indexed<S> {
         let r = Indexed { rows: Arc::new(rows), ixs: None };
         assert(r.table().3 =~= Seq::<(u32, KeyDefV)>::empty());
         r
+    }
+
+    /// An empty table with the column types `schema`, keyed by `key`,
+    /// without indexes.
+    pub fn empty(ctx: &S::Ctx, schema: Vec<ColType>, key: Option<KeyDef>) -> (r: Result<Indexed<S>, StorageError>)
+        ensures
+            r matches Ok(t) ==> t.table() == (
+                schema@,
+                opt_def_view(key),
+                Seq::<Entry>::empty(),
+                Seq::<(u32, KeyDefV)>::empty(),
+            ) && t.ok(),
+    {
+        let rows = Keyed::<S>::new(ctx, schema, key)?;
+        let t = Indexed::new(rows);
+        proof {
+            use_type_invariant(&t);
+        }
+        Ok(t)
+    }
+
+    /// The invariant holds of each table: a table is made only by the
+    /// functions of this module, which keep it.
+    #[inline(always)]
+    pub fn prove_ok(&self)
+        ensures
+            self.ok(),
+    {
+        proof {
+            use_type_invariant(self);
+        }
     }
 
     /// The rows.
@@ -157,16 +192,25 @@ impl<S: Storage> Indexed<S> {
 
     /// Apply the batch `run` to the rows, and its index changes to each
     /// index. `None` exactly when `Keyed::apply_checked` refuses the batch.
-    pub fn apply(&self, run: &[KeyOp]) -> (r: Option<Result<Indexed<S>, StorageError>>)
+    /// Also the index changes: for each index, its id and its batch.
+    pub fn apply(&self, run: &[KeyOp]) -> (r: Option<Result<(Indexed<S>, IndexOps), StorageError>>)
         ensures
             r is None <==> !(ops_sorted(ops_view(run@)) && ops_fit(ops_view(run@), self.table().0) && (
             self.table().1 matches Some(d) ==> ops_pk_consistent(ops_view(run@), d))),
-            r matches Some(Ok(n)) ==> n.table() == (
-                self.table().0,
-                self.table().1,
-                apply_ops(self.table().2, ops_view(run@)),
-                self.table().3,
-            ),
+            r matches Some(Ok((n, ixo))) ==> {
+                &&& n.ok()
+                &&& n.table() == (
+                    self.table().0,
+                    self.table().1,
+                    apply_ops(self.table().2, ops_view(run@)),
+                    self.table().3,
+                )
+                &&& ixo@.len() == self.table().3.len()
+                &&& forall|j: int|
+                    0 <= j < ixo@.len() ==> (#[trigger] ixo@[j]).0 == self.table().3[j].0 && ops_map(
+                        ops_view(ixo@[j].1@),
+                    ) == index_ops(entries_map(self.table().2), self.table().3[j].1, ops_view(run@))
+            },
     {
         proof {
             use_type_invariant(self);
@@ -176,16 +220,19 @@ impl<S: Storage> Indexed<S> {
             Some(Err(e)) => return Some(Err(e)),
             Some(Ok(n)) => n,
         };
-        let ixs = match &self.ixs {
-            None => None,
+        let (ixs, ixo) = match &self.ixs {
+            None => (None, Vec::new()),
             Some(v) => match update_indexes(&self.rows, v.as_slice(), run) {
-                Ok(w) => Some(Arc::new(w)),
+                Ok((w, o)) => (Some(Arc::new(w)), o),
                 Err(e) => return Some(Err(e)),
             },
         };
         let r = Indexed { rows: Arc::new(rows), ixs };
+        proof {
+            use_type_invariant(&r);
+        }
         assert(r.table().3 =~= self.table().3);
-        Some(Ok(r))
+        Some(Ok((r, ixo)))
     }
 
     /// This table with the index `id` keyed by `d` added, built from the
@@ -200,7 +247,7 @@ impl<S: Storage> Indexed<S> {
                 self.table().1,
                 self.table().2,
                 self.table().3.push((id, d@)),
-            ),
+            ) && n.ok(),
     {
         proof {
             use_type_invariant(self);
@@ -222,6 +269,9 @@ impl<S: Storage> Indexed<S> {
             }
         }
         let r = Indexed { rows: Arc::clone(&self.rows), ixs: Some(Arc::new(v)) };
+        proof {
+            use_type_invariant(&r);
+        }
         assert(r.ix_list() =~= self.ix_list().push(x));
         assert(r.table().3 =~= self.table().3.push((id, d@)));
         Ok(r)
@@ -233,6 +283,7 @@ impl<S: Storage> Clone for Indexed<S> {
     fn clone(&self) -> (r: Self)
         ensures
             r == *self,
+            r.ok(),
     {
         proof {
             use_type_invariant(self);
@@ -405,16 +456,22 @@ pub fn index_ops_of<S: Storage>(base: &Keyed<S>, d: &KeyDef, run: &[KeyOp]) -> (
     Ok(runs.into_ops())
 }
 
-/// The index `x` of the rows `old` after the sorted batch `run`.
+/// The index `x` of the rows `old` after the sorted batch `run`, and its
+/// changes.
 fn update_index<S: Storage>(old: &Keyed<S>, x: &IndexTree<S>, run: &[KeyOp]) -> (r: Result<
-    IndexTree<S>,
+    (IndexTree<S>, Vec<KeyOp>),
     StorageError,
 >)
     requires
         ops_sorted(ops_view(run@)),
         ix_ok(*x, old.entries()),
     ensures
-        r matches Ok(y) ==> y.id == x.id && y.def@ == x.def@ && ix_ok(y, apply_ops(old.entries(), ops_view(run@))),
+        r matches Ok((y, o)) ==> {
+            &&& y.id == x.id
+            &&& y.def@ == x.def@
+            &&& ix_ok(y, apply_ops(old.entries(), ops_view(run@)))
+            &&& ops_map(ops_view(o@)) == index_ops(entries_map(old.entries()), x.def@, ops_view(run@))
+        },
 {
     let ops = index_ops_of(old, &x.def, run)?;
     let ghost m = entries_map(old.entries());
@@ -434,7 +491,7 @@ fn update_index<S: Storage>(old: &Keyed<S>, x: &IndexTree<S>, run: &[KeyOp]) -> 
     }
     if ops.is_empty() {
         assert(apply_ops(ix, iv) == ix);
-        return Ok(IndexTree { id: x.id, def: Arc::clone(&x.def), tree: Arc::clone(&x.tree) });
+        return Ok((IndexTree { id: x.id, def: Arc::clone(&x.def), tree: Arc::clone(&x.tree) }, ops));
     }
     let tree = match x.tree.apply_checked(ops.as_slice()) {
         Some(Ok(t)) => t,
@@ -444,27 +501,36 @@ fn update_index<S: Storage>(old: &Keyed<S>, x: &IndexTree<S>, run: &[KeyOp]) -> 
             return Err(StorageError::Corrupt);
         },
     };
-    Ok(IndexTree { id: x.id, def: Arc::clone(&x.def), tree: Arc::new(tree) })
+    Ok((IndexTree { id: x.id, def: Arc::clone(&x.def), tree: Arc::new(tree) }, ops))
 }
 
-/// The indexes `ixs` of the rows `old` after the batch `run`.
+/// The indexes `ixs` of the rows `old` after the batch `run`, and the
+/// changes of each, with its id.
 fn update_indexes<S: Storage>(old: &Keyed<S>, ixs: &[IndexTree<S>], run: &[KeyOp]) -> (r: Result<
-    Vec<IndexTree<S>>,
+    (Vec<IndexTree<S>>, IndexOps),
     StorageError,
 >)
     requires
         ops_sorted(ops_view(run@)),
         forall|j: int| 0 <= j < ixs@.len() ==> ix_ok(#[trigger] ixs@[j], old.entries()),
     ensures
-        r matches Ok(w) ==> {
+        r matches Ok((w, o)) ==> {
             &&& w@.map_values(|x: IndexTree<S>| (x.id, x.def@)) == ixs@.map_values(
                 |x: IndexTree<S>| (x.id, x.def@),
             )
             &&& forall|j: int| 0 <= j < w@.len() ==> ix_ok(#[trigger] w@[j], apply_ops(old.entries(), ops_view(run@)))
+            &&& o@.len() == ixs@.len()
+            &&& forall|j: int|
+                0 <= j < o@.len() ==> (#[trigger] o@[j]).0 == ixs@[j].id && ops_map(ops_view(o@[j].1@)) == index_ops(
+                    entries_map(old.entries()),
+                    ixs@[j].def@,
+                    ops_view(run@),
+                )
         },
 {
     let ghost rows = apply_ops(old.entries(), ops_view(run@));
     let mut w: Vec<IndexTree<S>> = Vec::with_capacity(ixs.len());
+    let mut o: IndexOps = Vec::with_capacity(ixs.len());
     let mut i: usize = 0;
     while i < ixs.len()
         invariant
@@ -473,16 +539,24 @@ fn update_indexes<S: Storage>(old: &Keyed<S>, ixs: &[IndexTree<S>], run: &[KeyOp
             rows == apply_ops(old.entries(), ops_view(run@)),
             forall|j: int| 0 <= j < ixs@.len() ==> ix_ok(#[trigger] ixs@[j], old.entries()),
             w@.len() == i,
+            o@.len() == i,
             forall|j: int| 0 <= j < i ==> (#[trigger] w@[j]).id == ixs@[j].id && w@[j].def@ == ixs@[j].def@,
             forall|j: int| 0 <= j < i ==> ix_ok(#[trigger] w@[j], rows),
+            forall|j: int|
+                0 <= j < i ==> (#[trigger] o@[j]).0 == ixs@[j].id && ops_map(ops_view(o@[j].1@)) == index_ops(
+                    entries_map(old.entries()),
+                    ixs@[j].def@,
+                    ops_view(run@),
+                ),
         decreases ixs@.len() - i,
     {
-        let y = update_index(old, &ixs[i], run)?;
+        let (y, ops) = update_index(old, &ixs[i], run)?;
+        o.push((y.id, ops));
         w.push(y);
         i += 1;
     }
     assert(w@.map_values(|x: IndexTree<S>| (x.id, x.def@)) =~= ixs@.map_values(|x: IndexTree<S>| (x.id, x.def@)));
-    Ok(w)
+    Ok((w, o))
 }
 
 /// The index keyed by `d` of the rows of `base`, built in one pass.

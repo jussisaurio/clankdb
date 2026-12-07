@@ -1,0 +1,391 @@
+//! Secondary indexes (DESIGN.md, S6). CREATE [UNIQUE] INDEX on a list of
+//! columns builds a tree keyed by the index columns and the primary key.
+//! Each write keeps it equal to the index keys of the table's rows (the
+//! verified `Indexed::apply`). A query that fixes every column of an index
+//! reads only the index range of that key and the rows it finds, so two
+//! writers of different rows found through one index do not conflict. The
+//! indexes survive a checkpoint and a replay of the log.
+use clank::vfs::{SimVfs, Vfs};
+use clank::{Connection, Database, Error, Options, Output, Value};
+use std::sync::Arc;
+
+fn open(vfs: &SimVfs) -> Database {
+    Database::open_with(Arc::new(vfs.clone()) as Arc<dyn Vfs>, Options::default()).unwrap()
+}
+
+fn rows(c: &mut Connection, sql: &str) -> Vec<Vec<Value>> {
+    c.query(sql, &[]).unwrap().rows
+}
+
+fn int(i: i64) -> Value {
+    Value::Int(i)
+}
+
+fn text(s: &str) -> Value {
+    Value::Text(s.as_bytes().to_vec())
+}
+
+fn ints(v: &[i64]) -> Vec<Vec<Value>> {
+    v.iter().map(|&i| vec![int(i)]).collect()
+}
+
+fn constraint(r: clank::Result<Output>) -> String {
+    match r {
+        Err(Error::Constraint(m)) => m,
+        other => panic!("expected a constraint error, got {other:?}"),
+    }
+}
+
+const LASTS: [&str; 5] = ["smith", "jones", "", "brown", "smithson"];
+
+/// `people`, 60 rows, with the indexes `ixs` (`CREATE INDEX` statements).
+fn people(db: &Database, ixs: &[&str]) {
+    let mut c = db.connect();
+    c.execute("CREATE TABLE people (id INTEGER PRIMARY KEY, last TEXT, first TEXT, city INTEGER, bal INTEGER)")
+        .unwrap();
+    for ix in ixs {
+        c.execute(ix).unwrap();
+    }
+    for i in 0..60i64 {
+        let last: Value = if i % 11 == 10 { Value::Null } else { LASTS[(i % 5) as usize].into() };
+        let first: Value = format!("f{}", i % 3).into();
+        // Keys out of order, negative ones too.
+        let id = (i * 37) % 61 - 20;
+        c.execute_with(
+            "INSERT INTO people VALUES (?, ?, ?, ?, ?)",
+            &[id.into(), last, first, (i % 4).into(), (i * 10).into()],
+        )
+        .unwrap();
+    }
+}
+
+const QUERIES: [&str; 13] = [
+    "SELECT id, bal FROM people WHERE last = 'smith'",
+    "SELECT id FROM people WHERE last = 'smith' AND first = 'f1'",
+    "SELECT id FROM people WHERE first = 'f1' AND last = 'smith' AND bal > 100",
+    "SELECT id FROM people WHERE 'jones' = last",
+    "SELECT id FROM people WHERE last = ''",
+    "SELECT count(*), sum(bal) FROM people WHERE city = 2",
+    "SELECT id FROM people WHERE last = 'nobody'",
+    "SELECT id FROM people WHERE last = 'smith' ORDER BY id",
+    "SELECT id FROM people WHERE last = 'smith' ORDER BY id DESC",
+    "SELECT id FROM people WHERE last = 'smith' OR last = 'jones'",
+    "SELECT id FROM people WHERE last = NULL",
+    "SELECT id FROM people WHERE id = 3 AND last = 'brown'",
+    "SELECT last, count(*) FROM people WHERE city = 1 AND last = 'brown' GROUP BY last",
+];
+
+const WRITES: [&str; 6] = [
+    "UPDATE people SET last = 'brown' WHERE id % 7 = 0",
+    "DELETE FROM people WHERE city = 3",
+    "INSERT INTO people VALUES (100, 'smith', 'f1', 2, 5), (-100, 'smith', 'f1', 2, 6)",
+    // A key change moves the row: its index keys end in the new key.
+    "UPDATE people SET id = id + 1000 WHERE last = 'smith' AND first = 'f0'",
+    "UPDATE people SET last = NULL WHERE last = 'jones' AND city = 1",
+    "UPDATE people SET bal = bal + 1 WHERE last = 'smith'",
+];
+
+/// Each query gives the same rows, in the same order, with the indexes as
+/// without, before and after writes through them.
+#[test]
+fn index_lookups_match_a_scan() {
+    let plain = open(&SimVfs::new());
+    people(&plain, &[]);
+    let indexed = open(&SimVfs::new());
+    people(
+        &indexed,
+        &[
+            "CREATE INDEX by_last ON people (last)",
+            "CREATE INDEX by_name ON people (last, first)",
+            "CREATE INDEX by_city ON people (city)",
+        ],
+    );
+    let (mut p, mut x) = (plain.connect(), indexed.connect());
+    let check = |p: &mut Connection, x: &mut Connection| {
+        for q in QUERIES {
+            assert_eq!(rows(x, q), rows(p, q), "{q}");
+        }
+    };
+    check(&mut p, &mut x);
+    for w in WRITES {
+        assert_eq!(x.execute(w).unwrap(), p.execute(w).unwrap(), "{w}");
+        check(&mut p, &mut x);
+    }
+    // An index created on rows already there.
+    x.execute("CREATE INDEX by_first ON people (first, city)").unwrap();
+    for q in ["SELECT id FROM people WHERE city = 2 AND first = 'f2'", "SELECT id FROM people WHERE first = 'f2'"] {
+        assert_eq!(rows(&mut x, q), rows(&mut p, q), "{q}");
+    }
+}
+
+/// Indexes of tables with a composite key, a TEXT key, a hidden rowid, and
+/// on an INTEGER NOT NULL column.
+#[test]
+fn indexes_of_any_key() {
+    let db = open(&SimVfs::new());
+    let mut c = db.connect();
+    c.execute("CREATE TABLE t (a INTEGER, b TEXT, c INTEGER, PRIMARY KEY (a, b))").unwrap();
+    c.execute("CREATE INDEX t_c ON t (c)").unwrap();
+    c.execute("CREATE INDEX t_cb ON t (c, b)").unwrap();
+    for (a, b, v) in [(2, "x", 1), (-1, "z", 2), (2, "", 1), (1, "ab", 2), (1, "a", 1), (2, "xa", 1)] {
+        c.execute_with("INSERT INTO t VALUES (?, ?, ?)", &[a.into(), b.into(), v.into()]).unwrap();
+    }
+    let ab = |c: &mut Connection, q: &str| -> Vec<(i64, String)> {
+        rows(c, q)
+            .into_iter()
+            .map(|r| match (&r[0], &r[1]) {
+                (Value::Int(a), Value::Text(b)) => (*a, String::from_utf8(b.clone()).unwrap()),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    };
+    // In key order: the index range of c = 1 holds the keys in order.
+    let want = |v: &[(i64, &str)]| v.iter().map(|&(a, b)| (a, b.to_string())).collect::<Vec<_>>();
+    assert_eq!(ab(&mut c, "SELECT a, b FROM t WHERE c = 1"), want(&[(1, "a"), (2, ""), (2, "x"), (2, "xa")]));
+    assert_eq!(ab(&mut c, "SELECT a, b FROM t WHERE b = 'x' AND c = 1"), want(&[(2, "x")]));
+    // With the leading key column fixed, the key range.
+    assert_eq!(ab(&mut c, "SELECT a, b FROM t WHERE a = 1 AND c = 2"), want(&[(1, "ab")]));
+    c.execute("UPDATE t SET b = 'q' WHERE c = 1 AND b = 'x'").unwrap();
+    c.execute("DELETE FROM t WHERE c = 1 AND b = ''").unwrap();
+    assert_eq!(ab(&mut c, "SELECT a, b FROM t WHERE c = 1"), want(&[(1, "a"), (2, "q"), (2, "xa")]));
+    assert_eq!(ab(&mut c, "SELECT a, b FROM t WHERE c = 1 AND b = 'q'"), want(&[(2, "q")]));
+
+    c.execute("CREATE TABLE n (name TEXT PRIMARY KEY, v INTEGER NOT NULL)").unwrap();
+    c.execute("INSERT INTO n VALUES ('b', 1), ('a', 2), ('abc', 1), ('', 1)").unwrap();
+    c.execute("CREATE INDEX n_v ON n (v)").unwrap();
+    assert_eq!(
+        rows(&mut c, "SELECT name FROM n WHERE v = 1"),
+        vec![vec![text("")], vec![text("abc")], vec![text("b")]]
+    );
+    c.execute("DELETE FROM n WHERE v = 1 AND name > 'a'").unwrap();
+    assert_eq!(rows(&mut c, "SELECT name FROM n WHERE v = 1"), vec![vec![text("")]]);
+
+    c.execute("CREATE TABLE h (a INTEGER, s TEXT)").unwrap();
+    c.execute("CREATE INDEX h_s ON h (s)").unwrap();
+    c.execute("INSERT INTO h VALUES (3, 'x'), (1, 'y'), (3, 'x'), (2, 'x')").unwrap();
+    assert_eq!(rows(&mut c, "SELECT a FROM h WHERE s = 'x'"), ints(&[3, 3, 2]));
+    c.execute("UPDATE h SET s = 'y' WHERE a = 3 AND s = 'x'").unwrap();
+    assert_eq!(rows(&mut c, "SELECT a FROM h WHERE s = 'y'"), ints(&[3, 1, 3]));
+    assert_eq!(rows(&mut c, "SELECT a FROM h WHERE s = 'x'"), ints(&[2]));
+
+    c.execute("CREATE TABLE w (id INTEGER PRIMARY KEY, k INTEGER NOT NULL)").unwrap();
+    c.execute("CREATE INDEX w_k ON w (k)").unwrap();
+    c.execute("INSERT INTO w VALUES (5, -1), (-3, 7), (9, -1), (0, 7), (1, 2)").unwrap();
+    assert_eq!(rows(&mut c, "SELECT id FROM w WHERE k = -1"), ints(&[5, 9]));
+    assert_eq!(rows(&mut c, "SELECT id FROM w WHERE k = 7"), ints(&[-3, 0]));
+    assert_eq!(rows(&mut c, "SELECT id FROM w WHERE k = 8"), ints(&[]));
+}
+
+/// A transaction finds its own writes through an index, and a rollback
+/// drops them.
+#[test]
+fn own_writes_through_an_index() {
+    let db = open(&SimVfs::new());
+    people(&db, &["CREATE INDEX by_last ON people (last)"]);
+    let mut c = db.connect();
+    c.execute("BEGIN").unwrap();
+    c.execute("INSERT INTO people VALUES (500, 'new', 'a', 1, 1)").unwrap();
+    assert_eq!(rows(&mut c, "SELECT id FROM people WHERE last = 'new'"), ints(&[500]));
+    c.execute("UPDATE people SET last = 'newer' WHERE last = 'new'").unwrap();
+    assert_eq!(rows(&mut c, "SELECT id FROM people WHERE last = 'new'"), ints(&[]));
+    assert_eq!(rows(&mut c, "SELECT id FROM people WHERE last = 'newer'"), ints(&[500]));
+    // An index created in the transaction holds its writes.
+    c.execute("CREATE INDEX by_bal ON people (bal)").unwrap();
+    assert_eq!(rows(&mut c, "SELECT id FROM people WHERE bal = 1"), ints(&[500]));
+    let mut other = db.connect();
+    assert_eq!(rows(&mut other, "SELECT id FROM people WHERE last = 'newer'"), ints(&[]));
+    c.execute("ROLLBACK").unwrap();
+    assert_eq!(rows(&mut c, "SELECT id FROM people WHERE last = 'newer'"), ints(&[]));
+    assert!(c.execute("DROP INDEX by_bal").is_err());
+    c.execute("CREATE INDEX by_bal ON people (bal)").unwrap();
+}
+
+/// A UNIQUE index refuses a second row with its key, but not two rows
+/// with a NULL in it. A refused statement or index changes nothing.
+#[test]
+fn unique_index() {
+    let db = open(&SimVfs::new());
+    let mut c = db.connect();
+    c.execute("CREATE TABLE u (id INTEGER PRIMARY KEY, email TEXT, code INTEGER)").unwrap();
+    c.execute("INSERT INTO u VALUES (1, 'a', 1), (2, 'b', 2), (3, 'a', 3)").unwrap();
+    let m = constraint(c.execute("CREATE UNIQUE INDEX ue ON u (email)"));
+    assert_eq!(m, "UNIQUE constraint failed: index ue");
+    c.execute("BEGIN").unwrap();
+    constraint(c.execute("CREATE UNIQUE INDEX ue ON u (email)"));
+    c.execute("CREATE UNIQUE INDEX ue ON u (email, code)").unwrap();
+    c.execute("COMMIT").unwrap();
+    c.execute("DELETE FROM u WHERE id = 3").unwrap();
+    c.execute("CREATE UNIQUE INDEX ue2 ON u (email)").unwrap();
+    c.execute("CREATE UNIQUE INDEX uc ON u (code)").unwrap();
+
+    assert_eq!(constraint(c.execute("INSERT INTO u VALUES (4, 'a', 9)")), "UNIQUE constraint failed: index ue2");
+    assert_eq!(constraint(c.execute("UPDATE u SET code = 1 WHERE id = 2")), "UNIQUE constraint failed: index uc");
+    // NULLs are distinct.
+    c.execute("INSERT INTO u VALUES (5, NULL, 5), (6, NULL, 6)").unwrap();
+    // A statement may move keys through each other.
+    c.execute("UPDATE u SET code = code + 1").unwrap();
+    assert_eq!(rows(&mut c, "SELECT code FROM u"), ints(&[2, 3, 6, 7]));
+    // Rewriting a row with its own key, and a key freed in the statement.
+    c.execute("UPDATE u SET email = email").unwrap();
+    c.execute("BEGIN").unwrap();
+    c.execute("DELETE FROM u WHERE id = 1").unwrap();
+    c.execute("INSERT INTO u VALUES (7, 'a', 2)").unwrap();
+    assert_eq!(constraint(c.execute("INSERT INTO u VALUES (8, 'b', 8)")), "UNIQUE constraint failed: index ue2");
+    c.execute("COMMIT").unwrap();
+    assert_eq!(rows(&mut c, "SELECT id FROM u WHERE email = 'a'"), ints(&[7]));
+    assert_eq!(rows(&mut c, "SELECT id FROM u WHERE code = 2"), ints(&[7]));
+}
+
+/// The names of tables and indexes, and the forms of CREATE INDEX.
+#[test]
+fn index_names_and_forms() {
+    let db = open(&SimVfs::new());
+    let mut c = db.connect();
+    c.execute("CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT)").unwrap();
+    c.execute("CREATE INDEX tb ON t (b)").unwrap();
+    assert!(matches!(c.execute("CREATE INDEX tb ON t (a)"), Err(Error::Bind(_))));
+    c.execute("CREATE INDEX IF NOT EXISTS tb ON t (a)").unwrap();
+    assert!(c.execute("CREATE INDEX t ON t (b)").is_err());
+    assert!(c.execute("CREATE TABLE tb (x INTEGER)").is_err());
+    assert!(c.execute("CREATE INDEX tx ON t (nope)").is_err());
+    assert!(c.execute("CREATE INDEX tx ON nope (b)").is_err());
+    assert!(c.execute("CREATE INDEX tx ON t (b, b)").is_err());
+    assert!(c.execute("CREATE INDEX tx ON t (b) WHERE a > 1").is_err());
+    assert!(c.execute("CREATE INDEX ON t (b)").is_err());
+    assert!(c.execute("CREATE INDEX tx ON t (b DESC)").is_err());
+    // Dropping the table drops its indexes and frees their names.
+    c.execute("INSERT INTO t VALUES (1, 'x')").unwrap();
+    c.execute("DROP TABLE t").unwrap();
+    c.execute("CREATE TABLE tb (a INTEGER PRIMARY KEY, b TEXT)").unwrap();
+    c.execute("CREATE INDEX t ON tb (b)").unwrap();
+    c.execute("INSERT INTO tb VALUES (1, 'x')").unwrap();
+    assert_eq!(rows(&mut c, "SELECT a FROM tb WHERE b = 'x'"), ints(&[1]));
+}
+
+/// Indexes made before a checkpoint (in its image) and after it (in the
+/// log) are rebuilt on open, with the writes of both.
+#[test]
+fn indexes_survive_checkpoint_and_replay() {
+    let vfs = SimVfs::new();
+    let db = open(&vfs);
+    people(&db, &["CREATE INDEX by_last ON people (last)"]);
+    let mut c = db.connect();
+    c.execute("CREATE UNIQUE INDEX by_bal ON people (bal)").unwrap();
+    db.checkpoint().unwrap();
+    c.execute("CREATE INDEX by_name ON people (last, first)").unwrap();
+    for w in WRITES {
+        c.execute(w).unwrap();
+    }
+    let want: Vec<_> = QUERIES.iter().map(|q| rows(&mut c, q)).collect();
+    drop(c);
+    drop(db);
+    let db = open(&vfs);
+    let mut c = db.connect();
+    for (q, w) in QUERIES.iter().zip(&want) {
+        assert_eq!(&rows(&mut c, q), w, "{q}");
+    }
+    assert_eq!(
+        constraint(c.execute("INSERT INTO people VALUES (999, 'z', 'z', 0, 6)")),
+        "UNIQUE constraint failed: index by_bal"
+    );
+    assert!(matches!(c.execute("CREATE INDEX by_last ON people (city)"), Err(Error::Bind(_))));
+    // And again through a second checkpoint.
+    db.checkpoint().unwrap();
+    drop(c);
+    drop(db);
+    let db = open(&vfs);
+    let mut c = db.connect();
+    for (q, w) in QUERIES.iter().zip(&want) {
+        assert_eq!(&rows(&mut c, q), w, "{q}");
+    }
+}
+
+/// `customer`, with an index by last name: rows 1..=4 are 'a', 'b', 'a', 'c'.
+fn customers(db: &Database) {
+    let mut c = db.connect();
+    c.execute("CREATE TABLE customer (id INTEGER PRIMARY KEY, last TEXT, bal INTEGER NOT NULL)").unwrap();
+    c.execute("CREATE INDEX customer_last ON customer (last)").unwrap();
+    c.execute("INSERT INTO customer VALUES (1, 'a', 10), (2, 'b', 20), (3, 'a', 30), (4, 'c', 40)").unwrap();
+}
+
+/// Two writers of different rows that they find through one index do not
+/// conflict: each reads the index range of its key and the rows there.
+/// A write in that range, or to a row found, does conflict.
+#[test]
+fn writers_through_one_index_do_not_conflict() {
+    let db = open(&SimVfs::new());
+    customers(&db);
+    let mut a = db.connect();
+    let mut b = db.connect();
+    a.execute("BEGIN").unwrap();
+    b.execute("BEGIN").unwrap();
+    assert_eq!(rows(&mut a, "SELECT id FROM customer WHERE last = 'a'"), ints(&[1, 3]));
+    assert_eq!(rows(&mut b, "SELECT id FROM customer WHERE last = 'b'"), ints(&[2]));
+    a.execute("UPDATE customer SET bal = bal + 1 WHERE last = 'a'").unwrap();
+    b.execute("UPDATE customer SET bal = bal + 1 WHERE last = 'b'").unwrap();
+    a.execute("COMMIT").unwrap();
+    b.execute("COMMIT").unwrap();
+    let mut c = db.connect();
+    assert_eq!(rows(&mut c, "SELECT bal FROM customer"), ints(&[11, 21, 31, 40]));
+
+    // (other writer's statement, whether it conflicts with a reader and
+    // writer of the 'a' rows)
+    for (w, conflict) in [
+        ("UPDATE customer SET bal = 0 WHERE id = 4", false),
+        ("UPDATE customer SET last = 'd' WHERE id = 4", false),
+        ("INSERT INTO customer VALUES (5, 'b', 0)", false),
+        ("INSERT INTO customer VALUES (6, 'aa', 0)", false),
+        // A phantom: a new row in the range of 'a'.
+        ("INSERT INTO customer VALUES (7, 'a', 0)", true),
+        // A row moved into the range of 'a'.
+        ("UPDATE customer SET last = 'a' WHERE id = 2", true),
+        // A row found through the index, changed.
+        ("UPDATE customer SET bal = 0 WHERE id = 3", true),
+    ] {
+        let db = open(&SimVfs::new());
+        customers(&db);
+        let mut t = db.connect();
+        t.execute("BEGIN").unwrap();
+        t.query("SELECT sum(bal) FROM customer WHERE last = 'a'", &[]).unwrap();
+        t.execute("UPDATE customer SET bal = bal + 1 WHERE id = 1").unwrap();
+        db.connect().execute(w).unwrap();
+        let r = t.execute("COMMIT");
+        assert_eq!(matches!(r, Err(Error::Conflict)), conflict, "{w}: {r:?}");
+    }
+}
+
+/// A writer's index changes are derived again at commit from the rows it
+/// writes; a concurrent change to such a row conflicts, so the index
+/// stays exact. Two inserts of one UNIQUE key: the second conflicts.
+#[test]
+fn concurrent_index_writes() {
+    let db = open(&SimVfs::new());
+    customers(&db);
+    let mut t = db.connect();
+    t.execute("BEGIN").unwrap();
+    t.execute("UPDATE customer SET bal = 0 WHERE id = 4").unwrap();
+    db.connect().execute("UPDATE customer SET last = 'z' WHERE id = 4").unwrap();
+    assert!(matches!(t.execute("COMMIT"), Err(Error::Conflict)));
+    let mut c = db.connect();
+    assert_eq!(rows(&mut c, "SELECT id FROM customer WHERE last = 'z'"), ints(&[4]));
+    assert_eq!(rows(&mut c, "SELECT id FROM customer WHERE last = 'c'"), ints(&[]));
+
+    c.execute("CREATE UNIQUE INDEX customer_bal ON customer (bal)").unwrap();
+    t.execute("BEGIN").unwrap();
+    t.execute("INSERT INTO customer VALUES (8, 'q', 77)").unwrap();
+    c.execute("INSERT INTO customer VALUES (9, 'r', 77)").unwrap();
+    assert!(matches!(t.execute("COMMIT"), Err(Error::Conflict)));
+    // Autocommit retries on a fresh snapshot, which refuses the key.
+    assert_eq!(
+        constraint(t.execute("INSERT INTO customer VALUES (8, 'q', 77)")),
+        "UNIQUE constraint failed: index customer_bal"
+    );
+
+    // An index created while another transaction writes the table.
+    t.execute("BEGIN").unwrap();
+    t.execute("INSERT INTO customer VALUES (10, 'a', 100)").unwrap();
+    c.execute("CREATE INDEX customer_lb ON customer (last, bal)").unwrap();
+    assert!(matches!(t.execute("COMMIT"), Err(Error::Conflict)));
+    c.execute("INSERT INTO customer VALUES (10, 'a', 100)").unwrap();
+    assert_eq!(rows(&mut c, "SELECT id FROM customer WHERE last = 'a' AND bal = 100"), ints(&[10]));
+}

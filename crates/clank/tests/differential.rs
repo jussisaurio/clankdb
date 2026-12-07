@@ -22,14 +22,16 @@
 #![expect(clippy::disallowed_methods, reason = "test driver")]
 use clank::commit::{CommitJob, Ddl};
 use clank::pages::PageCache;
-use clank::state::{apply_parts, DbState};
-use clank::txn::{merge_ranges, KeySource, RowIds, Txn};
+use clank::state::{apply_parts, Backend, DbState};
+use clank::txn::{key_cmp, merge_ranges, KeySource, RowIds, Txn};
 use clank::vfs::{SimRng, SimVfs, Vfs};
 use clank::{ColType, Database, MemLimits, Options, Output, TableDef, Value};
 use clank_spec::{Key, KeyOp, KeyRange};
+use clank_state::Indexed;
 use clank_wal::{LogOp, RecordPart};
 use rusqlite::types::ValueRef;
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
@@ -53,6 +55,15 @@ const T: Cols =
 
 const U: Cols =
     Cols { from: "u", ints: &["id", "tid", "c", "c"], texts: &["s"], keys: &["id"], unique: &["id"], stars: &["*"] };
+
+/// Indexes of `t` and `u`, for the odd seeds: a query that fixes the
+/// columns of one reads through it.
+const INDEXES: [&str; 4] = [
+    "CREATE INDEX t_a ON t (a)",
+    "CREATE INDEX t_sb ON t (s, b)",
+    "CREATE INDEX u_tid ON u (tid)",
+    "CREATE INDEX u_cs ON u (c, s)",
+];
 
 const TU_INTS: &[&str] = &["t.id", "t.a", "t.b", "u.tid", "u.c", "t.a", "u.c"];
 const TU_TEXTS: &[&str] = &["t.s", "u.s"];
@@ -142,6 +153,9 @@ struct G {
     cols: Cols,
     /// When set, constants become `?` parameters, and their kinds go here.
     params: Option<Vec<P>>,
+    /// Whether `t` and `u` have the `INDEXES`: then some predicates fix
+    /// the columns of one.
+    ix: bool,
 }
 
 impl G {
@@ -269,6 +283,14 @@ impl G {
                 },
                 6 => format!("{} {} {}", g.col(g.cols.keys), g.cmp(), g.below_lit(80)),
                 7 => format!("{} IN ({}, {}, {})", g.int_col(), g.int_lit(), g.int_lit(), g.int_lit()),
+                _ if g.ix && g.cols.from == "t" => match g.n(2) {
+                    0 => format!("a = {}", g.int_lit()),
+                    _ => format!("(s = {} AND b = {})", g.text_lit(), g.int_lit()),
+                },
+                _ if g.ix && g.cols.from == "u" => match g.n(2) {
+                    0 => format!("tid = {}", g.below_lit(100)),
+                    _ => format!("(c = {} AND s = {})", g.int_lit(), g.text_lit()),
+                },
                 _ => format!("{} = {}", g.col(g.cols.keys), g.below_lit(80)),
             }
         };
@@ -542,10 +564,10 @@ fn agrees_with_sqlite() {
     let (mut join_queries, mut join_rows) = (0u64, 0u64);
     let (mut param_runs, mut cached_runs) = (0u64, 0u64);
     for seed in 0..seeds {
-        let mut g = G { rng: SimRng::new(seed * 7919 + 17), cols: T, params: None };
+        let mut g = G { rng: SimRng::new(seed * 7919 + 17), cols: T, params: None, ix: seed % 2 == 1 };
         // Parameterized queries come from their own generator, so `g` makes
         // the same statements as without them.
-        let mut pg = G { rng: SimRng::new(seed * 7919 + 23), cols: T, params: None };
+        let mut pg = G { rng: SimRng::new(seed * 7919 + 23), cols: T, params: None, ix: seed % 2 == 1 };
         // A buffer pool smaller than the data: leaves go through the page file.
         let opts = Options { pool_pages: (seed % 3) as usize, ..Options::default() };
         let db = Database::open_with(Arc::new(SimVfs::new()) as Arc<dyn Vfs>, opts).unwrap();
@@ -559,6 +581,13 @@ fn agrees_with_sqlite() {
             lite.execute_batch(ddl).unwrap();
         }
         for step in 0..160 {
+            // The odd seeds build indexes on the rows the first steps wrote.
+            if seed % 2 == 1 && step == (seed % 4) * 30 {
+                for ddl in INDEXES {
+                    c.execute(ddl).unwrap();
+                    lite.execute_batch(ddl).unwrap();
+                }
+            }
             let (sql, ordered, changed) = if step < 25 || g.n(3) == 0 {
                 let (d, tbl) = g.dml();
                 (d, true, Some(tbl))
@@ -751,14 +780,30 @@ fn int_bounds(r: &KeyRange) -> (i64, i64) {
     (lo, hi)
 }
 
+/// Whether the write `op` to the table `t` changes a key of one of its
+/// indexes inside a range of `reads`.
+fn in_index_reads(t: &Indexed<Backend>, op: &KeyOp, reads: &[KeyRange]) -> bool {
+    let Some(Ok((_, ixo))) = t.apply(std::slice::from_ref(op)) else { return false };
+    let read = |id: u32, k: &Key| {
+        reads.iter().any(|r| {
+            r.table == id
+                && key_cmp(&r.lo, k) != Ordering::Greater
+                && r.hi.as_ref().is_none_or(|h| key_cmp(k, h) == Ordering::Less)
+        })
+    };
+    ixo.iter().any(|(id, ops)| ops.iter().any(|o| read(*id, &o.key)))
+}
+
 /// A copy of `s` that differs from it only outside `reads`: rows deleted,
 /// changed or added next to each range, at the largest key, at random keys
-/// and above every key. Returns the copy and the number of rows changed.
+/// and above every key, but none that changes a key of an index range in
+/// `reads`. Returns the copy and the number of rows changed.
 fn perturb(s: &DbState, reads: &[KeyRange], rng: &mut SimRng) -> (DbState, u64) {
     let mut out = s.clone();
     let mut changed = 0;
     for def in s.catalog.tables() {
         let tree = s.tree(def.id).unwrap();
+        let indexed = s.tables.indexed(def.id).unwrap();
         let ranges: Vec<&KeyRange> = reads.iter().filter(|r| r.table == def.id).collect();
         let mut keys = BTreeSet::new();
         for r in &ranges {
@@ -785,7 +830,10 @@ fn perturb(s: &DbState, reads: &[KeyRange], rng: &mut SimRng) -> (DbState, u64) 
             } else {
                 Some(random_row(def, k, rng))
             };
-            ops.push(KeyOp { key: Key::int(k), row });
+            let op = KeyOp { key: Key::int(k), row };
+            if !in_index_reads(indexed, &op, reads) {
+                ops.push(op);
+            }
         }
         changed += ops.len() as u64;
         apply_parts(&mut out, &[RecordPart::Writes { table: def.id, ops }]).unwrap();
@@ -806,16 +854,18 @@ fn writes_depend_only_on_recorded_reads() {
     let seeds: u64 = std::env::var("CLANK_DIFF_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(40);
     let (mut txns, mut writing, mut allocating, mut changed) = (0u64, 0u64, 0u64, 0u64);
     for seed in 0..seeds {
-        let mut g = G { rng: SimRng::new(seed * 7919 + 17), cols: T, params: None };
+        let mut g = G { rng: SimRng::new(seed * 7919 + 17), cols: T, params: None, ix: seed % 2 == 1 };
         let mut rng = SimRng::new(seed * 7919 + 29);
         let vfs = Arc::new(SimVfs::new()) as Arc<dyn Vfs>;
         let mut state = Arc::new(DbState::new(Arc::new(PageCache::open(&vfs, (seed % 3) as usize, false).unwrap())));
         let ids = RowIds::default();
-        let create = [
+        let tables = [
             "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, s TEXT)",
             "CREATE TABLE u (id INTEGER PRIMARY KEY, tid INTEGER, c INTEGER, s TEXT)",
-        ]
-        .map(|s| (s.to_string(), true));
+        ];
+        // The odd seeds index some columns.
+        let ixs = if seed % 2 == 1 { INDEXES.as_slice() } else { &[] };
+        let create: Vec<(String, bool)> = tables.iter().chain(ixs).map(|s| (s.to_string(), true)).collect();
         let job = run_txn(&state, &create, &ids).job.unwrap();
         apply_job(Arc::make_mut(&mut state), job);
         let mut step = 0;

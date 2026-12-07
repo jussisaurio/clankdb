@@ -14,18 +14,28 @@
 //! `Txn::get` (one key), `Txn::scan_where` (a key range) and
 //! `Txn::new_keys` (the keys an INSERT creates). The differential fuzzer
 //! tests the hypothesis on the running code.
+//!
+//! A table's indexes are trees in the id space of tables (DESIGN.md, S6).
+//! A statement's index changes, which the verified `Indexed::apply`
+//! derives from the old rows, are written keys of the index, and a lookup
+//! through an index reads the range of its key and each row it finds. The
+//! commit lane derives the index changes again from the rows it commits
+//! on, so a transaction that writes a row of an indexed table also reads
+//! it: if another transaction changed the row first, the index changes
+//! differ, and the read conflicts.
 use crate::catalog::Catalog;
 use crate::commit::{CommitJob, Ddl};
 use crate::error::{Error, Result};
 use crate::mem::{Budget, MemLimits};
-use crate::state::{DbState, Table};
-use clank_exec::{scan_where, Expr};
+use crate::state::{Backend, DbState, Table};
+use clank_exec::{scan_where, BinOp, Expr};
 use clank_spec::{key_less, GKey, Key, KeyOp, KeyRange, TableDef, Value, CATALOG_KEY, CATALOG_TABLE};
+use clank_state::{IndexTree, Indexed};
 use clank_store::LeafSlice;
 use clank_txn::{CommitRequest, OpRuns};
-use std::alloc::Allocator;
+use std::alloc::{Allocator, Global};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{btree_map, BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 /// One statement's writes to one table. A table's keys have one shape
@@ -33,10 +43,14 @@ use std::sync::{Arc, Mutex};
 pub type Ops = BTreeMap<Key, Option<Vec<Value>>>;
 
 struct TxnTable {
-    /// Snapshot table with this transaction's writes applied.
-    cur: Arc<Table>,
+    /// Snapshot table, with its indexes, with this transaction's writes
+    /// applied.
+    cur: Indexed<Backend>,
     /// The statements' batches, folded into one at commit (verified).
     ops: OpRuns,
+    /// The index keys the statements changed: a superset of the keys the
+    /// folded batch changes.
+    ix_writes: Vec<GKey>,
 }
 
 /// One transaction. The fields are private, so a statement can read a
@@ -77,14 +91,21 @@ impl StmtWrites {
     }
 }
 
-/// The current version of table `id`: the transaction's own, else the
-/// snapshot's. Inlined, so that `Txn::tree_ref` costs one call, not two.
+/// The current version of table `id`, with its indexes: the
+/// transaction's own, else the snapshot's.
 #[inline]
-fn tree_of<'a>(snap: &'a DbState, tables: &'a BTreeMap<u32, TxnTable>, id: u32) -> &'a Table {
+fn indexed_of<'a>(snap: &'a DbState, tables: &'a BTreeMap<u32, TxnTable>, id: u32) -> &'a Indexed<Backend> {
     match tables.get(&id) {
         Some(t) => &t.cur,
-        None => snap.tables.get(id).expect("catalog and tables agree"),
+        None => snap.tables.indexed(id).expect("catalog and tables agree"),
     }
+}
+
+/// The rows of the current version of table `id`. Inlined, so that
+/// `Txn::tree_ref` costs one call, not two.
+#[inline]
+fn tree_of<'a>(snap: &'a DbState, tables: &'a BTreeMap<u32, TxnTable>, id: u32) -> &'a Table {
+    indexed_of(snap, tables, id).rows()
 }
 
 /// The byte order of keys (the verified `key_less`), for keys of any
@@ -207,14 +228,25 @@ impl Txn {
     /// Scan the rows of a table that `pred` may keep, with the verified
     /// `scan_where`: the key range of `pred` on the primary key, and the
     /// residual predicate still to apply to the slices. Records the range
-    /// as the read. The slice vector is allocated with `alloc`.
+    /// as the read. The slice vector is allocated with `alloc`. When
+    /// `pred` fixes every column of an index and fewer leading columns of
+    /// the primary key, the rows come from the index instead
+    /// (`index_lookup`).
     pub fn scan_where<A: Allocator>(
         &mut self,
         table: u32,
         pred: Option<Expr>,
         alloc: A,
     ) -> Result<(Vec<LeafSlice, A>, Option<Expr>)> {
-        let (slices, rest, lo, hi) = scan_where(self.tree_ref(table), pred, alloc)?;
+        let t = indexed_of(&self.snap, &self.tables, table);
+        if !t.indexes().is_empty() {
+            if let Some((j, p)) = pred.as_ref().and_then(|e| pick_index(t, e)) {
+                let reads = if self.track { Some(&mut self.reads) } else { None };
+                let slices = index_lookup(reads, table, t, j, p, alloc)?;
+                return Ok((slices, pred));
+            }
+        }
+        let (slices, rest, lo, hi) = scan_where(&**t.rows(), pred, alloc)?;
         if self.track {
             note_read(&mut self.reads, table, lo, hi);
         }
@@ -239,9 +271,36 @@ impl Txn {
 
     pub fn create_table(&mut self, mut def: TableDef) -> Result<()> {
         def.id = self.catalog.next_id;
-        let empty = Table::new(&self.snap.pages, def.schema(), def.key_def())?;
+        let empty = Indexed::empty(&self.snap.pages, def.schema(), def.key_def())?;
         Arc::make_mut(&mut self.catalog).create(def.clone())?;
-        self.tables.insert(def.id, TxnTable { cur: Arc::new(empty), ops: OpRuns::empty() });
+        self.tables.insert(def.id, TxnTable { cur: empty, ops: OpRuns::empty(), ix_writes: Vec::new() });
+        self.ddl.push(Ddl::Create(def));
+        Ok(())
+    }
+
+    /// Create the index `def` of the table `def.on`, built from the rows
+    /// this transaction sees, which it reads. A UNIQUE index refuses rows
+    /// that share its key. A refused index changes nothing.
+    pub fn create_index(&mut self, mut def: TableDef) -> Result<()> {
+        def.id = self.catalog.next_id;
+        let table = def.on;
+        let next =
+            indexed_of(&self.snap, &self.tables, table).add_index(&self.snap.pages, def.id, def.index_def(), Global)?;
+        if def.unique {
+            if let Some(ix) = next.indexes().last() {
+                check_unique_all(ix, next.rows(), &def)?;
+            }
+        }
+        Arc::make_mut(&mut self.catalog).create(def.clone())?;
+        if self.track {
+            note_read(&mut self.reads, table, Key::empty(), None);
+        }
+        match self.tables.entry(table) {
+            btree_map::Entry::Occupied(o) => o.into_mut().cur = next,
+            btree_map::Entry::Vacant(v) => {
+                v.insert(TxnTable { cur: next, ops: OpRuns::empty(), ix_writes: Vec::new() });
+            },
+        }
         self.ddl.push(Ddl::Create(def));
         Ok(())
     }
@@ -264,28 +323,62 @@ impl Txn {
 
     /// Install a finished statement's writes, as one batch per table (each
     /// must be strictly sorted, fit the schema and hold each row's key in
-    /// its key column, which `Keyed::apply_checked` checks).
+    /// its key column, which `Keyed::apply_checked` checks), with their
+    /// changes to the tables' indexes (`Indexed::apply`).
     pub fn apply_batches(&mut self, batches: Vec<(u32, Vec<KeyOp>)>) -> Result<()> {
         // Validate everything first so a failing statement changes nothing.
         let mut staged = Vec::new();
         for (table, batch) in batches {
-            let Some(next) = self.tree_ref(table).apply_checked(&batch) else {
+            let Some(next) = indexed_of(&self.snap, &self.tables, table).apply(&batch) else {
                 return Err(Error::Constraint("row does not match the table schema or its key".into()));
             };
-            staged.push((table, next?, batch));
+            let (next, ixo) = next?;
+            if !ixo.is_empty() {
+                self.check_unique(&next, &batch)?;
+            }
+            staged.push((table, next, batch, ixo));
         }
-        for (table, tree, batch) in staged {
-            let snap = &self.snap;
-            let t = self.tables.entry(table).or_insert_with(|| TxnTable {
-                cur: snap.tables.get(table).cloned().expect("table exists"),
-                ops: OpRuns::empty(),
-            });
+        for (table, next, batch, ixo) in staged {
+            let t = match self.tables.entry(table) {
+                btree_map::Entry::Occupied(o) => {
+                    let t = o.into_mut();
+                    t.cur = next;
+                    t
+                },
+                btree_map::Entry::Vacant(v) => {
+                    v.insert(TxnTable { cur: next, ops: OpRuns::empty(), ix_writes: Vec::new() })
+                },
+            };
             // `apply_checked` checked that the batch is sorted, so `push`
             // accepts it.
             if !t.ops.push(batch) {
                 return Err(Error::Constraint("write batch is not sorted".into()));
             }
-            t.cur = Arc::new(tree);
+            for (id, ops) in ixo {
+                t.ix_writes.extend(ops.into_iter().map(|op| GKey { table: id, key: op.key }));
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse the batch `batch` if, in `next`, a row it writes shares the
+    /// key of a UNIQUE index with another row. A key with a NULL is
+    /// unique. Records each key's range of the index as read, so that a
+    /// transaction that commits a row with the same key first conflicts.
+    fn check_unique(&mut self, next: &Indexed<Backend>, batch: &[KeyOp]) -> Result<()> {
+        for ix in next.indexes() {
+            let Some(def) = self.catalog.index(ix.id).filter(|d| d.unique) else { continue };
+            for op in batch {
+                let Some(row) = &op.row else { continue };
+                let Some((lo, hi)) = unique_range(ix, row) else { continue };
+                let n = count_rows(ix, &lo, &hi)?;
+                if self.track {
+                    note_read(&mut self.reads, ix.id, lo, hi);
+                }
+                if n > 1 {
+                    return Err(unique_failed(def));
+                }
+            }
         }
         Ok(())
     }
@@ -303,19 +396,32 @@ impl Txn {
         let mut reads = self.reads;
         // Every writing transaction depends on the schema it saw.
         reads.push(KeyRange::point(CATALOG_TABLE, &Key::int(CATALOG_KEY)));
-        let reads = merge_ranges(reads);
         let mut writes = Vec::new();
         if !self.ddl.is_empty() {
             writes.push(GKey { table: CATALOG_TABLE, key: Key::int(CATALOG_KEY) });
         }
         let mut ops = Vec::new();
+        let mut indexed = false;
         for (table, t) in self.tables {
             if t.ops.is_empty() {
                 continue;
             }
             let batch = t.ops.into_ops();
             writes.extend(batch.iter().map(|op| GKey { table, key: op.key.clone_key() }));
+            if !t.cur.indexes().is_empty() {
+                // The commit lane derives the index changes from the rows it
+                // commits on: they are this transaction's only if the rows
+                // it writes are unchanged since its snapshot.
+                indexed = true;
+                reads.extend(batch.iter().map(|op| KeyRange { table, lo: op.key.clone_key(), hi: op.key.point_hi() }));
+                writes.extend(t.ix_writes);
+            }
             ops.push((table, batch));
+        }
+        let reads = merge_ranges(reads);
+        if indexed {
+            writes.sort_by(|a, b| a.table.cmp(&b.table).then_with(|| key_cmp(&a.key, &b.key)));
+            writes.dedup_by(|a, b| a.table == b.table && key_cmp(&a.key, &b.key) == Ordering::Equal);
         }
         Some(CommitJob { req: CommitRequest { snapshot: self.snap.epoch, reads, writes }, ddl: self.ddl, ops, reply })
     }
@@ -357,6 +463,137 @@ impl NewKeys<'_> {
         // No key is above the largest: skip the lookup.
         Ok(self.max.as_ref().is_some_and(|m| !key_less(m, key)) && self.tree.get(key)?.is_some())
     }
+}
+
+/// The column-equals-literal conjuncts of `e`, an AND tree, as
+/// `(column, value)` pairs.
+fn fixed_cols<'e>(e: &'e Expr, out: &mut Vec<(usize, &'e Value)>) {
+    if let Expr::Binary(op, a, b) = e {
+        match (op, &**a, &**b) {
+            (BinOp::And, a, b) => {
+                fixed_cols(a, out);
+                fixed_cols(b, out);
+            },
+            (BinOp::Eq, Expr::Col(c), Expr::Lit(v)) | (BinOp::Eq, Expr::Lit(v), Expr::Col(c)) => out.push((*c, v)),
+            _ => {},
+        }
+    }
+}
+
+/// The index of `t` to look `pred` up in, and the key prefix to look up:
+/// one whose every column `pred` fixes to a value that is not NULL, if
+/// `pred` fixes fewer leading columns of the primary key than the index
+/// has columns. The first such index.
+fn pick_index(t: &Indexed<Backend>, pred: &Expr) -> Option<(usize, Key)> {
+    let mut fixed = Vec::new();
+    fixed_cols(pred, &mut fixed);
+    if fixed.is_empty() {
+        return None;
+    }
+    let value = |c: usize| fixed.iter().find(|(x, v)| *x == c && !matches!(v, Value::Null)).map(|(_, v)| *v);
+    let lead = match t.rows().key_def() {
+        Some(d) => d.idx.iter().take_while(|&&c| value(c).is_some()).count(),
+        None => 0,
+    };
+    let width = t.rows().schema_exec().len();
+    for (j, ix) in t.indexes().iter().enumerate() {
+        if ix.def.idx.len() <= lead || !ix.def.idx.iter().all(|&c| value(c).is_some()) {
+            continue;
+        }
+        let mut row = vec![Value::Null; width];
+        for &c in &ix.def.idx {
+            if let (Some(slot), Some(v)) = (row.get_mut(c), value(c)) {
+                *slot = v.clone();
+            }
+        }
+        if let Some(p) = ix.def.key_of(&row) {
+            return Some((j, p));
+        }
+    }
+    None
+}
+
+/// The range of the index `ix` that holds the keys of rows with the index
+/// key of `row`, unless that key has a NULL.
+fn unique_range(ix: &IndexTree<Backend>, row: &[Value]) -> Option<(Key, Option<Key>)> {
+    if ix.def.idx.iter().any(|&c| matches!(row.get(c), Some(Value::Null) | None)) {
+        return None;
+    }
+    let lo = Key::B(ix.def.key_of(row)?.to_bytes());
+    let hi = lo.prefix_end();
+    Some((lo, hi))
+}
+
+/// The number of keys of the index `ix` in `[lo, hi)`.
+fn count_rows(ix: &IndexTree<Backend>, lo: &Key, hi: &Option<Key>) -> Result<usize> {
+    Ok(ix.tree.scan(lo, hi, Global)?.iter().map(|s| s.end.saturating_sub(s.start)).sum())
+}
+
+fn unique_failed(def: &TableDef) -> Error {
+    Error::Constraint(format!("UNIQUE constraint failed: index {}", def.name_str()))
+}
+
+/// Refuse the new UNIQUE index `ix` (defined by `def`) of the rows
+/// `rows` if two rows share its key.
+fn check_unique_all(ix: &IndexTree<Backend>, rows: &Table, def: &TableDef) -> Result<()> {
+    for s in rows.scan(&Key::empty(), &None, Global)? {
+        for i in s.start..s.end {
+            let row = s.leaf.row(i)?;
+            if let Some((lo, hi)) = unique_range(ix, &row) {
+                if count_rows(ix, &lo, &hi)? > 1 {
+                    return Err(unique_failed(def));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The rows of `t` (table `table`) whose key in its index `j` starts with
+/// `p`, in key order: the range of `p` in the index, then a point lookup
+/// of each row. Records the range and each row's key in `reads`, if given.
+/// The rest of an index key after `p` is the row's key because the
+/// encoding of the index columns is prefix-free.
+fn index_lookup<A: Allocator>(
+    mut reads: Option<&mut Vec<KeyRange>>,
+    table: u32,
+    t: &Indexed<Backend>,
+    j: usize,
+    p: Key,
+    alloc: A,
+) -> Result<Vec<LeafSlice, A>> {
+    let ix = t.indexes().get(j).ok_or_else(|| Error::Corrupt("index out of range".into()))?;
+    let rows = t.rows();
+    let words = rows.key_def().is_none_or(|d| d.word());
+    let pre = p.to_bytes();
+    let lo = Key::B(pre.clone());
+    let hi = lo.prefix_end();
+    let found = ix.tree.scan(&lo, &hi, Global)?;
+    if let Some(r) = reads.as_deref_mut() {
+        note_read(r, ix.id, lo, hi);
+    }
+    let mut out = Vec::new_in(alloc);
+    for s in &found {
+        for i in s.start..s.end {
+            let ik = s.leaf.key(i).to_bytes();
+            let rest = ik.get(pre.len()..).map(<[u8]>::to_vec).unwrap_or_default();
+            let k = if words {
+                let w: [u8; 8] = rest.try_into().map_err(|_| Error::Corrupt("index key of a word table".into()))?;
+                Key::W(u64::from_be_bytes(w))
+            } else {
+                Key::B(rest)
+            };
+            let hit = rows.scan(&k, &k.point_hi(), Global)?;
+            if hit.iter().map(|s| s.end.saturating_sub(s.start)).sum::<usize>() != 1 {
+                return Err(Error::Corrupt("an index key without its row".into()));
+            }
+            if let Some(r) = reads.as_deref_mut() {
+                note_key(r, table, &k);
+            }
+            out.extend(hit);
+        }
+    }
+    Ok(out)
 }
 
 /// Sort and coalesce overlapping/adjacent ranges per table.

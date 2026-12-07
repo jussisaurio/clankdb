@@ -319,5 +319,10 @@ pub fn checkpoint_image(state: &DbState, id: u64) -> Result<CkptImage> {
             img = emit(img, ops)?;
         }
     }
+    // The indexes, built from the rows when the image is replayed.
+    let ixs: Vec<LogOp> = state.catalog.indexes().map(|d| LogOp::CreateTable((**d).clone())).collect();
+    if !ixs.is_empty() {
+        img = emit(img, ixs)?;
+    }
     Ok(img)
 }

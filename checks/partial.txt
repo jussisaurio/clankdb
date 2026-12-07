@@ -16,6 +16,7 @@ crates/exec/src/vector.rs | vec_eval | `None`, and the batch runs per row, at de
 crates/exec/src/vector.rs | vec_keep | `None`, and the batch runs per row, when `vec_eval` returns `None` or the predicate is not boolean
 crates/spec/src/mem.rs | try_filled | `OutOfMemory`, when the allocator refuses `n` elements
 crates/state/src/index.rs | Indexed::add_index | those of `Keyed::scan`, `Leaf::row` (as `OutOfMemory`), `Keyed::new` and `Storage::apply` (through `Keyed::apply_checked`); its `Corrupt` return follows an `assert(false)`, so the proof shows it unreachable
+crates/state/src/index.rs | Indexed::empty | those of `Keyed::new`
 crates/state/src/index.rs | index_ops_of | those of `Keyed::get`
 crates/store/src/keyed.rs | Keyed::get | those of `Storage::get`
 crates/store/src/keyed.rs | Keyed::max_key | those of `Storage::max_key`

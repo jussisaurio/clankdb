@@ -488,6 +488,36 @@ pub fn create_table(cx: &mut Ctx, ct: &ast::CreateTable) -> Result<()> {
     cx.txn.create_table(def)
 }
 
+/// CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON table (columns): an
+/// index on one or more columns, each ascending (DESIGN.md, S6).
+pub fn create_index(cx: &mut Ctx, ci: &ast::CreateIndex) -> Result<()> {
+    let plain = ci.using.is_none()
+        && !ci.concurrently
+        && !ci.r#async
+        && ci.include.is_empty()
+        && ci.nulls_distinct.is_none()
+        && ci.with.is_empty()
+        && ci.predicate.is_none()
+        && ci.index_options.is_empty()
+        && ci.alter_options.is_empty();
+    let Some(name) = ci.name.as_ref().filter(|_| plain) else {
+        return Err(Error::Unsupported(format!("CREATE INDEX form: {ci}")));
+    };
+    let name = object_name(name)?;
+    if cx.txn.catalog().has_name(&name) {
+        if ci.if_not_exists {
+            return Ok(());
+        }
+        return Err(Error::Bind(format!("index {name} already exists")));
+    }
+    let table = object_name(&ci.table_name)?;
+    let base = cx.txn.table(&table)?;
+    let pk = key_cols(&base.cols, &ci.columns, "index")?;
+    let cols = pk.iter().filter_map(|&p| usize::try_from(p).ok().and_then(|p| base.cols.get(p))).cloned().collect();
+    let def = TableDef { id: 0, name: name.as_bytes().to_vec(), cols, pk, on: base.id, unique: ci.unique };
+    cx.txn.create_index(def)
+}
+
 pub fn drop_tables(cx: &mut Ctx, if_exists: bool, names: &[ast::ObjectName]) -> Result<()> {
     let mut ids = BTreeMap::new();
     for n in names {
