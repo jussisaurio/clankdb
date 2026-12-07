@@ -154,7 +154,7 @@ pub fn object_name(n: &ast::ObjectName) -> Result<String> {
 
 /// The scope of one table in FROM: shared from the catalog unless aliased.
 pub fn scope_of(txn: &Txn, def: &TableDef, alias: Option<&str>) -> Arc<Scope> {
-    match (alias, txn.catalog.scope(def.id)) {
+    match (alias, txn.catalog().scope(def.id)) {
         (None, Some(s)) => s.clone(),
         _ => Arc::new(table_scope(def, alias.unwrap_or(&def.name_str()))),
     }
@@ -619,7 +619,7 @@ impl QueryPlan {
     /// definition the plan was bound against. Binding reads nothing else
     /// from the catalog, so binding afresh would make this same plan.
     pub fn is_current(&self, txn: &Txn) -> bool {
-        self.from.iter().all(|t| txn.catalog.lookup(&t.name).is_some_and(|d| same_def(d, &t.def)))
+        self.from.iter().all(|t| txn.catalog().lookup(&t.name).is_some_and(|d| same_def(d, &t.def)))
     }
 
     /// Fill in `params` and run the plan.

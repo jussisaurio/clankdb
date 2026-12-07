@@ -11,7 +11,7 @@ pub mod join;
 pub mod query;
 
 use crate::error::{Error, Result};
-use crate::txn::{RowIds, Txn};
+use crate::txn::{KeySource, Txn};
 use clank_spec::Value;
 pub use query::QueryResult;
 use sqlparser::ast::{self, Statement};
@@ -102,7 +102,7 @@ pub fn control(s: &Statement) -> Result<Option<Control>> {
 /// plan; `built` counts the plans built.
 pub fn exec_stmt(
     txn: &mut Txn,
-    rowids: &RowIds,
+    rowids: &dyn KeySource,
     p: &mut Prepared,
     params: &[Value],
     built: &mut u64,

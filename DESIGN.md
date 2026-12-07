@@ -302,9 +302,10 @@ collects requests into epoch batches and decides them with the verified
 snapshot wrote into a range it read. `theorem_serializable` proves that
 applying a validated batch gives exactly the state of running the committed
 transactions serially, in batch order, on the latest state. Its hypothesis is
-that each transaction's writes depend only on keys inside its read ranges;
-the engine meets it by recording every scanned range, with the keys an
-INSERT allocates taken as inputs of the transaction (trust ledger). The
+that each transaction's writes depend only on keys inside its read ranges.
+The engine meets it by construction: a statement reaches a table only
+through `Txn` methods that record what they read, with the keys an INSERT
+allocates taken as inputs of the transaction (trust ledger). The
 union of the committed writes comes back as a `WriteSet`, whose type
 invariant is its key order, and `History::push` takes it with no
 precondition beyond the history's own invariant; when the latest epoch is
@@ -1070,7 +1071,11 @@ system call, `vfs::barrier_fsync`, the only
   (tested differentially);
 * read-set recording in `Txn` — the well-formedness hypothesis of
   `theorem_serializable` (every key a transaction's writes depend on lies in
-  a recorded read range). This includes the catalog key: every writing
+  a recorded read range). Reads are recorded by construction. The snapshot
+  and the transaction's tables are private to `Txn`, and a statement
+  reaches a table only through three methods: `Txn::get` records the key,
+  `Txn::scan_where` records the scanned range, and `Txn::new_keys` gives
+  an INSERT its keys (below). This includes the catalog key: every writing
   transaction reads it and every DDL writes it, so validation orders DDL
   against the transactions that ran concurrently with it. An INSERT of a
   row without a key does not meet the hypothesis as written: the key it
@@ -1078,14 +1083,23 @@ system call, `vfs::barrier_fsync`, the only
   and on a counter shared by all transactions (`RowIds`). The argument:
   take each allocated key `k` as an input of the transaction, so that the
   theorem applies to the program "insert this row at `k`". That program's
-  writes depend only on whether `k` is in use, and the INSERT records the
-  point read `[k, k]`, so it commits only if no transaction since its
-  snapshot wrote `k`. So the committed history equals a serial run in
-  which each automatic key is a key not in use at that point of the run,
-  which is what an automatic key promises (Semantic deviations), and not
-  the key that the serial run would allocate (T1 with snapshot maximum 10
-  takes 11; T2 inserts 100 and commits first; T1 still commits with 11).
-  This is an argument about the glue, not a proof;
+  writes depend only on whether `k` is in use. `NewKeys::alloc` records
+  the allocated keys as read, and `NewKeys::taken` records each key whose
+  use it checks; it reads the largest key only to skip the lookup of a key
+  above it, which gives the same answer. So the INSERT commits only if no
+  transaction since its snapshot wrote `k`, and the committed history
+  equals a serial run in which each automatic key is a key not in use at
+  that point of the run. That is what an automatic key promises (Semantic
+  deviations). It is not the key that the serial run would allocate (T1
+  with snapshot maximum 10 takes 11; T2 inserts 100 and commits first; T1
+  still commits with 11). What stays trusted is that each method records
+  all it reads, and that the SQL code reads a scan's leaves only inside
+  the slice bounds it is given. The test
+  `writes_depend_only_on_recorded_reads` checks this on the running code:
+  it runs each transaction again on two snapshots that differ only
+  outside the recorded ranges, with the same allocated keys, and asserts
+  the same results and the same writes. This is an argument about the
+  glue, not a proof;
 * `pk_consistent` (each row's primary-key column equals its tree key) is
   not trusted: it is the type invariant `Keyed::inv` (Storage), kept by
   the check `ops_pk_ok` in `Keyed::apply_checked`, and `scan_where` proves
