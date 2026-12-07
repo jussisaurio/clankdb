@@ -26,7 +26,7 @@
 #![expect(clippy::disallowed_methods, clippy::disallowed_types, reason = "driver: listed in checks/effects.txt")]
 use crate::durability::{checkpoint_image, Files, Recovered};
 use crate::epoch::{Built, EpochBuilder};
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, PAGE_CORRUPT};
 use crate::state::DbState;
 use crate::txn::Txn;
 use crate::vfs::SimRng;
@@ -621,14 +621,19 @@ impl Pipeline {
                 }
             }
             if let Some((e, acks)) = failed {
-                // A failed page write is an I/O error. Any other failure is
-                // a bug if validation is sound; never let it go silent.
+                // A failed page write is an I/O error, and a page that fails
+                // validation when read is a corrupt read. Any other failure
+                // is a bug if validation is sound; never let it go silent.
                 // Poison before replying: a client that sees the error must
                 // not be able to run a statement before the poison is set.
                 let _ = g.eng.poison();
                 let why = match &e {
                     Error::Io(_) => {
                         self.count("commit.failed");
+                        e.clone()
+                    },
+                    Error::Corrupt(m) if m == PAGE_CORRUPT => {
+                        self.count("commit.corrupt");
                         e.clone()
                     },
                     other => self.internal("internal.apply", format!("commit apply failed: {other}")),

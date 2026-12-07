@@ -31,7 +31,7 @@ fn def(pk: Option<u32>) -> TableDef {
 
 fn state(pk: Option<u32>) -> DbState {
     let vfs = Arc::new(SimVfs::new()) as Arc<dyn Vfs>;
-    let mut s = DbState::new(Arc::new(PageCache::open(&vfs, 16).unwrap()));
+    let mut s = DbState::new(Arc::new(PageCache::open(&vfs, 16, false).unwrap()));
     apply_parts(&mut s, &[RecordPart::Op(LogOp::CreateTable(def(pk)))]).unwrap();
     s
 }
