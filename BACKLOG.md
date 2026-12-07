@@ -43,7 +43,9 @@ what to do about it.
 
 ### storage
 
+- [ALTER TABLE and CREATE TABLE AS](backlog/schema-changes.md)
 - [Point lookups at scale](backlog/point-lookups-at-scale.md)
+- [UNIQUE, CHECK, DEFAULT, foreign keys and upsert](backlog/constraints.md)
 
 ### durability
 
@@ -54,21 +56,30 @@ what to do about it.
 - [Machine size bounds](backlog/machine-size-bounds.md)
 - [Model-check the thread driver](backlog/model-check-driver.md)
 - [Pipelined commits](backlog/pipelined-commits.md)
+- [Refuse a second open of the same files](backlog/file-lock.md)
 
 ### query
 
 - [Byte compare as fast as memcmp](backlog/byte-compare.md)
 - [ClickBench SQL](backlog/clickbench-sql.md)
+- [DECIMAL, DATE, TIMESTAMP and BLOB](backlog/column-types.md)
+- [EXPLAIN](backlog/explain.md)
 - [Faster joins](backlog/faster-joins.md)
+- [Load a CSV file](backlog/bulk-load.md)
 - [Morsel parallelism](backlog/morsel-parallelism.md)
+- [RIGHT and FULL OUTER JOIN](backlog/outer-joins.md)
+- [Scalar functions and CAST](backlog/scalar-functions.md)
 - [Scans at DuckDB's speed](backlog/scans-at-duckdb-speed.md)
+- [Subqueries, WITH, set operations and views](backlog/subqueries.md)
 - [Top-k for ORDER BY with LIMIT](backlog/top-k.md)
+- [Window functions](backlog/window-functions.md)
 
 ### memory
 
 - [Pool budget in bytes](backlog/pool-budget-in-bytes.md)
 - [Query state and writes under the budget](backlog/query-state-budget.md)
 - [Spill to storage](backlog/spill.md)
+- [Stream query results](backlog/streaming-results.md)
 
 ### checks
 

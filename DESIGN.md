@@ -1293,8 +1293,9 @@ arm64 counts the same as the image.
 ## Deterministic checks
 
 `cargo xtask lint | verify | test | all` (commands in CLAUDE.md), and
-`cargo xtask perf | bench` (Benchmarks). The rules are data in `checks/`.
-A rule fails when the code and its list differ in either direction, so
+`cargo xtask perf | bench` (Benchmarks). The rules are data in `checks/`,
+and this section lists them all: these are the guardrails (CLAUDE.md
+says each in one bullet under Rules). A rule fails when the code and its list differ in either direction, so
 each list is exact and every addition shows as a line in the diff. The
 lint checks the lists' bookkeeping. For the covers in `hypotheses.txt`
 it also checks part of the argument: a `test` must run the call and a
@@ -1413,7 +1414,19 @@ it also checks part of the argument: a `test` must run the call and a
   gate (see Benchmarks). The lint checks only that it lists exactly the
   bench's workloads; `cargo xtask perf` runs the gate, in Docker.
 * The benchmark table under Benchmarks is the one
-  `crates/bench/results.json` gives.
+  `crates/bench/results.json` and `capabilities.txt` give.
+* `capabilities.txt`: the basic capabilities of an in-process SQL
+  database, as a review against SQLite and DuckDB would list them. The
+  other lists check the code against its own claims; this one checks the
+  claims against what a database needs. Each line names the `#[test]`
+  that shows the capability (it must exist and not be `#[ignore]`d; a
+  test of a toy case does not count), or says `missing` and names the
+  item in `backlog/` that adds it. `missing.txt` counts the `missing`
+  lines; the count only goes down, and `cargo xtask lint --bless` writes
+  a lower one. A `missing` line may name the workloads that ClankDB
+  cannot run without the capability. The benchmark table shows each as a
+  row marked unsupported, and the ClickBench queries these rows name
+  must be exactly those that `results.json` records as unsupported.
 
 Also: rustfmt, and clippy with warnings as errors. CI
 (`.github/workflows/ci.yml`) and the git hooks in `.githooks` run them.
@@ -1429,12 +1442,15 @@ SQLite (through `rusqlite`) and DuckDB (through the `duckdb` crate), all
 three in process and built from bundled source, and checks that they
 give the same answers. `cargo xtask bench` runs it at full size and
 writes `crates/bench/results.json`. The table below is generated from
-that file, and `cargo xtask lint` fails if they differ.
+that file and `checks/capabilities.txt`, and `cargo xtask lint` fails if
+they differ.
 
 The workloads are in `crates/bench/src/bin/clank-bench/workloads.rs`.
 Each TPC-style workload says there how it differs from the real one. The
 SQL stays inside what ClankDB implements: INTEGER-family and TEXT
-columns, count, sum, min and max, and single-column primary keys.
+columns, count, sum, min and max, and single-column primary keys. A
+workload that needs more is a row marked unsupported, which names the
+capability it needs (a `missing` line of `checks/capabilities.txt`).
 
 * Micro, on one table of `rows` rows: bulk load, checkpoint, point
   lookups, 100-row range sums, a scan with a filter and an aggregate,
@@ -1452,19 +1468,21 @@ columns, count, sum, min and max, and single-column primary keys.
   `user<hash>` strings.
 * TPC-C-style: New-Order and Payment, half each, one home warehouse per
   thread. There are no other transactions, no remote warehouses or
-  customers, no customers by last name and no 1% rollback; there are 10
-  times fewer items and customers, no think time, and composite keys are
-  encoded in one integer.
+  customers, no customers by last name (an unsupported row: it needs a
+  secondary index) and no 1% rollback; there are 10 times fewer items
+  and customers, no think time, and composite keys are encoded in one
+  integer.
 * ClickBench, as Turso runs it in its CI: the first 1M lines of
   ClickBench's `hits.csv` (999 977 records), with ClickBench's SQLite
   schema and queries (DuckDB runs its own). ClankDB's schema stores the
   Date, TIMESTAMP, CHAR and VARCHAR columns as TEXT and has no composite
   primary key. The 15 queries that ClankDB cannot run are reported as
-  unsupported (`backlog/clickbench-sql.md`). Each ClankDB result must
-  equal SQLite's, row for row. The exceptions are the 7 queries whose
-  answer is not unique on this data (ties under ORDER BY ... LIMIT, and
-  Q18, which has a LIMIT without ORDER BY); `clickbench::compare`
-  defines what a correct answer is for them. The source and license of
+  unsupported (`backlog/clickbench-sql.md`), in a row for each capability
+  they need. Each ClankDB result must equal SQLite's, row for row. The
+  exceptions are the 7 queries whose answer is not unique on this data
+  (ties under ORDER BY ... LIMIT, and Q18, which has a LIMIT without
+  ORDER BY); `clickbench::compare` defines what a correct answer is for
+  them. The source and license of
   the query files are in `crates/bench/clickbench/NOTICE`.
 
 All three engines are durable at each commit and hold the data in memory
@@ -1497,8 +1515,17 @@ Results of `cargo xtask bench` (2026-12-07, Apple M4 Pro, 14 cores, 48 GB, macos
 | TPC-C-style New-Order + Payment, T threads | txn/s | 918 | 213 | 221 | 4.31× | 4.15× | 4.15× |
 | ClickBench load (999 977 rows) | s | 14.4 | 13.3 | 13.9 | 0.92× | 0.96× | 0.92× |
 | ClickBench, sum of the 28 queries all three run | ms | 1.27K | 4.46K | 225 | 3.51× | 0.18× | 0.18× |
+| TPC-C-style customer lookup by last name (needs secondary indexes) | - | unsupported | - | - | - | - | - |
+| ClickBench Q19, Q29, Q40 (needs GROUP BY an output alias) | ms | unsupported | 1.83K | 124 | - | - | - |
+| ClickBench Q3, Q4, Q10, Q28, Q29, Q31, Q32, Q33 (needs AVG) | ms | unsupported | 2.06K | 135 | - | - | - |
+| ClickBench Q29 (needs subqueries) | ms | unsupported | 999 | 63.2 | - | - | - |
+| TPC-H, the 14 of its 22 queries with a subquery (needs subqueries) | - | unsupported | - | - | - | - | - |
+| ClickBench Q40 (needs CASE) | ms | unsupported | 413 | 38.5 | - | - | - |
+| ClickBench Q21, Q22, Q23, Q24 (needs LIKE) | ms | unsupported | 436 | 44.4 | - | - | - |
+| ClickBench Q28, Q29 (needs string functions such as length, substr and instr) | ms | unsupported | 1.13K | 71.2 | - | - | - |
+| ClickBench Q19, Q43 (needs date and time functions) | ms | unsupported | 672 | 28.5 | - | - | - |
 
-`vs best` is ClankDB against the faster of SQLite and DuckDB on the row. ClankDB is ahead of it on 10 of 20 rows, and behind on 10: close, reopen, first query (0.0024×); checkpoint after the load (0.0041×); TPC-H-style Q3 (0.044×); GROUP BY (1000 groups) (0.16×); ClickBench, sum of the 28 queries all three run (0.18×); TPC-H-style Q6 (0.28×); TPC-H-style Q1 (0.31×); scan + filter + aggregate (0.63×); durable 1-row commits, 1 thread (0.89×); ClickBench load (999 977 rows) (0.92×).
+`vs best` is ClankDB against the faster of SQLite and DuckDB on the row. ClankDB is ahead of it on 10 of the 20 rows it runs, and behind on 10: close, reopen, first query (0.0024×); checkpoint after the load (0.0041×); TPC-H-style Q3 (0.044×); GROUP BY (1000 groups) (0.16×); ClickBench, sum of the 28 queries all three run (0.18×); TPC-H-style Q6 (0.28×); TPC-H-style Q1 (0.31×); scan + filter + aggregate (0.63×); durable 1-row commits, 1 thread (0.89×); ClickBench load (999 977 rows) (0.92×). ClankDB cannot run the workloads of the 9 rows marked unsupported; each names the capability it needs, a `missing` line of `checks/capabilities.txt`. On such a ClickBench row, SQLite's and DuckDB's values are the sums of their times on its queries, and a query that needs several capabilities is in the row of each.
 
 ClickBench: ClankDB runs 28 of 43 queries, each with the same result as SQLite's (`clickbench::compare`). Over the 28 queries all three engines run, the geometric mean of the per-query ratios is 6.95× against SQLite and 0.38× against DuckDB. Per-query times are in `crates/bench/results.json`.
 <!-- bench:end -->
