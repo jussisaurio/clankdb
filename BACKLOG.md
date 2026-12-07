@@ -48,6 +48,21 @@ unverified; this file lists what to do about it.
 
 ## Next
 
+- **Scoreboard and performance ratchet.** Today the bench compares with
+  SQLite only, and nothing stops a change from making a query slower. Move
+  `clank-bench` into its own crate and add DuckDB beside SQLite, with
+  TPC-H-style queries, a YCSB-style key-value mix and a TPC-C-style
+  transaction mix next to the current workloads. Wall time on shared CI
+  machines is too noisy to gate on, so the gate counts instructions:
+  CI runs each workload at a small size under Cachegrind, whose counts
+  repeat exactly, and compares them with `checks/perf.txt`, as the glue
+  ratchet does (`--bless` records decreases). Wall time and the ratios
+  to DuckDB and SQLite are a report, run on fixed hardware.
+  Done when: the bench runs every workload on ClankDB, SQLite and
+  DuckDB; CI fails when a workload's instruction count or a point
+  lookup's allocation count goes above `checks/perf.txt`; and the
+  benchmark table in DESIGN.md is generated from a committed results file
+  that the lint checks it against.
 - **Shadow-paging checkpoints.** A checkpoint writes the paged tree's
   dirty pages, then a superblock that names the root. Open reads the root
   and does not load or replay the data. A page is reused only after a newer
@@ -59,6 +74,20 @@ unverified; this file lists what to do about it.
   a table larger than the buffer pool keeps a bounded number of leaves in
   memory (a test counts them), and the crash tests pass with a buffer pool
   smaller than the data.
+- **Vectorized execution.** Scans, filters, expressions and aggregation
+  work on typed column batches taken from the PAX leaves, with selection
+  vectors, instead of a `Value` per row: today each expression tree is
+  interpreted per row and `to_value` copies text. Kernels are plain loops
+  that the compiler vectorizes, each proven equal to the per-row `eval`
+  or the group spec, which become the reference. A small group domain
+  uses direct indexing instead of hashing. Join output keeps the column
+  layout, so `Source::Leaves` and `Source::Rows` become one shape. One
+  candidate trusted line: a slice read without a bounds check whose
+  `requires` (index in range) Verus proves at every call.
+  After: Scoreboard and performance ratchet.
+  Done when: at 20M rows on the scoreboard, scan + filter + aggregate and
+  GROUP BY over 1000 groups are within 2× of DuckDB (17× and 55× behind
+  on 2026-12-07), with every new kernel verified.
 - **Liveness of the engine.** Move the protocol bookkeeping of `commit.rs`
   (pending epoch states and replies, the published head, which checkpoint
   run serves a request) into `engine::Engine` as tickets. Prove that every
@@ -72,6 +101,23 @@ unverified; this file lists what to do about it.
   names the ticket and lemma that answer it, and the trust ledger's
   liveness entry lists only scheduling fairness, I/O calls that return,
   and the wait loops in `commit.rs`.
+- **Point lookups at scale.** A prepared point lookup on one thread falls
+  from 1.23M per second at 1M rows to 639K at 20M rows (one run on a
+  loaded machine): cache misses probably dominate. Wider inner nodes, a faster search in a leaf, prefetching for
+  batched lookups, and no allocation per lookup.
+  After: Scoreboard and performance ratchet.
+  Done when: at least 2M lookups per second on one thread at 20M rows,
+  with zero allocations per lookup (the ratchet gates both).
+- **Pipelined commits.** A connection waits for one sync per
+  transaction, so 8 writers reach 965 durable commits per second (4.9K
+  with barrier syncs). Make the pending commit handle that the simulator
+  item adds public, so a writer can keep many commits in flight and a
+  group commit covers them all. Try io_uring and a preallocated log on
+  Linux.
+  After: Faults and batches in the simulator.
+  Done when: 8 writers reach at least 20K durable commits per second with
+  full syncs, the crash tests cover handles that are in flight at the
+  crash, and the handle's wait is in `checks/waits.txt`.
 - **Machine size bounds.** The engine machine buffers at most a configured
   number of bytes (the writer applies backpressure to commits), and
   recovery replays a log of any size in bounded memory (a chunked
@@ -94,11 +140,6 @@ unverified; this file lists what to do about it.
 - **Lower the glue ratchet.** Drive the counts in `checks/ratchet.txt`
   (`unwrap`, indexing, unchecked arithmetic, `as` casts) toward zero, mostly
   by moving logic into verified kernels.
-- **Vectorized expressions.** Evaluate column batches over the PAX leaf
-  layout, with a verified refinement to the per-row `eval`. Today each
-  expression tree is interpreted per row, and `to_value` copies text.
-- **One source shape.** `Source::Leaves` and `Source::Rows` need separate
-  code in every operator, and join output loses the columnar layout.
 - **LIMIT with parallelism.** Any LIMIT makes the scan sequential. Run
   ordered morsels in parallel and stop early.
 - **Tune the morsel constants** (`MORSEL_SLICES`, `MORSEL_ROWS`,
@@ -159,3 +200,7 @@ unverified; this file lists what to do about it.
   (`Options::pool_pages`), not bytes, and its frames and decoded leaves
   come from the global allocator. Size the pool in bytes and charge its
   frames to the database budget.
+- **Compressed leaves.** Lightweight compression of PAX columns, as
+  DuckDB does: bit-packing and frame-of-reference for integers,
+  dictionaries and FSST for text, ALP for floats. The vector kernels read
+  the compressed form, so scans move fewer bytes.
