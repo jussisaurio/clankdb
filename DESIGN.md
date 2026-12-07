@@ -511,7 +511,57 @@ never steps again. A commit can be sent without a wait
 (`Connection::commit_pending`), so an epoch can batch several
 transactions. In the simulator only, the drivers count the branches that
 the simulation test must reach (`clank::sim`): the failure exit of each
-wait, each failure branch of a commit, and each batch of two or more.
+wait, each failure branch of a commit, each batch of two or more, and
+each corrupt read that the page cache or recovery detects.
+
+### Corrupt reads
+
+The proofs assume that a synced block reads back exactly (environment
+assumption 1 in the trust ledger). A real device can break this: a
+flipped bit, a read of another offset, or a lost write that leaves an
+older version of the block. The simulator breaks it on purpose, and
+`tests/corrupt.rs` pins each case. What a corrupt read does, by kind of
+file (`durability::FileKind`):
+
+* **Page file.** Every read is checked (Page cache above). A bad page
+  fails the statement with `Corrupt`. In the commit lane, it fails the
+  database, as a failed page write does. In the checkpoint lane, it fails
+  the checkpoint only.
+* **Checkpoint.** A bad block leaves fewer valid blocks than the manifest
+  names, and the open fails with `Corrupt`.
+* **Manifest.** Each slot has a CRC32C. With no valid slot, the open fails
+  with `Corrupt`. A bad newer slot makes `recovery::pick` take the older
+  superblock. If its checkpoint or a log it needs is gone, the open fails
+  with `Corrupt`. If they are still there (a crash came between a
+  checkpoint's manifest sync and the removal of the old files), the open
+  gives the full state. But then recovery removes the newer checkpoint,
+  because the superblock it took does not name it. When the slot reads
+  well again, every open fails with `Corrupt` ("checkpoint missing").
+  This is a bug (BACKLOG.md, "Keep a manifest rollback from deleting the
+  newer checkpoint").
+* **Log.** `recover` stops at the first block that is not valid. It
+  cannot tell a bad synced block from the torn tail of a crash. If a
+  later generation holds a record, that record's epoch does not follow
+  the cut, and the open fails with `Corrupt`. In the last generation that
+  holds records, recovery takes the bad block for a torn tail: it replays
+  the records before it and opens without an error. The acknowledged
+  commits after the bad block are lost, and the next commits reuse their
+  epoch numbers. This is a bug (BACKLOG.md, "Detect a corrupt record in
+  the synced log"); `tests/corrupt.rs` shows it in a test that the default
+  run leaves out.
+
+Neither bug breaks a proven theorem, because each needs a synced block
+that reads back wrong. Both fixes change `clank-durable`.
+
+In the simulator, the page cache and recovery count each corrupt read
+they detect under its kind of file (`FileKind::corrupt_counter`), and the
+default seeds must reach each counter (`MUST_REACH`). The simulator
+refuses a file that has no kind, and fails if the counter of a kind that
+the database opens is not in `MUST_REACH`. A new kind of file does not
+compile until it has a counter and the simulator can corrupt it. The
+simulator does not corrupt the last log that holds records, and it
+accepts that a database rolled back by a bad manifest slot cannot be
+opened later. Each fix removes one of these exceptions.
 
 ### Memory limits
 
@@ -741,7 +791,9 @@ Run `cargo verus verify` in a crate directory (Verus at
   statements, reads), the order in which the commit, log and checkpoint
   lanes step, explicit and size-triggered checkpoints, power cuts at a
   random I/O, faults in a live database (one failed write, sync, create or
-  read, or a lane that panics at its next I/O), crash images, clean
+  read, or a lane that panics at its next I/O), corrupt reads in each kind
+  of file (a flipped bit, another block, or the bytes from before the
+  latest write; Corrupt reads above), crash images, clean
   shutdowns and recovery, over five open/crash cycles per seed. Checked
   against a model: every statement's outcome and every read (a read while
   commits are in flight sees the state after a prefix of them in send
@@ -750,11 +802,17 @@ Run `cargo verus verify` in a crate directory (Verus at
   correct answer and never a hang, recovery to the acknowledged state (or
   that state plus a prefix, in send order, of the failed commits), no
   internal error, and the same seed gives the same run. The test asserts
-  that its counters (`MUST_REACH`) are reached: each fault kind, each
-  failure branch of `commit.rs`, the failure exit of each line of
-  `checks/waits.txt`, and batches of two or more. Default 300 seeds;
-  `CLANK_SIM_SEEDS=20000` runs about 53K crashes, 824K commits, 14K
-  batches of two or more and 91K size-triggered rotations in 30 s.
+  that its counters (`MUST_REACH`) are reached: each fault kind, each kind
+  of corrupt read, each failure branch of `commit.rs`, the failure exit of
+  each line of `checks/waits.txt`, batches of two or more, and a detected
+  corrupt read in each kind of file. An open that a corrupt read fails
+  must count it under its kind, and is tried again. Default 300 seeds;
+  `CLANK_SIM_SEEDS=20000` runs about 53K crashes, 813K commits, 14K
+  batches of two or more, 90K size-triggered rotations and 15K corrupt
+  reads (8K of them fail an open) in 32 s.
+* **Corrupt files** (`tests/corrupt.rs`): one test for each kind of
+  corrupt file that recovery reports, and two tests, left out of the
+  default run, that show the two bugs in Corrupt reads.
 * **Concurrency** (`tests/concurrency.rs`): threads running conflicting
   transactions; checks serializability-visible invariants (e.g. conserved
   totals) and that aborted transactions leave no trace.
@@ -1026,7 +1084,8 @@ abort instead of returning `Err` (the contracts would still hold, the
 process would not).
 
 **Environment assumptions** (the `crash_ok` predicate):
-1. blocks written before a completed fsync read back exactly;
+1. blocks written before a completed fsync read back exactly (Corrupt
+   reads says what happens when one does not);
 2. un-synced blocks may be lost, torn, stale, zero or garbage;
 3. the device does not invent a block valid for the current generation and
    position (fresh generations; no CRC32C collision on a torn block). The

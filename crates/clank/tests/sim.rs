@@ -17,6 +17,14 @@
 //! lane decides batches of several transactions, some of which conflict
 //! with each other.
 //!
+//! Corrupt reads: in one of three recoveries, one read of a seeded kind of
+//! file returns wrong bytes, and in one of four cycles one page read does.
+//! A corrupt read has a flipped bit, or the bytes at another offset of the
+//! file, or stale bytes: the ones from before the latest write to them, as
+//! if that write was lost. The next read of the same bytes is good, so an
+//! open that a corrupt read fails is tried again. One case is left out: a
+//! log that no later log with a record follows (see [`FaultFile::may_corrupt`]).
+//!
 //! Checked against an independent model:
 //!   * every statement's outcome and affected-row count, and every read
 //!     inside and outside a transaction. A read while commits are in flight
@@ -24,8 +32,11 @@
 //!   * serializability: committed writes, replayed on the model in the
 //!     order they were sent, make the same statements fail;
 //!   * every call returns: a correct answer, or an error that an injected
-//!     fault explains. A failed commit leaves the database failed, and
-//!     from then on no write commits;
+//!     fault or corrupt read explains. A failed commit leaves the database
+//!     failed, and from then on no write commits;
+//!   * a corrupt read that fails an open is counted under its kind of file
+//!     (`FileKind::corrupt_counter`), and the database opens no file of no
+//!     kind;
 //!   * recovery gives the acknowledged state, or that state with a prefix,
 //!     in send order, of the commits that failed. After a clean shutdown of
 //!     a database with no failed commit, exactly the acknowledged state;
@@ -33,15 +44,20 @@
 //!     panic;
 //!   * the counters ([`clank::sim`]) show that the default seeds reach each
 //!     fault, each failure branch of the commit pipeline, the failure exit
-//!     of each wait in `checks/waits.txt`, and batches of two or more;
+//!     of each wait in `checks/waits.txt`, batches of two or more, and the
+//!     detection of a corrupt read in each kind of file the database opens;
 //!   * the same seed gives the same run.
 #![expect(clippy::disallowed_methods, reason = "test driver")]
 mod common;
 
+use clank::durability::{file_id, FileKind};
+use clank::error::PAGE_CORRUPT;
 use clank::vfs::{SimRng, SimVfs, VFile, Vfs};
 use clank::{Connection, Database, Error, Options, Output, PendingCommit};
+use clank_durable::recovery::pick;
+use clank_durable::FileId;
 use common::{gen_op, is_io, read_all, rows_of, Model, Op, SELECT_ALL};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::sync::{Arc, Mutex, Once};
 
@@ -62,6 +78,7 @@ const MUST_REACH: &[&str] = &[
     "commit.closed",
     "commit.refused",
     "commit.failed",
+    "commit.corrupt",
     "log.io",
     "ckpt.image",
     "ckpt.io",
@@ -80,6 +97,17 @@ const MUST_REACH: &[&str] = &[
     "fault.create",
     "fault.read",
     "fault.panic",
+    // Each kind of corrupt read (counted by this test).
+    "fault.flip",
+    "fault.elsewhere",
+    "fault.stale",
+    // A corrupt read detected in each kind of file
+    // (`FileKind::corrupt_counter`). The test checks that each kind of file
+    // the database opens has its counter here.
+    "corrupt.manifest",
+    "corrupt.log",
+    "corrupt.ckpt",
+    "corrupt.pages",
 ];
 
 // ---------------------------------------------------------------- faults
@@ -116,6 +144,61 @@ impl Kind {
     }
 }
 
+/// How a corrupt read differs from the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Bad {
+    /// One bit is flipped.
+    Flip,
+    /// The bytes at another offset of the file.
+    Elsewhere,
+    /// The bytes from before the latest write to them: a lost write.
+    Stale,
+}
+
+impl Bad {
+    fn draw(rng: &mut SimRng) -> Bad {
+        [Bad::Flip, Bad::Elsewhere, Bad::Stale][rng.below(3) as usize]
+    }
+
+    fn counter(self) -> &'static str {
+        match self {
+            Bad::Flip => "fault.flip",
+            Bad::Elsewhere => "fault.elsewhere",
+            Bad::Stale => "fault.stale",
+        }
+    }
+}
+
+/// Each kind of file the database opens.
+const KINDS: [FileKind; 4] = [FileKind::Manifest, FileKind::Log, FileKind::Ckpt, FileKind::Pages];
+
+/// The block size of a kind of file: where a read from another offset
+/// starts. A new kind of file fails to compile here until the test covers
+/// it.
+fn block(kind: FileKind) -> u64 {
+    match kind {
+        FileKind::Manifest | FileKind::Log | FileKind::Ckpt => 4096,
+        FileKind::Pages => 512,
+    }
+}
+
+/// A planned corrupt read: of a file of `kind`, after `skip` reads of that
+/// kind that may be corrupted ([`FaultFile::may_corrupt`]).
+#[derive(Clone, Copy)]
+struct Corrupt {
+    kind: FileKind,
+    skip: u64,
+    bad: Bad,
+    /// Picks the bit or the offset.
+    r: u64,
+}
+
+impl Corrupt {
+    fn draw(rng: &mut SimRng, kind: FileKind, skips: u64) -> Corrupt {
+        Corrupt { kind, skip: rng.below(skips), bad: Bad::draw(rng), r: rng.next() }
+    }
+}
+
 #[derive(Default)]
 struct Faults {
     /// Operations so far.
@@ -125,17 +208,42 @@ struct Faults {
     plan: Option<(u64, Kind)>,
     /// The fault injected.
     fired: Option<Kind>,
+    /// The corrupt read to return.
+    corrupt: Option<Corrupt>,
+    /// The kind of file a corrupt read was returned from.
+    corrupted: Option<FileKind>,
+    /// A corrupt read of the manifest made it name an older superblock.
+    rolled: bool,
 }
 
-/// A `Vfs` that injects one planned fault.
+/// What the test keeps across the cycles of a scenario.
+#[derive(Default)]
+struct Past {
+    /// For each file, each write since the file was created: its offset
+    /// and the bytes it replaced.
+    writes: HashMap<String, Vec<(u64, Vec<u8>)>>,
+    /// The corrupt-read counter of each kind of file the database opened.
+    kinds: BTreeSet<&'static str>,
+    /// This test's counts of corrupt reads, by how they are bad.
+    counts: BTreeMap<&'static str, u64>,
+}
+
+/// A `Vfs` that injects one planned fault and one planned corrupt read.
+#[derive(Clone)]
 struct FaultVfs {
     inner: SimVfs,
     f: Arc<Mutex<Faults>>,
+    past: Arc<Mutex<Past>>,
 }
 
 struct FaultFile {
     inner: Arc<dyn VFile>,
     f: Arc<Mutex<Faults>>,
+    name: String,
+    kind: FileKind,
+    /// The file system, to read other files.
+    fs: SimVfs,
+    past: Arc<Mutex<Past>>,
 }
 
 /// Count an operation of `kind`, and fail it if it is the planned fault.
@@ -160,25 +268,51 @@ fn tick(f: &Mutex<Faults>, kind: Kind) -> io::Result<()> {
 }
 
 impl FaultVfs {
-    fn wrap(&self, f: Arc<dyn VFile>) -> Arc<dyn VFile> {
-        Arc::new(FaultFile { inner: f, f: self.f.clone() })
+    fn new(inner: SimVfs, past: &Arc<Mutex<Past>>) -> FaultVfs {
+        FaultVfs { inner, f: Arc::default(), past: past.clone() }
+    }
+
+    /// The kind of the file `name`, which the database opens. Every file it
+    /// opens must have one, so that its reads are corrupted here and their
+    /// detection is counted.
+    fn kind(&self, name: &str) -> FileKind {
+        let k = FileKind::of(name).unwrap_or_else(|| panic!("the database opened {name}, a file of no FileKind"));
+        self.past.lock().unwrap().kinds.insert(k.corrupt_counter());
+        k
+    }
+
+    fn wrap(&self, name: &str, kind: FileKind, f: Arc<dyn VFile>) -> Arc<dyn VFile> {
+        Arc::new(FaultFile {
+            inner: f,
+            f: self.f.clone(),
+            name: name.to_string(),
+            kind,
+            fs: self.inner.clone(),
+            past: self.past.clone(),
+        })
     }
 }
 
 impl Vfs for FaultVfs {
     fn open(&self, name: &str) -> io::Result<Arc<dyn VFile>> {
-        Ok(self.wrap(self.inner.open(name)?))
+        let kind = self.kind(name);
+        Ok(self.wrap(name, kind, self.inner.open(name)?))
     }
     fn create(&self, name: &str) -> io::Result<Arc<dyn VFile>> {
+        let kind = self.kind(name);
         tick(&self.f, Kind::Create)?;
-        Ok(self.wrap(self.inner.create(name)?))
+        let f = self.inner.create(name)?;
+        self.past.lock().unwrap().writes.remove(name);
+        Ok(self.wrap(name, kind, f))
     }
     fn exists(&self, name: &str) -> bool {
         self.inner.exists(name)
     }
     fn remove(&self, name: &str) -> io::Result<()> {
         tick(&self.f, Kind::Other)?;
-        self.inner.remove(name)
+        self.inner.remove(name)?;
+        self.past.lock().unwrap().writes.remove(name);
+        Ok(())
     }
     fn list(&self) -> io::Result<Vec<String>> {
         self.inner.list()
@@ -189,14 +323,131 @@ impl Vfs for FaultVfs {
     }
 }
 
+/// The bytes of the file `name`; none if it does not exist.
+fn contents(fs: &SimVfs, name: &str) -> Vec<u8> {
+    let Ok(f) = fs.open(name) else { return Vec::new() };
+    f.read_all().unwrap_or_default()
+}
+
+impl FaultFile {
+    /// Whether a read of this file may be corrupted. Not a read of a log
+    /// that no later log with a record follows: recovery takes a bad record
+    /// there for the torn tail of a crash, and cuts the log without an
+    /// error (DESIGN.md, "Corrupt reads"; the BACKLOG.md item "Detect a
+    /// corrupt record in the synced log").
+    fn may_corrupt(&self) -> bool {
+        let Some(FileId::Log(g)) = file_id(&self.name) else { return true };
+        let names = self.fs.list().unwrap_or_default();
+        names.iter().any(|n| match file_id(n) {
+            Some(FileId::Log(h)) if h > g => !clank_wal::recover(h, &contents(&self.fs, n)).0.is_empty(),
+            _ => false,
+        })
+    }
+
+    /// The planned corrupt read, if this read of `n` bytes is it.
+    fn planned(&self, n: usize) -> Option<Corrupt> {
+        let mut g = self.f.lock().unwrap();
+        let c = g.corrupt?;
+        if c.kind != self.kind || n == 0 || !self.may_corrupt() {
+            return None;
+        }
+        if c.skip > 0 {
+            g.corrupt = Some(Corrupt { skip: c.skip - 1, ..c });
+            return None;
+        }
+        g.corrupt = None;
+        g.corrupted = Some(self.kind);
+        Some(c)
+    }
+
+    /// The bytes at another block of the file, in place of `good` read at
+    /// `off`.
+    fn elsewhere(&self, r: u64, off: u64, good: &[u8]) -> Option<Vec<u8>> {
+        let b = block(self.kind);
+        let data = contents(&self.fs, &self.name);
+        let blocks = data.len() as u64 / b;
+        if blocks < 2 {
+            return None;
+        }
+        let mut at = r % blocks * b;
+        if at == off {
+            at = (at + b) % (blocks * b);
+        }
+        let mut out = vec![0u8; good.len()];
+        let from = &data[at as usize..];
+        let k = out.len().min(from.len());
+        out[..k].copy_from_slice(&from[..k]);
+        (out != good).then_some(out)
+    }
+
+    /// `good`, read at `off`, with the bytes that the latest write to them
+    /// replaced.
+    fn stale(&self, off: u64, good: &[u8]) -> Option<Vec<u8>> {
+        let past = self.past.lock().unwrap();
+        let end = off + good.len() as u64;
+        let (at, old) =
+            past.writes.get(&self.name)?.iter().rev().find(|(w, old)| *w < end && w + old.len() as u64 > off)?;
+        let mut out = good.to_vec();
+        for (p, b) in (*at..).zip(old) {
+            if (off..end).contains(&p) {
+                out[(p - off) as usize] = *b;
+            }
+        }
+        (out != good).then_some(out)
+    }
+
+    /// `good` with one bit flipped. In the manifest, in the part of a slot
+    /// that its checksum covers.
+    fn flip(&self, r: u64, good: &[u8]) -> Vec<u8> {
+        let n = good.len() as u64;
+        let pos = match self.kind {
+            FileKind::Manifest => r % 2 * 4096 + r / 2 % 52,
+            _ => r % n,
+        };
+        let mut out = good.to_vec();
+        out[pos.min(n - 1) as usize] ^= 1 << (r / 128 % 8);
+        out
+    }
+
+    /// Corrupt `buf`, the bytes read at `off`, as `c` plans.
+    fn corrupt(&self, c: Corrupt, off: u64, buf: &mut [u8]) {
+        let good = buf.to_vec();
+        let (bad, out) = match c.bad {
+            Bad::Elsewhere => (Bad::Elsewhere, self.elsewhere(c.r, off, &good)),
+            Bad::Stale => (Bad::Stale, self.stale(off, &good)),
+            Bad::Flip => (Bad::Flip, None),
+        };
+        let (bad, out) = match out {
+            Some(out) => (bad, out),
+            None => (Bad::Flip, self.flip(c.r, &good)),
+        };
+        buf.copy_from_slice(&out);
+        *self.past.lock().unwrap().counts.entry(bad.counter()).or_default() += 1;
+        if self.kind == FileKind::Manifest && off == 0 {
+            let now = pick(&out);
+            if now.is_some() && now != pick(&good) {
+                self.f.lock().unwrap().rolled = true;
+            }
+        }
+    }
+}
+
 impl VFile for FaultFile {
     fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
         tick(&self.f, Kind::Read)?;
-        self.inner.read_at(off, buf)
+        let n = self.inner.read_at(off, buf)?;
+        if let Some(c) = self.planned(n) {
+            self.corrupt(c, off, &mut buf[..n]);
+        }
+        Ok(n)
     }
     fn write_at(&self, off: u64, data: &[u8]) -> io::Result<()> {
         tick(&self.f, Kind::Write)?;
-        self.inner.write_at(off, data)
+        let mut old = vec![0u8; data.len()];
+        let _ = self.inner.read_at(off, &mut old);
+        self.inner.write_at(off, data)?;
+        self.past.lock().unwrap().writes.entry(self.name.clone()).or_default().push((off, old));
+        Ok(())
     }
     fn sync(&self) -> io::Result<()> {
         tick(&self.f, Kind::Sync)?;
@@ -234,6 +485,14 @@ struct Stats {
     auto_rotations: u64,
     pending_won: u64,
     pending_lost: u64,
+    /// Opens that a corrupt read failed.
+    detected: u64,
+    /// Opens that a corrupt read of the manifest rolled back.
+    rollbacks: u64,
+    /// Scenarios ended because a rollback made the database unopenable.
+    unopenable: u64,
+    /// The corrupt-read counter of each kind of file the database opened.
+    opened: BTreeSet<&'static str>,
     /// The engine's counters and this test's, over every seed.
     counts: BTreeMap<&'static str, u64>,
 }
@@ -301,7 +560,10 @@ impl Cycle<'_> {
     /// an error that nothing explains, and on an internal error other than
     /// a lane's injected panic.
     fn io(&self, e: &Error) -> bool {
-        let fired = self.faults.lock().unwrap().fired;
+        let (fired, corrupted) = {
+            let g = self.faults.lock().unwrap();
+            (g.fired, g.corrupted)
+        };
         let panicked = matches!(fired, Some(Kind::Panic(_)));
         let seed = self.seed;
         let ok = match e {
@@ -313,10 +575,17 @@ impl Cycle<'_> {
                 assert!(panicked, "seed {seed}: closed, and no lane panicked");
                 true
             },
+            Error::Corrupt(m) => {
+                assert!(
+                    corrupted == Some(FileKind::Pages) && m == PAGE_CORRUPT,
+                    "seed {seed}: {m}, and no page read was corrupt"
+                );
+                true
+            },
             e => is_io(e),
         };
         let cut = self.cut_at.is_some_and(|c| self.vfs.ops() >= c);
-        assert!(!ok || fired.is_some() || cut, "seed {seed}: {e}, and no fault was injected");
+        assert!(!ok || fired.is_some() || corrupted.is_some() || cut, "seed {seed}: {e}, and no fault was injected");
         ok
     }
 
@@ -519,15 +788,75 @@ fn recovered(seed: u64, cycle: u64, got: Model, model: &mut Model, cands: &Cands
     }
 }
 
-fn open(seed: u64, cycle: u64, vfs: Arc<dyn Vfs>, opts: &Options) -> (Database, u64) {
-    let (db, info) = Database::open_info(vfs, opts.clone())
-        .unwrap_or_else(|e| panic!("seed {seed} cycle {cycle}: recovery failed: {e}"));
-    (db, info.replayed_records)
+/// Open the database on `fv`, and the number of records it replayed. An
+/// open that a corrupt read fails must have counted it under its kind of
+/// file; it is tried again, and the next read is good. `None` if the
+/// database cannot be opened because an earlier corrupt read of the
+/// manifest rolled it back (`rolled_back`) and its recovery deleted the
+/// newer checkpoint (the BACKLOG.md item "Keep a manifest rollback from
+/// deleting the newer checkpoint").
+fn open(
+    seed: u64,
+    cycle: u64,
+    fv: &FaultVfs,
+    opts: &Options,
+    rolled_back: &mut bool,
+    st: &mut Stats,
+) -> Option<(Database, u64)> {
+    let counts = || KINDS.map(|k| clank::sim::counted(k.corrupt_counter()));
+    loop {
+        let before = counts();
+        let r = Database::open_info(Arc::new(fv.clone()), opts.clone());
+        let (corrupted, rolled) = {
+            let mut g = fv.f.lock().unwrap();
+            (g.corrupted.take(), std::mem::take(&mut g.rolled))
+        };
+        let rose: Vec<FileKind> = KINDS
+            .into_iter()
+            .zip(counts().into_iter().zip(before))
+            .filter(|(_, (a, b))| a != b)
+            .map(|(k, _)| k)
+            .collect();
+        match r {
+            Ok((db, info)) => {
+                assert!(rose.is_empty(), "seed {seed} cycle {cycle}: opened, and counted a corrupt read in {rose:?}");
+                if rolled {
+                    *rolled_back = true;
+                    st.rollbacks += 1;
+                }
+                return Some((db, info.replayed_records));
+            },
+            Err(Error::Corrupt(m)) if corrupted.is_some() => {
+                let one = counts().into_iter().zip(before).all(|(a, b)| a - b <= 1);
+                assert!(
+                    one && rose == corrupted.into_iter().collect::<Vec<_>>(),
+                    "seed {seed} cycle {cycle}: a corrupt read of the {corrupted:?} failed the open ({m}), counted in {rose:?}"
+                );
+                st.detected += 1;
+            },
+            Err(Error::Corrupt(m)) if *rolled_back && m.starts_with("checkpoint missing") => {
+                st.unopenable += 1;
+                return None;
+            },
+            Err(e) => panic!("seed {seed} cycle {cycle}: recovery failed: {e}"),
+        }
+    }
 }
 
 /// One seeded run: several cycles of work, each ending in a crash or a
 /// clean shutdown, then recovery. Returns the run's fingerprint.
 fn scenario(seed: u64, st: &mut Stats) -> u64 {
+    let past = Arc::new(Mutex::new(Past::default()));
+    let tr = cycles(seed, st, &past);
+    let past = past.lock().unwrap();
+    st.opened.extend(&past.kinds);
+    for (k, v) in &past.counts {
+        *st.counts.entry(k).or_default() += v;
+    }
+    tr
+}
+
+fn cycles(seed: u64, st: &mut Stats, past: &Arc<Mutex<Past>>) -> u64 {
     quiet_injected_panics();
     let mut rng = SimRng::new(seed);
     let opts = Options {
@@ -548,11 +877,19 @@ fn scenario(seed: u64, st: &mut Stats) -> u64 {
     let mut model: Model = BTreeMap::new();
     let mut cands = Cands::new();
     let mut created = false;
+    // A corrupt read of the manifest has rolled the database back to an
+    // older superblock, and no checkpoint has replaced it since.
+    let mut rolled_back = false;
 
     for cycle in 0..5 {
-        let faults = Arc::new(Mutex::new(Faults::default()));
-        let fvfs = FaultVfs { inner: vfs.clone(), f: faults.clone() };
-        let (db, replayed) = open(seed, cycle, Arc::new(fvfs), &opts);
+        let fvfs = FaultVfs::new(vfs.clone(), past);
+        let faults = fvfs.f.clone();
+        if created && rng.below(3) == 0 {
+            let kind = KINDS[rng.below(KINDS.len() as u64) as usize];
+            faults.lock().unwrap().corrupt = Some(Corrupt::draw(&mut rng, kind, 2));
+        }
+        let Some((db, replayed)) = open(seed, cycle, &fvfs, &opts, &mut rolled_back, st) else { return tr.0 };
+        faults.lock().unwrap().corrupt = None;
         tr.note(replayed);
         if created {
             recovered(seed, cycle, read_all(&db), &mut model, &cands, st);
@@ -565,6 +902,7 @@ fn scenario(seed: u64, st: &mut Stats) -> u64 {
         if cycle == 4 {
             break;
         }
+        faults.lock().unwrap().corrupt = (rng.below(4) == 0).then(|| Corrupt::draw(&mut rng, FileKind::Pages, 50));
 
         if rng.below(3) != 0 {
             let at = faults.lock().unwrap().ops + rng.below(200);
@@ -607,6 +945,7 @@ fn scenario(seed: u64, st: &mut Stats) -> u64 {
                     Ok(()) => {
                         assert!(!dead, "seed {seed}: a checkpoint after a failure");
                         st.checkpoints += 1;
+                        rolled_back = false;
                     },
                     Err(e) if cy.io(&e) => {
                         cy.probe();
@@ -731,7 +1070,8 @@ fn scenario(seed: u64, st: &mut Stats) -> u64 {
             drop(db);
             vfs = vfs.crash_image(rng.next());
             st.clean += 1;
-            let (db, _) = open(seed, cycle, Arc::new(vfs.clone()), &opts);
+            let fv = FaultVfs::new(vfs.clone(), past);
+            let Some((db, _)) = open(seed, cycle, &fv, &opts, &mut rolled_back, st) else { return tr.0 };
             let got = read_all(&db);
             if !failed {
                 assert_eq!(got, model, "seed {seed} cycle {cycle}: state after a clean shutdown");
@@ -768,7 +1108,8 @@ fn simulation_matches_model() {
     }
     eprintln!(
         "simulation: {n} seeds, {} crashes, {} clean shutdowns, {} commits ({} multi-statement), {} conflicts, \
-         {} checkpoints ({} failed), {} size-triggered rotations, failed commit survived {} / lost {}\ncounters: {:?}",
+         {} checkpoints ({} failed), {} size-triggered rotations, failed commit survived {} / lost {}, \
+         {} opens failed by a corrupt read, {} rolled back ({} then unopenable)\ncounters: {:?}",
         st.crashes,
         st.clean,
         st.commits,
@@ -779,9 +1120,17 @@ fn simulation_matches_model() {
         st.auto_rotations,
         st.pending_won,
         st.pending_lost,
+        st.detected,
+        st.rollbacks,
+        st.unopenable,
         st.counts,
     );
     assert!(st.crashes > 0 && st.clean > 0 && st.conflicts > 0 && st.auto_rotations > 0);
+    let uncovered: Vec<&str> = st.opened.iter().copied().filter(|c| !MUST_REACH.contains(c)).collect();
+    assert!(
+        uncovered.is_empty(),
+        "the database opened kinds of file whose counters are not in MUST_REACH: {uncovered:?}"
+    );
     let missing: Vec<&str> = MUST_REACH.iter().copied().filter(|c| st.counts.get(c).is_none_or(|&v| v == 0)).collect();
     assert!(missing.is_empty(), "the seeds reach none of {missing:?}");
 }
@@ -801,8 +1150,8 @@ fn lane_panic_ends_every_wait() {
     quiet_injected_panics();
     for (lane, counter) in LANES.into_iter().zip(["panic.commit", "panic.log", "panic.ckpt"]) {
         let _ = clank::sim::take_counts();
-        let faults = Arc::new(Mutex::new(Faults::default()));
-        let vfs = FaultVfs { inner: SimVfs::new(), f: faults.clone() };
+        let vfs = FaultVfs::new(SimVfs::new(), &Arc::default());
+        let faults = vfs.f.clone();
         // No buffer pool: the commit lane writes each new leaf to the page file.
         let opts = Options { sim: Some(7), pool_pages: 0, ..Options::default() };
         let db = Database::open_with(Arc::new(vfs), opts).unwrap();

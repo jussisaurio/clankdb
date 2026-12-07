@@ -15,6 +15,7 @@
 //! applies what recovery replays.
 #![expect(clippy::disallowed_methods, reason = "driver: listed in checks/effects.txt")]
 use crate::error::{Error, Result};
+use crate::pages::PAGE_FILE;
 use crate::state::{apply_log_ops, DbState};
 use crate::vfs::{VFile, Vfs};
 use clank_durable::ckpt::Checkpointer;
@@ -59,6 +60,58 @@ pub fn file_id(name: &str) -> Option<FileId> {
         return Some(FileId::Log(g));
     }
     parse_name(name, "ckpt.").filter(|i| ckpt_name(*i) == name).map(FileId::Ckpt)
+}
+
+/// The kinds of file in the database directory. Each has a simulator
+/// counter of the corrupt reads detected in it
+/// ([`FileKind::corrupt_counter`]). The simulation test refuses a file of
+/// no kind and requires the counter of each kind it sees, so a new kind of
+/// file cannot go untested.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileKind {
+    Manifest,
+    Log,
+    Ckpt,
+    /// The page file ([`PAGE_FILE`]).
+    Pages,
+}
+
+impl FileKind {
+    /// The kind of the file named `name`, if it is one of ours.
+    pub fn of(name: &str) -> Option<FileKind> {
+        if name == PAGE_FILE {
+            return Some(FileKind::Pages);
+        }
+        Some(match file_id(name)? {
+            FileId::Manifest => FileKind::Manifest,
+            FileId::Log(_) => FileKind::Log,
+            FileId::Ckpt(_) => FileKind::Ckpt,
+        })
+    }
+
+    /// The simulator counter of a corrupt read detected in a file of this
+    /// kind.
+    pub fn corrupt_counter(self) -> &'static str {
+        match self {
+            FileKind::Manifest => "corrupt.manifest",
+            FileKind::Log => "corrupt.log",
+            FileKind::Ckpt => "corrupt.ckpt",
+            FileKind::Pages => "corrupt.pages",
+        }
+    }
+
+    /// The kind of file whose contents recovery found bad, if `why` says
+    /// that (and not an I/O error or a bug).
+    fn failed(why: &RFail) -> Option<FileKind> {
+        match why {
+            // No valid superblock, or one that names files that are not
+            // there.
+            RFail::NoSuperblock | RFail::CkptMissing | RFail::StrayLog(_) => Some(FileKind::Manifest),
+            RFail::CkptBlocks(..) | RFail::CkptEpoch => Some(FileKind::Ckpt),
+            RFail::EpochGap(..) => Some(FileKind::Log),
+            RFail::Io | RFail::Overflow | RFail::Protocol => None,
+        }
+    }
 }
 
 /// Executes the machines' IO commands against a [`Vfs`]: every command is
@@ -196,8 +249,9 @@ fn recovery_error(why: RFail, files: &mut Files) -> Error {
 }
 
 /// Run recovery (`clank_durable::recovery`) on `vfs` and replay what it
-/// hands out onto the empty database `state`.
-pub fn open_and_recover(vfs: &Arc<dyn Vfs>, mut state: DbState) -> Result<Recovered> {
+/// hands out onto the empty database `state`. In the simulator (`sim`), a
+/// failure that bad file contents explain is counted under the file's kind.
+pub fn open_and_recover(vfs: &Arc<dyn Vfs>, mut state: DbState, sim: bool) -> Result<Recovered> {
     let mut files = Files::new(vfs.clone());
     let mut m = Recovery::start();
     let mut replayed = 0;
@@ -221,7 +275,12 @@ pub fn open_and_recover(vfs: &Arc<dyn Vfs>, mut state: DbState) -> Result<Recove
                 state.epoch = epoch;
                 break gen;
             },
-            RCmd::Fail(why) => return Err(recovery_error(why, &mut files)),
+            RCmd::Fail(why) => {
+                if let Some(k) = FileKind::failed(&why).filter(|_| sim) {
+                    crate::sim::count(k.corrupt_counter());
+                }
+                return Err(recovery_error(why, &mut files));
+            },
         }
     };
     let Some((writer, ckpt)) = m.finish() else {

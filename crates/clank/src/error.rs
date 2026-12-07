@@ -22,7 +22,8 @@ pub enum Error {
     Txn(String),
     /// I/O failure. After a failed log write the database is poisoned.
     Io(String),
-    /// On-disk state failed validation during recovery.
+    /// On-disk state failed validation: during recovery, or when a page was
+    /// read ([`PAGE_CORRUPT`]).
     Corrupt(String),
     /// The database has been closed.
     Closed,
@@ -32,6 +33,10 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// The message of [`Error::Corrupt`] for a page that failed validation: the
+/// page cache read bytes other than the ones it wrote.
+pub const PAGE_CORRUPT: &str = "storage page failed validation";
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -64,7 +69,7 @@ impl From<StorageError> for Error {
         match e {
             StorageError::OutOfMemory => Error::OutOfMemory,
             StorageError::Io => Error::Io("storage page I/O failed".into()),
-            StorageError::Corrupt => Error::Corrupt("storage page failed validation".into()),
+            StorageError::Corrupt => Error::Corrupt(PAGE_CORRUPT.into()),
         }
     }
 }

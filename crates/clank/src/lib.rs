@@ -142,8 +142,9 @@ impl Database {
     }
 
     pub fn open_info(vfs: Arc<dyn Vfs>, opts: Options) -> Result<(Database, OpenInfo)> {
-        let pages = pages::PageCache::open(&vfs, opts.pool_pages)?;
-        let rec = durability::open_and_recover(&vfs, DbState::new(Arc::new(pages)))?;
+        let sim = opts.sim.is_some();
+        let pages = pages::PageCache::open(&vfs, opts.pool_pages, sim)?;
+        let rec = durability::open_and_recover(&vfs, DbState::new(Arc::new(pages)), sim)?;
         let info = OpenInfo { replayed_records: rec.replayed_records, epoch: rec.state.epoch };
         let tun = Tunables {
             max_batch: opts.max_batch,

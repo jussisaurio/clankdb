@@ -29,6 +29,7 @@
 //! the file. The checks above turn a wrong read into `Corrupt`; the rest is
 //! trusted.
 #![expect(clippy::disallowed_methods, reason = "driver: listed in checks/effects.txt")]
+use crate::durability::FileKind;
 use crate::vfs::{VFile, Vfs};
 use clank_store::{Leaf, LeafRef, Pages, Pool, StorageError};
 use clank_wal::crc32c;
@@ -99,6 +100,8 @@ struct Shared {
     shards: Vec<Mutex<Shard>>,
     space: Mutex<Space>,
     next: AtomicU64,
+    /// In the simulator: count each page that fails validation.
+    sim: bool,
 }
 
 /// A leaf is pinned while anyone besides the pool holds it.
@@ -143,16 +146,31 @@ impl Shared {
         Ok(e)
     }
 
-    /// Read page `pno` from `e`: the leaf, if the bytes are the ones written.
-    fn read(&self, pno: u64, e: Extent) -> Result<Leaf, StorageError> {
+    /// Read the page of `r` from `e`: the leaf, if the bytes are the ones
+    /// written and it is the leaf `r` names.
+    fn read(&self, r: &LeafRef<Page>, e: Extent) -> Result<Leaf, StorageError> {
         let buf = self.read_bytes(e)?;
         if crc32c(&buf) != e.crc {
             return Err(StorageError::Corrupt);
         }
-        match buf.split_first_chunk::<HEADER>() {
-            Some((h, body)) if u64::from_le_bytes(*h) == pno => Leaf::decode(body),
-            _ => Err(StorageError::Corrupt),
+        let leaf = match buf.split_first_chunk::<HEADER>() {
+            Some((h, body)) if u64::from_le_bytes(*h) == r.page().pno => Leaf::decode(body)?,
+            _ => return Err(StorageError::Corrupt),
+        };
+        // The tree's reference names the leaf it stored here.
+        let keys = leaf.keys();
+        if keys.len() != r.len() || keys.first() != Some(&r.first()) || keys.last() != Some(&r.last()) {
+            return Err(StorageError::Corrupt);
         }
+        Ok(leaf)
+    }
+
+    /// Count `e` if it is a page that failed validation (in the simulator).
+    fn detected(&self, e: StorageError) -> StorageError {
+        if self.sim && e == StorageError::Corrupt {
+            crate::sim::count(FileKind::Pages.corrupt_counter());
+        }
+        e
     }
 
     fn read_bytes(&self, e: Extent) -> Result<Vec<u8>, StorageError> {
@@ -206,8 +224,9 @@ pub struct Page {
 
 impl PageCache {
     /// Create (or truncate) the page file in `vfs` and a cache of at most
-    /// `frames` leaves in memory.
-    pub fn open(vfs: &Arc<dyn Vfs>, frames: usize) -> std::io::Result<PageCache> {
+    /// `frames` leaves in memory. In the simulator (`sim`), a page that
+    /// fails validation is counted ([`FileKind::corrupt_counter`]).
+    pub fn open(vfs: &Arc<dyn Vfs>, frames: usize, sim: bool) -> std::io::Result<PageCache> {
         let file = vfs.create(PAGE_FILE)?;
         let n = frames.clamp(1, SHARDS);
         let (each, extra) = (frames.checked_div(n).unwrap_or(0), frames.checked_rem(n).unwrap_or(0));
@@ -217,7 +236,8 @@ impl PageCache {
                 Mutex::new(Shard { pool: Pool::new(cap), at: HashMap::new() })
             })
             .collect();
-        Ok(PageCache(Arc::new(Shared { file, shards, space: Mutex::new(Space::default()), next: AtomicU64::new(0) })))
+        let space = Mutex::new(Space::default());
+        Ok(PageCache(Arc::new(Shared { file, shards, space, next: AtomicU64::new(0), sim })))
     }
 }
 
@@ -245,13 +265,7 @@ impl Pages for PageCache {
             return Ok(l);
         }
         let e = *s.at.get(&pno).ok_or(StorageError::Corrupt)?;
-        let leaf = c.read(pno, e)?;
-        // The tree's reference names the leaf it stored here.
-        let keys = leaf.keys();
-        if keys.len() != r.len() || keys.first() != Some(&r.first()) || keys.last() != Some(&r.last()) {
-            return Err(StorageError::Corrupt);
-        }
-        let leaf = Arc::new(leaf);
+        let leaf = Arc::new(c.read(r, e).map_err(|e| c.detected(e))?);
         // A failed write-back leaves the victim dirty in its frame; the
         // leaf is then returned without a frame, so a read never fails
         // for want of room.

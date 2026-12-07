@@ -791,7 +791,7 @@ fn writes_depend_only_on_recorded_reads() {
         let mut g = G { rng: SimRng::new(seed * 7919 + 17), cols: T, params: None };
         let mut rng = SimRng::new(seed * 7919 + 29);
         let vfs = Arc::new(SimVfs::new()) as Arc<dyn Vfs>;
-        let mut state = Arc::new(DbState::new(Arc::new(PageCache::open(&vfs, (seed % 3) as usize).unwrap())));
+        let mut state = Arc::new(DbState::new(Arc::new(PageCache::open(&vfs, (seed % 3) as usize, false).unwrap())));
         let ids = RowIds::default();
         let create = [
             "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, s TEXT)",

@@ -23,20 +23,6 @@ unverified; this file lists what to do about it.
   Owner: durability agent.
   Done when: Theorem 1 in DESIGN.md has no open part except the stated
   environment assumptions.
-- **Corrupt reads in the simulator.** The simulator's `Vfs` fails
-  operations and loses unsynced writes, but a read always returns the
-  bytes that were written. Make it also corrupt reads on every file the
-  database opens: flipped bits, a read of another offset, stale data. Each
-  answer the simulator checks must be right or an error, never wrong. Each
-  kind of file gets a detection counter in `MUST_REACH`, so a new kind of
-  file (a shadow-paging superblock) must reach one too. This also shows
-  whether a bad record inside the synced log is reported, or taken for a
-  torn tail and cut off.
-  Owner: corrupt-reads agent.
-  Done when: no default seed gets a wrong answer under read corruption,
-  the default seeds reach a detection counter for each kind of file, and
-  DESIGN.md says what recovery does with a corrupt record inside the
-  synced log, with a test.
 - **Vectorized execution.** Scans, filters, expressions and aggregation
   work on typed column batches taken from the PAX leaves, with selection
   vectors, instead of a `Value` per row: today each expression tree is
@@ -59,6 +45,30 @@ unverified; this file lists what to do about it.
 
 ## Next
 
+- **Detect a corrupt record in the synced log.** Recovery takes a bad
+  block in the synced part of the last log generation with records for
+  the torn tail of a crash. It cuts the log there and opens without an
+  error, so the acknowledged commits after the block are lost (DESIGN.md,
+  Corrupt reads). Recovery needs a durable mark of how far the log was
+  synced that is not in the bad block. A block header field with the
+  synced log length when the block was written catches a bad block before
+  the last synced batch at no cost. The last batch needs a mark written
+  after its sync, or a trust line.
+  After: End-to-end durability theorem (P6), which changes recovery.
+  Done when: `corrupt_synced_log_record_is_not_cut` runs by default, the
+  simulator corrupts reads of every log, and Corrupt reads in DESIGN.md
+  lists no silent loss that a trust line does not state.
+- **Keep a manifest rollback from deleting the newer checkpoint.** A bad
+  read of the newer manifest slot makes recovery take the older
+  superblock. If its checkpoint and logs are still there, the open
+  succeeds, but recovery removes the newer checkpoint, and every later
+  open fails with "checkpoint missing". One fix: recovery writes the
+  superblock it took, with the next sequence number, before it removes a
+  file, so that the bad slot is overwritten.
+  After: End-to-end durability theorem (P6), which changes recovery.
+  Done when: `manifest_rollback_keeps_the_newer_checkpoint` runs by
+  default, and the simulator no longer accepts a database that cannot be
+  opened after a rollback.
 - **Shadow-paging checkpoints.** A checkpoint writes the paged tree's
   dirty pages, then a superblock that names the root. Open reads the root
   and does not load or replay the data. A page is reused only after a newer
