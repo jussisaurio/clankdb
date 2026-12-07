@@ -993,6 +993,7 @@ impl LogWriter {
             w_cmd_ok(final(self).trace(), c),
             frs(final(self).trace()) == frs(old(self).trace()),
             c == WCmd::Fail(WFail::Protocol),
+            disk_of(final(self).d0(), final(self).trace()) == disk_of(old(self).d0(), old(self).trace()),
     {
         self.push(Ghost(Fact::Fail), true);
         proof {
@@ -1019,6 +1020,7 @@ impl LogWriter {
             w_cmd_ok(final(self).trace(), c),
             frs(final(self).trace()) == frs(old(self).trace()),
             c is Io ==> final(self).owed() == Some(c->Io_0@),
+            disk_of(final(self).d0(), final(self).trace()) == disk_of(old(self).d0(), old(self).trace()),
     {
         let ghost t = self.trace@;
         let ghost d = disk_of(self.d0@, t);
@@ -1079,6 +1081,7 @@ impl LogWriter {
                 old(self).trace(),
             ).push((e, cur_gen(old(self).g0(), old(self).trace()), payload@)),
             c is Io ==> final(self).owed() == Some(c->Io_0@),
+            disk_of(final(self).d0(), final(self).trace()) == disk_of(old(self).d0(), old(self).trace()),
     {
         if self.failed {
             return WCmd::Fail(WFail::Poisoned);
@@ -1151,6 +1154,7 @@ impl LogWriter {
             w_cmd_ok(final(self).trace(), c),
             frs(final(self).trace()) == frs(old(self).trace()),
             c is Io ==> final(self).owed() == Some(c->Io_0@),
+            disk_of(final(self).d0(), final(self).trace()) == disk_of(old(self).d0(), old(self).trace()),
     {
         if self.failed {
             return WCmd::Fail(WFail::Poisoned);
@@ -1181,6 +1185,7 @@ impl LogWriter {
             w_cmd_ok(final(self).trace(), c),
             frs(final(self).trace()) == frs(old(self).trace()),
             c is Io ==> final(self).owed() == Some(c->Io_0@),
+            disk_of(final(self).d0(), final(self).trace()) == disk_of(old(self).d0(), old(self).trace()),
     {
         if self.failed {
             return WCmd::Fail(WFail::Poisoned);
@@ -1230,6 +1235,7 @@ impl LogWriter {
             w_cmd_ok(final(self).trace(), c),
             frs(final(self).trace()) == frs(old(self).trace()),
             c == WCmd::Fail(WFail::Poisoned),
+            disk_of(final(self).d0(), final(self).trace()) == disk_of(old(self).d0(), old(self).trace()),
     {
         if !self.failed {
             self.push(Ghost(Fact::Poisoned), true);
@@ -1253,6 +1259,7 @@ impl LogWriter {
             w_cmd_ok(final(self).trace(), c),
             frs(final(self).trace()) == frs(old(self).trace()),
             c is Io ==> final(self).owed() == Some(c->Io_0@),
+            disk_of(final(self).d0(), final(self).trace()) == disk_of(old(self).d0(), old(self).trace()),
     {
         if self.failed {
             return WCmd::Fail(WFail::Poisoned);
@@ -1311,6 +1318,19 @@ impl LogWriter {
             w_cmd_ok(final(self).trace(), c),
             frs(final(self).trace()) == frs(old(self).trace()),
             c is Io ==> final(self).owed() == Some(c->Io_0@),
+            old(self).owed() matches Some(io) ==> disk_of(final(self).d0(), final(self).trace()) == io_effect(
+                disk_of(old(self).d0(), old(self).trace()),
+                io,
+                if r is Ok {
+                    ResV::Ok
+                } else {
+                    ResV::Err
+                },
+            ),
+            old(self).owed() is None ==> disk_of(final(self).d0(), final(self).trace()) == disk_of(
+                old(self).d0(),
+                old(self).trace(),
+            ),
     {
         let outstanding = !matches!(self.phase, WPhase::Idle | WPhase::Ack);
         let ok = matches!(r, Res::Ok);

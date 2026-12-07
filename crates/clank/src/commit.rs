@@ -600,7 +600,7 @@ impl Pipeline {
         {
             let mut g = lock(&self.sh);
             if let Some(ep) = epoch {
-                if g.eng.submit(ep.epoch, ep.payload) {
+                if g.eng.submit(ep.payload) {
                     g.pending.push_back((ep.state, ep.acks));
                     self.log_cv.notify_one();
                 } else {
@@ -745,7 +745,7 @@ impl Pipeline {
             };
             g = lock(&self.sh);
             c = match img {
-                Ok((image, blocks)) => g.eng.ck_image(image, blocks),
+                Ok(image) => g.eng.ck_image(image),
                 Err(e) => {
                     let n = g.eng.ck_fail();
                     self.finish(&mut g, n, Err(e));

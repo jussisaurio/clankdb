@@ -71,7 +71,7 @@ None of the four is one Verus statement about the running engine yet:
 
 | Theorem | Stated in Verus | Connected to the running code |
 |---|---|---|
-| 1. Durability | yes, to the records recovery hands out for replay: `theorem_durable`, over `DiskM`, every run of the engine machine and every crash image | the drivers that run the machines and `checkpoint_image`/`apply_parts` are glue; the payloads and checkpoint images the glue hands the engine are hypotheses (`pays_rec`, `imgs_ok`) |
+| 1. Durability | yes, to the records recovery hands out for replay: `theorem_durable`, over `DiskM`, every run of the engine machine and every crash image; one run meets all its hypotheses (`witness::witness_durable`) | the drivers that run the machines are glue; so is the content of the records: that `checkpoint_image` holds the state at its epoch and that `apply_parts` rebuilds the committed state |
 | 2. Serializability | yes, for the kernel: `theorem_serializable` over `decisions` | its hypothesis (read-set recording) is an argument in the trust ledger |
 | 3. Query results | no: per kernel: `select`, aggregation, join, DISTINCT, the comparators | binding, planning and the composition of kernels are glue |
 | 4. Resources | no: per kernel: the spec result or `OutOfMemory` | partial (Memory limits) |
@@ -122,13 +122,18 @@ proven (liveness, in the trust ledger).
    engine published or acknowledged is at most `e`, and the records it
    handed out are those of the first recovery followed by the submitted
    records through `e`, or the image of a checkpoint the engine requested
-   followed by the submitted records from its epoch through `e`. Its
-   hypotheses: the environment assumptions and the driver obligations in
-   the trust ledger (the results are `truthful`), the payloads submitted
-   are the encodings of records (`pays_rec`), and each requested image is
-   framed as its superblock says (`imgs_ok`). It stops at the records:
-   that replaying them (`apply_parts`) rebuilds the committed state, and
-   that `checkpoint_image` holds the state at its epoch, are glue.]
+   followed by the submitted records from its epoch through `e`. What the
+   glue hands the engine is a verified type: a `Payload` is the encoding
+   of its record (`Payload::encode`), and a `CkptImage` is framed as its
+   request says (`lemma_imgs_ok`). Its hypotheses are the environment
+   assumptions and the driver obligations in the trust ledger (the
+   results are `truthful`). They hold together: `witness::witness_durable`
+   runs recovery on an empty in-memory directory, commits one epoch
+   through the engine until it is acknowledged, takes a crash image,
+   recovers from it, and applies `theorem_durable` to that run. It stops
+   at the records: that replaying them (`apply_parts`) rebuilds the
+   committed state, and that `checkpoint_image` holds the state at its
+   epoch, are glue.]
 2. **Serializability.** The committed history equals `decisions` over the
    arrival order, and `theorem_serializable` holds for it. [Proven for the
    kernel. The read-set hypothesis is established by the glue. Its
@@ -810,9 +815,9 @@ evaluating it as a residual on all pairs.
 | `clank-store` | 212 | `Storage` interface; `Keyed` (type invariant `pk_consistent`, kept by `Keyed::apply_checked`); PAX leaf and COW B+tree over a page store refine `entries`/`apply_ops`/`entries_in_range`; leaf codec (`decode` accepts exactly the encodings); buffer pool (capacity, no pinned or dirty eviction, refines a map from page to bytes) |
 | `clank-txn`   |  98 | `validate_batch` (its union of committed writes is a `WriteSet`, whose type invariant is the key order `History::push` needs), `coalesce` and `coalesce_checked`, `OpRuns` (`into_ops` = right-biased union of the batches pushed), `theorem_serializable` and its witness (`witness_serializable`) |
 | `clank-wal`   | 172 | codec round-trip, an encoding has one record (`lemma_record_inj`), `encode_parts` = `enc_record` of the parts' operations, `into_parts` makes well-formed parts with the given operations and well-formed parts are the grouping of their operations (`lemma_into_parts_inv`), block framing, `recover` under `crash_ok` and as a function (`scan`, `lemma_scan_crash`), superblock codec |
-| `clank-durable` | 287 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model; committer (P7, `lemma_seals`); engine machine (P8, `Engine::lemma_safe`, `cut_ok`; log GC through checkpoint plus recovery, `Engine::lemma_gc`); writer/checkpointer IO disjointness (`lemma_ckpt_keeps_writer`, `lemma_writer_keeps_ckpt`); the lift to one disk over every interleaving of their IO (P6, `Engine::lemma_lift`); recovery leaves no newer log generation or checkpoint (`Recovery::finish`); crash images of the log generations meet wal's `crash_ok` with every acknowledged payload durable (`Engine::lemma_crash`); crash images of the manifest name the start or a requested superblock, whose checkpoint survives with exactly its image (`Engine::lemma_crash_ck`); the frames carry the submitted payloads in epoch order (`Engine::lemma_safe`, `frs`, `co_frs`); recovery on a plan disk (`theorem_restart`) and on every crash image of every engine run, to the records it hands out (Theorem 1, `theorem_durable`) |
+| `clank-durable` | 332 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model; committer (P7, `lemma_seals`); engine machine (P8, `Engine::lemma_safe`, `cut_ok`; log GC through checkpoint plus recovery, `Engine::lemma_gc`); writer/checkpointer IO disjointness (`lemma_ckpt_keeps_writer`, `lemma_writer_keeps_ckpt`); the lift to one disk over every interleaving of their IO (P6, `Engine::lemma_lift`); recovery leaves no newer log generation or checkpoint (`Recovery::finish`); crash images of the log generations meet wal's `crash_ok` with every acknowledged payload durable (`Engine::lemma_crash`); crash images of the manifest name the start or a requested superblock, whose checkpoint survives with exactly its image (`Engine::lemma_crash_ck`); the frames carry the submitted payloads in epoch order (`Engine::lemma_safe`, `frs`, `co_frs`); recovery on a plan disk (`theorem_restart`) and on every crash image of every engine run, to the records it hands out (Theorem 1, `theorem_durable`); payloads and checkpoint images framed by construction (`Payload`, `CkptImage`, `lemma_imgs_ok`); a run that meets every hypothesis of Theorem 1 (`witness::witness_durable`) |
 | `clank-exec`  | 393 | `eval`, `select`, `pred_exec`, `split_key_range`, `scan_where` (the restricted scan selects and aggregates as the whole table), aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), morsel-parallel SELECT: `select_morsels` = `select_spec`, `project_morsels` = `sel_rows`, `filter_morsels` = `filter_spec`, `join_morsels` = `join_spec`, errors included (`lemma_chunks`, `concat_rows`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound`, the comparators `val_order`/`row_order`/`sort_order` match `val_lt`/`row_lt`/`sort_lt`, each a strict total order, and `keys_fit` checks `sort_order`'s precondition |
-| **total**     | **1201** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
+| **total**     | **1246** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
 
 Run `cargo verus verify` in a crate directory (Verus at
 `~/.local/verus/verus-arm64-macos`, vstd pinned in the workspace manifest).
@@ -1266,20 +1271,19 @@ system call, `vfs::barrier_fsync`, the only
   a time per lane, and its result is reported truthfully (`truthful`: a
   complete listing; a read returns the page-cache contents);
 * `checkpoint_image` and `apply_parts` (the glue that applies a part's
-  batches): that the image holds the state at its epoch, and that
-  replaying the records recovery hands out rebuilds the committed state;
-* the hypotheses of `theorem_durable` on what the glue hands the engine:
-  each payload submitted is the encoding of a record, for the epochs in
-  order (`pays_rec`: the commit lane submits what `encode_parts` made),
-  and each checkpoint image is framed as its request says (`imgs_ok`:
-  `checkpoint_image` frames the records from block 0, in the checkpoint's
-  generation, at its epoch, in as many blocks as the request names). The
-  rest of `theorem_durable` is proven over `DiskM`: the lift from the
-  machines' ghost disks to the one real disk (`Engine::lemma_lift`),
-  garbage collection (`Engine::lemma_gc`), crash images of the logs, the
-  manifest and the checkpoints (`Engine::lemma_crash`,
-  `Engine::lemma_crash_ck`), the frames (`Engine::lemma_safe`) and
-  recovery on the crash image (`theorem_restart`);
+  batches): that the records of a checkpoint image hold the state at its
+  epoch, and that replaying the records recovery hands out rebuilds the
+  committed state. Only this content is trusted. The form is proven: a
+  `Payload` is the encoding of its record (`Payload::encode`), and a
+  `CkptImage` frames its records from block 0, in the checkpoint's
+  generation, at its epoch, in as many blocks as the request names
+  (`lemma_imgs_ok`). The rest of `theorem_durable` is proven over
+  `DiskM`: the lift from the machines' ghost disks to the one real disk
+  (`Engine::lemma_lift`), garbage collection (`Engine::lemma_gc`), crash
+  images of the logs, the manifest and the checkpoints
+  (`Engine::lemma_crash`, `Engine::lemma_crash_ck`), the frames
+  (`Engine::lemma_safe`) and recovery on the crash image
+  (`theorem_restart`);
 * the page cache (`pages.rs`): that `load` returns a leaf with the rows
   and schema of the leaf `store` was given for that page (the `Pages::load`
   contract the tree's proofs use), that it fills a frame only with the

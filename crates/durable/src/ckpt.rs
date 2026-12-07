@@ -1,6 +1,6 @@
 //! The checkpointer: checkpoint file, manifest switch, garbage collection.
 //!
-//! One run per `start(id, epoch, log_gen, image, blocks)`:
+//! One run per `start(id, epoch, log_gen, image)`:
 //! `Create(ckpt id)`, `WriteAt(ckpt id, 0, image)`, `Sync(ckpt id)`,
 //! `SyncDir`, `WriteAt(MANIFEST, slot, superblock)` with the slot chosen by
 //! the new sequence number (`seq % 2`), `Sync(MANIFEST)`; then the new
@@ -178,7 +178,9 @@ pub open spec fn ck_start(d: DiskM, s: Superblock) -> bool {
 ///
 /// * A request names an id newer than every earlier one (and than `sb0`'s
 ///   checkpoint), log generations from at least `cur.log_gen`, an epoch of
-///   at least `cur.ckpt_epoch`, and a non-empty image.
+///   at least `cur.ckpt_epoch`, and a non-empty image that `recover`
+///   reads back in the request's block count, every record of the
+///   request's epoch (`img_ok`).
 /// * IO happens only during a run in which nothing failed yet.
 /// * Only the request's checkpoint file is created (never the current
 ///   one), right after the request, and written once, whole, at offset 0,
@@ -201,12 +203,13 @@ pub open spec fn ckpt_ok(sb0: Superblock, d0: DiskM, t: Seq<Fact>, x: Fact) -> b
     let cur = cur_sb(sb0, t);
     let r = last_req(t)->Some_0;
     match x {
-        Fact::Request(id, e, lg, img, _) => {
+        Fact::Request(id, e, lg, img, blocks) => {
             &&& id > max_id(sb0, t)
             &&& cur.seq < u64::MAX
             &&& lg >= cur.log_gen
             &&& e >= cur.ckpt_epoch
             &&& img.len() > 0
+            &&& img_ok(id, e, blocks, img)
         },
         Fact::Issue(io) => run_ok(t) && last_req(t) is Some && match io {
             IoV::Create(f) => {
@@ -747,11 +750,11 @@ impl Checkpointer {
         CCmd::Fail(why)
     }
 
-    /// Start a run: write checkpoint `id` (`image`, `blocks` blocks, the
-    /// state at `epoch`, with log generations `log_gen..` holding what
-    /// follows) and switch the manifest to it. An empty image is out of
-    /// protocol.
-    pub fn start(&mut self, id: u64, epoch: u64, log_gen: u64, image: Vec<u8>, blocks: u64) -> (c: CCmd)
+    /// Start a run: write checkpoint `id` (`image`, the state at `epoch`,
+    /// with log generations `log_gen..` holding what follows) and switch
+    /// the manifest to it. An empty image, or one of another checkpoint or
+    /// epoch, is out of protocol.
+    pub fn start(&mut self, id: u64, epoch: u64, log_gen: u64, image: CkptImage) -> (c: CCmd)
         requires
             old(self).inv(),
         ensures
@@ -762,7 +765,7 @@ impl Checkpointer {
             c_cmd_ok(final(self).trace(), c),
             c is Io ==> final(self).owed() == Some(c->Io_0@),
             c is Io ==> last_req(final(self).trace()) == Some(
-                ReqV { id, epoch, log_gen, image: image@, blocks },
+                ReqV { id, epoch, log_gen, image: image.bytes(), blocks: image.blocks() },
             ),
             ({
                 let t = final(self).trace();
@@ -773,7 +776,11 @@ impl Checkpointer {
     {
         let idle = matches!(self.phase, CPhase::Idle);
         if !idle || id <= self.max_id || self.cur.seq == u64::MAX || log_gen < self.cur.log_gen || epoch
-            < self.cur.ckpt_epoch || image.is_empty() {
+            < self.cur.ckpt_epoch || !image.is_for(id, epoch) {
+            return self.fail(CFail::Protocol);
+        }
+        let (image, blocks) = image.into_parts();
+        if image.is_empty() {
             return self.fail(CFail::Protocol);
         }
         let ghost t0 = self.trace@;
@@ -1112,6 +1119,182 @@ pub open spec fn imgs_ok(t: Seq<Fact>) -> bool {
             t[i]->Request_4,
             t[i]->Request_3,
         )
+}
+
+/// The checkpointer requests only `img_ok` images.
+pub proof fn lemma_imgs_ok(sb0: Superblock, d0: DiskM, t: Seq<Fact>)
+    requires
+        every(t, cq(sb0, d0)),
+    ensures
+        imgs_ok(t),
+{
+    assert forall|i: int| 0 <= i < t.len() && #[trigger] t[i] is Request implies img_ok(
+        t[i]->Request_0,
+        t[i]->Request_1,
+        t[i]->Request_4,
+        t[i]->Request_3,
+    ) by {
+        assert(cq(sb0, d0)(t.take(i), t[i]));
+    }
+}
+
+/// The bytes of the blocks of a log holding `recs` split back into those
+/// blocks.
+proof fn lemma_log_disk(gen: u64, recs: Seq<RecordV>)
+    ensures
+        disk_blocks(flatten(log_blocks(gen, recs))) == log_blocks(gen, recs),
+{
+    let s = log_blocks(gen, recs);
+    let b = flatten(s);
+    lemma_log_blocks_pl(gen, recs);
+    lemma_pl_blocks(gen, enc_records(recs));
+    assert(b.len() / (BLOCK_SIZE as nat) == s.len()) by {
+        vstd::arithmetic::div_mod::lemma_div_multiples_vanish(s.len() as int, BLOCK_SIZE as int);
+    }
+    assert forall|i: int| 0 <= i < s.len() implies #[trigger] disk_blocks(b)[i] == s[i] by {
+        assert((i + 1) * BLOCK_SIZE <= b.len()) by (nonlinear_arith)
+            requires
+                0 <= i < s.len(),
+                b.len() == BLOCK_SIZE * s.len(),
+        ;
+        lemma_flatten_page(s, i);
+        assert(pg(b, i) =~= b.subrange(i * BLOCK_SIZE, (i + 1) * BLOCK_SIZE));
+    }
+    assert(disk_blocks(b) =~= s);
+}
+
+/// The framing of records of epoch `e` as checkpoint `id` is an `img_ok`
+/// image of its block count.
+pub proof fn lemma_img_ok(id: u64, e: u64, recs: Seq<RecordV>)
+    requires
+        log_blocks(id, recs).len() <= u64::MAX,
+        forall|i: int| 0 <= i < recs.len() ==> record_encodable(#[trigger] recs[i]) && recs[i].0 == e,
+    ensures
+        img_ok(id, e, log_blocks(id, recs).len() as u64, flatten(log_blocks(id, recs))),
+{
+    let s = log_blocks(id, recs);
+    lemma_log_disk(id, recs);
+    assert(recs.take(recs.len() as int) =~= recs);
+    assert(crash_ok(id, recs, recs.len(), s));
+    lemma_scan_crash(id, recs, recs.len(), s);
+}
+
+/// A checkpoint image: the records of one epoch, framed as checkpoint `id`
+/// (log generation `id`) from block 0. It is `img_ok` by construction, so
+/// a request carries one (`Checkpointer::start`).
+pub struct CkptImage {
+    bytes: Vec<u8>,
+    id: u64,
+    epoch: u64,
+    blocks: u64,
+    /// The encoding buffer, reused from record to record.
+    scratch: Vec<u8>,
+    recs: Ghost<Seq<RecordV>>,
+}
+
+impl CkptImage {
+    #[verifier::type_invariant]
+    spec fn wf(&self) -> bool {
+        &&& self.bytes@ == flatten(log_blocks(self.id, self.recs@))
+        &&& self.blocks == log_blocks(self.id, self.recs@).len()
+        &&& forall|i: int|
+            0 <= i < self.recs@.len() ==> record_encodable(#[trigger] self.recs@[i]) && self.recs@[i].0
+                == self.epoch
+    }
+
+    pub closed spec fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub closed spec fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub closed spec fn bytes(&self) -> Seq<u8> {
+        self.bytes@
+    }
+
+    pub closed spec fn blocks(&self) -> u64 {
+        self.blocks
+    }
+
+    /// The records, in order.
+    pub closed spec fn recs(&self) -> Seq<RecordV> {
+        self.recs@
+    }
+
+    /// The empty image of checkpoint `id` at `epoch`.
+    pub fn new(id: u64, epoch: u64) -> (r: CkptImage)
+        ensures
+            r.id() == id,
+            r.epoch() == epoch,
+            r.recs() == Seq::<RecordV>::empty(),
+    {
+        CkptImage { bytes: Vec::new(), id, epoch, blocks: 0, scratch: Vec::new(), recs: Ghost(Seq::empty()) }
+    }
+
+    /// Append the record of `ops`. `None` when its block numbers would not
+    /// fit in a `u64`.
+    pub fn push(self, ops: Vec<LogOp>) -> (r: Option<CkptImage>)
+        ensures
+            r matches Some(n) ==> {
+                &&& n.id() == self.id()
+                &&& n.epoch() == self.epoch()
+                &&& n.recs() == self.recs().push((self.epoch(), ops.deep_view()))
+            },
+    {
+        proof {
+            use_type_invariant(&self);
+        }
+        let ghost r0 = self.recs@;
+        // Each field under another name: rustc then counts the ghost one
+        // as read.
+        let CkptImage { bytes: mut out, id: gen, epoch: ep, blocks: nb, scratch: mut buf, recs: _recs } = self;
+        buf.clear();
+        let rec = EpochRecord { epoch: ep, ops };
+        encode_record(&rec, &mut buf);
+        assert(buf@ =~= enc_record(rec@));
+        match frame_record_checked(gen, nb, buf.as_slice(), &mut out) {
+            Some(n) => {
+                let ghost r1 = r0.push(rec@);
+                proof {
+                    assert(r1.drop_last() =~= r0);
+                    lemma_flatten_cat(log_blocks(gen, r0), frame(gen, nb as nat, enc_record(rec@)));
+                    lemma_frame_blocks(gen, nb as nat, enc_record(rec@));
+                    assert forall|i: int| 0 <= i < r1.len() implies record_encodable(#[trigger] r1[i]) && r1[i].0
+                        == ep by {
+                        if i < r0.len() {
+                            assert(r1[i] == r0[i]);
+                        }
+                    }
+                }
+                Some(CkptImage { bytes: out, id: gen, epoch: ep, blocks: nb + n, scratch: buf, recs: Ghost(r1) })
+            },
+            None => None,
+        }
+    }
+
+    /// The image is of checkpoint `id` at `epoch`.
+    pub fn is_for(&self, id: u64, epoch: u64) -> (r: bool)
+        ensures
+            r == (self.id() == id && self.epoch() == epoch),
+    {
+        self.id == id && self.epoch == epoch
+    }
+
+    /// The bytes and the block count, `img_ok`.
+    pub fn into_parts(self) -> (r: (Vec<u8>, u64))
+        ensures
+            r.0@ == self.bytes(),
+            r.1 == self.blocks(),
+            img_ok(self.id(), self.epoch(), self.blocks(), self.bytes()),
+    {
+        proof {
+            use_type_invariant(&self);
+            lemma_img_ok(self.id, self.epoch, self.recs@);
+        }
+        (self.bytes, self.blocks)
+    }
 }
 
 /// Request `i` of trace `t` is the one superblock `s` comes from: its

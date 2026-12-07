@@ -113,6 +113,69 @@ enum KPhase {
     Io,
 }
 
+/// The payloads `ps` submitted from epoch `e0 + 1` on encode the records
+/// `hr`, one each, in epoch order.
+pub open spec fn pays_rec(e0: u64, ps: Seq<Seq<u8>>, hr: Seq<RecordV>) -> bool {
+    &&& hr.len() == ps.len()
+    &&& forall|i: int|
+        0 <= i < hr.len() ==> {
+            &&& ps[i] == enc_record(#[trigger] hr[i])
+            &&& record_encodable(hr[i])
+            &&& hr[i].0 == e0 + i + 1
+        }
+}
+
+/// An epoch's record, encoded: what the commit lane submits. It encodes
+/// its record by construction, so the engine knows the records its
+/// payloads carry (`Engine::recs`).
+pub struct Payload {
+    bytes: Vec<u8>,
+    epoch: u64,
+    rec: Ghost<RecordV>,
+}
+
+impl Payload {
+    #[verifier::type_invariant]
+    spec fn wf(&self) -> bool {
+        &&& self.bytes@ == enc_record(self.rec@)
+        &&& record_encodable(self.rec@)
+        &&& self.rec@.0 == self.epoch
+    }
+
+    /// The record.
+    pub closed spec fn rec(&self) -> RecordV {
+        self.rec@
+    }
+
+    /// The record of epoch `epoch` whose operations are those of `parts`,
+    /// encoded into a buffer of capacity `cap`.
+    pub fn encode(epoch: u64, parts: &[RecordPart], cap: usize) -> (p: Payload)
+        ensures
+            p.rec() == (epoch, parts_ops(parts@)),
+    {
+        let mut bytes = Vec::with_capacity(cap);
+        encode_parts(epoch, parts, &mut bytes);
+        assert(bytes@ =~= enc_record((epoch, parts_ops(parts@))));
+        Payload { bytes, epoch, rec: Ghost((epoch, parts_ops(parts@))) }
+    }
+
+    /// The epoch, and the encoded record.
+    pub fn into_parts(self) -> (r: (u64, Vec<u8>))
+        ensures
+            r.0 == self.rec().0,
+            r.1@ == enc_record(self.rec()),
+            record_encodable(self.rec()),
+    {
+        proof {
+            use_type_invariant(&self);
+        }
+        // Each field under another name: rustc then counts the ghost one
+        // as read.
+        let Payload { bytes: b, epoch: e, rec: _rec } = self;
+        (e, b)
+    }
+}
+
 /// The engine.
 pub struct Engine {
     co: Committer,
@@ -133,6 +196,8 @@ pub struct Engine {
     /// Bytes of the outstanding write.
     wbytes: u64,
     ckpt_bytes: u64,
+    /// The records of the payloads submitted.
+    recs: Ghost<Seq<RecordV>>,
 }
 
 // ------------------------------------------------------------- lemmas
@@ -284,6 +349,26 @@ impl Engine {
         self.failed
     }
 
+    /// The records of the payloads submitted, in epoch order.
+    pub closed spec fn recs(&self) -> Seq<RecordV> {
+        self.recs@
+    }
+
+    /// The disk the log writer's completions leave, from its start disk.
+    pub open spec fn wdisk(&self) -> DiskM {
+        disk_of(self.writer().d0(), self.writer().trace())
+    }
+
+    /// The log lane's outstanding IO command, if any: the one `log_done`
+    /// completes.
+    pub closed spec fn log_owed(&self) -> Option<IoV> {
+        if self.lane is Io && !self.failed {
+            self.w.owed()
+        } else {
+            None
+        }
+    }
+
     /// The cut of the checkpoint run in progress, once the log rotated:
     /// generation and boundary.
     pub closed spec fn cut(&self) -> Option<(u64, u64)> {
@@ -312,6 +397,7 @@ impl Engine {
         &&& self.co.e0() == self.w.e0()
         &&& self.co.g0() == self.w.g0()
         &&& frs(self.w.trace()).is_prefix_of(co_frs(self.co.trace()))
+        &&& pays_rec(self.co.e0(), subs(self.co.trace()), self.recs@)
         &&& reqs_cut(self.ck.trace(), self.co.trace())
         &&& match self.kphase {
             KPhase::Idle => !self.failed ==> sealed(self.co.trace()) is None,
@@ -391,6 +477,7 @@ impl Engine {
             self.committer().g0() == self.writer().g0(),
             self.has_failed() == failed(self.writer().trace()),
             !self.has_failed() ==> self.aligned(),
+            pays_rec(self.writer().e0(), subs(self.committer().trace()), self.recs()),
             ({
                 let f = frs(self.writer().trace());
                 let ct = self.committer().trace();
@@ -675,6 +762,7 @@ impl Engine {
             e.committer().g0() == w.g0(),
             w.d0() == ck.d0() && logs_fresh(w.d0(), w.g0()) && ckpts_fresh(w.d0(), ck.sb0().ckpt_id)
                 ==> e.fresh_start(),
+            e.wdisk() == w.d0(),
     {
         let co = Committer::new(w.epoch(), w.gen());
         let mut e = Engine {
@@ -693,6 +781,7 @@ impl Engine {
             log_bytes: 0,
             wbytes: 0,
             ckpt_bytes,
+            recs: Ghost(Seq::empty()),
         };
         proof {
             lemma_pre_refl(Seq::<(u64, u64, Seq<u8>)>::empty());
@@ -727,6 +816,7 @@ impl Engine {
             final(self).co == old(self).co,
             final(self).kphase == old(self).kphase,
             r == LCmd::Fail(WFail::Protocol),
+            final(self).wdisk() == old(self).wdisk(),
     {
         let ghost s0 = *self;
         self.w.poison();
@@ -753,6 +843,10 @@ impl Engine {
             subs(final(self).co.trace()) == subs(old(self).co.trace()),
             nsent(final(self).co.trace()) == nsent(old(self).co.trace()),
             r is Idle ==> !final(self).failed && final(self).lane is Ready,
+            final(self).wdisk() == old(self).wdisk(),
+            r is Io ==> final(self).log_owed() == Some(r->Io_0@),
+            r matches LCmd::Ack(a) ==> final(self).writer().trace().len() > 0 && final(self).writer().trace().last()
+                == Fact::Ack(a),
     {
         let ghost s0 = *self;
         proof {
@@ -841,6 +935,10 @@ impl Engine {
             final(self).extends(*old(self)),
             r is Io ==> final(self).w.owed() == Some(r->Io_0@),
             final(self).ck == old(self).ck,
+            final(self).wdisk() == old(self).wdisk(),
+            r is Io ==> final(self).log_owed() == Some(r->Io_0@),
+            r matches LCmd::Ack(a) ==> final(self).writer().trace().len() > 0 && final(self).writer().trace().last()
+                == Fact::Ack(a),
     {
         let ghost s0 = *self;
         proof {
@@ -852,6 +950,7 @@ impl Engine {
                 !self.failed,
                 self.extends(*old(self)),
                 self.ck == old(self).ck,
+                self.wdisk() == old(self).wdisk(),
             decreases subs(self.co.trace()).len() - nsent(self.co.trace()),
         {
             let ghost s1 = *self;
@@ -938,6 +1037,10 @@ impl Engine {
             final(self).extends(*old(self)),
             r is Io ==> final(self).writer().owed() == Some(r->Io_0@),
             final(self).checkpointer().owed() == old(self).checkpointer().owed(),
+            final(self).wdisk() == old(self).wdisk(),
+            r is Io ==> final(self).log_owed() == Some(r->Io_0@),
+            r matches LCmd::Ack(a) ==> final(self).writer().trace().len() > 0 && final(self).writer().trace().last()
+                == Fact::Ack(a),
     {
         let ghost s0 = *self;
         proof {
@@ -983,6 +1086,19 @@ impl Engine {
             final(self).extends(*old(self)),
             c is Io ==> final(self).writer().owed() == Some(c->Io_0@),
             final(self).checkpointer().owed() == old(self).checkpointer().owed(),
+            old(self).log_owed() matches Some(io) ==> final(self).wdisk() == io_effect(
+                old(self).wdisk(),
+                io,
+                if r is Ok {
+                    ResV::Ok
+                } else {
+                    ResV::Err
+                },
+            ),
+            old(self).log_owed() is None ==> final(self).wdisk() == old(self).wdisk(),
+            c is Io ==> final(self).log_owed() == Some(c->Io_0@),
+            c matches LCmd::Ack(a) ==> final(self).writer().trace().len() > 0 && final(self).writer().trace().last()
+                == Fact::Ack(a),
     {
         let ghost s0 = *self;
         proof {
@@ -1027,10 +1143,10 @@ impl Engine {
         }
     }
 
-    /// The commit lane: the payload of epoch `e`, which must be the next
-    /// one (`submitted() + 1`). False if the engine failed or `e` is not
-    /// the next epoch (nothing changes).
-    pub fn submit(&mut self, e: u64, payload: Vec<u8>) -> (ok: bool)
+    /// The commit lane: payload `p`, whose epoch must be the next one
+    /// (`submitted() + 1`). False if the engine failed or the epoch is not
+    /// the next one (nothing changes).
+    pub fn submit(&mut self, p: Payload) -> (ok: bool)
         requires
             old(self).inv(),
         ensures
@@ -1039,8 +1155,11 @@ impl Engine {
             final(self).writer().owed() == old(self).writer().owed(),
             final(self).checkpointer().owed() == old(self).checkpointer().owed(),
             ok ==> final(self).committer().trace() == old(self).committer().trace().push(
-                CoFact::Submit(e, payload@),
+                CoFact::Submit(p.rec().0, enc_record(p.rec())),
             ),
+            ok ==> final(self).recs() == old(self).recs().push(p.rec()),
+            !ok ==> final(self).recs() == old(self).recs(),
+            final(self).writer() == old(self).writer(),
     {
         let ghost s0 = *self;
         proof {
@@ -1049,12 +1168,33 @@ impl Engine {
         if self.failed {
             return false;
         }
+        let ghost r = p.rec();
+        let (e, payload) = p.into_parts();
         let ghost t = self.co.trace();
+        let ghost hr = self.recs@;
         let ok = self.co.submit(e, payload);
+        if ok {
+            self.recs = Ghost(hr.push(r));
+        }
         proof {
-            lemma_co_push(self.co.g0(), t, CoFact::Submit(e, payload@));
-            lemma_pre_push(t, CoFact::Submit(e, payload@));
-            lemma_reqs_push(self.ck.trace(), t, CoFact::Submit(e, payload@));
+            let x = CoFact::Submit(e, payload@);
+            lemma_co_push(self.co.g0(), t, x);
+            lemma_pre_push(t, x);
+            lemma_reqs_push(self.ck.trace(), t, x);
+            if ok {
+                let ps = subs(self.co.trace());
+                assert(ps == subs(t).push(payload@));
+                assert forall|i: int| 0 <= i < hr.len() + 1 implies {
+                    &&& ps[i] == enc_record(#[trigger] hr.push(r)[i])
+                    &&& record_encodable(hr.push(r)[i])
+                    &&& hr.push(r)[i].0 == self.co.e0() + i + 1
+                } by {
+                    if i < hr.len() {
+                        assert(ps[i] == subs(t)[i]);
+                        assert(hr.push(r)[i] == hr[i]);
+                    }
+                }
+            }
         }
         ok
     }
@@ -1260,8 +1400,9 @@ impl Engine {
         r
     }
 
-    /// The image for the `Image(g, b)` request is built: `blocks` blocks.
-    pub fn ck_image(&mut self, image: Vec<u8>, blocks: u64) -> (c: KCmd)
+    /// The image for the `Image(g, b)` request is built (checkpoint `g`,
+    /// epoch `b`).
+    pub fn ck_image(&mut self, image: CkptImage) -> (c: KCmd)
         requires
             old(self).inv(),
         ensures
@@ -1276,8 +1417,8 @@ impl Engine {
                         id: final(self).cut()->Some_0.0,
                         epoch: final(self).cut()->Some_0.1,
                         log_gen: final(self).cut()->Some_0.0,
-                        image: image@,
-                        blocks,
+                        image: image.bytes(),
+                        blocks: image.blocks(),
                     },
                 )
             },
@@ -1293,8 +1434,7 @@ impl Engine {
             self.kphase = KPhase::Idle;
             return KCmd::Fail(self.runs, KFail::Stopped);
         }
-        let ghost img = image@;
-        let c = self.ck.start(self.cut_gen, self.cut_epoch, self.cut_gen, image, blocks);
+        let c = self.ck.start(self.cut_gen, self.cut_epoch, self.cut_gen, image);
         let ghost s1 = *self;
         proof {
             lemma_pre_refl(s0.w.trace());

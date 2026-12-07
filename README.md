@@ -7,8 +7,10 @@ against specifications: the storage interface and B+tree, OCC validation
 and the serializability theorem, the log and checkpoint codecs and the
 durability state machines, and expression, scan, join and aggregation
 evaluation. Most contracts say what holds when a call succeeds, not that
-it succeeds. The end-to-end durability theorem is not finished, and the
-glue that binds SQL, plans queries and drives the machines is unverified.
+it succeeds. The durability theorem is proven over a disk model, for
+every run of the engine machine and every crash image, to the records
+that recovery hands out. The glue that binds SQL, plans queries, drives
+the machines and rebuilds the state from those records is unverified.
 DESIGN.md says which top-level theorems are stated in Verus, and its trust
 ledger lists everything not proven.
 
@@ -34,7 +36,7 @@ fails when it differs.
 <!-- theorems: generated from checks/hypotheses.txt; `cargo xtask lint` prints it -->
 | Top-level theorem | Stated in Verus as | Hypotheses proven | checked at run time | argued or tested | open |
 |---|---|---|---|---|---|
-| Durability | `theorem_durable` | 2 | 0 | 7 | 0 |
+| Durability | `theorem_durable` | 2 | 0 | 5 | 0 |
 | Serializability | `theorem_serializable` | 2 | 0 | 2 | 0 |
 | Query results | not yet: a theorem per kernel; binding, planning and their composition are glue | 2 | 1 | 4 | 0 |
 | Resources | not yet: a theorem per kernel (the spec result or `OutOfMemory`); the bound itself is open | 0 | 0 | 3 | 1 |

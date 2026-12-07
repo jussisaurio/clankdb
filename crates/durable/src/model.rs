@@ -395,6 +395,110 @@ pub proof fn lemma_prefix_push(a: Seq<Fact>, x: Fact)
     assert(a =~= a.push(x).subrange(0, a.len() as int));
 }
 
+/// The completions of `t`, in order: all of `t` that `disk_of` reads.
+pub open spec fn dones(t: Seq<Fact>) -> Seq<Fact>
+    decreases t.len(),
+{
+    if t.len() == 0 {
+        Seq::empty()
+    } else {
+        let s = dones(t.drop_last());
+        if t.last() is Done {
+            s.push(t.last())
+        } else {
+            s
+        }
+    }
+}
+
+pub broadcast proof fn lemma_dones_push(t: Seq<Fact>, x: Fact)
+    ensures
+        #[trigger] dones(t.push(x)) == if x is Done {
+            dones(t).push(x)
+        } else {
+            dones(t)
+        },
+{
+    assert(t.push(x).drop_last() =~= t);
+}
+
+/// The disk a trace leaves depends only on its completions.
+pub proof fn lemma_dones_disk(d0: DiskM, t: Seq<Fact>)
+    ensures
+        disk_of(d0, t) == disk_of(d0, dones(t)),
+    decreases t.len(),
+{
+    if t.len() > 0 {
+        let s = t.drop_last();
+        lemma_dones_disk(d0, s);
+        assert(s.push(t.last()) =~= t);
+        lemma_dones_push(s, t.last());
+        lemma_disk_push(d0, dones(s), t.last());
+    }
+}
+
+pub proof fn lemma_dones_grows(s: Seq<Fact>, t: Seq<Fact>)
+    requires
+        grows(s, t),
+    ensures
+        grows(dones(s), dones(t)),
+    decreases t.len(),
+{
+    if s.len() < t.len() {
+        let u = t.drop_last();
+        lemma_dones_grows(s, u);
+        assert(u.push(t.last()) =~= t);
+        lemma_dones_push(u, t.last());
+    } else {
+        assert(s =~= t);
+    }
+}
+
+/// Trace `t` extends `s` by the completions `n` (and other facts): the
+/// disk advances by them, and the results in `t` are truthful if those in
+/// `s` and `n` are (`n` holds at most one completion).
+pub proof fn lemma_dones_ext(d0: DiskM, s: Seq<Fact>, t: Seq<Fact>, n: Seq<Fact>)
+    requires
+        grows(s, t),
+        dones(t) == dones(s) + n,
+        n.len() <= 1,
+    ensures
+        disk_of(d0, t) == disk_of(d0, dones(s) + n),
+        n.len() == 1 ==> disk_of(d0, t) == (match n[0] {
+            Fact::Done(io, r) => io_effect(disk_of(d0, s), io, r),
+            _ => disk_of(d0, s),
+        }),
+        n.len() == 0 ==> disk_of(d0, t) == disk_of(d0, s),
+        every(s, tq(d0)) && (n.len() == 1 ==> truthful(disk_of(d0, s), n[0])) ==> every(t, tq(d0)),
+{
+    lemma_dones_disk(d0, s);
+    lemma_dones_disk(d0, t);
+    if n.len() == 0 {
+        assert(dones(s) + n =~= dones(s));
+    } else {
+        assert(dones(s) + n =~= dones(s).push(n[0]));
+        lemma_disk_push(d0, dones(s), n[0]);
+    }
+    if every(s, tq(d0)) && (n.len() == 1 ==> truthful(disk_of(d0, s), n[0])) {
+        assert forall|i: int| 0 <= i < t.len() implies #[trigger] tq(d0)(t.take(i), t[i]) by {
+            if i < s.len() {
+                assert(t.take(i) =~= s.take(i));
+                assert(tq(d0)(s.take(i), s[i]));
+            } else if t[i] is Done {
+                let u = t.take(i);
+                let v = t.take(i + 1);
+                lemma_dones_grows(s, u);
+                lemma_dones_grows(v, t);
+                assert(u.push(t[i]) =~= v);
+                lemma_dones_push(u, t[i]);
+                assert(dones(u) =~= dones(s));
+                assert(t[i] == dones(v)[dones(s).len() as int]);
+                lemma_dones_disk(d0, u);
+            }
+        }
+    }
+}
+
 pub open spec fn is_failure(x: Fact) -> bool {
     match x {
         Fact::Done(_, ResV::Err) => true,

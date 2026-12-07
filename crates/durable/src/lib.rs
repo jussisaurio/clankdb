@@ -21,6 +21,8 @@
 //!   files, so each keeps the other's start condition on one disk.
 //! * [`restart`]: recovery on a disk a crash left (Theorem 1,
 //!   `restart::theorem_durable`).
+//! * [`witness`]: a run that meets every hypothesis of Theorem 1, driven
+//!   against an in-memory disk.
 //!
 //! Every machine keeps a ghost trace of what it emitted and what it was told
 //! (`model::Fact`). The safety properties are stated over that trace and
@@ -34,6 +36,7 @@ pub mod engine;
 pub mod model;
 pub mod recovery;
 pub mod restart;
+pub mod witness;
 pub mod writer;
 
 pub use model::{FileId, Io};

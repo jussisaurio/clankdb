@@ -364,18 +364,6 @@ pub proof fn theorem_restart(c: DiskM, sb: Superblock, t_gen: int, t: Seq<Fact>)
 
 // ------------------------------------------------------------- the engine's logs
 
-/// The payloads `ps` submitted from epoch `e0 + 1` on encode the records
-/// `hr`, one each, in epoch order.
-pub open spec fn pays_rec(e0: u64, ps: Seq<Seq<u8>>, hr: Seq<RecordV>) -> bool {
-    &&& hr.len() == ps.len()
-    &&& forall|i: int|
-        0 <= i < hr.len() ==> {
-            &&& ps[i] == enc_record(#[trigger] hr[i])
-            &&& record_encodable(hr[i])
-            &&& hr[i].0 == e0 + i + 1
-        }
-}
-
 /// The frames of a prefix are a prefix of the frames.
 proof fn lemma_frs_prefix(s: Seq<Fact>, t: Seq<Fact>)
     requires
@@ -1239,21 +1227,20 @@ proof fn lemma_plan_b(
 
 /// THE DURABILITY THEOREM (Theorem 1, to the records replayed). Recovery
 /// `t1` from any disk `a` recovered to the start of engine `en`; `en` ran,
-/// the payloads it was submitted encoding records `hr` (`pays_rec`) and
-/// each checkpoint it requested with an image that agrees with the request
-/// (`imgs_ok`); the power failed after the completions `it` (as in
-/// `Engine::lemma_lift`), leaving crash image `c` (`crash_disk`); recovery
-/// `t2` runs on `c` with truthful results. Then `t2` fails only for a
-/// reason the disk does not cause (`env_fail`), and if it recovers, to
-/// epoch `e`, every epoch `en` published or acknowledged is at most `e`,
-/// and `t2` handed out for replay what `t1` did, then `hr` through `e`;
-/// or the image of a checkpoint `en` requested, then `hr` from its epoch
-/// through `e`.
+/// the payloads it was submitted carrying records `hr` (`Engine::recs`,
+/// `Payload`) and each checkpoint it requested carrying an image that
+/// agrees with the request (`CkptImage`); the power failed after the
+/// completions `it` (as in `Engine::lemma_lift`), leaving crash image `c`
+/// (`crash_disk`); recovery `t2` runs on `c` with truthful results. Then
+/// `t2` fails only for a reason the disk does not cause (`env_fail`), and
+/// if it recovers, to epoch `e`, every epoch `en` published or
+/// acknowledged is at most `e`, and `t2` handed out for replay what `t1`
+/// did, then `hr` through `e`; or the image of a checkpoint `en`
+/// requested, then `hr` from its epoch through `e`.
 pub proof fn theorem_durable(
     a: DiskM,
     t1: Seq<Fact>,
     en: Engine,
-    hr: Seq<RecordV>,
     it: Seq<(bool, Fact)>,
     rw: ResV,
     rc: ResV,
@@ -1268,8 +1255,6 @@ pub proof fn theorem_durable(
         en.writer().d0() == disk_of(a, t1),
         en.checkpointer().d0() == disk_of(a, t1),
         en.inv(),
-        pays_rec(en.writer().e0(), subs(en.committer().trace()), hr),
-        imgs_ok(en.checkpointer().trace()),
         side(it, true).is_prefix_of(with_owed(en.writer().trace(), en.writer().owed(), rw)),
         side(it, false).is_prefix_of(with_owed(en.checkpointer().trace(), en.checkpointer().owed(), rc)),
         crash_disk(disk_of(disk_of(a, t1), crate::compose::real(it)), c),
@@ -1280,6 +1265,7 @@ pub proof fn theorem_durable(
         t2.len() > 0 ==> (t2.last() matches Fact::Recovered(p, _, e) ==> {
             let e0 = en.writer().e0();
             let ct = en.checkpointer().trace();
+            let hr = en.recs();
             &&& e0 <= e <= e0 + hr.len()
             &&& forall|k: int| 0 <= k < side(it, true).len() ==> ack_le(#[trigger] side(it, true)[k], e as int)
             &&& {
@@ -1302,6 +1288,9 @@ pub proof fn theorem_durable(
     let ct = ck.trace();
     let wt = side(it, true);
     let mf = FileId::Manifest;
+    let hr = en.recs();
+    en.lemma_safe();
+    lemma_imgs_ok(sb0, d0, ct);
     assert(crash_run(a, t1, en, hr, it, rw, rc, c));
     lemma_setup(a, t1, en, hr, it, rw, rc, c);
     en.lemma_crash_ck(it, rw, rc, c);

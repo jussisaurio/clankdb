@@ -1076,6 +1076,7 @@ pub fn frame_record_checked(gen: u64, first_block: u64, payload: &[u8], out: &mu
     ensures
         r matches Some(n) ==> {
             &&& n == nblocks(payload@.len())
+            &&& first_block + n <= u64::MAX
             &&& final(out)@ == old(out)@ + flatten(frame(gen, first_block as nat, payload@))
         },
         r is None ==> final(out)@ == old(out)@,

@@ -616,6 +616,7 @@ impl Committer {
             final(self).e0() == old(self).e0(),
             final(self).g0() == old(self).g0(),
             ok ==> final(self).trace() == old(self).trace().push(CoFact::Submit(e, payload@)),
+            ok ==> e == old(self).e0() + subs(old(self).trace()).len() + 1,
             !ok ==> final(self).trace() == old(self).trace(),
     {
         if self.sub == u64::MAX || e != self.sub + 1 {

@@ -16,15 +16,6 @@ unverified; this file lists what to do about it.
 
 ## Now
 
-- **End-to-end durability theorem (P6).** Over `DiskM`: in every crash
-  image of every trace of `engine::Engine`, recovery returns a prefix of
-  the commit history that holds every acknowledged epoch. Stated and
-  proven to the records replayed (`theorem_durable`). Open: its
-  hypotheses on what the glue hands the engine, `pays_rec` and `imgs_ok`
-  (verified `Payload` and `CkptImage` types will discharge them).
-  Owner: durability agent.
-  Done when: Theorem 1 in DESIGN.md has no open part except the stated
-  environment assumptions.
 - **Vectorized execution.** Scans, filters, expressions and aggregation
   work on typed column batches taken from the PAX leaves, with selection
   vectors, instead of a `Value` per row: today each expression tree is
@@ -56,7 +47,6 @@ unverified; this file lists what to do about it.
   synced log length when the block was written catches a bad block before
   the last synced batch at no cost. The last batch needs a mark written
   after its sync, or a trust line.
-  After: End-to-end durability theorem (P6), which changes recovery.
   Done when: `corrupt_synced_log_record_is_not_cut` runs by default, the
   simulator corrupts reads of every log, and Corrupt reads in DESIGN.md
   lists no silent loss that a trust line does not state.
@@ -67,7 +57,6 @@ unverified; this file lists what to do about it.
   open fails with "checkpoint missing". One fix: recovery writes the
   superblock it took, with the next sequence number, before it removes a
   file, so that the bad slot is overwritten.
-  After: End-to-end durability theorem (P6), which changes recovery.
   Done when: `manifest_rollback_keeps_the_newer_checkpoint` runs by
   default, and the simulator no longer accepts a database that cannot be
   opened after a rollback.
@@ -76,8 +65,6 @@ unverified; this file lists what to do about it.
   and does not load or replay the data. A page is reused only after a newer
   checkpoint is durable and no open snapshot reads it. Inner nodes move
   into pages too; the page file stops being only a cache.
-  After: End-to-end durability theorem (P6), which proves the checkpoint
-  and recovery machines that this item changes.
   Done when: reopen time does not grow with the data (a test), a scan of
   a table larger than the buffer pool keeps a bounded number of leaves in
   memory (a test counts them), and the crash tests pass with a buffer pool
@@ -89,12 +76,12 @@ unverified; this file lists what to do about it.
   answers a failed engine hands out), and that while a ticket is open, its
   owner's next call is not `Idle` and a ranking measure decreases with
   each call. With fair lanes, every caller is answered. The glue only
-  delivers the answers the engine returns.
-  After: End-to-end durability theorem (P6), which changes `engine.rs`.
-  Done when: the two lemmas are proven, each line of `checks/waits.txt`
-  names the ticket and lemma that answer it, and the trust ledger's
-  liveness entry lists only scheduling fairness, I/O calls that return,
-  and the wait loops in `commit.rs`.
+  delivers the answers the engine returns. Also prove that a recovery run
+  ends (a ranking measure on the recovery machine).
+  Done when: the two lemmas and the recovery measure are proven, each
+  line of `checks/waits.txt` names the ticket and lemma that answer it,
+  and the trust ledger's liveness entry lists only scheduling fairness,
+  I/O calls that return, and the wait loops in `commit.rs`.
 - **Point lookups at scale.** A prepared point lookup on one thread falls
   from 1.23M per second at 1M rows to 639K at 20M rows (one run on a
   loaded machine): cache misses probably dominate. Wider inner nodes, a faster search in a leaf, prefetching for
@@ -195,13 +182,14 @@ unverified; this file lists what to do about it.
   under `Full` could leave.
 - **Witnesses for the theorems.** For each top-level theorem, a lemma that
   its hypotheses hold for some nontrivial input, so that no theorem is
-  vacuously true.
+  vacuously true. Durability (`witness::witness_durable`) and
+  Serializability (`witness_serializable`) have one.
 - **One value order.** Prove that `val_cmp` and `val_lt` define the same
   order (today they are linked only for equality).
 - **Machine size bounds.** The engine machine buffers at most a configured
   number of bytes (the writer applies backpressure to commits), and
   recovery replays a log of any size in bounded memory (a chunked
-  `recover`). Needs the End-to-end durability theorem (P6) first.
+  `recover`).
   Done when: both bounds are proven, and a test recovers a log larger than
   the bound.
 - **Pool budget in bytes.** The buffer pool counts leaves

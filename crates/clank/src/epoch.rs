@@ -5,7 +5,7 @@
 //! one epoch record (DML merged per table by the verified `coalesce`, DDL a
 //! barrier) and the next head state. The record is kept in parts, which the
 //! verified `parts_valid` checks (replay's `into_parts` gives back exactly
-//! these parts), the verified `encode_parts` encodes and `apply_parts`
+//! these parts), the verified `Payload::encode` encodes and `apply_parts`
 //! applies without copying the rows. Nothing here does I/O or blocks: the
 //! commit lane (`commit.rs`) submits the record to the engine machine and
 //! sends the replies.
@@ -15,9 +15,10 @@
 use crate::commit::{Ack, CommitJob, Ddl};
 use crate::error::Error;
 use crate::state::{apply_parts, DbState};
+use clank_durable::engine::Payload;
 use clank_spec::KeyOp;
 use clank_txn::{coalesce_checked, validate_batch, CommitRequest, History};
-use clank_wal::{encode_parts, parts_valid, LogOp, RecordPart};
+use clank_wal::{parts_valid, LogOp, RecordPart};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
@@ -25,7 +26,7 @@ use std::sync::Arc;
 pub struct Epoch {
     pub epoch: u64,
     /// The encoded epoch record.
-    pub payload: Vec<u8>,
+    pub payload: Payload,
     /// The head state after the epoch.
     pub state: Arc<DbState>,
     /// The committed transactions' replies, owed the epoch once durable.
@@ -153,17 +154,14 @@ impl EpochBuilder {
             })
         });
         // A guess at the size, so that the buffer rarely grows.
-        let mut payload = Vec::with_capacity(n.saturating_mul(96));
+        let cap = n.saturating_mul(96);
         let mut next = (*self.head).clone();
-        let applied = if n < PAR_OPS {
-            encode_parts(epoch, &parts, &mut payload);
-            apply_parts(&mut next, &parts)
+        let (applied, payload) = if n < PAR_OPS {
+            let payload = Payload::encode(epoch, &parts, cap);
+            (apply_parts(&mut next, &parts), payload)
         } else {
             // The encoding and the application only read the parts.
-            rayon::in_place_scope(|s| {
-                s.spawn(|_| encode_parts(epoch, &parts, &mut payload));
-                apply_parts(&mut next, &parts)
-            })
+            rayon::join(|| apply_parts(&mut next, &parts), || Payload::encode(epoch, &parts, cap))
         };
         if let Err(e) = applied {
             return Built { epoch: None, conflicts, failed: Some((e, acks)), spent: Vec::new() };

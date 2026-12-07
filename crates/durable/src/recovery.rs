@@ -37,6 +37,8 @@ use vstd::slice::*;
 
 verus! {
 
+broadcast use lemma_dones_push;
+
 pub enum RFail {
     Io,
     /// The manifest is missing or holds no valid superblock, but log or
@@ -912,6 +914,16 @@ impl Recovery {
         }
     }
 
+    /// The outstanding IO command, if any: issued, its completion not yet
+    /// recorded.
+    pub closed spec fn owed(&self) -> Option<IoV> {
+        if self.io_phase() {
+            Some(self.pio())
+        } else {
+            None
+        }
+    }
+
     /// A command is outstanding.
     closed spec fn io_phase(&self) -> bool {
         !(self.phase is Start || self.phase is Apply || self.phase is Gc || self.phase is Done
@@ -1053,6 +1065,7 @@ impl Recovery {
     pub closed spec fn inv(&self) -> bool {
         let t = self.trace@;
         &&& every(t, rq(self.d0@))
+        &&& (t.len() > 0 && t.last() is Issue ==> self.io_phase())
         &&& match self.phase {
             RPhase::Start => t.len() == 0,
             RPhase::Failed => failed(t),
@@ -1076,6 +1089,17 @@ impl Recovery {
             r.inv(),
             r.trace() == Seq::<Fact>::empty(),
     {
+        Self::start_from(Ghost(arbitrary()))
+    }
+
+    /// Start recovery on directory `d0`, a ghost: a proof that runs
+    /// recovery on a disk it knows names it.
+    pub fn start_from(d0: Ghost<DiskM>) -> (r: Self)
+        ensures
+            r.inv(),
+            r.trace() == Seq::<Fact>::empty(),
+            r.d0() == d0@,
+    {
         Recovery {
             phase: RPhase::Start,
             names: Vec::new(),
@@ -1087,7 +1111,7 @@ impl Recovery {
             dead: Vec::new(),
             idx: 0,
             trace: Ghost(Seq::empty()),
-            d0: Ghost(arbitrary()),
+            d0,
             bytes: Ghost(Seq::empty()),
             nb: Ghost(0),
         }
@@ -1178,6 +1202,7 @@ impl Recovery {
             grows(old(self).trace@, final(self).trace@),
             final(self).d0 == old(self).d0,
             r_cmd_ok(final(self).d0@, final(self).trace@, c),
+            final(self).trace@ == old(self).trace@.push(Fact::Fail),
     {
         let ghost t0 = self.trace@;
         proof {
@@ -1201,6 +1226,7 @@ impl Recovery {
             grows(old(self).trace@, final(self).trace@),
             final(self).d0 == old(self).d0,
             r_cmd_ok(final(self).d0@, final(self).trace@, c),
+            dones(final(self).trace@) == dones(old(self).trace@).push(Fact::Done(old(self).pio(), r@)),
     {
         self.record(r);
         self.fail(why)
@@ -1217,6 +1243,9 @@ impl Recovery {
             old(self).trace().is_prefix_of(final(self).trace()),
             final(self).d0() == old(self).d0(),
             r_cmd_ok(final(self).d0(), final(self).trace(), c),
+            grows(old(self).trace(), final(self).trace()),
+            dones(final(self).trace()) == dones(old(self).trace()),
+            c is Io ==> final(self).owed() == Some(c->Io_0@),
     {
         let ghost t00 = self.trace@;
         let c = match self.phase {
@@ -1235,8 +1264,18 @@ impl Recovery {
         };
         proof {
             lemma_grows_prefix(t00, self.trace@);
+            self.lemma_owed_cmd(c);
         }
         c
+    }
+
+    proof fn lemma_owed_cmd(&self, c: RCmd)
+        requires
+            self.inv(),
+            r_cmd_ok(self.d0@, self.trace@, c),
+        ensures
+            c is Io ==> self.owed() == Some(c->Io_0@),
+    {
     }
 
     /// The outstanding command completed with `r`.
@@ -1248,6 +1287,12 @@ impl Recovery {
             old(self).trace().is_prefix_of(final(self).trace()),
             final(self).d0() == old(self).d0(),
             r_cmd_ok(final(self).d0(), final(self).trace(), c),
+            grows(old(self).trace(), final(self).trace()),
+            dones(final(self).trace()) == dones(old(self).trace()) + match old(self).owed() {
+                Some(io) => seq![Fact::Done(io, r@)],
+                None => Seq::<Fact>::empty(),
+            },
+            c is Io ==> final(self).owed() == Some(c->Io_0@),
     {
         let ghost t00 = self.trace@;
         let c = match self.phase {
@@ -1275,6 +1320,7 @@ impl Recovery {
         };
         proof {
             lemma_grows_prefix(t00, self.trace@);
+            self.lemma_owed_cmd(c);
         }
         c
     }
@@ -1346,6 +1392,7 @@ impl Recovery {
             grows(old(self).trace@, final(self).trace@),
             final(self).d0 == old(self).d0,
             r_cmd_ok(final(self).d0@, final(self).trace@, c),
+            dones(final(self).trace@) == dones(old(self).trace@).push(Fact::Done(old(self).pio(), r@)),
     {
         let ghost rv = r@;
         match r {
@@ -1371,6 +1418,7 @@ impl Recovery {
             grows(old(self).trace@, final(self).trace@),
             final(self).d0 == old(self).d0,
             r_cmd_ok(final(self).d0@, final(self).trace@, c),
+            dones(final(self).trace@) == dones(old(self).trace@).push(Fact::Done(old(self).pio(), r@)),
     {
         let ghost rv = r@;
         match r {
@@ -1410,6 +1458,7 @@ impl Recovery {
             grows(old(self).trace@, final(self).trace@),
             final(self).d0 == old(self).d0,
             r_cmd_ok(final(self).d0@, final(self).trace@, c),
+            dones(final(self).trace@) == dones(old(self).trace@).push(Fact::Done(old(self).pio(), r@)),
     {
         let ghost rv = r@;
         let mf = FileId::Manifest;
@@ -1478,6 +1527,7 @@ impl Recovery {
             grows(old(self).trace@, final(self).trace@),
             final(self).d0 == old(self).d0,
             r_cmd_ok(final(self).d0@, final(self).trace@, c),
+            dones(final(self).trace@) == dones(old(self).trace@).push(Fact::Done(old(self).pio(), r@)),
     {
         let ghost rv = r@;
         let mf = FileId::Manifest;
@@ -1542,6 +1592,7 @@ impl Recovery {
             grows(old(self).trace@, final(self).trace@),
             final(self).d0 == old(self).d0,
             r_cmd_ok(final(self).d0@, final(self).trace@, c),
+            dones(final(self).trace@) == dones(old(self).trace@),
     {
         let ghost t0 = self.trace@;
         let ghost x = Fact::Picked(self.sb);
@@ -1581,6 +1632,7 @@ impl Recovery {
             grows(old(self).trace@, final(self).trace@),
             final(self).d0 == old(self).d0,
             r_cmd_ok(final(self).d0@, final(self).trace@, c),
+            dones(final(self).trace@) == dones(old(self).trace@).push(Fact::Done(old(self).pio(), r@)),
     {
         let ghost rv = r@;
         let id = self.sb.ckpt_id;
@@ -1665,6 +1717,7 @@ impl Recovery {
             grows(old(self).trace@, final(self).trace@),
             final(self).d0 == old(self).d0,
             r_cmd_ok(final(self).d0@, final(self).trace@, c),
+            dones(final(self).trace@) == dones(old(self).trace@),
     {
         let g = self.gen;
         if has_file(&self.names, FileId::Log(g)) {
@@ -1689,6 +1742,7 @@ impl Recovery {
             grows(old(self).trace@, final(self).trace@),
             final(self).d0 == old(self).d0,
             r_cmd_ok(final(self).d0@, final(self).trace@, c),
+            dones(final(self).trace@) == dones(old(self).trace@).push(Fact::Done(old(self).pio(), r@)),
     {
         let ghost rv = r@;
         let g = self.gen;
@@ -1788,6 +1842,7 @@ impl Recovery {
             grows(old(self).trace@, final(self).trace@),
             final(self).d0 == old(self).d0,
             r_cmd_ok(final(self).d0@, final(self).trace@, c),
+            dones(final(self).trace@) == dones(old(self).trace@).push(Fact::Done(old(self).pio(), r@)),
     {
         let ghost rv = r@;
         let g = self.gen;
@@ -1835,6 +1890,7 @@ impl Recovery {
             grows(old(self).trace@, final(self).trace@),
             final(self).d0 == old(self).d0,
             r_cmd_ok(final(self).d0@, final(self).trace@, c),
+            dones(final(self).trace@) == dones(old(self).trace@),
     {
         let dead = dead_files(&self.sb, &self.names);
         if !dead.is_empty() {
@@ -1871,6 +1927,7 @@ impl Recovery {
             grows(old(self).trace@, final(self).trace@),
             final(self).d0 == old(self).d0,
             r_cmd_ok(final(self).d0@, final(self).trace@, c),
+            dones(final(self).trace@) == dones(old(self).trace@).push(Fact::Done(old(self).pio(), r@)),
     {
         let ghost rv = r@;
         let ghost d0 = disk_of(self.d0@, self.trace@);
@@ -1952,6 +2009,7 @@ impl Recovery {
             grows(old(self).trace@, final(self).trace@),
             final(self).d0 == old(self).d0,
             r_cmd_ok(final(self).d0@, final(self).trace@, c),
+            dones(final(self).trace@) == dones(old(self).trace@),
     {
         let ghost t0 = self.trace@;
         let ghost x = Fact::Recovered(self.sb, self.gen, self.epoch);

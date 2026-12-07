@@ -18,13 +18,13 @@ use crate::error::{Error, Result};
 use crate::pages::PAGE_FILE;
 use crate::state::{apply_log_ops, DbState};
 use crate::vfs::{VFile, Vfs};
-use clank_durable::ckpt::Checkpointer;
+use clank_durable::ckpt::{Checkpointer, CkptImage};
 use clank_durable::model::Res;
 use clank_durable::recovery::{RCmd, RFail, Recovery};
 use clank_durable::writer::LogWriter;
 use clank_durable::{FileId, Io};
 use clank_spec::{TableDef, Value};
-use clank_wal::{encode_record, frame_record_checked, EpochRecord, LogOp};
+use clank_wal::LogOp;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -295,22 +295,13 @@ pub fn open_and_recover(vfs: &Arc<dyn Vfs>, mut state: DbState, sim: bool) -> Re
 const CKPT_CHUNK: usize = 4096;
 
 /// Serialize `state` as checkpoint `id` (framed with generation `id`).
-/// Returns the file image and its block count.
-pub fn checkpoint_image(state: &DbState, id: u64) -> Result<(Vec<u8>, u64)> {
-    let mut out = Vec::new();
-    let mut blocks = 0u64;
-    let mut payload = Vec::new();
-    let mut emit = |ops: Vec<LogOp>, out: &mut Vec<u8>, blocks: &mut u64| -> Result<()> {
-        payload.clear();
-        encode_record(&EpochRecord { epoch: state.epoch, ops }, &mut payload);
-        // Refused only past `u64::MAX` blocks, so the sum cannot overflow.
-        let n = frame_record_checked(id, *blocks, &payload, out)
-            .ok_or_else(|| Error::Io("checkpoint image too large".into()))?;
-        *blocks += n;
-        Ok(())
+pub fn checkpoint_image(state: &DbState, id: u64) -> Result<CkptImage> {
+    // Refused only past `u64::MAX` blocks.
+    let emit = |img: CkptImage, ops: Vec<LogOp>| -> Result<CkptImage> {
+        img.push(ops).ok_or_else(|| Error::Io("checkpoint image too large".into()))
     };
     let defs: Vec<TableDef> = state.catalog.tables().map(|d| (**d).clone()).collect();
-    emit(defs.iter().cloned().map(LogOp::CreateTable).collect(), &mut out, &mut blocks)?;
+    let mut img = emit(CkptImage::new(id, state.epoch), defs.iter().cloned().map(LogOp::CreateTable).collect())?;
     for def in &defs {
         let tree = &state.trees[&def.id];
         let mut ops = Vec::with_capacity(CKPT_CHUNK);
@@ -319,13 +310,13 @@ pub fn checkpoint_image(state: &DbState, id: u64) -> Result<(Vec<u8>, u64)> {
                 let row: Vec<Value> = s.leaf.row(i)?;
                 ops.push(LogOp::Put { table: def.id, key: s.leaf.key(i), row });
                 if ops.len() == CKPT_CHUNK {
-                    emit(std::mem::take(&mut ops), &mut out, &mut blocks)?;
+                    img = emit(img, std::mem::take(&mut ops))?;
                 }
             }
         }
         if !ops.is_empty() {
-            emit(ops, &mut out, &mut blocks)?;
+            img = emit(img, ops)?;
         }
     }
-    Ok((out, blocks))
+    Ok(img)
 }

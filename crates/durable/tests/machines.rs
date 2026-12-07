@@ -29,7 +29,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::hash::{Hash, Hasher};
 
-use clank_durable::ckpt::{is_named, CCmd, CFail, Checkpointer};
+use clank_durable::ckpt::{is_named, CCmd, CFail, Checkpointer, CkptImage};
 use clank_durable::model::Res;
 use clank_durable::recovery::{pick, RCmd, RFail, Recovery};
 use clank_durable::writer::{LogWriter, WCmd, WFail};
@@ -79,21 +79,25 @@ fn expected(e: u64) -> State {
     s
 }
 
-/// A checkpoint image of the state at `epoch`, built like `checkpoint_image`.
-fn ckpt_image(epoch: u64, id: u64) -> (Vec<u8>, u64) {
+/// A checkpoint image of the state at `epoch`, built like `checkpoint_image`,
+/// and its bytes, framed by hand.
+fn ckpt_image(epoch: u64, id: u64) -> (CkptImage, Vec<u8>) {
     let mut out = Vec::new();
     let mut blocks = 0u64;
+    let mut img = Some(CkptImage::new(id, epoch));
     let mut emit = |ops: Vec<LogOp>, out: &mut Vec<u8>| {
         let mut p = Vec::new();
-        encode_record(&EpochRecord { epoch, ops }, &mut p);
+        let rec = EpochRecord { epoch, ops };
+        encode_record(&rec, &mut p);
         blocks += frame_record(id, blocks, &p, out);
+        img = img.take().and_then(|i| i.push(rec.ops));
     };
     emit(vec![], &mut out);
     let keys: Vec<(u32, i64)> = expected(epoch).into_iter().collect();
     for c in keys.chunks(300) {
         emit(c.iter().map(|&(table, key)| LogOp::Del { table, key }).collect(), &mut out);
     }
-    (out, blocks)
+    (img.expect("the image fits"), out)
 }
 
 // --------------------------------------------------------------------- disk
@@ -795,9 +799,9 @@ impl Sess {
         let seq = self.c().cur().seq;
         if self.rotate() {
             let (id, epoch) = (self.gen, self.epoch);
-            let (image, blocks) = ckpt_image(epoch, id);
-            self.ck_image = Some((id, image.clone()));
-            let c = self.c().start(id, epoch, id, image, blocks);
+            let (img, image) = ckpt_image(epoch, id);
+            self.ck_image = Some((id, image));
+            let c = self.c().start(id, epoch, id, img);
             cio = self.csettle(c, seq);
         }
         let mut wio = None;
@@ -1090,6 +1094,19 @@ fn protocol_violations_stop_the_writer() {
     assert!(matches!(w.flush(), WCmd::Fail(WFail::Poisoned)));
     // A checkpoint that is not newer than the current one.
     let mut s = open();
-    let (img, blocks) = ckpt_image(0, 1);
-    assert!(matches!(s.c().start(0, 0, 1, img, blocks), CCmd::Fail(CFail::Protocol)));
+    let (img, _) = ckpt_image(0, 0);
+    assert!(matches!(s.c().start(0, 0, 1, img), CCmd::Fail(CFail::Protocol)));
+    // An image of another checkpoint, or of another epoch.
+    let mut s = open();
+    let (img, _) = ckpt_image(0, 5);
+    assert!(matches!(s.c().start(4, 0, 1, img), CCmd::Fail(CFail::Protocol)));
+    let (img, _) = ckpt_image(0, 6);
+    assert!(matches!(s.c().start(6, 1, 1, img), CCmd::Fail(CFail::Protocol)));
+}
+
+/// The verified witness run of Theorem 1 goes all the way: one epoch is
+/// acknowledged, and recovery from the crash image reaches it.
+#[test]
+fn theorem_witness_runs() {
+    assert_eq!(clank_durable::witness::witness_durable(), Some((1, 1)));
 }
