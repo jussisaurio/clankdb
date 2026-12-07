@@ -1,4 +1,5 @@
 use crate::expr::*;
+use crate::vector::*;
 use clank_spec::*;
 use clank_store::*;
 use std::alloc::Allocator;
@@ -142,7 +143,7 @@ pub struct LeafRow<'a> {
     pub i: usize,
 }
 
-proof fn lemma_leaf_row_len(l: &Leaf, i: int)
+pub(crate) proof fn lemma_leaf_row_len(l: &Leaf, i: int)
     requires
         0 <= i < l.entries().len(),
     ensures
@@ -421,7 +422,10 @@ fn limit_exhausted(l: Option<u64>) -> (b: bool)
 /// reads only the columns it references (text is borrowed, not copied), the
 /// projection is materialized only for rows that pass, and the scan stops as
 /// soon as the limit is reached or an error occurs. The output vector is
-/// drawn from `alloc`.
+/// drawn from `alloc`. In a scan of at least `VEC_MIN` rows, WHERE runs a
+/// batch at a time (`vec_keep`) into a mask; the projection and LIMIT stay
+/// per row. The first batch the vector path declines turns it off for the
+/// rest of the scan, and that batch runs per row.
 pub fn select<A: Allocator>(slices: &[LeafSlice], plan: &SelectPlan, alloc: A) -> (r: Result<
     Vec<Vec<Value>, A>,
     EvalError,
@@ -450,6 +454,7 @@ pub fn select<A: Allocator>(slices: &[LeafSlice], plan: &SelectPlan, alloc: A) -
     if limit_exhausted(left) {
         return Ok(out);
     }
+    let mut vec_on = plan.pred.is_some() && rows_at_least(slices, VEC_MIN);
     let mut si: usize = 0;
     while si < slices.len()
         invariant
@@ -479,8 +484,21 @@ pub fn select<A: Allocator>(slices: &[LeafSlice], plan: &SelectPlan, alloc: A) -
         proof {
             lemma_slices_entries_skip(slices@, si as int);
         }
+        // The WHERE mask of rows `mlo .. mhi` (`None` until the first
+        // batch, so a scan off the vector path does not fill it).
+        let mut mask: Option<[bool; BATCH]> = None;
+        let mut mlo = j;
+        let mut mhi = j;
         while j < end
             invariant
+                mlo <= mhi <= end,
+                mhi - mlo <= BATCH,
+                mlo < mhi ==> mask is Some,
+                forall|x: int|
+                    mlo <= x < mhi ==> pred_holds(plan.pred, #[trigger] leaf.entries()[x].1) == Ok::<
+                        bool,
+                        EvalError,
+                    >(mask->Some_0[x - mlo]),
                 si < slices@.len(),
                 forall|i: int| 0 <= i < slices@.len() ==> (#[trigger] slices@[i]).wf(),
                 goal == select_spec(
@@ -510,8 +528,44 @@ pub fn select<A: Allocator>(slices: &[LeafSlice], plan: &SelectPlan, alloc: A) -
             proof {
                 lemma_cont_step(out.deep_view(), rest, plan.pred, plan.proj@, limit_view(left));
             }
+            if vec_on && j >= mhi {
+                if let Some(p) = &plan.pred {
+                    let m = if end - j < BATCH {
+                        end - j
+                    } else {
+                        BATCH
+                    };
+                    let b = Batch { leaf, lo: j, n: m };
+                    match vec_keep(p, &b) {
+                        Some(k) => {
+                            proof {
+                                assert forall|x: int| j <= x < j + m implies pred_holds(
+                                    plan.pred,
+                                    #[trigger] leaf.entries()[x].1,
+                                ) == Ok::<bool, EvalError>(k[x - j]) by {
+                                    assert(b.row(x - j) == leaf.entries()[x].1);
+                                }
+                            }
+                            mask = Some(k);
+                            mlo = j;
+                            mhi = j + m;
+                        },
+                        None => {
+                            vec_on = false;
+                        },
+                    }
+                }
+            }
             let row = LeafRow { leaf, i: j };
-            match pred_exec(&plan.pred, &row) {
+            let kept = if mlo <= j && j < mhi {
+                match &mask {
+                    Some(k) => Ok(k[j - mlo]),
+                    None => Ok(false),
+                }
+            } else {
+                pred_exec(&plan.pred, &row)
+            };
+            match kept {
                 Err(x) => {
                     return Err(x);
                 },

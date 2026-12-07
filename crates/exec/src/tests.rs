@@ -1,6 +1,7 @@
 //! Executable tests for the verified kernels. The proofs already tie the
 //! kernels to the spec; these tests pin down the spec's intended meaning on
 //! edge cases and exercise the (currently trusted) store contracts end to end.
+use crate::vector::*;
 use crate::*;
 use clank_spec::*;
 use clank_store::*;
@@ -864,4 +865,220 @@ fn metered_kernels_fail_cleanly() {
         assert_eq!(m.used.load(Relaxed), 0, "cap {cap}");
     }
     assert!(ok > 0 && oom > 0, "ok {ok} oom {oom}");
+}
+
+// ===================================================================
+// the vector path
+// ===================================================================
+
+/// Two leaves of 700 and 500 rows, the second scanned from row 3 to 480:
+/// several batches per leaf, a partial last batch, and a batch that does
+/// not start at row 0.
+fn big_slices() -> Vec<LeafSlice> {
+    let a = leaf(&(0..700).collect::<Vec<_>>());
+    let b = leaf(&(1000..1500).collect::<Vec<_>>());
+    vec![whole(&a), LeafSlice { leaf: b, start: 3, end: 480 }]
+}
+
+fn slice_rows(slices: &[LeafSlice]) -> Vec<Vec<Value>> {
+    slices.iter().flat_map(|s| (s.start..s.end).map(|i| s.leaf.row(i).unwrap())).collect()
+}
+
+/// Predicates over `(k, "r<k>", c)` with `c = k % 4`, NULL when `k % 5 == 0`.
+/// The first two are guards that must stay on the vector path.
+fn vector_preds() -> Vec<Expr> {
+    use BinOp::*;
+    use UnOp::*;
+    vec![
+        // x <> 0 AND y / x > 1, and an OR form.
+        bin(And, bin(Ne, col(2), int(0)), bin(Gt, bin(Div, col(0), col(2)), int(1))),
+        bin(Or, bin(Eq, col(2), int(0)), bin(Gt, bin(Rem, col(0), col(2)), int(0))),
+        // Unguarded: DivByZero on the first row with c = 0.
+        bin(Gt, bin(Div, col(0), col(2)), int(1)),
+        // The guard leaves c = 0 open: DivByZero.
+        bin(Or, un(IsNull, col(2)), bin(Eq, bin(Rem, col(0), col(2)), int(1))),
+        // Overflow from k = 2 on; an error late in a batch (k = 300).
+        bin(Gt, bin(Mul, col(0), int(1 << 62)), int(0)),
+        fails_at(300),
+        fails_from(1200),
+        // Text, NULLs, NOT, negation, literals.
+        bin(Ge, col(1), text("r5")),
+        bin(And, bin(Ne, col(1), text("r12")), un(IsNotNull, col(2))),
+        bin(Lt, col(1), col(1)),
+        un(Not, bin(Eq, col(2), int(1))),
+        bin(Gt, bin(Add, col(2), int(1)), int(2)),
+        bin(Lt, un(Neg, col(2)), int(-1)),
+        bin(Eq, col(2), null()),
+        null(),
+        boolean(true),
+        boolean(false),
+        bin(Or, bin(And, bin(Gt, col(0), int(100)), bin(Lt, col(0), int(600))), un(IsNull, col(2))),
+        // A type error in every row.
+        bin(Gt, bin(Add, col(1), int(1)), int(0)),
+        // A text operator the kernels do not handle: per row.
+        bin(Eq, bin(Concat, col(1), text("!")), text("r7!")),
+    ]
+}
+
+/// `vec_keep` on every batch: when it answers, the mask is WHERE on each
+/// row, and it cannot answer when a row fails. The guards always answer.
+#[test]
+fn vector_keep_matches_rows() {
+    let slices = big_slices();
+    for (pi, pred) in vector_preds().iter().enumerate() {
+        let mut answered = 0;
+        for s in &slices {
+            let mut lo = s.start;
+            while lo < s.end {
+                for n in [1, 7, BATCH] {
+                    let n = n.min(s.end - lo);
+                    let b = Batch { leaf: &s.leaf, lo, n };
+                    let want: Vec<Result<bool, EvalError>> =
+                        (lo..lo + n).map(|i| holds(&Some(pred.clone()), &s.leaf.row(i).unwrap())).collect();
+                    match vec_keep(pred, &b) {
+                        Some(mask) => {
+                            answered += 1;
+                            for (i, w) in want.iter().enumerate() {
+                                assert_eq!(*w, Ok(mask[i]), "{pred:?} row {}", lo + i);
+                            }
+                        },
+                        None => assert!(pi >= 2, "guard {pred:?} fell back at row {lo}"),
+                    }
+                }
+                lo += BATCH.min(s.end - lo);
+            }
+        }
+        if pi < 2 {
+            assert!(answered > 0);
+        }
+    }
+}
+
+/// `select` over the batches equals the per-row reference, including which
+/// error wins, LIMIT, and projection errors.
+#[test]
+fn vector_select_agrees() {
+    use BinOp::*;
+    let slices = big_slices();
+    let projs = vec![
+        vec![],
+        vec![col(0)],
+        vec![col(1), bin(Concat, col(1), text("!")), col(2)],
+        vec![bin(Div, int(100), col(2))],
+    ];
+    let mut preds: Vec<Option<Expr>> = vec![None];
+    preds.extend(vector_preds().into_iter().map(Some));
+    let limits = [None, Some(0), Some(1), Some(5), Some(255), Some(256), Some(257), Some(300), Some(301), Some(2000)];
+    for pred in &preds {
+        for proj in &projs {
+            for limit in limits {
+                let p = plan(pred.clone(), proj.clone(), limit);
+                assert_eq!(select(&slices, &p, Global), select_ref(&slices, &p), "{pred:?} {proj:?} {limit:?}");
+            }
+        }
+    }
+    // The guard keeps rows, without an error.
+    let p = plan(preds[1].clone(), vec![col(0)], None);
+    assert!(matches!(select(&slices, &p, Global), Ok(r) if !r.is_empty()));
+    // The late error: LIMIT 300 stops before k = 300, LIMIT 301 does not.
+    let p = plan(Some(fails_at(300)), vec![col(0)], Some(300));
+    assert_eq!(select(&slices, &p, Global).map(|r| r.len()), Ok(300));
+    let p = plan(Some(fails_at(300)), vec![col(0)], Some(301));
+    assert_eq!(select(&slices, &p, Global), Err(EvalError::DivByZero));
+}
+
+/// GROUP BY and plain aggregates over the batches equal the per-row paths
+/// (`group_agg_rows` and the reference): small keys found by direct
+/// indexing, keys past it, negative, NULL and text keys, and errors in a
+/// lane of WHERE, of an argument and of an accumulator.
+#[test]
+fn vector_group_agrees() {
+    use AggFn::*;
+    use BinOp::*;
+    let slices = big_slices();
+    let rows = slice_rows(&slices);
+    let calls = |fs: &[(AggFn, Option<usize>, bool)]| {
+        fs.iter().map(|&(f, arg, distinct)| AggCall { f, arg, distinct }).collect::<Vec<_>>()
+    };
+    // Over `[key, k, "r<k>", c]`.
+    let all = calls(&[
+        (CountStar, None, false),
+        (Count, Some(3), false),
+        (Sum, Some(1), false),
+        (Min, Some(2), false),
+        (Max, Some(2), false),
+        (Sum, Some(3), false),
+        (Max, Some(3), false),
+    ]);
+    let over = |key: Expr| vec![key, col(0), col(1), col(2)];
+    let with = |key: Expr, arg: Expr| vec![key, col(0), col(1), col(2), arg];
+    let guard = || bin(And, bin(Ne, col(2), int(0)), bin(Gt, bin(Div, col(0), col(2)), int(1)));
+    let cols = || vec![col(0), col(1), col(2)];
+    let div300 = || bin(Div, int(100), bin(Sub, col(0), int(300)));
+    let big600 = || bin(Mul, col(0), int(i64::MAX / 600));
+    type Case = (Option<Expr>, Vec<Expr>, usize, Vec<AggCall>, Option<EvalError>);
+    let cases: Vec<Case> = vec![
+        // No GROUP BY.
+        (
+            None,
+            cols(),
+            0,
+            calls(&[(CountStar, None, false), (Sum, Some(0), false), (Min, Some(1), false), (Count, Some(2), false)]),
+            None,
+        ),
+        (Some(guard()), cols(), 0, calls(&[(Sum, Some(0), false), (Max, Some(1), false)]), None),
+        // Small keys (direct indexing) with NULL (hashed).
+        (None, over(col(2)), 1, all.clone(), None),
+        (Some(guard()), over(col(2)), 1, all.clone(), None),
+        (None, over(bin(Rem, col(0), int(7))), 1, all.clone(), None),
+        // 1000 groups; keys past DMAP_MAX and negative keys.
+        (None, over(bin(Rem, col(0), int(1000))), 1, all.clone(), None),
+        (None, over(bin(Mul, col(0), int(5))), 1, all.clone(), None),
+        (None, over(bin(Sub, bin(Rem, col(0), int(50)), int(25))), 1, all.clone(), None),
+        // Text and two-column keys.
+        (None, vec![col(1), col(0)], 1, calls(&[(CountStar, None, false), (Sum, Some(1), false)]), None),
+        (
+            None,
+            vec![col(2), bin(Rem, col(0), int(3)), col(0)],
+            2,
+            calls(&[(CountStar, None, false), (Sum, Some(2), false)]),
+            None,
+        ),
+        // DISTINCT: the per-row path.
+        (None, over(col(2)), 1, calls(&[(Count, Some(1), true), (Sum, Some(3), false)]), None),
+        // An argument that divides by zero, unless WHERE drops that row.
+        (None, with(col(2), div300()), 1, calls(&[(Sum, Some(4), false)]), Some(EvalError::DivByZero)),
+        (Some(bin(Ne, col(0), int(300))), with(col(2), div300()), 1, calls(&[(Sum, Some(4), false)]), None),
+        // An argument that overflows from k = 601 on, unless WHERE drops it.
+        (None, with(col(2), big600()), 1, calls(&[(CountStar, None, false)]), Some(EvalError::Overflow)),
+        (Some(bin(Lt, col(0), int(600))), with(col(2), big600()), 1, calls(&[(Max, Some(4), false)]), None),
+        // WHERE fails from k = 1200 on; at k = 300.
+        (Some(fails_from(1200)), over(col(2)), 1, all.clone(), Some(EvalError::TypeMismatch)),
+        (Some(fails_at(300)), over(col(2)), 1, all.clone(), Some(EvalError::DivByZero)),
+        // SUM over text fails in the accumulator.
+        (
+            None,
+            over(col(2)),
+            1,
+            calls(&[(CountStar, None, false), (Sum, Some(2), false)]),
+            Some(EvalError::TypeMismatch),
+        ),
+        // Every value fits, the sum does not: Overflow at finish.
+        (
+            None,
+            vec![bin(Rem, col(0), int(2)), bin(Mul, col(0), int(i64::MAX / 2000))],
+            1,
+            calls(&[(Sum, Some(1), false)]),
+            Some(EvalError::Overflow),
+        ),
+    ];
+    for (pred, args, nkeys, calls, err) in cases {
+        let q = GroupAgg { pred, args, nkeys, calls };
+        let want = group_agg_rows(&rows, &q, 1);
+        assert_eq!(want.as_ref().err(), err.as_ref(), "{:?} {:?}", q.pred, q.args);
+        assert_eq!(want, group_ref(&rows, &q), "reference {:?} {:?}", q.pred, q.args);
+        for m in [1, 2] {
+            assert_eq!(group_agg_leaves(&slices, &q, m), want, "leaves m={m} {:?} {:?}", q.pred, q.args);
+        }
+    }
 }

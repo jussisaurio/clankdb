@@ -29,6 +29,11 @@
 //! * `morsel`: morsel-parallel SELECT (the scan, WHERE and projection over
 //!   materialized rows, the join probe), each proven equal to its
 //!   sequential spec, errors included.
+//! * `vector`: expressions over a batch of up to `BATCH` leaf rows at a
+//!   time (typed lane arrays, columns read in place), proven equal to `eval`
+//!   on each active lane. A batch with a failing lane or an unsupported
+//!   operand returns `None` and runs per row. `select` uses it for WHERE and
+//!   `group` for WHERE, the arguments, and a direct-indexed small key.
 // Verus-friendly idioms that clippy flags: an explicit `match` instead of
 // `matches!`/`Option::map`, `x = x + 1`, `&Vec` parameters (their view is
 // what the specs talk about).
@@ -49,6 +54,7 @@ pub mod order;
 pub mod par;
 pub mod scalar;
 pub mod select;
+pub mod vector;
 
 pub use agg::*;
 pub use expr::*;

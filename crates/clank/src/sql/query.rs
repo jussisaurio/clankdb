@@ -105,6 +105,18 @@ pub fn project<'q>(src: Source<'q>, proj: Vec<Expr>, limit: Option<u64>, alloc: 
 
 // ---------------------------------------------------------------- aggregation
 
+/// Morsels per thread for an aggregation over leaves.
+const AGG_MORSELS_PER_THREAD: usize = 4;
+
+/// The morsel size (in slices) of a parallel aggregation. The morsel tables
+/// are merged one after another (`clank_exec::group`), so a morsel per few
+/// leaves would make the merge the bottleneck: a few morsels per thread
+/// keep the threads busy and the merge short.
+fn agg_morsel(slices: usize) -> usize {
+    let n = AGG_MORSELS_PER_THREAD.saturating_mul(rayon::current_num_threads()).max(1);
+    slices.div_ceil(n).max(MORSEL_SLICES)
+}
+
 /// Run an aggregation: one output row per group, `[group keys.., aggs..]`,
 /// ordered by group key. Without GROUP BY there is exactly one output row.
 ///
@@ -122,7 +134,7 @@ fn aggregate(src: &Source, args: Vec<Expr>, nkeys: usize, calls: &[AggCall]) -> 
         Source::Leaves { slices, pred, rows } => {
             let q = GroupAgg { pred: pred.clone(), args, nkeys, calls };
             // Small scans run as one morsel, inline.
-            let morsel = if *rows < PAR_MIN_ROWS { slices.len().max(1) } else { MORSEL_SLICES };
+            let morsel = if *rows < PAR_MIN_ROWS { slices.len().max(1) } else { agg_morsel(slices.len()) };
             group_agg_leaves(slices, &q, morsel)
         },
         Source::Rows(rows) => {

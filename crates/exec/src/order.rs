@@ -173,6 +173,34 @@ fn rank_exec(v: &Value) -> (r: u8)
     }
 }
 
+/// `val_lt` on borrowed values.
+pub fn val_lt_ref(a: &ValRef<'_>, b: &ValRef<'_>) -> (r: bool)
+    ensures
+        r == val_lt(a@, b@),
+{
+    match (a, b) {
+        (ValRef::Bool(x), ValRef::Bool(y)) => !*x && *y,
+        (ValRef::Int(x), ValRef::Int(y)) => *x < *y,
+        _ => match (text_of(a), text_of(b)) {
+            (Some(x), Some(y)) => bytes_cmp_exec(x, y) < 0,
+            _ => rank_ref(a) < rank_ref(b),
+        },
+    }
+}
+
+fn rank_ref(v: &ValRef<'_>) -> (r: u8)
+    ensures
+        r as int == val_rank(v@),
+{
+    match v {
+        ValRef::Null => 0,
+        ValRef::Bool(_) => 1,
+        ValRef::Int(_) => 2,
+        ValRef::Bytes(_) => 3,
+        ValRef::Owned(_) => 3,
+    }
+}
+
 /// Three-way comparison in `val_lt`.
 pub fn val_order(a: &Value, b: &Value) -> (o: Ordering)
     ensures

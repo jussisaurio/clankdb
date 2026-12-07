@@ -518,18 +518,34 @@ impl Acc {
                 Err(e) => r == Err::<(), EvalError>(e),
             },
     {
+        self.update_ref(&value_ref(v))
+    }
+
+    /// Fold one borrowed input value: text is copied only when it becomes
+    /// the new MIN or MAX.
+    #[inline(always)]
+    pub fn update_ref(&mut self, v: &ValRef<'_>) -> (r: Result<(), EvalError>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).func() == old(self).func(),
+            match agg_step(old(self).func(), old(self).abs(), v@) {
+                Ok(s) => r is Ok && final(self).abs() == s && final(self).inv(),
+                Err(e) => r == Err::<(), EvalError>(e),
+            },
+    {
         proof {
             lemma_step_wf(self.f, self.abs(), v@);
         }
         if let AggFn::CountStar = self.f {
             return self.bump();
         }
-        if let Value::Null = v {
+        if let ValRef::Null = v {
             return Ok(());
         }
         match self.f {
             AggFn::Sum => match v {
-                Value::Int(x) => {
+                ValRef::Int(x) => {
                     if self.n == i64::MAX {
                         return Err(EvalError::Overflow);
                     }
@@ -555,13 +571,13 @@ impl Acc {
                 let replace = match &self.ext {
                     None => true,
                     Some(c) => if is_min(self.f) {
-                        val_lt_exec(v, c)
+                        val_lt_ref(v, &value_ref(c))
                     } else {
-                        val_lt_exec(c, v)
+                        val_lt_ref(&value_ref(c), v)
                     },
                 };
                 if replace {
-                    self.ext = Some(v.clone_value());
+                    self.ext = Some(ref_value(v));
                 }
                 self.n = self.n + 1;
                 Ok(())

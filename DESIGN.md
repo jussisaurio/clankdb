@@ -718,8 +718,34 @@ Not under a budget yet (BACKLOG.md, Later):
   filter, projection and limit directly over leaf slices. Scans and
   aggregations run as morsels (8 leaves, or 4096 materialized rows) on all
   cores when the input has ≥ 32K rows; results are concatenated or merged
-  in scan order. A scan with a LIMIT runs sequentially and stops at the
+  in scan order. An aggregation over leaves uses larger morsels, a few per
+  thread (`AGG_MORSELS_PER_THREAD`), because the morsel tables merge one
+  after another. A scan with a LIMIT runs sequentially and stops at the
   limit.
+* **Vector path** (`clank_exec::vector`): a scan of at least `VEC_MIN`
+  rows evaluates WHERE (in `select` and in aggregation) and the aggregate
+  arguments (in aggregation without DISTINCT) on a batch of up to `BATCH`
+  (256) rows of one leaf at a time, instead of on a `Value` per row.
+  `vec_eval` reads a column in place (no copy of a text), keeps a literal
+  scalar, and runs each operator as a plain loop over fixed-size lane
+  arrays that the compiler vectorizes. Its contract (`holds`) is `eval` on
+  every active lane. A kernel returns `None` when an active lane would fail
+  (overflow, division by zero, a type error) or when it does not handle the
+  operands (`||`, a comparison of booleans, an expression deeper than
+  `VEC_DEPTH`). Then that batch and the rest of the scan run on the
+  verified per-row path, so the vector proof covers only batches without
+  an error, and the first error in row order, LIMIT and short-circuit stay
+  exact. AND and OR evaluate their right side only on the lanes that their
+  left side leaves open, so a guard like `x <> 0 AND y / x > 1` stays on
+  the vector path. `select` keeps a mask per batch and projects each kept
+  row as before. Aggregation folds each kept lane into its group through a
+  `LaneRow`, a row view over the lanes, so the key hash and compare read
+  the lanes without a copy, and `Acc::update_ref` takes the value by
+  reference. A one-column integer key in `0 .. 4096` finds its group by
+  direct indexing (`dmap_ok`) instead of hashing. The contracts did not
+  change (`select` = `select_spec`, aggregation = `group_agg_spec`), so no
+  caller's proof changed. Joins, projections, DISTINCT aggregates and
+  scans over materialized rows (`Source::Rows`) still run per row.
 * **Parallel SELECT** (`clank_exec::morsel`): `select_morsels` cuts the
   scan into morsels, runs `select` on each through `par_map`, and
   concatenates the results in scan order (`concat_rows`). It is proven
@@ -816,8 +842,8 @@ evaluating it as a residual on all pairs.
 | `clank-txn`   |  98 | `validate_batch` (its union of committed writes is a `WriteSet`, whose type invariant is the key order `History::push` needs), `coalesce` and `coalesce_checked`, `OpRuns` (`into_ops` = right-biased union of the batches pushed), `theorem_serializable` and its witness (`witness_serializable`) |
 | `clank-wal`   | 172 | codec round-trip, an encoding has one record (`lemma_record_inj`), `encode_parts` = `enc_record` of the parts' operations, `into_parts` makes well-formed parts with the given operations and well-formed parts are the grouping of their operations (`lemma_into_parts_inv`), block framing, `recover` under `crash_ok` and as a function (`scan`, `lemma_scan_crash`), superblock codec |
 | `clank-durable` | 335 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model; committer (P7, `lemma_seals`); engine machine (P8, `Engine::lemma_safe`, `cut_ok`; log GC through checkpoint plus recovery, `Engine::lemma_gc`); writer/checkpointer IO disjointness (`lemma_ckpt_keeps_writer`, `lemma_writer_keeps_ckpt`); the lift to one disk over every interleaving of their IO (P6, `Engine::lemma_lift`); recovery leaves no newer log generation or checkpoint (`Recovery::finish`); crash images of the log generations meet wal's `crash_ok` with every acknowledged payload durable (`Engine::lemma_crash`); crash images of the manifest name the start or a requested superblock, whose checkpoint survives with exactly its image (`Engine::lemma_crash_ck`); the frames carry the submitted payloads in epoch order (`Engine::lemma_safe`, `frs`, `co_frs`); recovery on a plan disk (`theorem_restart`) and on every crash image of every engine run, to the records it hands out (Theorem 1, `theorem_durable`); payloads and checkpoint images framed by construction (`Payload`, `CkptImage`, `lemma_imgs_ok`); a run that meets every hypothesis of Theorem 1 (`witness::witness_durable`) |
-| `clank-exec`  | 393 | `eval`, `select`, `pred_exec`, `split_key_range`, `scan_where` (the restricted scan selects and aggregates as the whole table), aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), morsel-parallel SELECT: `select_morsels` = `select_spec`, `project_morsels` = `sel_rows`, `filter_morsels` = `filter_spec`, `join_morsels` = `join_spec`, errors included (`lemma_chunks`, `concat_rows`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound`, the comparators `val_order`/`row_order`/`sort_order` match `val_lt`/`row_lt`/`sort_lt`, each a strict total order, and `keys_fit` checks `sort_order`'s precondition |
-| **total**     | **1249** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
+| `clank-exec`  | 461 | `eval`, `select`, `pred_exec`, `split_key_range`, `scan_where` (the restricted scan selects and aggregates as the whole table), aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), morsel-parallel SELECT: `select_morsels` = `select_spec`, `project_morsels` = `sel_rows`, `filter_morsels` = `filter_spec`, `join_morsels` = `join_spec`, errors included (`lemma_chunks`, `concat_rows`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound`, the comparators `val_order`/`row_order`/`sort_order` match `val_lt`/`row_lt`/`sort_lt`, each a strict total order, and `keys_fit` checks `sort_order`'s precondition; the vector path: `vec_eval` = `eval` on every active lane, `vec_keep` = `pred_holds`, and the batch fold with direct-indexed keys = the per-row fold (`lemma_eval_list_lanes`, `lemma_dmap_keys`) |
+| **total**     | **1317** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
 
 `cargo xtask verify` runs Verus on each crate in the image that
 `crates/bench/Dockerfile` defines (linux/arm64 on every machine; the

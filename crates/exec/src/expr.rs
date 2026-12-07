@@ -386,6 +386,20 @@ pub fn value_ref<'a>(v: &'a Value) -> (r: ValRef<'a>)
     }
 }
 
+/// An owned copy of a borrowed value.
+pub fn ref_value(v: &ValRef<'_>) -> (r: Value)
+    ensures
+        r@ == v@,
+{
+    match v {
+        ValRef::Null => Value::Null,
+        ValRef::Int(i) => Value::Int(*i),
+        ValRef::Bool(b) => Value::Bool(*b),
+        ValRef::Bytes(s) => Value::Text(vstd::slice::slice_to_vec(s)),
+        ValRef::Owned(t) => Value::Text(vstd::slice::slice_to_vec(t.as_slice())),
+    }
+}
+
 /// Materialize a `ValRef` as an owned `Value` (copies borrowed text).
 pub fn to_value(v: ValRef<'_>) -> (r: Value)
     ensures
@@ -400,7 +414,7 @@ pub fn to_value(v: ValRef<'_>) -> (r: Value)
     }
 }
 
-fn is_null_ref(v: &ValRef<'_>) -> (b: bool)
+pub(crate) fn is_null_ref(v: &ValRef<'_>) -> (b: bool)
     ensures
         b == (v@ is Null),
 {
@@ -411,7 +425,7 @@ fn is_null_ref(v: &ValRef<'_>) -> (b: bool)
 }
 
 /// The bytes of a text value.
-fn text_of<'b>(v: &'b ValRef<'_>) -> (r: Option<&'b [u8]>)
+pub(crate) fn text_of<'b>(v: &'b ValRef<'_>) -> (r: Option<&'b [u8]>)
     ensures
         (v@ is Text) == (r is Some),
         r is Some ==> r->Some_0@ == v@->Text_0,
@@ -825,7 +839,7 @@ pub open spec fn opt_cmp_view(r: Option<i8>) -> Option<int> {
     }
 }
 
-fn int_cmp_exec(x: i64, y: i64) -> (c: i8)
+pub(crate) fn int_cmp_exec(x: i64, y: i64) -> (c: i8)
     ensures
         c as int == int_cmp(x as int, y as int),
 {
@@ -876,7 +890,7 @@ fn cmp_ref(a: &ValRef<'_>, b: &ValRef<'_>) -> (r: Option<i8>)
     }
 }
 
-fn cmp_holds_exec(op: BinOp, c: i8) -> (b: bool)
+pub(crate) fn cmp_holds_exec(op: BinOp, c: i8) -> (b: bool)
     ensures
         b == cmp_holds(op, c as int),
 {

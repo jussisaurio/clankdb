@@ -281,6 +281,32 @@ pub(crate) closed spec fn hash_vals_spec(vs: Seq<Val>, seed: u64) -> u64
     }
 }
 
+/// The hash of a text value.
+fn hash_bytes(t: &[u8], h: u64) -> (r: u64)
+    ensures
+        r == hash_val_spec(Val::Text(t@), h),
+{
+    let x0 = h ^ 0xcbf2_9ce4_8422_2325u64;
+    let mut x = x0;
+    let mut k: usize = 0;
+    while k < t.len()
+        invariant
+            0 <= k <= t@.len(),
+            x == fnv_spec(x0, t@.take(k as int)),
+        decreases t@.len() - k,
+    {
+        proof {
+            assert(t@.take(k as int + 1).drop_last() =~= t@.take(k as int));
+        }
+        x = (x ^ (t[k] as u64)).wrapping_mul(0x0100_0000_01b3u64);
+        k += 1;
+    }
+    proof {
+        assert(t@.take(t@.len() as int) =~= t@);
+    }
+    mix(x ^ (t.len() as u64))
+}
+
 fn hash_value(v: &Value, h: u64) -> (r: u64)
     ensures
         r == hash_val_spec(v@, h),
@@ -295,28 +321,60 @@ fn hash_value(v: &Value, h: u64) -> (r: u64)
             }),
         ),
         Value::Int(i) => mix(h ^ (*i as u64)).wrapping_add(1u64),
-        Value::Text(t) => {
-            let x0 = h ^ 0xcbf2_9ce4_8422_2325u64;
-            let mut x = x0;
-            let mut k: usize = 0;
-            while k < t.len()
-                invariant
-                    0 <= k <= t@.len(),
-                    x == fnv_spec(x0, t@.take(k as int)),
-                decreases t@.len() - k,
-            {
-                proof {
-                    assert(t@.take(k as int + 1).drop_last() =~= t@.take(k as int));
-                }
-                x = (x ^ (t[k] as u64)).wrapping_mul(0x0100_0000_01b3u64);
-                k += 1;
-            }
-            proof {
-                assert(t@.take(t@.len() as int) =~= t@);
-            }
-            mix(x ^ (t.len() as u64))
-        },
+        Value::Text(t) => hash_bytes(t.as_slice(), h),
     }
+}
+
+/// The hash of a borrowed value.
+fn hash_ref(v: &ValRef<'_>, h: u64) -> (r: u64)
+    ensures
+        r == hash_val_spec(v@, h),
+{
+    match v {
+        ValRef::Null => mix(h ^ 0x6e75_6c6cu64),
+        ValRef::Bool(b) => mix(
+            h ^ (if *b {
+                3u64
+            } else {
+                2u64
+            }),
+        ),
+        ValRef::Int(i) => mix(h ^ (*i as u64)).wrapping_add(1u64),
+        ValRef::Bytes(t) => hash_bytes(t, h),
+        ValRef::Owned(t) => hash_bytes(t.as_slice(), h),
+    }
+}
+
+/// The hash of a row read through a view.
+pub(crate) fn view_hash<R: RowView>(r: &R) -> (h: u64)
+    requires
+        r.wf(),
+    ensures
+        h == hash_vals_spec(r.row(), ROW_SEED),
+{
+    let ghost vv = r.row();
+    let n = r.ncols();
+    let mut h: u64 = ROW_SEED;
+    let mut k: usize = 0;
+    while k < n
+        invariant
+            r.wf(),
+            vv == r.row(),
+            n == vv.len(),
+            0 <= k <= n,
+            h == hash_vals_spec(vv.take(k as int), ROW_SEED),
+        decreases n - k,
+    {
+        proof {
+            assert(vv.take(k as int + 1).drop_last() =~= vv.take(k as int));
+        }
+        h = hash_ref(&r.col(k), h);
+        k += 1;
+    }
+    proof {
+        assert(vv.take(n as int) =~= vv);
+    }
+    h
 }
 
 /// Every key column exists and is non-NULL.
@@ -541,6 +599,77 @@ pub(crate) fn value_eq(a: &Value, b: &Value) -> (r: bool)
             _ => false,
         },
     }
+}
+
+/// A value equals a borrowed value.
+pub(crate) fn value_eq_ref(a: &Value, b: &ValRef<'_>) -> (r: bool)
+    ensures
+        r == (a@ == b@),
+{
+    match a {
+        Value::Null => match b {
+            ValRef::Null => true,
+            _ => false,
+        },
+        Value::Int(x) => match b {
+            ValRef::Int(y) => *x == *y,
+            _ => false,
+        },
+        Value::Bool(x) => match b {
+            ValRef::Bool(y) => *x == *y,
+            _ => false,
+        },
+        Value::Text(x) => match text_of(b) {
+            Some(y) => {
+                let r = x.as_slice().eq(y);
+                proof {
+                    if r {
+                        assert(x@ =~= y@);
+                    }
+                }
+                r
+            },
+            None => false,
+        },
+    }
+}
+
+/// A materialized row equals a row read through a view.
+pub(crate) fn row_eq_view<R: RowView>(a: &[Value], b: &R) -> (r: bool)
+    requires
+        b.wf(),
+    ensures
+        r == (values_view(a@) == b.row()),
+{
+    let n = b.ncols();
+    if a.len() != n {
+        proof {
+            assert(values_view(a@).len() != b.row().len());
+        }
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < n
+        invariant
+            b.wf(),
+            a@.len() == n,
+            n == b.row().len(),
+            0 <= k <= n,
+            forall|q: int| #![trigger a@[q]] 0 <= q < k ==> a@[q]@ == b.row()[q],
+        decreases n - k,
+    {
+        if !value_eq_ref(&a[k], &b.col(k)) {
+            proof {
+                assert(values_view(a@)[k as int] != b.row()[k as int]);
+            }
+            return false;
+        }
+        k += 1;
+    }
+    proof {
+        assert(values_view(a@) =~= b.row());
+    }
+    true
 }
 
 /// Spec rows of two materialized rows are equal.
