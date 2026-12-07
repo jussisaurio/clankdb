@@ -388,8 +388,10 @@ that overlaps or adjoins the previous one of the same table extends it
 
 Files in one directory: `MANIFEST` (two 4 KiB superblock slots, the valid one
 with the higher sequence wins: `recovery::pick`), log generations `log.<g>`
-(4 KiB blocks, append-only, each epoch record framed with CRC32C, generation
-and position), and checkpoints `ckpt.<i>` (full state, framed like a log).
+(4 KiB blocks, append-only, each epoch record framed with CRC32C, generation,
+position and a mark: the number of blocks of the file that were synced when
+the record was framed), and checkpoints `ckpt.<i>` (full state, framed like
+a log, with mark 0). The block layout is in `crates/wal/src/frame.rs`.
 
 The log lane writes each epoch batch and makes it durable with one fsync
 (group commit); only then is the new snapshot published and the
@@ -502,7 +504,9 @@ can bring back):
   safety properties allow, `lemma_w_crash`): each of its generations is a
   log with a durable name whose durable contents are the frames of a
   prefix of its payloads that holds the acknowledged ones, and whose
-  pending writes are whole frames of later payloads past them. So a crash
+  pending writes are whole frames of later payloads past them. A payload
+  is framed only when every earlier block is synced, so the mark of each
+  block is at most the synced prefix when the block was written. So a crash
   image of it is what wal's `crash_ok` allows (`lemma_crash_log`,
   `lemma_pl_crash_ok`; a zero page is no valid block,
   `lemma_zero_invalid`). With the lift, this holds on the real disk for
@@ -526,10 +530,15 @@ can bring back):
   `scan` reads block groups from block 0 to the first gap or group that
   does not decode, and on a crash image that `crash_ok` allows it returns
   a prefix of the records written with at least the synced ones
-  (`lemma_scan_crash`; an encoding has one record, `lemma_record_inj`). A
-  plan disk (`plan_ok`) is clean, its manifest names a superblock whose
-  checkpoint agrees with it, and its log generations from the
-  superblock's on are present up to some `T` and contiguous in epochs. On
+  (`lemma_scan_crash`; an encoding has one record, `lemma_record_inj`), and
+  no valid block past where it stops has a mark past that point
+  (`tail_ok`, `lemma_tail_crash`). Recovery checks this (`tail_witness`):
+  a valid block with such a mark shows that a synced block reads back bad
+  (Corrupt reads). A plan disk (`plan_ok`) is clean, its manifest names a
+  superblock whose checkpoint agrees with it, and its log generations from
+  the superblock's on are present up to some `T`, contiguous in epochs,
+  and pass that check (`log_tail_ok`; `lemma_gen_tail` for the writer's
+  generations, `lemma_logs_tail`). On
   one, a recovery run with `truthful` results fails only with `env_fail`
   and, if it recovers, hands out the checkpoint's records and then each
   generation's (`theorem_restart`). A first recovery leaves its
@@ -652,19 +661,31 @@ file (`durability::FileKind`):
   well again, every open fails with `Corrupt` ("checkpoint missing").
   This is a bug (BACKLOG.md, "Keep a manifest rollback from deleting the
   newer checkpoint").
-* **Log.** `recover` stops at the first block that is not valid. It
-  cannot tell a bad synced block from the torn tail of a crash. If a
-  later generation holds a record, that record's epoch does not follow
-  the cut, and the open fails with `Corrupt`. In the last generation that
-  holds records, recovery takes the bad block for a torn tail: it replays
-  the records before it and opens without an error. The acknowledged
-  commits after the bad block are lost, and the next commits reuse their
-  epoch numbers. This is a bug (BACKLOG.md, "Detect a corrupt record in
-  the synced log"); `tests/corrupt.rs` shows it in a test that the default
-  run leaves out.
+* **Log.** `recover` stops at the first block that is not valid: a bad
+  synced block, or the torn tail of a crash. Each block has a mark, the
+  number of blocks of its log that were synced when its record was
+  framed, and the writer frames a record only when every earlier block is
+  synced. So after a crash, no valid block past the synced blocks has a
+  mark past them (`lemma_tail_crash`). Recovery reads the blocks past
+  the point where `recover` stops. If a valid block there has a mark past
+  that point, a synced block is bad, and the open fails with `Corrupt`
+  (`RFail::LogCut`, found by `tail_witness`). If a later generation holds
+  a record, that record's epoch does not follow the cut, and the open
+  fails with `Corrupt` too. One case is left that recovery cannot tell
+  from a crash: a bad block among the blocks that the last generation
+  with records got in its last write (the records framed after its last
+  sync). No later block shows that this write was synced, so recovery
+  takes the bad block for a torn tail. It replays the records before the
+  bad block and opens without an error. The acknowledged commits from the
+  bad block on are lost, and the next commits reuse their epoch numbers.
+  To find this case, recovery needs a block written after that sync,
+  which costs a write per commit or a seal at shutdown. The trust ledger
+  states this loss (environment assumption 1).
 
-Neither bug breaks a proven theorem, because each needs a synced block
-that reads back wrong. Both fixes change `clank-durable`.
+The manifest bug does not break a proven theorem, because it needs a
+synced block that reads back wrong. Its fix changes `clank-durable`. The
+log check does not weaken a theorem either: on every crash image it
+passes (`theorem_restart`).
 
 In the simulator, the page cache and recovery count each corrupt read
 they detect under its kind of file (`FileKind::corrupt_counter`), and the
@@ -672,9 +693,12 @@ default seeds must reach each counter (`MUST_REACH`). The simulator
 refuses a file that has no kind, and fails if the counter of a kind that
 the database opens is not in `MUST_REACH`. A new kind of file does not
 compile until it has a counter and the simulator can corrupt it. The
-simulator does not corrupt the last log that holds records, and it
-accepts that a database rolled back by a bad manifest slot cannot be
-opened later. Each fix removes one of these exceptions.
+simulator corrupts reads of every log, except a read that recovery would
+take for a torn tail (the case above): that read is good, and the
+corrupt read moves to a later read. The default seeds must find a bad
+synced block through a later block of its log (`corrupt.log_cut`). The
+simulator accepts that a database rolled back by a bad manifest slot
+cannot be opened later; the fix of that bug removes this exception.
 
 ### Memory limits
 
@@ -911,11 +935,11 @@ evaluating it as a residual on all pairs.
 | `clank-spec`  |  39 | value model, `apply_ops`, catalog and key lemmas, `apply_ops` keeps `pk_consistent` (`lemma_apply_pk`) and its check `ops_pk_ok`, fallible growth (`try_push`, `try_filled`) |
 | `clank-store` | 212 | `Storage` interface; `Keyed` (type invariant `pk_consistent`, kept by `Keyed::apply_checked`); PAX leaf and COW B+tree over a page store refine `entries`/`apply_ops`/`entries_in_range`; leaf codec (`decode` accepts exactly the encodings); buffer pool (capacity, no pinned or dirty eviction, refines a map from page to bytes) |
 | `clank-txn`   |  98 | `validate_batch` (its union of committed writes is a `WriteSet`, whose type invariant is the key order `History::push` needs), `coalesce` and `coalesce_checked`, `OpRuns` (`into_ops` = right-biased union of the batches pushed), `theorem_serializable` and its witness (`witness_serializable`) |
-| `clank-wal`   | 177 | codec round-trip, an encoding has one record (`lemma_record_inj`), `encode_parts` = `enc_record` of the parts' operations, `into_parts` makes well-formed parts with the given operations and well-formed parts are the grouping of their operations (`lemma_into_parts_inv`), block framing, `recover` under `crash_ok` and as a function (`scan`, `lemma_scan_crash`), superblock codec; the tables a log gives (`apply_log`, `replay`, `tables_of`; `lemma_apply_log_cat`, `lemma_replay_cat`) |
+| `clank-wal`   | 181 | codec round-trip, an encoding has one record (`lemma_record_inj`), `encode_parts` = `enc_record` of the parts' operations, `into_parts` makes well-formed parts with the given operations and well-formed parts are the grouping of their operations (`lemma_into_parts_inv`), block framing, `recover` under `crash_ok` and as a function (`scan`, `lemma_scan_crash`), no block past a crash's torn tail has a mark past it (`lemma_tail_crash`, checked by `tail_witness`), superblock codec; the tables a log gives (`apply_log`, `replay`, `tables_of`; `lemma_apply_log_cat`, `lemma_replay_cat`) |
 | `clank-state` | 24 | `Tables` (type invariant: each table version keeps `Keyed::inv`): `Tables::apply_parts` gives `apply_log` of the parts' operations and `Tables::replay` gives `replay` of one record and returns its parts, each fails when the spec is `None`, fails with `ReplayError::Invalid` only then, and otherwise fails only with a storage error; a sorted batch does what its writes do one by one (`lemma_writes`) |
-| `clank-durable` | 336 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model; committer (P7, `lemma_seals`); engine machine (P8, `Engine::lemma_safe`, `cut_ok`; log GC through checkpoint plus recovery, `Engine::lemma_gc`); writer/checkpointer IO disjointness (`lemma_ckpt_keeps_writer`, `lemma_writer_keeps_ckpt`); the lift to one disk over every interleaving of their IO (P6, `Engine::lemma_lift`); recovery leaves no newer log generation or checkpoint (`Recovery::finish`); crash images of the log generations meet wal's `crash_ok` with every acknowledged payload durable (`Engine::lemma_crash`); crash images of the manifest name the start or a requested superblock, whose checkpoint survives with exactly its image (`Engine::lemma_crash_ck`); the frames carry the submitted payloads in epoch order (`Engine::lemma_safe`, `frs`, `co_frs`); recovery on a plan disk (`theorem_restart`) and on every crash image of every engine run, to the records it hands out (Theorem 1, `theorem_durable`) and to the tables they give (`theorem_durable_tables`, `images_hold`); payloads and checkpoint images framed by construction (`Payload`, `CkptImage`, `lemma_imgs_ok`); a run that meets every hypothesis of Theorem 1 (`witness::witness_durable`) |
+| `clank-durable` | 352 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model; committer (P7, `lemma_seals`); engine machine (P8, `Engine::lemma_safe`, `cut_ok`; log GC through checkpoint plus recovery, `Engine::lemma_gc`); writer/checkpointer IO disjointness (`lemma_ckpt_keeps_writer`, `lemma_writer_keeps_ckpt`); the lift to one disk over every interleaving of their IO (P6, `Engine::lemma_lift`); recovery leaves no newer log generation or checkpoint (`Recovery::finish`); crash images of the log generations meet wal's `crash_ok` with every acknowledged payload durable (`Engine::lemma_crash`); crash images of the manifest name the start or a requested superblock, whose checkpoint survives with exactly its image (`Engine::lemma_crash_ck`); the frames carry the submitted payloads in epoch order (`Engine::lemma_safe`, `frs`, `co_frs`); recovery on a plan disk (`theorem_restart`) and on every crash image of every engine run, to the records it hands out (Theorem 1, `theorem_durable`) and to the tables they give (`theorem_durable_tables`, `images_hold`); payloads and checkpoint images framed by construction (`Payload`, `CkptImage`, `lemma_imgs_ok`); a run that meets every hypothesis of Theorem 1 (`witness::witness_durable`) |
 | `clank-exec`  | 472 | `eval`, `select`, `pred_exec`, `split_key_range`, `scan_where` (the restricted scan selects and aggregates as the whole table), aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), morsel-parallel SELECT: `select_morsels` = `select_spec`, `project_morsels` = `sel_rows`, `filter_morsels` = `filter_spec`, `join_morsels` = `join_spec`, errors included (`lemma_chunks`, `concat_rows`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound`, the comparators `val_order`/`row_order`/`sort_order` match `val_lt`/`row_lt`/`sort_lt`, each a strict total order, and `keys_fit` checks `sort_order`'s precondition; the vector path: `vec_eval` = `eval` on every active lane, `vec_keep` = `pred_holds`, and the batch fold with direct-indexed keys = the per-row fold (`lemma_eval_list_lanes`, `lemma_dmap_keys`) |
-| **total**     | **1358** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
+| **total**     | **1378** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
 
 `cargo xtask verify` runs Verus on each crate in the image that
 `crates/bench/Dockerfile` defines (linux/arm64 on every machine; the
@@ -975,10 +999,10 @@ arm64 counts the same as the image.
   change, not later when an unrelated change shifts the random stream;
   `CLANK_SIM_SEEDS=20000` runs about 53K crashes, 813K commits, 14K
   batches of two or more, 90K size-triggered rotations and 15K corrupt
-  reads (8K of them fail an open) in 32 s.
+  reads (9K of them fail an open) in 33 s.
 * **Corrupt files** (`tests/corrupt.rs`): one test for each kind of
-  corrupt file that recovery reports, and two tests, left out of the
-  default run, that show the two bugs in Corrupt reads.
+  corrupt file that recovery reports, and one test, left out of the
+  default run, that shows the bug in Corrupt reads.
 * **Concurrency** (`tests/concurrency.rs`): threads running conflicting
   transactions; checks serializability-visible invariants (e.g. conserved
   totals) and that aborted transactions leave no trace.
@@ -1315,7 +1339,10 @@ process would not).
 
 **Environment assumptions** (the `crash_ok` predicate):
 1. blocks written before a completed fsync read back exactly (Corrupt
-   reads says what happens when one does not);
+   reads says what happens when one does not). When one does not, one
+   loss is silent: a bad block in the last write of the last log
+   generation with records is taken for a torn tail, and the
+   acknowledged commits from it on are lost;
 2. un-synced blocks may be lost, torn, stale, zero or garbage;
 3. the device does not invent a block valid for the current generation and
    position (fresh generations; no CRC32C collision on a torn block). The

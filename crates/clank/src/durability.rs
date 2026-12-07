@@ -108,7 +108,7 @@ impl FileKind {
             // there.
             RFail::NoSuperblock | RFail::CkptMissing | RFail::StrayLog(_) => Some(FileKind::Manifest),
             RFail::CkptBlocks(..) | RFail::CkptEpoch => Some(FileKind::Ckpt),
-            RFail::EpochGap(..) => Some(FileKind::Log),
+            RFail::EpochGap(..) | RFail::LogCut(..) => Some(FileKind::Log),
             RFail::Io | RFail::Overflow | RFail::Protocol => None,
         }
     }
@@ -243,6 +243,9 @@ fn recovery_error(why: RFail, files: &mut Files) -> Error {
         RFail::CkptEpoch => Error::Corrupt("checkpoint record with wrong epoch".into()),
         RFail::EpochGap(found, want) => Error::Corrupt(format!("epoch {found} found where {want} expected")),
         RFail::StrayLog(g) => Error::Corrupt(format!("log generation {g} exists past a missing generation")),
+        RFail::LogCut(g, b, j, m) => Error::Corrupt(format!(
+            "log generation {g} stops at block {b}, but its block {j} was written after {m} blocks were synced"
+        )),
         RFail::Overflow => Error::Corrupt("epoch or log generation out of range".into()),
         RFail::Protocol => Error::Io("internal: recovery protocol violation".into()),
     }

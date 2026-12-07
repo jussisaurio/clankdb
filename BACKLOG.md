@@ -39,8 +39,7 @@ unverified; this file lists what to do about it.
   open fails with "checkpoint missing". One fix: recovery writes the
   superblock it took, with the next sequence number, before it removes a
   file, so that the bad slot is overwritten.
-  After: Detect a corrupt record in the synced log (the durability agent
-  takes it next).
+  Owner: durability agent.
   Done when: `manifest_rollback_keeps_the_newer_checkpoint` runs by
   default, and the simulator no longer accepts a database that cannot be
   opened after a rollback.
@@ -233,8 +232,8 @@ unverified; this file lists what to do about it.
   also skips). Done when: all queries but Q29 run on the scoreboard, and
   their results equal SQLite's.
 - **Proof headroom.** In the gate image, `filter_morsels` uses 85% of
-  Z3's default resource limit, `lemma_apply_split` 57% and `lemma_logs`
-  52% (`target/verify/rlimit.txt`). A new definition in a module moved one
+  Z3's default resource limit and `lemma_apply_split` 57%
+  (`target/verify/rlimit.txt`). A new definition in a module moved one
   count there 2.2x, so an unrelated change to these modules can push them
   over the limit. Split them into lemmas, as `lemma_tinv` was split
   (21.2M to at most 6.5M). Done when: no function uses more than a third

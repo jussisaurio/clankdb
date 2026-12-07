@@ -23,7 +23,8 @@
 //! file, or stale bytes: the ones from before the latest write to them, as
 //! if that write was lost. The next read of the same bytes is good, so an
 //! open that a corrupt read fails is tried again. One case is left out: a
-//! log that no later log with a record follows (see [`FaultFile::may_corrupt`]).
+//! corrupt read of a log that recovery takes for the torn tail of a crash
+//! (see [`FaultFile::taken_for_torn`]).
 //!
 //! Checked against an independent model:
 //!   * every statement's outcome and affected-row count, and every read
@@ -109,6 +110,9 @@ const MUST_REACH: &[&str] = &[
     "corrupt.log",
     "corrupt.ckpt",
     "corrupt.pages",
+    // A damaged synced block in a log, found by a later block of the same
+    // log (`RFail::LogCut`; counted by this test).
+    "corrupt.log_cut",
 ];
 
 // ---------------------------------------------------------------- faults
@@ -184,7 +188,7 @@ fn block(kind: FileKind) -> u64 {
 }
 
 /// A planned corrupt read: of a file of `kind`, after `skip` reads of that
-/// kind that may be corrupted ([`FaultFile::may_corrupt`]).
+/// kind.
 #[derive(Clone, Copy)]
 struct Corrupt {
     kind: FileKind,
@@ -331,33 +335,43 @@ fn contents(fs: &SimVfs, name: &str) -> Vec<u8> {
 }
 
 impl FaultFile {
-    /// Whether a read of this file may be corrupted. Not a read of a log
-    /// that no later log with a record follows: recovery takes a bad record
-    /// there for the torn tail of a crash, and cuts the log without an
-    /// error (DESIGN.md, "Corrupt reads"; the BACKLOG.md item "Detect a
-    /// corrupt record in the synced log").
-    fn may_corrupt(&self) -> bool {
-        let Some(FileId::Log(g)) = file_id(&self.name) else { return true };
+    /// Whether recovery would take `out`, read at `off` in place of the
+    /// bytes of this file, for the torn tail of a crash: this is a log, its
+    /// records stop earlier with `out`, no valid block after them was
+    /// written when more blocks were synced ([`clank_wal::tail_witness`]),
+    /// and no later log holds a record. Then recovery loses the records
+    /// past the bad block without an error. Each later batch of the log
+    /// shows the bad block, so it is in the last batch of the last log
+    /// with records (DESIGN.md, "Corrupt reads").
+    fn taken_for_torn(&self, off: u64, out: &[u8]) -> bool {
+        let Some(FileId::Log(g)) = file_id(&self.name) else { return false };
+        let good = contents(&self.fs, &self.name);
+        let mut bad = good.clone();
+        let at = off as usize;
+        bad[at..at + out.len()].copy_from_slice(out);
+        let n = clank_wal::recover(g, &bad).1;
+        if n >= clank_wal::recover(g, &good).1 || clank_wal::tail_witness(g, &bad, n).is_some() {
+            return false;
+        }
         let names = self.fs.list().unwrap_or_default();
-        names.iter().any(|n| match file_id(n) {
+        !names.iter().any(|n| match file_id(n) {
             Some(FileId::Log(h)) if h > g => !clank_wal::recover(h, &contents(&self.fs, n)).0.is_empty(),
             _ => false,
         })
     }
 
-    /// The planned corrupt read, if this read of `n` bytes is it.
+    /// The planned corrupt read, if this read of `n` bytes may be it. The
+    /// plan is used up only when [`FaultFile::corrupt`] returns bad bytes.
     fn planned(&self, n: usize) -> Option<Corrupt> {
         let mut g = self.f.lock().unwrap();
         let c = g.corrupt?;
-        if c.kind != self.kind || n == 0 || !self.may_corrupt() {
+        if c.kind != self.kind || n == 0 {
             return None;
         }
         if c.skip > 0 {
             g.corrupt = Some(Corrupt { skip: c.skip - 1, ..c });
             return None;
         }
-        g.corrupt = None;
-        g.corrupted = Some(self.kind);
         Some(c)
     }
 
@@ -410,7 +424,9 @@ impl FaultFile {
         out
     }
 
-    /// Corrupt `buf`, the bytes read at `off`, as `c` plans.
+    /// Corrupt `buf`, the bytes read at `off`, as `c` plans. Not if
+    /// recovery would take the bad bytes for the torn tail of a crash: then
+    /// the read is good, and the plan stays for a later read.
     fn corrupt(&self, c: Corrupt, off: u64, buf: &mut [u8]) {
         let good = buf.to_vec();
         let (bad, out) = match c.bad {
@@ -422,6 +438,15 @@ impl FaultFile {
             Some(out) => (bad, out),
             None => (Bad::Flip, self.flip(c.r, &good)),
         };
+        if self.taken_for_torn(off, &out) {
+            *self.past.lock().unwrap().counts.entry("skip.torn_tail").or_default() += 1;
+            return;
+        }
+        {
+            let mut g = self.f.lock().unwrap();
+            g.corrupt = None;
+            g.corrupted = Some(self.kind);
+        }
         buf.copy_from_slice(&out);
         *self.past.lock().unwrap().counts.entry(bad.counter()).or_default() += 1;
         if self.kind == FileKind::Manifest && off == 0 {
@@ -834,6 +859,9 @@ fn open(
                     "seed {seed} cycle {cycle}: a corrupt read of the {corrupted:?} failed the open ({m}), counted in {rose:?}"
                 );
                 st.detected += 1;
+                if m.contains("blocks were synced") {
+                    *st.counts.entry("corrupt.log_cut").or_default() += 1;
+                }
             },
             Err(Error::Corrupt(m)) if *rolled_back && m.starts_with("checkpoint missing") => {
                 st.unopenable += 1;

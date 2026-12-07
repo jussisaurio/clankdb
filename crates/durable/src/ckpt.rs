@@ -1142,12 +1142,12 @@ pub proof fn lemma_imgs_ok(sb0: Superblock, d0: DiskM, t: Seq<Fact>)
 /// blocks.
 proof fn lemma_log_disk(gen: u64, recs: Seq<RecordV>)
     ensures
-        disk_blocks(flatten(log_blocks(gen, recs))) == log_blocks(gen, recs),
+        disk_blocks(flatten(log_blocks(gen, recs, Seq::empty()))) == log_blocks(gen, recs, Seq::empty()),
 {
-    let s = log_blocks(gen, recs);
+    let s = log_blocks(gen, recs, Seq::empty());
     let b = flatten(s);
-    lemma_log_blocks_pl(gen, recs);
-    lemma_pl_blocks(gen, enc_records(recs));
+    lemma_log_blocks_pl(gen, recs, Seq::empty());
+    lemma_pl_blocks(gen, enc_records(recs), Seq::empty());
     assert(b.len() / (BLOCK_SIZE as nat) == s.len()) by {
         vstd::arithmetic::div_mod::lemma_div_multiples_vanish(s.len() as int, BLOCK_SIZE as int);
     }
@@ -1163,20 +1163,22 @@ proof fn lemma_log_disk(gen: u64, recs: Seq<RecordV>)
     assert(disk_blocks(b) =~= s);
 }
 
-/// The framing of records of epoch `e` as checkpoint `id` is an `img_ok`
-/// image of its block count.
+/// The framing of records of epoch `e` as checkpoint `id` (all marks 0:
+/// the image is checked whole, by its block count) is an `img_ok` image of
+/// its block count.
 pub proof fn lemma_img_ok(id: u64, e: u64, recs: Seq<RecordV>)
     requires
-        log_blocks(id, recs).len() <= u64::MAX,
+        log_blocks(id, recs, Seq::empty()).len() <= u64::MAX,
         forall|i: int| 0 <= i < recs.len() ==> record_encodable(#[trigger] recs[i]) && recs[i].0 == e,
     ensures
-        img_ok(id, e, log_blocks(id, recs).len() as u64, flatten(log_blocks(id, recs))),
+        img_ok(id, e, log_blocks(id, recs, Seq::empty()).len() as u64, flatten(log_blocks(id, recs, Seq::empty()))),
 {
-    let s = log_blocks(id, recs);
+    let ms = Seq::<u64>::empty();
+    let s = log_blocks(id, recs, ms);
     lemma_log_disk(id, recs);
     assert(recs.take(recs.len() as int) =~= recs);
-    assert(crash_ok(id, recs, recs.len(), s));
-    lemma_scan_crash(id, recs, recs.len(), s);
+    assert(crash_ok(id, recs, ms, recs.len(), s));
+    lemma_scan_crash(id, recs, ms, recs.len(), s);
 }
 
 /// A checkpoint image: the records of one epoch, framed as checkpoint `id`
@@ -1195,8 +1197,8 @@ pub struct CkptImage {
 impl CkptImage {
     #[verifier::type_invariant]
     spec fn wf(&self) -> bool {
-        &&& self.bytes@ == flatten(log_blocks(self.id, self.recs@))
-        &&& self.blocks == log_blocks(self.id, self.recs@).len()
+        &&& self.bytes@ == flatten(log_blocks(self.id, self.recs@, Seq::empty()))
+        &&& self.blocks == log_blocks(self.id, self.recs@, Seq::empty()).len()
         &&& forall|i: int|
             0 <= i < self.recs@.len() ==> record_encodable(#[trigger] self.recs@[i]) && self.recs@[i].0
                 == self.epoch
@@ -1255,13 +1257,13 @@ impl CkptImage {
         let rec = EpochRecord { epoch: ep, ops };
         encode_record(&rec, &mut buf);
         assert(buf@ =~= enc_record(rec@));
-        match frame_record_checked(gen, nb, buf.as_slice(), &mut out) {
+        match frame_record_checked(gen, nb, 0, buf.as_slice(), &mut out) {
             Some(n) => {
                 let ghost r1 = r0.push(rec@);
                 proof {
                     assert(r1.drop_last() =~= r0);
-                    lemma_flatten_cat(log_blocks(gen, r0), frame(gen, nb as nat, enc_record(rec@)));
-                    lemma_frame_blocks(gen, nb as nat, enc_record(rec@));
+                    lemma_flatten_cat(log_blocks(gen, r0, Seq::empty()), frame(gen, nb as nat, 0, enc_record(rec@)));
+                    lemma_frame_blocks(gen, nb as nat, 0, enc_record(rec@));
                     assert forall|i: int| 0 <= i < r1.len() implies record_encodable(#[trigger] r1[i]) && r1[i].0
                         == ep by {
                         if i < r0.len() {

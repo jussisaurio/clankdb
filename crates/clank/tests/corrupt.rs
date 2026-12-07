@@ -1,14 +1,10 @@
 //! What recovery does with a corrupt file (DESIGN.md, "Corrupt reads").
 //!
 //! The simulator corrupts reads at random; these tests pin the cases one
-//! by one. Two of them show bugs and are left out of the default run
-//! (`cargo test -- --ignored` runs them):
-//!   * a corrupt record in the synced part of the last log with records is
-//!     taken for the torn tail of a crash: recovery cuts the log there, and
-//!     the acknowledged commits after it are lost without an error;
-//!   * a corrupt read of the newer manifest slot rolls recovery back to the
-//!     older superblock, and then recovery deletes the newer checkpoint, so
-//!     no later open succeeds.
+//! by one. One of them shows a bug and is left out of the default run
+//! (`cargo test -- --ignored` runs it): a corrupt read of the newer
+//! manifest slot rolls recovery back to the older superblock, and then
+//! recovery deletes the newer checkpoint, so no later open succeeds.
 #![expect(clippy::disallowed_methods, reason = "test driver")]
 use clank::durability::{ckpt_name, log_name, MANIFEST};
 use clank::vfs::{SimVfs, VFile, Vfs};
@@ -100,9 +96,10 @@ impl Vfs for NoCheckpoint {
     }
 }
 
-/// A corrupt record in a log that a later log with records follows: the
-/// later log's first epoch does not follow the cut, and recovery reports
-/// the gap.
+/// A corrupt record in the last batch of a log that a later log with
+/// records follows. No later block of its log shows that it was synced, but
+/// the later log's first epoch does not follow the cut, and recovery
+/// reports the gap.
 #[test]
 fn corrupt_log_record_before_a_later_log_is_reported() {
     let vfs = SimVfs::new();
@@ -115,8 +112,9 @@ fn corrupt_log_record_before_a_later_log_is_reported() {
     drop(db);
     let logs = logs(&vfs);
     assert_eq!(logs, [log_name(1), log_name(2)], "two log generations with records");
-    // Block 3 of the first log holds a synced record.
-    flip(&vfs, &logs[0], 3 * BLOCK + 100);
+    // Block 5, the last of the first log, holds a synced record.
+    assert_eq!(read(&vfs, &logs[0]).len(), 6 * BLOCK);
+    flip(&vfs, &logs[0], 5 * BLOCK + 100);
     match open(&vfs) {
         Err(Error::Corrupt(m)) => assert!(m.contains("expected"), "{m}"),
         Ok(db) => panic!("opened with keys {:?}", keys(&db)),
@@ -160,12 +158,10 @@ fn corrupt_manifest_is_reported() {
 
 /// A corrupt record in the synced part of the last log with records. Each
 /// insert below is acknowledged only after its record is synced, so the
-/// open must report the corruption or give every row. Today recovery takes
-/// the bad block for the torn tail of a crash and cuts the log there: it
-/// opens with keys 1 to 4 and no error.
+/// open must not take the bad block for the torn tail of a crash: the
+/// block after it records that six blocks were synced when it was written,
+/// so recovery reports the log as corrupt.
 #[test]
-#[ignore = "bug: recovery cuts the synced log at a corrupt record and loses acknowledged commits \
-            (BACKLOG.md, \"Detect a corrupt record in the synced log\")"]
 fn corrupt_synced_log_record_is_not_cut() {
     let vfs = SimVfs::new();
     let db = create(&vfs);
@@ -176,8 +172,8 @@ fn corrupt_synced_log_record_is_not_cut() {
     // Block 0 holds the table, block k the insert of key k.
     flip(&vfs, &logs[0], 5 * BLOCK + 100);
     match open(&vfs) {
-        Err(Error::Corrupt(_)) => {},
-        Ok(db) => assert_eq!(keys(&db), (1..=10).collect::<Vec<_>>(), "acknowledged rows lost"),
+        Err(Error::Corrupt(m)) => assert!(m.contains("log generation 1 stops at block 5"), "{m}"),
+        Ok(db) => panic!("opened with keys {:?}", keys(&db)),
         Err(e) => panic!("{e}"),
     }
 }

@@ -89,7 +89,7 @@ fn ckpt_image(epoch: u64, id: u64) -> (CkptImage, Vec<u8>) {
         let mut p = Vec::new();
         let rec = EpochRecord { epoch, ops };
         encode_record(&rec, &mut p);
-        blocks += frame_record(id, blocks, &p, out);
+        blocks += frame_record(id, blocks, 0, &p, out);
         img = img.take().and_then(|i| i.push(rec.ops));
     };
     emit(vec![], &mut out);
@@ -426,6 +426,7 @@ fn rfail(f: &RFail) -> String {
         RFail::CkptEpoch => "CkptEpoch".into(),
         RFail::EpochGap(a, b) => format!("EpochGap({a}, {b})"),
         RFail::StrayLog(g) => format!("StrayLog({g})"),
+        RFail::LogCut(g, b, j, m) => format!("LogCut({g}, {b}, {j}, {m})"),
         RFail::Overflow => "Overflow".into(),
         RFail::Protocol => "Protocol".into(),
     }
@@ -752,12 +753,15 @@ impl Sess {
         if self.wfailed {
             return None;
         }
+        // Every earlier batch of this generation was written and synced,
+        // so each commit's mark is the generation's blocks before this one.
+        let mark = self.expect[&self.gen].1;
         for _ in 0..n {
             let e = self.epoch + 1;
             let p = payload(e);
             let g = self.gen;
             let (buf, blocks) = self.expect.get_mut(&g).unwrap();
-            *blocks += frame_record(g, *blocks, &p, buf);
+            *blocks += frame_record(g, *blocks, mark, &p, buf);
             let c = self.w().commit(e, &p);
             assert!(matches!(c, WCmd::Idle), "a small commit stays buffered");
             self.epoch = e;
@@ -1048,7 +1052,7 @@ fn batch_cap_starts_a_write() {
     let mut want = Vec::new();
     let mut blocks = 0;
     for p in &pay {
-        blocks += frame_record(1, blocks, p, &mut want);
+        blocks += frame_record(1, blocks, 0, p, &mut want);
     }
     assert!(matches!(w.commit(1, &pay[0]), WCmd::Idle));
     assert!(matches!(w.commit(2, &pay[1]), WCmd::Idle));

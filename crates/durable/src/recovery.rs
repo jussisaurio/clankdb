@@ -54,6 +54,10 @@ pub enum RFail {
     EpochGap(u64, u64),
     /// Log generation `.0` exists past the first missing generation.
     StrayLog(u64),
+    /// The records of log generation `.0` stop at block `.1`, but its valid
+    /// block `.2` was written when `.3` blocks were synced, more than `.1`:
+    /// a synced record is damaged, not a torn tail.
+    LogCut(u64, u64, u64, u64),
     Overflow,
     /// An event out of protocol (a driver bug).
     Protocol,
@@ -249,12 +253,28 @@ proof fn lemma_kept_mf(d0: DiskM, d: DiskM, io: IoV, r: ResV)
 pub open spec fn recovered_from(gen: u64, bytes: Seq<u8>, recs: Seq<RecordV>, blocks: u64) -> bool {
     &&& blocks <= disk_blocks(bytes).len()
     &&& (recs, blocks as int) == scan(gen, disk_blocks(bytes), 0, Seq::empty())
-    &&& forall|want: Seq<RecordV>, synced: nat| #[trigger]
-        crash_ok(gen, want, synced, disk_blocks(bytes)) ==> exists|m: nat| #![trigger want.take(m as int)]
+    &&& forall|want: Seq<RecordV>, ms: Seq<u64>, synced: nat| #[trigger]
+        crash_ok(gen, want, ms, synced, disk_blocks(bytes)) ==> exists|m: nat| #![trigger want.take(m as int)]
             synced <= m <= want.len() && recs == want.take(m as int) && blocks == log_blocks(
                 gen,
                 want.take(m as int),
+                ms,
             ).len()
+}
+
+/// No valid block of log generation `h` of `d` past the block where its
+/// records stop claims more synced blocks than that (`clank_wal::tail_ok`):
+/// the records stop at a torn tail, not at a damaged synced block.
+pub open spec fn log_tail_ok(d: DiskM, h: u64) -> bool {
+    blocks_tail_ok(h, disk_blocks(d.files[FileId::Log(h)].data))
+}
+
+/// `log_tail_ok` of the blocks `bl` of a log of generation `h`. Opaque, so
+/// that the proofs that only carry it from disk to disk do not unfold its
+/// quantifier.
+#[verifier::opaque]
+pub open spec fn blocks_tail_ok(h: u64, bl: Seq<Seq<u8>>) -> bool {
+    tail_ok(h, bl, scan(h, bl, 0, Seq::empty()).1)
 }
 
 /// The manifest is durable with no write pending and names `sb`.
@@ -389,6 +409,7 @@ pub open spec fn rec_ok(d0: DiskM, t: Seq<Fact>, x: Fact) -> bool {
                 &&& d.files[f].durable == d.files[f].data
                 &&& d.files[f].pending.len() == 0
                 &&& exists|n: u64| #[trigger] recovered_from(g, d.files[f].durable, recs, n)
+                &&& log_tail_ok(d, g)
                 &&& forall|j: int| 0 <= j < recs.len() ==> (#[trigger] recs[j]).0 == s.ep + 1 + j
             },
             FileId::Manifest => false,
@@ -433,7 +454,8 @@ pub open spec fn ck_ok(sb: Superblock, bytes: Seq<u8>) -> bool {
 /// WHY RECOVERY FAILS. Failure `why` after trace `t` (on disk `d0`) is
 /// justified by the disk: no superblock in a listed manifest, a checkpoint
 /// that disagrees with the superblock, an epoch gap inside the next log
-/// generation, or a listed generation past the first unlisted one. `Io`,
+/// generation, a valid block past where its records stop that claims more
+/// synced blocks, or a listed generation past the first unlisted one. `Io`,
 /// `CkptMissing`, `Overflow` and `Protocol` need no justification.
 pub open spec fn why_ok(d0: DiskM, t: Seq<Fact>, why: RFail) -> bool {
     let d = disk_of(d0, t);
@@ -468,6 +490,13 @@ pub open spec fn why_ok(d0: DiskM, t: Seq<Fact>, why: RFail) -> bool {
             &&& d.files.contains_key(lg)
             &&& exists|j: int|
                 0 <= j < log_recs(d, s.next).len() && (#[trigger] log_recs(d, s.next)[j]).0 != s.ep + 1 + j
+        },
+        RFail::LogCut(..) => {
+            &&& s.picked is Some
+            &&& (sb.ckpt_id != 0 ==> s.ckpt)
+            &&& listed(s, lg)
+            &&& d.files.contains_key(lg)
+            &&& !log_tail_ok(d, s.next)
         },
         RFail::StrayLog(h) => {
             &&& s.picked is Some
@@ -553,6 +582,7 @@ proof fn lemma_replay_log(d0: DiskM, t: Seq<Fact>, g: u64, recs: Seq<RecordV>, n
         disk_of(d0, t).files[FileId::Log(g)].durable == disk_of(d0, t).files[FileId::Log(g)].data,
         disk_of(d0, t).files[FileId::Log(g)].pending.len() == 0,
         recovered_from(g, disk_of(d0, t).files[FileId::Log(g)].durable, recs, n),
+        log_tail_ok(disk_of(d0, t), g),
         forall|j: int| 0 <= j < recs.len() ==> (#[trigger] recs[j]).0 == rs(t).ep + 1 + j,
     ensures
         rec_ok(d0, t, Fact::Replay(FileId::Log(g), recs)),
@@ -1020,6 +1050,7 @@ impl Recovery {
                 &&& d.files.contains_key(lg)
                 &&& d.files[lg].data == self.bytes@
                 &&& recovered_from(self.gen, self.bytes@, rv, self.nb@)
+                &&& blocks_tail_ok(self.gen, disk_blocks(self.bytes@))
                 &&& forall|j: int| 0 <= j < rv.len() ==> (#[trigger] rv[j]).0 == self.epoch + 1 + j
             },
             RPhase::NewCreate => no_logs_from(s, self.gen),
@@ -1309,7 +1340,7 @@ impl Recovery {
             RPhase::CkRead => self.on_ckpt(r),
             RPhase::CkSync => self.on_ckpt(r),
             RPhase::LogOpen => self.on_log(r),
-            RPhase::LogRead => self.on_log(r),
+            RPhase::LogRead => self.on_log_read(r),
             RPhase::LogSync => self.on_log(r),
             RPhase::NewCreate => self.on_new(r),
             RPhase::NewSync => self.on_new(r),
@@ -1736,7 +1767,7 @@ impl Recovery {
     fn on_log(&mut self, r: Res) -> (c: RCmd)
         requires
             old(self).inv(),
-            old(self).phase is LogOpen || old(self).phase is LogRead || old(self).phase is LogSync,
+            old(self).phase is LogOpen || old(self).phase is LogSync,
         ensures
             final(self).inv(),
             grows(old(self).trace@, final(self).trace@),
@@ -1758,31 +1789,6 @@ impl Recovery {
                         lemma_kept_newer(self.d0@, d0, io, rv, self.sb, self.gen);
                     }
                     self.issue(Io::Read(lg), RPhase::LogRead)
-                },
-                Res::Err => self.fail_done(Ghost(rv), RFail::Io),
-                _ => self.fail_done(Ghost(rv), RFail::Protocol),
-            },
-            RPhase::LogRead => match r {
-                Res::Data(v) => {
-                    self.record(Ghost(rv));
-                    proof {
-                        lemma_keep(d0, IoV::Read(lg), rv, FileId::Manifest);
-                        lemma_kept_newer(self.d0@, d0, io, rv, self.sb, self.gen);
-                    }
-                    if g == u64::MAX {
-                        return self.fail(RFail::Overflow);
-                    }
-                    let (recs, _n) = recover(g, v.as_slice());
-                    let ghost d = disk_of(self.d0@, self.trace@);
-                    assert(d.files.contains_key(lg) && d.files[lg].data == v@);
-                    assert(log_recs(d, g) == records_view(recs@));
-                    if let Some(why) = next_epochs(&recs, self.epoch) {
-                        return self.fail(why);
-                    }
-                    self.recs = recs;
-                    self.bytes = Ghost(v@);
-                    self.nb = Ghost(_n);
-                    self.issue(Io::Sync(lg), RPhase::LogSync)
                 },
                 Res::Err => self.fail_done(Ghost(rv), RFail::Io),
                 _ => self.fail_done(Ghost(rv), RFail::Protocol),
@@ -1810,6 +1816,7 @@ impl Recovery {
                         assert(d1.files.contains_key(lg));
                         assert(d1.files[lg].durable == d1.files[lg].data);
                         assert(recovered_from(g, d1.files[lg].durable, recv, self.nb@));
+                        assert(log_tail_ok(d1, g));
                         assert(forall|j: int|
                             0 <= j < recv.len() ==> (#[trigger] recv[j]).0 == s1.ep + 1 + j);
                         lemma_replay_log(self.d0@, t1, g, recv, self.nb@);
@@ -1830,6 +1837,63 @@ impl Recovery {
                 Res::Err => self.fail_done(Ghost(rv), RFail::Io),
                 _ => self.fail_done(Ghost(rv), RFail::Protocol),
             },
+        }
+    }
+
+    /// The log generation was read: recover its records, and fail if a
+    /// synced record is damaged or the epochs do not follow.
+    fn on_log_read(&mut self, r: Res) -> (c: RCmd)
+        requires
+            old(self).inv(),
+            old(self).phase is LogRead,
+        ensures
+            final(self).inv(),
+            grows(old(self).trace@, final(self).trace@),
+            final(self).d0 == old(self).d0,
+            r_cmd_ok(final(self).d0@, final(self).trace@, c),
+            dones(final(self).trace@) == dones(old(self).trace@).push(Fact::Done(old(self).pio(), r@)),
+    {
+        let ghost rv = r@;
+        let g = self.gen;
+        let lg = FileId::Log(g);
+        let ghost d0 = disk_of(self.d0@, self.trace@);
+        let ghost io = self.pio();
+    match r {
+            Res::Data(v) => {
+                self.record(Ghost(rv));
+                proof {
+                    lemma_keep(d0, IoV::Read(lg), rv, FileId::Manifest);
+                    lemma_kept_newer(self.d0@, d0, io, rv, self.sb, self.gen);
+                }
+                if g == u64::MAX {
+                    return self.fail(RFail::Overflow);
+                }
+                let (recs, n) = recover(g, v.as_slice());
+                let ghost d = disk_of(self.d0@, self.trace@);
+                assert(d.files.contains_key(lg) && d.files[lg].data == v@);
+                assert(log_recs(d, g) == records_view(recs@));
+                // A valid block past where the records stop, framed when
+                // more blocks were synced: a synced record is damaged.
+                if let Some((j, m)) = tail_witness(g, v.as_slice(), n) {
+                    assert(!blocks_tail_ok(g, disk_blocks(v@))) by {
+                        reveal(blocks_tail_ok);
+                        assert(block_valid(g, j, disk_blocks(v@)[j as int]));
+                    }
+                    return self.fail(RFail::LogCut(g, n, j, m));
+                }
+                assert(blocks_tail_ok(g, disk_blocks(v@))) by {
+                    reveal(blocks_tail_ok);
+                }
+                if let Some(why) = next_epochs(&recs, self.epoch) {
+                    return self.fail(why);
+                }
+                self.recs = recs;
+                self.bytes = Ghost(v@);
+                self.nb = Ghost(n);
+                self.issue(Io::Sync(lg), RPhase::LogSync)
+            },
+            Res::Err => self.fail_done(Ghost(rv), RFail::Io),
+            _ => self.fail_done(Ghost(rv), RFail::Protocol),
         }
     }
 

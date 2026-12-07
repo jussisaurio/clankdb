@@ -627,6 +627,7 @@ impl Engine {
                         c,
                         h,
                         pays(wt, h),
+                        marks(wt, h),
                         acked_n(wt, h),
                     )
                 &&& forall|h: u64|
@@ -634,6 +635,7 @@ impl Engine {
                         c,
                         h,
                         pays(wt, h),
+                        marks(wt, h),
                         pays(wt, h).len(),
                     )
             }),
@@ -656,26 +658,30 @@ impl Engine {
             c,
             h,
             pays(wt, h),
+            marks(wt, h),
             acked_n(wt, h),
         ) by {
-            assert(log_ok(wd, h, pays(wt, h), acked_n(wt, h)));
+            let ms = marks(wt, h);
+            assert(log_ok(wd, h, pays(wt, h), ms, acked_n(wt, h)));
             assert(sim_file(rd, wd, FileId::Log(h)));
-            lemma_log_same(wd, rd, h, pays(wt, h), acked_n(wt, h));
-            lemma_log_crash(rd, c, h, pays(wt, h), acked_n(wt, h));
+            lemma_log_same(wd, rd, h, pays(wt, h), ms, acked_n(wt, h));
+            lemma_log_crash(rd, c, h, pays(wt, h), ms, acked_n(wt, h));
         }
         assert forall|h: u64| g0 <= h && lg <= h && h < cur_gen(g0, wt) implies #[trigger] log_survives(
             c,
             h,
             pays(wt, h),
+            marks(wt, h),
             pays(wt, h).len(),
         ) by {
             let p = pays(wt, h);
-            assert(log_ok(wd, h, p, acked_n(wt, h)));
+            let ms = marks(wt, h);
+            assert(log_ok(wd, h, p, ms, acked_n(wt, h)));
             assert(log_durable(wd, wt, h));
-            lemma_log_acked(wd, h, p, acked_n(wt, h));
+            lemma_log_acked(wd, h, p, ms, acked_n(wt, h));
             assert(sim_file(rd, wd, FileId::Log(h)));
-            lemma_log_same(wd, rd, h, p, p.len());
-            lemma_log_crash(rd, c, h, p, p.len());
+            lemma_log_same(wd, rd, h, p, ms, p.len());
+            lemma_log_crash(rd, c, h, p, ms, p.len());
         }
     }
 

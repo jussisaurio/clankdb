@@ -7,8 +7,16 @@
 //!   20..24 payload length (u32)    — <= PAYLOAD_MAX
 //!   24     flags: FIRST=1, LAST=2
 //!   25..28 reserved, zero
-//!   28..32 CRC32C of the whole block with this field zeroed
-//!   32..   payload, zero padded
+//!   28..36 mark (u64)              — blocks of the file that were durable
+//!                                    when the block's record was framed
+//!   36..40 CRC32C of the whole block with this field zeroed
+//!   40..   payload, zero padded
+//!
+//! The mark lets recovery tell a torn tail from a bad block in the durable
+//! part of the log: every block of the intended log has a mark at most the
+//! durable prefix, so a valid block after the point where recovery stopped
+//! whose mark is past that point shows that recovery stopped inside the
+//! durable prefix (`tail_ok`, `lemma_tail_crash`, `tail_witness`).
 use crate::codec::*;
 use crate::crc::*;
 use vstd::bytes::*;
@@ -21,9 +29,9 @@ broadcast use crate::codec::le::group_le;
 
 pub const BLOCK_SIZE: usize = 4096;
 
-pub const HEADER_SIZE: usize = 32;
+pub const HEADER_SIZE: usize = 40;
 
-pub const PAYLOAD_MAX: usize = 4064;
+pub const PAYLOAD_MAX: usize = 4056;
 
 pub const MAGIC: u32 = 0x4B4E4C43;
 
@@ -35,28 +43,28 @@ pub open spec fn zeros(n: nat) -> Seq<u8> {
     Seq::new(n, |i: int| 0u8)
 }
 
-/// Header bytes 0..28 (everything before the CRC).
-pub open spec fn header_prefix(gen: u64, no: u64, plen: u32, flags: u8) -> Seq<u8> {
+/// Header bytes 0..36 (everything before the CRC).
+pub open spec fn header_prefix(gen: u64, no: u64, plen: u32, flags: u8, mark: u64) -> Seq<u8> {
     spec_u32_to_le_bytes(MAGIC) + spec_u64_to_le_bytes(gen) + spec_u64_to_le_bytes(no)
-        + spec_u32_to_le_bytes(plen) + seq![flags, 0u8, 0u8, 0u8]
+        + spec_u32_to_le_bytes(plen) + seq![flags, 0u8, 0u8, 0u8] + spec_u64_to_le_bytes(mark)
 }
 
 /// The canonical block carrying `chunk` (requires chunk.len() <= PAYLOAD_MAX).
-pub open spec fn block_bytes(gen: u64, no: u64, flags: u8, chunk: Seq<u8>) -> Seq<u8> {
-    let pre = header_prefix(gen, no, chunk.len() as u32, flags);
+pub open spec fn block_bytes(gen: u64, no: u64, mark: u64, flags: u8, chunk: Seq<u8>) -> Seq<u8> {
+    let pre = header_prefix(gen, no, chunk.len() as u32, flags, mark);
     let body = chunk + zeros((PAYLOAD_MAX - chunk.len()) as nat);
     pre + spec_u32_to_le_bytes(spec_crc32c(pre + zeros(4) + body)) + body
 }
 
 /// `b` is a valid block for position `no` of generation `gen`: it is exactly
-/// the canonical block for the length and flags it declares.
+/// the canonical block for the length, flags and mark it declares.
 pub open spec fn block_valid(gen: u64, no: u64, b: Seq<u8>) -> bool {
     b.len() == BLOCK_SIZE && {
         let plen = spec_u32_from_le_bytes(b.subrange(20, 24));
         let flags = b[24];
         &&& plen <= PAYLOAD_MAX
         &&& flags < 4
-        &&& b == block_bytes(gen, no, flags, b.subrange(32, 32 + plen))
+        &&& b == block_bytes(gen, no, blk_mark(b), flags, b.subrange(40, 40 + plen))
     }
 }
 
@@ -90,12 +98,20 @@ pub open spec fn frame_flags(i: nat, k: nat) -> u8 {
     })) as u8
 }
 
-/// The blocks a payload is framed into, numbered from `first`.
-pub open spec fn frame(gen: u64, first: nat, payload: Seq<u8>) -> Seq<Seq<u8>> {
+/// The blocks a payload is framed into, numbered from `first`, each with
+/// mark `mark`.
+pub open spec fn frame(gen: u64, first: nat, mark: u64, payload: Seq<u8>) -> Seq<Seq<u8>> {
     let k = nblocks(payload.len());
     Seq::new(
         k,
-        |i: int| block_bytes(gen, (first + i) as u64, frame_flags(i as nat, k), chunk_of(payload, i as nat)),
+        |i: int|
+            block_bytes(
+                gen,
+                (first + i) as u64,
+                mark,
+                frame_flags(i as nat, k),
+                chunk_of(payload, i as nat),
+            ),
     )
 }
 
@@ -109,15 +125,26 @@ pub open spec fn flatten(s: Seq<Seq<u8>>) -> Seq<u8>
     }
 }
 
-/// The blocks of a log containing `recs`, in order, numbered from 0.
-pub open spec fn log_blocks(gen: u64, recs: Seq<RecordV>) -> Seq<Seq<u8>>
+/// The mark of record `k`: entry `k` of `ms`, or 0 past its end. A record
+/// keeps its mark when later records are added or dropped.
+pub open spec fn mark_of(ms: Seq<u64>, k: int) -> u64 {
+    if 0 <= k < ms.len() {
+        ms[k]
+    } else {
+        0
+    }
+}
+
+/// The blocks of a log containing `recs`, in order, numbered from 0; record
+/// `k` carries mark `mark_of(ms, k)`.
+pub open spec fn log_blocks(gen: u64, recs: Seq<RecordV>, ms: Seq<u64>) -> Seq<Seq<u8>>
     decreases recs.len(),
 {
     if recs.len() == 0 {
         Seq::empty()
     } else {
-        let prev = log_blocks(gen, recs.drop_last());
-        prev + frame(gen, prev.len(), enc_record(recs.last()))
+        let prev = log_blocks(gen, recs.drop_last(), ms);
+        prev + frame(gen, prev.len(), mark_of(ms, recs.len() - 1), enc_record(recs.last()))
     }
 }
 
@@ -129,9 +156,11 @@ pub open spec fn disk_blocks(disk: Seq<u8>) -> Seq<Seq<u8>> {
     )
 }
 
-/// CRASH MODEL. The log intended to contain `recs` was written to a file of
-/// generation `gen`, the first `synced` records were made durable (fsync
-/// completed), and then the machine crashed. Then on disk:
+/// CRASH MODEL. The log intended to contain `recs`, with marks `ms`, was
+/// written to a file of generation `gen`, the first `synced` records were
+/// made durable (fsync completed), and then the machine crashed. No record's
+/// mark is past the durable prefix (the writer marks a record with the
+/// blocks that were durable when it framed it). Then on disk:
 /// * every block of the durable records is intact, and
 /// * every other block either is the intended block for its position, or is
 ///   *not* a valid block for its position (torn, stale, zero, garbage: the
@@ -161,11 +190,18 @@ pub open spec fn disk_blocks(disk: Seq<u8>) -> Seq<Seq<u8>> {
 /// (or start a fresh generation). Otherwise stale valid blocks of this
 /// generation that follow block `n` can survive a later crash, and the image
 /// then no longer satisfies assumption 3.
-pub open spec fn crash_ok(gen: u64, recs: Seq<RecordV>, synced: nat, disk: Seq<Seq<u8>>) -> bool {
-    let intended = log_blocks(gen, recs);
-    let sb = log_blocks(gen, recs.take(synced as int)).len();
+pub open spec fn crash_ok(
+    gen: u64,
+    recs: Seq<RecordV>,
+    ms: Seq<u64>,
+    synced: nat,
+    disk: Seq<Seq<u8>>,
+) -> bool {
+    let intended = log_blocks(gen, recs, ms);
+    let sb = log_blocks(gen, recs.take(synced as int), ms).len();
     &&& synced <= recs.len()
     &&& forall|i: int| 0 <= i < recs.len() ==> record_encodable(#[trigger] recs[i])
+    &&& forall|k: int| 0 <= k < recs.len() ==> #[trigger] mark_of(ms, k) <= sb
     &&& intended.len() <= u64::MAX
     &&& sb <= disk.len()
     &&& forall|i: int| 0 <= i < sb ==> #[trigger] disk[i] == intended[i]
@@ -188,7 +224,21 @@ pub open spec fn blk_flags(b: Seq<u8>) -> u8 {
 
 /// Payload bytes of a block, as declared by its length field.
 pub open spec fn blk_chunk(b: Seq<u8>) -> Seq<u8> {
-    b.subrange(32, 32 + blk_plen(b) as int)
+    b.subrange(40, 40 + blk_plen(b) as int)
+}
+
+/// Mark of a block (bytes 28..36).
+pub open spec fn blk_mark(b: Seq<u8>) -> u64 {
+    spec_u64_from_le_bytes(b.subrange(28, 36))
+}
+
+/// No block at or after block `n` that is valid for its position has a mark
+/// past `n`. Under the crash model this holds where recovery stops
+/// (`lemma_tail_crash`); where it fails, recovery stopped inside the durable
+/// prefix, at a block that the device returned wrong.
+pub open spec fn tail_ok(gen: u64, d: Seq<Seq<u8>>, n: int) -> bool {
+    forall|j: int|
+        n <= j < d.len() && block_valid(gen, j as u64, #[trigger] d[j]) ==> blk_mark(d[j]) <= n
 }
 
 pub open spec fn has_first(f: u8) -> bool {
@@ -238,15 +288,16 @@ pub open spec fn chunks(payload: Seq<u8>, n: nat) -> Seq<u8>
 /// the records found so far are the first `rs.len()` logged records and they
 /// end at block `i`.
 pub open spec fn rec_inv(gen: u64, d: Seq<Seq<u8>>, rs: Seq<RecordV>, i: int) -> bool {
-    forall|recs: Seq<RecordV>, synced: nat|
-        #[trigger] crash_ok(gen, recs, synced, d) ==> rs.len() <= recs.len() && rs == recs.take(
+    forall|recs: Seq<RecordV>, ms: Seq<u64>, synced: nat|
+        #[trigger] crash_ok(gen, recs, ms, synced, d) ==> rs.len() <= recs.len() && rs == recs.take(
             rs.len() as int,
-        ) && i == log_blocks(gen, rs).len()
+        ) && i == log_blocks(gen, rs, ms).len()
 }
 
 /// Stopping is justified: every durable record has been found.
 pub open spec fn stop_ok(gen: u64, d: Seq<Seq<u8>>, rs: Seq<RecordV>) -> bool {
-    forall|recs: Seq<RecordV>, synced: nat| #[trigger] crash_ok(gen, recs, synced, d) ==> synced <= rs.len()
+    forall|recs: Seq<RecordV>, ms: Seq<u64>, synced: nat|
+        #[trigger] crash_ok(gen, recs, ms, synced, d) ==> synced <= rs.len()
 }
 
 /// Blocks `i..j` form a complete group: each valid for its position, FIRST
@@ -305,13 +356,13 @@ proof fn lemma_nblocks(n: nat)
     ensures
         nblocks(n) >= 1,
         n == 0 ==> nblocks(n) == 1,
-        n > 0 ==> (nblocks(n) - 1) * 4064 < n <= nblocks(n) * 4064,
+        n > 0 ==> (nblocks(n) - 1) * 4056 < n <= nblocks(n) * 4056,
 {
     if n > 0 {
-        let x = (n + 4063) as int;
-        vstd::arithmetic::div_mod::lemma_fundamental_div_mod(x, 4064);
-        vstd::arithmetic::div_mod::lemma_mod_pos_bound(x, 4064);
-        assert(nblocks(n) == x / 4064);
+        let x = (n + 4055) as int;
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod(x, 4056);
+        vstd::arithmetic::div_mod::lemma_mod_pos_bound(x, 4056);
+        assert(nblocks(n) == x / 4056);
     }
 }
 
@@ -320,15 +371,15 @@ proof fn lemma_nblocks_exec(n: nat)
     requires
         n > 0,
     ensures
-        nblocks(n) == (n - 1) / 4064 + 1,
+        nblocks(n) == (n - 1) / 4056 + 1,
 {
-    let q = (n - 1) / 4064;
-    let r = (n - 1) % 4064;
-    vstd::arithmetic::div_mod::lemma_fundamental_div_mod((n - 1) as int, 4064);
-    vstd::arithmetic::div_mod::lemma_mod_pos_bound((n - 1) as int, 4064);
+    let q = (n - 1) / 4056;
+    let r = (n - 1) % 4056;
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod((n - 1) as int, 4056);
+    vstd::arithmetic::div_mod::lemma_mod_pos_bound((n - 1) as int, 4056);
     vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(
-        (n + 4063) as int,
-        4064,
+        (n + 4055) as int,
+        4056,
         q + 1,
         r,
     );
@@ -349,31 +400,36 @@ proof fn lemma_blk_off(j: int, len: int)
 // ------------------------------------------------------------ block lemmas
 
 /// A canonical block is valid, and its header fields read back as written.
-proof fn lemma_block_bytes(gen: u64, no: u64, f: u8, c: Seq<u8>)
+proof fn lemma_block_bytes(gen: u64, no: u64, mk: u64, f: u8, c: Seq<u8>)
     requires
         c.len() <= PAYLOAD_MAX,
         f < 4,
     ensures
-        block_bytes(gen, no, f, c).len() == BLOCK_SIZE,
-        blk_plen(block_bytes(gen, no, f, c)) == c.len(),
-        blk_flags(block_bytes(gen, no, f, c)) == f,
-        blk_chunk(block_bytes(gen, no, f, c)) == c,
-        block_valid(gen, no, block_bytes(gen, no, f, c)),
+        block_bytes(gen, no, mk, f, c).len() == BLOCK_SIZE,
+        blk_plen(block_bytes(gen, no, mk, f, c)) == c.len(),
+        blk_flags(block_bytes(gen, no, mk, f, c)) == f,
+        blk_chunk(block_bytes(gen, no, mk, f, c)) == c,
+        blk_mark(block_bytes(gen, no, mk, f, c)) == mk,
+        block_valid(gen, no, block_bytes(gen, no, mk, f, c)),
 {
-    let b = block_bytes(gen, no, f, c);
+    let b = block_bytes(gen, no, mk, f, c);
     let l = spec_u32_to_le_bytes(c.len() as u32);
-    let pre = header_prefix(gen, no, c.len() as u32, f);
+    let ml = spec_u64_to_le_bytes(mk);
+    let pre = header_prefix(gen, no, c.len() as u32, f, mk);
     let body = c + zeros((PAYLOAD_MAX - c.len()) as nat);
     assert(spec_u32_to_le_bytes(MAGIC).len() == 4);
     assert(spec_u64_to_le_bytes(gen).len() == 8);
     assert(spec_u64_to_le_bytes(no).len() == 8);
     assert(l.len() == 4);
+    assert(ml.len() == 8);
     assert(spec_u32_to_le_bytes(spec_crc32c(pre + zeros(4) + body)).len() == 4);
-    assert(pre.len() == 28);
+    assert(pre.len() == 36);
     assert(b.subrange(20, 24) =~= l);
     assert(spec_u32_from_le_bytes(l) == c.len() as u32);
     assert(b[24] == f);
-    assert(b.subrange(32, 32 + c.len() as int) =~= c);
+    assert(b.subrange(28, 36) =~= ml);
+    assert(spec_u64_from_le_bytes(ml) == mk);
+    assert(b.subrange(40, 40 + c.len() as int) =~= c);
 }
 
 proof fn lemma_frame_flags(t: nat, k: nat)
@@ -387,23 +443,24 @@ proof fn lemma_frame_flags(t: nat, k: nat)
 }
 
 /// Facts about block `t` of the framing of `payload`.
-proof fn lemma_frame_block(gen: u64, first: nat, payload: Seq<u8>, t: int)
+proof fn lemma_frame_block(gen: u64, first: nat, mk: u64, payload: Seq<u8>, t: int)
     requires
         0 <= t < nblocks(payload.len()),
     ensures
-        frame(gen, first, payload).len() == nblocks(payload.len()),
+        frame(gen, first, mk, payload).len() == nblocks(payload.len()),
         chunk_of(payload, t as nat).len() <= PAYLOAD_MAX,
-        block_valid(gen, (first + t) as u64, frame(gen, first, payload)[t]),
-        blk_flags(frame(gen, first, payload)[t]) == frame_flags(t as nat, nblocks(payload.len())),
-        blk_chunk(frame(gen, first, payload)[t]) == chunk_of(payload, t as nat),
-        has_first(blk_flags(frame(gen, first, payload)[t])) <==> t == 0,
-        has_last(blk_flags(frame(gen, first, payload)[t])) <==> t + 1 == nblocks(payload.len()),
+        block_valid(gen, (first + t) as u64, frame(gen, first, mk, payload)[t]),
+        blk_flags(frame(gen, first, mk, payload)[t]) == frame_flags(t as nat, nblocks(payload.len())),
+        blk_chunk(frame(gen, first, mk, payload)[t]) == chunk_of(payload, t as nat),
+        blk_mark(frame(gen, first, mk, payload)[t]) == mk,
+        has_first(blk_flags(frame(gen, first, mk, payload)[t])) <==> t == 0,
+        has_last(blk_flags(frame(gen, first, mk, payload)[t])) <==> t + 1 == nblocks(payload.len()),
 {
     let k = nblocks(payload.len());
     lemma_nblocks(payload.len());
-    assert(t * 4064 <= payload.len()) by {
+    assert(t * 4056 <= payload.len()) by {
         if payload.len() > 0 {
-            assert(t * 4064 <= (k - 1) * 4064) by (nonlinear_arith)
+            assert(t * 4056 <= (k - 1) * 4056) by (nonlinear_arith)
                 requires
                     t <= k - 1,
             ;
@@ -413,6 +470,7 @@ proof fn lemma_frame_block(gen: u64, first: nat, payload: Seq<u8>, t: int)
     lemma_block_bytes(
         gen,
         (first + t) as u64,
+        mk,
         frame_flags(t as nat, k),
         chunk_of(payload, t as nat),
     );
@@ -425,8 +483,8 @@ proof fn lemma_chunks(payload: Seq<u8>, n: nat)
     ensures
         chunks(payload, n) == payload.subrange(
             0,
-            if n * 4064 <= payload.len() {
-                (n * 4064) as int
+            if n * 4056 <= payload.len() {
+                (n * 4056) as int
             } else {
                 payload.len() as int
             },
@@ -437,17 +495,17 @@ proof fn lemma_chunks(payload: Seq<u8>, n: nat)
     lemma_nblocks(payload.len());
     if n > 0 {
         lemma_chunks(payload, (n - 1) as nat);
-        assert((n - 1) * 4064 <= payload.len()) by {
+        assert((n - 1) * 4056 <= payload.len()) by {
             if payload.len() > 0 {
-                assert((n - 1) * 4064 <= (k - 1) * 4064) by (nonlinear_arith)
+                assert((n - 1) * 4056 <= (k - 1) * 4056) by (nonlinear_arith)
                     requires
                         n - 1 <= k - 1,
                 ;
             }
         }
-        assert(n * 4064 == (n - 1) * 4064 + 4064) by (nonlinear_arith);
-        let e = if n * 4064 <= payload.len() {
-            (n * 4064) as int
+        assert(n * 4056 == (n - 1) * 4056 + 4056) by (nonlinear_arith);
+        let e = if n * 4056 <= payload.len() {
+            (n * 4056) as int
         } else {
             payload.len() as int
         };
@@ -476,13 +534,14 @@ proof fn lemma_flatten_take(s: Seq<Seq<u8>>, i: int)
 
 // ------------------------------------------------------ log_blocks lemmas
 
-proof fn lemma_log_take_snoc(gen: u64, recs: Seq<RecordV>, m: int)
+proof fn lemma_log_take_snoc(gen: u64, recs: Seq<RecordV>, ms: Seq<u64>, m: int)
     requires
         0 <= m < recs.len(),
     ensures
-        log_blocks(gen, recs.take(m + 1)) == log_blocks(gen, recs.take(m)) + frame(
+        log_blocks(gen, recs.take(m + 1), ms) == log_blocks(gen, recs.take(m), ms) + frame(
             gen,
-            log_blocks(gen, recs.take(m)).len(),
+            log_blocks(gen, recs.take(m), ms).len(),
+            mark_of(ms, m),
             enc_record(recs[m]),
         ),
 {
@@ -491,22 +550,23 @@ proof fn lemma_log_take_snoc(gen: u64, recs: Seq<RecordV>, m: int)
 
 /// The log of a prefix of the records is a prefix of the log, and it grows
 /// strictly with every record.
-proof fn lemma_log_prefix(gen: u64, recs: Seq<RecordV>, m: int, n: int)
+proof fn lemma_log_prefix(gen: u64, recs: Seq<RecordV>, ms: Seq<u64>, m: int, n: int)
     requires
         0 <= m <= n <= recs.len(),
     ensures
-        log_blocks(gen, recs.take(m)).len() <= log_blocks(gen, recs.take(n)).len(),
-        m < n ==> log_blocks(gen, recs.take(m)).len() < log_blocks(gen, recs.take(n)).len(),
+        log_blocks(gen, recs.take(m), ms).len() <= log_blocks(gen, recs.take(n), ms).len(),
+        m < n ==> log_blocks(gen, recs.take(m), ms).len() < log_blocks(gen, recs.take(n), ms).len(),
         forall|t: int|
-            0 <= t < log_blocks(gen, recs.take(m)).len() ==> #[trigger] log_blocks(
+            0 <= t < log_blocks(gen, recs.take(m), ms).len() ==> #[trigger] log_blocks(
                 gen,
                 recs.take(n),
-            )[t] == log_blocks(gen, recs.take(m))[t],
+                ms,
+            )[t] == log_blocks(gen, recs.take(m), ms)[t],
     decreases n - m,
 {
     if m < n {
-        lemma_log_prefix(gen, recs, m, n - 1);
-        lemma_log_take_snoc(gen, recs, n - 1);
+        lemma_log_prefix(gen, recs, ms, m, n - 1);
+        lemma_log_take_snoc(gen, recs, ms, n - 1);
         lemma_nblocks(enc_record(recs[n - 1]).len());
     }
 }
@@ -519,35 +579,36 @@ proof fn lemma_take_all<T>(s: Seq<T>)
 }
 
 /// Where the framing of record `m` sits in the full log.
-proof fn lemma_intended(gen: u64, recs: Seq<RecordV>, m: int)
+proof fn lemma_intended(gen: u64, recs: Seq<RecordV>, ms: Seq<u64>, m: int)
     requires
         0 <= m < recs.len(),
     ensures
-        log_blocks(gen, recs.take(m)).len() + nblocks(enc_record(recs[m]).len()) == log_blocks(
-            gen,
-            recs.take(m + 1),
-        ).len(),
-        log_blocks(gen, recs.take(m + 1)).len() <= log_blocks(gen, recs).len(),
+        log_blocks(gen, recs.take(m), ms).len() + nblocks(enc_record(recs[m]).len())
+            == log_blocks(gen, recs.take(m + 1), ms).len(),
+        log_blocks(gen, recs.take(m + 1), ms).len() <= log_blocks(gen, recs, ms).len(),
         forall|t: int|
-            0 <= t < nblocks(enc_record(recs[m]).len()) ==> log_blocks(gen, recs)[log_blocks(
+            0 <= t < nblocks(enc_record(recs[m]).len()) ==> log_blocks(gen, recs, ms)[log_blocks(
                 gen,
                 recs.take(m),
+                ms,
             ).len() + t] == #[trigger] frame(
                 gen,
-                log_blocks(gen, recs.take(m)).len(),
+                log_blocks(gen, recs.take(m), ms).len(),
+                mark_of(ms, m),
                 enc_record(recs[m]),
             )[t],
 {
-    let l = log_blocks(gen, recs.take(m)).len();
-    let f = frame(gen, l, enc_record(recs[m]));
-    lemma_log_take_snoc(gen, recs, m);
-    lemma_log_prefix(gen, recs, m + 1, recs.len() as int);
+    let l = log_blocks(gen, recs.take(m), ms).len();
+    let f = frame(gen, l, mark_of(ms, m), enc_record(recs[m]));
+    lemma_log_take_snoc(gen, recs, ms, m);
+    lemma_log_prefix(gen, recs, ms, m + 1, recs.len() as int);
     lemma_take_all(recs);
     assert forall|t: int| 0 <= t < nblocks(enc_record(recs[m]).len()) implies log_blocks(
         gen,
         recs,
+        ms,
     )[l + t] == #[trigger] f[t] by {
-        assert(log_blocks(gen, recs.take(m + 1))[l + t] == f[t]);
+        assert(log_blocks(gen, recs.take(m + 1), ms)[l + t] == f[t]);
     }
 }
 
@@ -556,19 +617,20 @@ proof fn lemma_intended(gen: u64, recs: Seq<RecordV>, m: int)
 proof fn lemma_valid_intended(
     gen: u64,
     recs: Seq<RecordV>,
+    ms: Seq<u64>,
     synced: nat,
     d: Seq<Seq<u8>>,
     j: int,
 )
     requires
-        crash_ok(gen, recs, synced, d),
+        crash_ok(gen, recs, ms, synced, d),
         0 <= j < d.len(),
         block_valid(gen, j as u64, d[j]),
     ensures
-        j < log_blocks(gen, recs).len(),
-        d[j] == log_blocks(gen, recs)[j],
+        j < log_blocks(gen, recs, ms).len(),
+        d[j] == log_blocks(gen, recs, ms)[j],
 {
-    lemma_log_prefix(gen, recs, synced as int, recs.len() as int);
+    lemma_log_prefix(gen, recs, ms, synced as int, recs.len() as int);
     lemma_take_all(recs);
 }
 
@@ -577,6 +639,7 @@ proof fn lemma_valid_intended(
 proof fn lemma_run_frame(
     gen: u64,
     recs: Seq<RecordV>,
+    ms: Seq<u64>,
     synced: nat,
     d: Seq<Seq<u8>>,
     m: int,
@@ -584,37 +647,43 @@ proof fn lemma_run_frame(
     t: int,
 )
     requires
-        crash_ok(gen, recs, synced, d),
+        crash_ok(gen, recs, ms, synced, d),
         0 <= m < recs.len(),
-        i == log_blocks(gen, recs.take(m)).len(),
+        i == log_blocks(gen, recs.take(m), ms).len(),
         0 <= t < nblocks(enc_record(recs[m]).len()),
         i + t < d.len(),
         block_valid(gen, (i + t) as u64, d[i + t]),
     ensures
-        d[i + t] == frame(gen, i as nat, enc_record(recs[m]))[t],
+        d[i + t] == frame(gen, i as nat, mark_of(ms, m), enc_record(recs[m]))[t],
 {
-    lemma_valid_intended(gen, recs, synced, d, i + t);
-    lemma_intended(gen, recs, m);
-    assert(log_blocks(gen, recs)[i + t] == frame(gen, i as nat, enc_record(recs[m]))[t]);
+    lemma_valid_intended(gen, recs, ms, synced, d, i + t);
+    lemma_intended(gen, recs, ms, m);
+    assert(log_blocks(gen, recs, ms)[i + t] == frame(
+        gen,
+        i as nat,
+        mark_of(ms, m),
+        enc_record(recs[m]),
+    )[t]);
 }
 
 /// The payload read from blocks that are a record's framing is the record's
 /// encoding (prefix by prefix).
-proof fn lemma_payload_frames(d: Seq<Seq<u8>>, i: int, gen: u64, e: Seq<u8>, n: nat)
+proof fn lemma_payload_frames(d: Seq<Seq<u8>>, i: int, gen: u64, mk: u64, e: Seq<u8>, n: nat)
     requires
         n <= nblocks(e.len()),
         0 <= i,
         i + nblocks(e.len()) <= d.len(),
-        forall|t: int| 0 <= t < nblocks(e.len()) ==> d[i + t] == #[trigger] frame(gen, i as nat, e)[t],
+        forall|t: int|
+            0 <= t < nblocks(e.len()) ==> d[i + t] == #[trigger] frame(gen, i as nat, mk, e)[t],
     ensures
         group_payload(d, i, n) == chunks(e, n),
     decreases n,
 {
     if n > 0 {
-        lemma_payload_frames(d, i, gen, e, (n - 1) as nat);
+        lemma_payload_frames(d, i, gen, mk, e, (n - 1) as nat);
         let t = n - 1;
-        assert(d[i + t] == frame(gen, i as nat, e)[t]);
-        lemma_frame_block(gen, i as nat, e, t);
+        assert(d[i + t] == frame(gen, i as nat, mk, e)[t]);
+        lemma_frame_block(gen, i as nat, mk, e, t);
     }
 }
 
@@ -623,6 +692,7 @@ proof fn lemma_payload_frames(d: Seq<Seq<u8>>, i: int, gen: u64, e: Seq<u8>, n: 
 proof fn lemma_group(
     gen: u64,
     recs: Seq<RecordV>,
+    ms: Seq<u64>,
     synced: nat,
     d: Seq<Seq<u8>>,
     m: int,
@@ -630,9 +700,9 @@ proof fn lemma_group(
     j: int,
 )
     requires
-        crash_ok(gen, recs, synced, d),
+        crash_ok(gen, recs, ms, synced, d),
         0 <= m <= recs.len(),
-        i == log_blocks(gen, recs.take(m)).len(),
+        i == log_blocks(gen, recs.take(m), ms).len(),
         i < j <= d.len(),
         run_ok(gen, d, i, j - 1),
         blk_ok_at(gen, d, i, j - 1),
@@ -640,35 +710,36 @@ proof fn lemma_group(
     ensures
         m < recs.len(),
         group_payload(d, i, (j - i) as nat) == enc_record(recs[m]),
-        j == log_blocks(gen, recs.take(m + 1)).len(),
+        j == log_blocks(gen, recs.take(m + 1), ms).len(),
 {
     assert(blk_ok_at(gen, d, i, i));
-    lemma_valid_intended(gen, recs, synced, d, i);
+    lemma_valid_intended(gen, recs, ms, synced, d, i);
     if m == recs.len() {
         lemma_take_all(recs);
         assert(false);
     }
     let e = enc_record(recs[m]);
     let k = nblocks(e.len()) as int;
-    let f = frame(gen, i as nat, e);
-    lemma_intended(gen, recs, m);
+    let mk = mark_of(ms, m);
+    let f = frame(gen, i as nat, mk, e);
+    lemma_intended(gen, recs, ms, m);
     lemma_nblocks(e.len());
     if j - i > k {
         assert(blk_ok_at(gen, d, i, i + k - 1));
-        lemma_run_frame(gen, recs, synced, d, m, i, k - 1);
-        lemma_frame_block(gen, i as nat, e, k - 1);
+        lemma_run_frame(gen, recs, ms, synced, d, m, i, k - 1);
+        lemma_frame_block(gen, i as nat, mk, e, k - 1);
         assert(false);
     }
     if j - i < k {
-        lemma_run_frame(gen, recs, synced, d, m, i, j - i - 1);
-        lemma_frame_block(gen, i as nat, e, j - i - 1);
+        lemma_run_frame(gen, recs, ms, synced, d, m, i, j - i - 1);
+        lemma_frame_block(gen, i as nat, mk, e, j - i - 1);
         assert(false);
     }
     assert forall|t: int| 0 <= t < k implies d[i + t] == #[trigger] f[t] by {
         assert(blk_ok_at(gen, d, i, i + t));
-        lemma_run_frame(gen, recs, synced, d, m, i, t);
+        lemma_run_frame(gen, recs, ms, synced, d, m, i, t);
     }
-    lemma_payload_frames(d, i, gen, e, k as nat);
+    lemma_payload_frames(d, i, gen, mk, e, k as nat);
     lemma_chunks_all(e);
 }
 
@@ -678,6 +749,7 @@ proof fn lemma_group(
 proof fn lemma_stop(
     gen: u64,
     recs: Seq<RecordV>,
+    ms: Seq<u64>,
     synced: nat,
     d: Seq<Seq<u8>>,
     m: int,
@@ -685,9 +757,9 @@ proof fn lemma_stop(
     j: int,
 )
     requires
-        crash_ok(gen, recs, synced, d),
+        crash_ok(gen, recs, ms, synced, d),
         0 <= m <= recs.len(),
-        i == log_blocks(gen, recs.take(m)).len(),
+        i == log_blocks(gen, recs.take(m), ms).len(),
         i <= j <= d.len(),
         run_ok(gen, d, i, j),
         j == d.len() || !blk_ok_at(gen, d, i, j),
@@ -697,25 +769,26 @@ proof fn lemma_stop(
     if m < synced {
         let e = enc_record(recs[m]);
         let k = nblocks(e.len()) as int;
-        let f = frame(gen, i as nat, e);
-        let sb = log_blocks(gen, recs.take(synced as int)).len();
-        lemma_intended(gen, recs, m);
-        lemma_log_prefix(gen, recs, m + 1, synced as int);
-        lemma_log_prefix(gen, recs, synced as int, recs.len() as int);
+        let mk = mark_of(ms, m);
+        let f = frame(gen, i as nat, mk, e);
+        let sb = log_blocks(gen, recs.take(synced as int), ms).len();
+        lemma_intended(gen, recs, ms, m);
+        lemma_log_prefix(gen, recs, ms, m + 1, synced as int);
+        lemma_log_prefix(gen, recs, ms, synced as int, recs.len() as int);
         lemma_take_all(recs);
         lemma_nblocks(e.len());
         assert(i + k <= sb);
         if j >= i + k {
             assert(blk_ok_at(gen, d, i, i + k - 1));
-            assert(d[i + k - 1] == log_blocks(gen, recs)[i + k - 1]);
-            assert(f[k - 1] == log_blocks(gen, recs)[i + (k - 1)]);
-            lemma_frame_block(gen, i as nat, e, k - 1);
+            assert(d[i + k - 1] == log_blocks(gen, recs, ms)[i + k - 1]);
+            assert(f[k - 1] == log_blocks(gen, recs, ms)[i + (k - 1)]);
+            lemma_frame_block(gen, i as nat, mk, e, k - 1);
             assert(false);
         } else {
             let t = j - i;
-            assert(d[j] == log_blocks(gen, recs)[j]);
-            assert(f[t] == log_blocks(gen, recs)[i + t]);
-            lemma_frame_block(gen, i as nat, e, t);
+            assert(d[j] == log_blocks(gen, recs, ms)[j]);
+            assert(f[t] == log_blocks(gen, recs, ms)[i + t]);
+            lemma_frame_block(gen, i as nat, mk, e, t);
             assert(blk_ok_at(gen, d, i, j));
             assert(false);
         }
@@ -736,20 +809,28 @@ pub proof fn lemma_dec_enc(r: RecordV)
 
 /// With no complete group at block `i`, the run from `i` ends at a block
 /// that is missing or not acceptable, so `lemma_stop` applies.
-proof fn lemma_no_grp(gen: u64, recs: Seq<RecordV>, synced: nat, d: Seq<Seq<u8>>, m: int, t: int)
+proof fn lemma_no_grp(
+    gen: u64,
+    recs: Seq<RecordV>,
+    ms: Seq<u64>,
+    synced: nat,
+    d: Seq<Seq<u8>>,
+    m: int,
+    t: int,
+)
     requires
-        crash_ok(gen, recs, synced, d),
+        crash_ok(gen, recs, ms, synced, d),
         0 <= m <= recs.len(),
-        log_blocks(gen, recs.take(m)).len() <= t <= d.len(),
-        run_ok(gen, d, log_blocks(gen, recs.take(m)).len() as int, t),
-        !exists|j: int| grp(gen, d, log_blocks(gen, recs.take(m)).len() as int, j),
+        log_blocks(gen, recs.take(m), ms).len() <= t <= d.len(),
+        run_ok(gen, d, log_blocks(gen, recs.take(m), ms).len() as int, t),
+        !exists|j: int| grp(gen, d, log_blocks(gen, recs.take(m), ms).len() as int, j),
     ensures
         synced <= m,
     decreases d.len() - t,
 {
-    let i = log_blocks(gen, recs.take(m)).len() as int;
+    let i = log_blocks(gen, recs.take(m), ms).len() as int;
     if t == d.len() || !blk_ok_at(gen, d, i, t) {
-        lemma_stop(gen, recs, synced, d, m, i, t);
+        lemma_stop(gen, recs, ms, synced, d, m, i, t);
     } else if has_last(blk_flags(d[t])) {
         assert(grp(gen, d, i, t + 1));
     } else {
@@ -762,71 +843,149 @@ proof fn lemma_no_grp(gen: u64, recs: Seq<RecordV>, synced: nat, d: Seq<Seq<u8>>
                 }
             }
         }
-        lemma_no_grp(gen, recs, synced, d, m, t + 1);
+        lemma_no_grp(gen, recs, ms, synced, d, m, t + 1);
     }
 }
 
 /// `scan` from where record `k` starts, having found the first `k`.
-proof fn lemma_scan_from(gen: u64, recs: Seq<RecordV>, synced: nat, d: Seq<Seq<u8>>, k: int)
+proof fn lemma_scan_from(
+    gen: u64,
+    recs: Seq<RecordV>,
+    ms: Seq<u64>,
+    synced: nat,
+    d: Seq<Seq<u8>>,
+    k: int,
+)
     requires
-        crash_ok(gen, recs, synced, d),
+        crash_ok(gen, recs, ms, synced, d),
         0 <= k <= recs.len(),
-        log_blocks(gen, recs.take(k)).len() <= d.len(),
+        log_blocks(gen, recs.take(k), ms).len() <= d.len(),
     ensures
         exists|m: int|
             #![trigger recs.take(m)]
             k <= m <= recs.len() && synced <= m && scan(
                 gen,
                 d,
-                log_blocks(gen, recs.take(k)).len() as int,
+                log_blocks(gen, recs.take(k), ms).len() as int,
                 recs.take(k),
-            ) == (recs.take(m), log_blocks(gen, recs.take(m)).len() as int),
+            ) == (recs.take(m), log_blocks(gen, recs.take(m), ms).len() as int),
     decreases recs.len() - k,
 {
-    let i = log_blocks(gen, recs.take(k)).len() as int;
+    let i = log_blocks(gen, recs.take(k), ms).len() as int;
     if exists|j: int| grp(gen, d, i, j) {
         let j = choose|j: int| grp(gen, d, i, j);
-        lemma_group(gen, recs, synced, d, k, i, j);
+        lemma_group(gen, recs, ms, synced, d, k, i, j);
         lemma_dec_enc(recs[k]);
         assert(recs.take(k).push(recs[k]) =~= recs.take(k + 1));
         assert(scan(gen, d, i, recs.take(k)) == scan(gen, d, j, recs.take(k + 1)));
-        lemma_scan_from(gen, recs, synced, d, k + 1);
+        lemma_scan_from(gen, recs, ms, synced, d, k + 1);
     } else {
-        lemma_no_grp(gen, recs, synced, d, k, i);
+        lemma_no_grp(gen, recs, ms, synced, d, k, i);
         assert(scan(gen, d, i, recs.take(k)) == (recs.take(k), i));
     }
 }
 
 /// RECOVERY ON A CRASH IMAGE, AS A SPEC: under the crash model, `scan`
 /// finds a prefix of the logged records that holds every durable one.
-pub proof fn lemma_scan_crash(gen: u64, recs: Seq<RecordV>, synced: nat, d: Seq<Seq<u8>>)
+pub proof fn lemma_scan_crash(
+    gen: u64,
+    recs: Seq<RecordV>,
+    ms: Seq<u64>,
+    synced: nat,
+    d: Seq<Seq<u8>>,
+)
     requires
-        crash_ok(gen, recs, synced, d),
+        crash_ok(gen, recs, ms, synced, d),
     ensures
         exists|m: int|
             #![trigger recs.take(m)]
             synced <= m <= recs.len() && scan(gen, d, 0, Seq::empty()) == (
                 recs.take(m),
-                log_blocks(gen, recs.take(m)).len() as int,
+                log_blocks(gen, recs.take(m), ms).len() as int,
             ),
 {
     assert(recs.take(0) =~= Seq::<RecordV>::empty());
-    assert(log_blocks(gen, recs.take(0)).len() == 0);
-    lemma_scan_from(gen, recs, synced, d, 0);
+    assert(log_blocks(gen, recs.take(0), ms).len() == 0);
+    lemma_scan_from(gen, recs, ms, synced, d, 0);
+}
+
+/// Every block of the log has a mark at most `b` when every record's does.
+proof fn lemma_log_marks(gen: u64, recs: Seq<RecordV>, ms: Seq<u64>, b: int)
+    requires
+        forall|k: int| 0 <= k < recs.len() ==> #[trigger] mark_of(ms, k) <= b,
+    ensures
+        forall|t: int|
+            0 <= t < log_blocks(gen, recs, ms).len() ==> blk_mark(
+                #[trigger] log_blocks(gen, recs, ms)[t],
+            ) <= b,
+    decreases recs.len(),
+{
+    if recs.len() > 0 {
+        let r0 = recs.drop_last();
+        let k = recs.len() - 1;
+        lemma_log_marks(gen, r0, ms, b);
+        let prev = log_blocks(gen, r0, ms);
+        let e = enc_record(recs.last());
+        assert(mark_of(ms, k) <= b);
+        assert forall|t: int| 0 <= t < log_blocks(gen, recs, ms).len() implies blk_mark(
+            #[trigger] log_blocks(gen, recs, ms)[t],
+        ) <= b by {
+            if t >= prev.len() {
+                lemma_frame_block(gen, prev.len(), mark_of(ms, k), e, t - prev.len());
+            } else {
+                assert(log_blocks(gen, recs, ms)[t] == prev[t]);
+            }
+        }
+    }
+}
+
+/// UNDER THE CRASH MODEL, RECOVERY STOPS AT A CUT: no valid block after the
+/// point where `scan` stops has a mark past that point. A mark past it
+/// (`tail_witness`) means the device returned a durable block wrong.
+pub proof fn lemma_tail_crash(
+    gen: u64,
+    recs: Seq<RecordV>,
+    ms: Seq<u64>,
+    synced: nat,
+    d: Seq<Seq<u8>>,
+)
+    requires
+        crash_ok(gen, recs, ms, synced, d),
+    ensures
+        tail_ok(gen, d, scan(gen, d, 0, Seq::empty()).1),
+{
+    let sb = log_blocks(gen, recs.take(synced as int), ms).len() as int;
+    lemma_scan_crash(gen, recs, ms, synced, d);
+    let m = choose|m: int|
+        #![trigger recs.take(m)]
+        synced <= m <= recs.len() && scan(gen, d, 0, Seq::empty()) == (
+            recs.take(m),
+            log_blocks(gen, recs.take(m), ms).len() as int,
+        );
+    let n = scan(gen, d, 0, Seq::empty()).1;
+    lemma_log_prefix(gen, recs, ms, synced as int, m);
+    assert(sb <= n);
+    lemma_log_marks(gen, recs, ms, sb);
+    assert forall|j: int|
+        n <= j < d.len() && block_valid(gen, j as u64, #[trigger] d[j]) implies blk_mark(d[j]) <= n by {
+        lemma_valid_intended(gen, recs, ms, synced, d, j);
+    }
 }
 
 // ------------------------------------------------------------ exec helpers
 
 /// Appends the canonical block `no` carrying `chunk`.
-fn write_block(gen: u64, no: u64, flags: u8, chunk: &[u8], out: &mut Vec<u8>)
+fn write_block(gen: u64, no: u64, mark: u64, flags: u8, chunk: &[u8], out: &mut Vec<u8>)
     requires
         chunk@.len() <= PAYLOAD_MAX,
     ensures
-        final(out)@ == old(out)@ + block_bytes(gen, no, flags, chunk@),
+        final(out)@ == old(out)@ + block_bytes(gen, no, mark, flags, chunk@),
 {
     let ghost o = out@;
-    let ghost pre = header_prefix(gen, no, chunk@.len() as u32, flags);
+    let ghost pre = header_prefix(gen, no, chunk@.len() as u32, flags, mark);
     let ghost body = chunk@ + zeros((PAYLOAD_MAX - chunk@.len()) as nat);
+    // One allocation for the block, not one per header field.
+    out.reserve(BLOCK_SIZE);
     let start = out.len();
     push_u32(out, MAGIC);
     push_u64(out, gen);
@@ -836,6 +995,7 @@ fn write_block(gen: u64, no: u64, flags: u8, chunk: &[u8], out: &mut Vec<u8>)
     out.push(0u8);
     out.push(0u8);
     out.push(0u8);
+    push_u64(out, mark);
     assert(out@ =~= o + pre);
     out.push(0u8);
     out.push(0u8);
@@ -850,11 +1010,11 @@ fn write_block(gen: u64, no: u64, flags: u8, chunk: &[u8], out: &mut Vec<u8>)
     assert(out@.subrange(start as int, end as int) =~= pre + zeros(4) + body);
     let c = crc32c(slice_subrange(out.as_slice(), start, end));
     let a = u32_le(c);
-    out.set(start + 28, a[0]);
-    out.set(start + 29, a[1]);
-    out.set(start + 30, a[2]);
-    out.set(start + 31, a[3]);
-    assert(out@ =~= o + block_bytes(gen, no, flags, chunk@));
+    out.set(start + 36, a[0]);
+    out.set(start + 37, a[1]);
+    out.set(start + 38, a[2]);
+    out.set(start + 39, a[3]);
+    assert(out@ =~= o + block_bytes(gen, no, mark, flags, chunk@));
 }
 
 /// Byte-wise equality of two slices.
@@ -882,27 +1042,28 @@ pub(crate) fn bytes_eq(a: &[u8], b: &[u8]) -> (r: bool)
     true
 }
 
-/// Checks block `no`. Returns its flags and payload length iff it is valid.
-/// `scratch` is reused working memory.
-fn check_block(gen: u64, no: u64, b: &[u8], scratch: &mut Vec<u8>) -> (r: Option<(u8, usize)>)
+/// Checks block `no`. Returns its flags, payload length and mark iff it is
+/// valid. `scratch` is reused working memory.
+fn check_block(gen: u64, no: u64, b: &[u8], scratch: &mut Vec<u8>) -> (r: Option<(u8, usize, u64)>)
     requires
         b@.len() == BLOCK_SIZE,
     ensures
         r is Some <==> block_valid(gen, no, b@),
-        r matches Some((f, n)) ==> f == blk_flags(b@) && n == blk_plen(b@) && n <= PAYLOAD_MAX
-            && f < 4,
+        r matches Some((f, n, m)) ==> f == blk_flags(b@) && n == blk_plen(b@) && n <= PAYLOAD_MAX
+            && f < 4 && m == blk_mark(b@),
 {
     let plen32 = u32_from_le_bytes(slice_subrange(b, 20, 24));
     let flags = b[24];
     if plen32 > PAYLOAD_MAX as u32 || flags >= 4 {
         return None;
     }
+    let mark = u64_from_le_bytes(slice_subrange(b, 28, 36));
     let plen = plen32 as usize;
     scratch.clear();
-    write_block(gen, no, flags, slice_subrange(b, HEADER_SIZE, HEADER_SIZE + plen), scratch);
-    assert(scratch@ =~= block_bytes(gen, no, flags, b@.subrange(32, 32 + plen)));
+    write_block(gen, no, mark, flags, slice_subrange(b, HEADER_SIZE, HEADER_SIZE + plen), scratch);
+    assert(scratch@ =~= block_bytes(gen, no, blk_mark(b@), flags, b@.subrange(40, 40 + plen)));
     if bytes_eq(scratch.as_slice(), b) {
-        Some((flags, plen))
+        Some((flags, plen, mark))
     } else {
         None
     }
@@ -959,7 +1120,7 @@ fn read_group(gen: u64, disk: &[u8], i: usize, scratch: &mut Vec<u8>) -> (r: (Ve
             None => {
                 return (payload, j, false);
             },
-            Some((flags, plen)) => {
+            Some((flags, plen, _)) => {
                 let first = flags & 1u8 != 0u8;
                 let last = flags & 2u8 != 0u8;
                 assert((flags & 1u8 != 0u8) <==> (flags == 1u8 || flags == 3u8)) by (bit_vector)
@@ -995,16 +1156,16 @@ fn read_group(gen: u64, disk: &[u8], i: usize, scratch: &mut Vec<u8>) -> (r: (Ve
     }
 }
 
-/// Append the framing of `payload` (blocks `first_block ..`) to `out`.
-/// Returns the number of blocks appended.
-pub fn frame_record(gen: u64, first_block: u64, payload: &[u8], out: &mut Vec<u8>) -> (n: u64)
+/// Append the framing of `payload` (blocks `first_block ..`, each with mark
+/// `mark`) to `out`. Returns the number of blocks appended.
+pub fn frame_record(gen: u64, first_block: u64, mark: u64, payload: &[u8], out: &mut Vec<u8>) -> (n: u64)
     requires
         first_block + nblocks(payload@.len()) <= u64::MAX,
     ensures
         n == nblocks(payload@.len()),
-        final(out)@ == old(out)@ + flatten(frame(gen, first_block as nat, payload@)),
+        final(out)@ == old(out)@ + flatten(frame(gen, first_block as nat, mark, payload@)),
 {
-    let ghost fr = frame(gen, first_block as nat, payload@);
+    let ghost fr = frame(gen, first_block as nat, mark, payload@);
     let len = payload.len();
     proof {
         lemma_nblocks(len as nat);
@@ -1024,19 +1185,19 @@ pub fn frame_record(gen: u64, first_block: u64, payload: &[u8], out: &mut Vec<u8
         invariant
             k == nblocks(len as nat),
             len == payload@.len(),
-            fr == frame(gen, first_block as nat, payload@),
+            fr == frame(gen, first_block as nat, mark, payload@),
             first_block + k <= u64::MAX,
             i <= k,
             s <= len,
-            i < k ==> s == i * 4064,
+            i < k ==> s == i * 4056,
             out@ == old(out)@ + flatten(fr.take(i as int)),
         decreases k - i,
     {
         proof {
-            lemma_frame_block(gen, first_block as nat, payload@, i as int);
+            lemma_frame_block(gen, first_block as nat, mark, payload@, i as int);
             lemma_nblocks(len as nat);
             if i + 1 < k {
-                assert((i + 1) * 4064 <= (k - 1) * 4064) by (nonlinear_arith)
+                assert((i + 1) * 4056 <= (k - 1) * 4056) by (nonlinear_arith)
                     requires
                         i + 1 <= k - 1,
                 ;
@@ -1058,7 +1219,7 @@ pub fn frame_record(gen: u64, first_block: u64, payload: &[u8], out: &mut Vec<u8
         });
         let chunk = slice_subrange(payload, s, e);
         assert(chunk@ == chunk_of(payload@, i as nat));
-        write_block(gen, first_block + i as u64, flags, chunk, out);
+        write_block(gen, first_block + i as u64, mark, flags, chunk, out);
         proof {
             lemma_flatten_take(fr, i as int);
         }
@@ -1072,12 +1233,18 @@ pub fn frame_record(gen: u64, first_block: u64, payload: &[u8], out: &mut Vec<u8
 /// `frame_record` behind a check that the block numbers fit in a `u64`:
 /// `None`, with `out` unchanged, exactly when they do not. The glue calls
 /// this, so it has no precondition to meet.
-pub fn frame_record_checked(gen: u64, first_block: u64, payload: &[u8], out: &mut Vec<u8>) -> (r: Option<u64>)
+pub fn frame_record_checked(
+    gen: u64,
+    first_block: u64,
+    mark: u64,
+    payload: &[u8],
+    out: &mut Vec<u8>,
+) -> (r: Option<u64>)
     ensures
         r matches Some(n) ==> {
             &&& n == nblocks(payload@.len())
             &&& first_block + n <= u64::MAX
-            &&& final(out)@ == old(out)@ + flatten(frame(gen, first_block as nat, payload@))
+            &&& final(out)@ == old(out)@ + flatten(frame(gen, first_block as nat, mark, payload@))
         },
         r is None ==> final(out)@ == old(out)@ && first_block + nblocks(payload@.len()) > u64::MAX,
 {
@@ -1096,7 +1263,57 @@ pub fn frame_record_checked(gen: u64, first_block: u64, payload: &[u8], out: &mu
     if k as u64 > u64::MAX - first_block {
         return None;
     }
-    Some(frame_record(gen, first_block, payload, out))
+    Some(frame_record(gen, first_block, mark, payload, out))
+}
+
+/// The first block at or after block `from` that is valid for its position
+/// and has a mark past `from`, as (block, mark). Run after `recover` with
+/// `from` its stop block: `Some` means the scan stopped inside the durable
+/// prefix (a block the device returned wrong), which `lemma_tail_crash` shows
+/// no crash produces.
+pub fn tail_witness(gen: u64, disk: &[u8], from: u64) -> (r: Option<(u64, u64)>)
+    ensures
+        r is None ==> tail_ok(gen, disk_blocks(disk@), from as int),
+        r matches Some((j, m)) ==> {
+            &&& from <= j < disk_blocks(disk@).len()
+            &&& block_valid(gen, j, disk_blocks(disk@)[j as int])
+            &&& m == blk_mark(disk_blocks(disk@)[j as int])
+            &&& from < m
+        },
+{
+    let ghost d = disk_blocks(disk@);
+    let nb = disk.len() / BLOCK_SIZE;
+    if from >= nb as u64 {
+        return None;
+    }
+    let mut scratch: Vec<u8> = Vec::new();
+    let mut j = from as usize;
+    while j < nb
+        invariant
+            d == disk_blocks(disk@),
+            disk@.len() <= usize::MAX,
+            nb == d.len(),
+            from <= j <= nb,
+            forall|t: int|
+                from <= t < j && block_valid(gen, t as u64, #[trigger] d[t]) ==> blk_mark(d[t])
+                    <= from,
+        decreases nb - j,
+    {
+        proof {
+            lemma_blk_off(j as int, disk@.len() as int);
+        }
+        let off = j * BLOCK_SIZE;
+        let blk = slice_subrange(disk, off, off + BLOCK_SIZE);
+        assert(blk@ == d[j as int]);
+        // A block whose mark is not past `from` is no witness, valid or
+        // not: check only the others.
+        let m = u64_from_le_bytes(slice_subrange(blk, 28, 36));
+        if m > from && check_block(gen, j as u64, blk, &mut scratch).is_some() {
+            return Some((j as u64, m));
+        }
+        j += 1;
+    }
+    None
 }
 
 /// Recover the records of generation `gen` from a raw file image.
@@ -1113,10 +1330,11 @@ pub fn recover(gen: u64, disk: &[u8]) -> (r: (Vec<EpochRecord>, u64))
     ensures
         r.1 <= disk_blocks(disk@).len(),
         (records_view(r.0@), r.1 as int) == scan(gen, disk_blocks(disk@), 0, Seq::empty()),
-        forall|recs: Seq<RecordV>, synced: nat|
-            #[trigger] crash_ok(gen, recs, synced, disk_blocks(disk@)) ==> exists|m: nat| #![trigger recs.take(m as int)]
+        forall|recs: Seq<RecordV>, ms: Seq<u64>, synced: nat|
+            #[trigger] crash_ok(gen, recs, ms, synced, disk_blocks(disk@)) ==> exists|m: nat|
+                #![trigger recs.take(m as int)]
                 synced <= m <= recs.len() && records_view(r.0@) == recs.take(m as int) && r.1
-                    == log_blocks(gen, recs.take(m as int)).len(),
+                    == log_blocks(gen, recs.take(m as int), ms).len(),
 {
     let ghost d = disk_blocks(disk@);
     let nb = disk.len() / BLOCK_SIZE;
@@ -1125,11 +1343,10 @@ pub fn recover(gen: u64, disk: &[u8]) -> (r: (Vec<EpochRecord>, u64))
     let mut i: usize = 0;
     proof {
         assert(records_view(recs@) =~= Seq::<RecordV>::empty());
-        assert forall|rs: Seq<RecordV>, synced: nat| #[trigger] crash_ok(gen, rs, synced, d) implies 0
-            <= rs.len() && records_view(recs@) == rs.take(0) && i == log_blocks(
-            gen,
-            records_view(recs@),
-        ).len() by {
+        assert forall|rs: Seq<RecordV>, ms: Seq<u64>, synced: nat| #[trigger]
+            crash_ok(gen, rs, ms, synced, d) implies 0 <= rs.len() && records_view(recs@) == rs.take(
+            0,
+        ) && i == log_blocks(gen, records_view(recs@), ms).len() by {
             assert(rs.take(0) =~= Seq::<RecordV>::empty());
         }
     }
@@ -1150,9 +1367,9 @@ pub fn recover(gen: u64, disk: &[u8]) -> (r: (Vec<EpochRecord>, u64))
         let ghost rv = records_view(recs@);
         if i >= nb {
             proof {
-                assert forall|rs: Seq<RecordV>, synced: nat| #[trigger]
-                    crash_ok(gen, rs, synced, d) implies synced <= rv.len() by {
-                    lemma_stop(gen, rs, synced, d, rv.len() as int, i as int, i as int);
+                assert forall|rs: Seq<RecordV>, ms: Seq<u64>, synced: nat| #[trigger]
+                    crash_ok(gen, rs, ms, synced, d) implies synced <= rv.len() by {
+                    lemma_stop(gen, rs, ms, synced, d, rv.len() as int, i as int, i as int);
                 }
                 assert(!exists|j: int| grp(gen, d, i as int, j));
             }
@@ -1161,9 +1378,9 @@ pub fn recover(gen: u64, disk: &[u8]) -> (r: (Vec<EpochRecord>, u64))
         let (payload, j, found) = read_group(gen, disk, i, &mut scratch);
         if !found {
             proof {
-                assert forall|rs: Seq<RecordV>, synced: nat| #[trigger]
-                    crash_ok(gen, rs, synced, d) implies synced <= rv.len() by {
-                    lemma_stop(gen, rs, synced, d, rv.len() as int, i as int, j as int);
+                assert forall|rs: Seq<RecordV>, ms: Seq<u64>, synced: nat| #[trigger]
+                    crash_ok(gen, rs, ms, synced, d) implies synced <= rv.len() by {
+                    lemma_stop(gen, rs, ms, synced, d, rv.len() as int, i as int, j as int);
                 }
                 assert forall|k: int| !grp(gen, d, i as int, k) by {
                     if grp(gen, d, i as int, k) {
@@ -1186,10 +1403,10 @@ pub fn recover(gen: u64, disk: &[u8]) -> (r: (Vec<EpochRecord>, u64))
             None => {
                 proof {
                     assert(dec(payload@) is None);
-                    assert forall|rs: Seq<RecordV>, synced: nat| #[trigger]
-                        crash_ok(gen, rs, synced, d) implies synced <= rv.len() by {
+                    assert forall|rs: Seq<RecordV>, ms: Seq<u64>, synced: nat| #[trigger]
+                        crash_ok(gen, rs, ms, synced, d) implies synced <= rv.len() by {
                         let m = rv.len() as int;
-                        lemma_group(gen, rs, synced, d, m, i as int, j as int);
+                        lemma_group(gen, rs, ms, synced, d, m, i as int, j as int);
                         assert(record_encodable(rs[m]));
                         assert(enc_record(rs[m]) == payload@);
                     }
@@ -1201,12 +1418,13 @@ pub fn recover(gen: u64, disk: &[u8]) -> (r: (Vec<EpochRecord>, u64))
                 recs.push(rec);
                 proof {
                     assert(records_view(recs@) =~= rv.push(rec_v));
-                    assert forall|rs: Seq<RecordV>, synced: nat| #[trigger]
-                        crash_ok(gen, rs, synced, d) implies records_view(recs@).len() <= rs.len()
-                        && records_view(recs@) == rs.take(records_view(recs@).len() as int) && j
-                        == log_blocks(gen, records_view(recs@)).len() by {
+                    assert forall|rs: Seq<RecordV>, ms: Seq<u64>, synced: nat| #[trigger]
+                        crash_ok(gen, rs, ms, synced, d) implies records_view(recs@).len()
+                        <= rs.len() && records_view(recs@) == rs.take(
+                        records_view(recs@).len() as int,
+                    ) && j == log_blocks(gen, records_view(recs@), ms).len() by {
                         let m = rv.len() as int;
-                        lemma_group(gen, rs, synced, d, m, i as int, j as int);
+                        lemma_group(gen, rs, ms, synced, d, m, i as int, j as int);
                         assert(record_encodable(rs[m]));
                         assert(enc_record(rs[m]) == payload@);
                         assert(rec_v == rs[m]);
@@ -1222,10 +1440,11 @@ pub fn recover(gen: u64, disk: &[u8]) -> (r: (Vec<EpochRecord>, u64))
     }
     proof {
         let rv = records_view(recs@);
-        assert forall|rs: Seq<RecordV>, synced: nat| #[trigger]
-            crash_ok(gen, rs, synced, disk_blocks(disk@)) implies exists|m: nat| #![trigger rs.take(m as int)]
+        assert forall|rs: Seq<RecordV>, ms: Seq<u64>, synced: nat| #[trigger]
+            crash_ok(gen, rs, ms, synced, disk_blocks(disk@)) implies exists|m: nat|
+            #![trigger rs.take(m as int)]
             synced <= m <= rs.len() && records_view(recs@) == rs.take(m as int) && i as u64
-                == log_blocks(gen, rs.take(m as int)).len() by {
+                == log_blocks(gen, rs.take(m as int), ms).len() by {
             let m: nat = rv.len();
             assert(rs.take(m as int) == rv);
         }
@@ -1254,7 +1473,9 @@ mod tests {
         v
     }
 
-    /// Writes the log of `recs`; returns the image and the end block of each record.
+    /// Writes the log of `recs`, each record synced before the next is
+    /// framed (so its mark is its first block); returns the image and the
+    /// end block of each record.
     fn write_log(gen: u64, recs: &[EpochRecord]) -> (Vec<u8>, Vec<usize>) {
         let mut disk = Vec::new();
         let mut buf = Vec::new();
@@ -1263,7 +1484,7 @@ mod tests {
         for r in recs {
             buf.clear();
             encode_record(r, &mut buf);
-            blk += frame_record(gen, blk, &buf, &mut disk);
+            blk += frame_record(gen, blk, blk, &buf, &mut disk);
             ends.push(blk as usize);
         }
         assert_eq!(disk.len(), blk as usize * BLOCK_SIZE);
@@ -1291,7 +1512,7 @@ mod tests {
     #[test]
     fn block_counts_and_layout() {
         let mut out = vec![7u8];
-        assert_eq!(frame_record(5, 9, &[], &mut out), 1);
+        assert_eq!(frame_record(5, 9, 4, &[], &mut out), 1);
         assert_eq!(out.len(), 1 + BLOCK_SIZE);
         let b = &out[1..];
         assert_eq!(&b[0..4], b"CLNK");
@@ -1299,14 +1520,15 @@ mod tests {
         assert_eq!(u64::from_le_bytes(b[12..20].try_into().unwrap()), 9);
         assert_eq!(u32::from_le_bytes(b[20..24].try_into().unwrap()), 0);
         assert_eq!(b[24], FLAG_FIRST | FLAG_LAST);
+        assert_eq!(u64::from_le_bytes(b[28..36].try_into().unwrap()), 4);
         let mut z = b.to_vec();
-        z[28..32].copy_from_slice(&[0; 4]);
-        assert_eq!(u32::from_le_bytes(b[28..32].try_into().unwrap()), crate::crc::crc32c(&z));
+        z[36..40].copy_from_slice(&[0; 4]);
+        assert_eq!(u32::from_le_bytes(b[36..40].try_into().unwrap()), crate::crc::crc32c(&z));
 
         for (n, k) in [(1usize, 1u64), (PAYLOAD_MAX, 1), (PAYLOAD_MAX + 1, 2), (3 * PAYLOAD_MAX, 3)] {
             let p = vec![0xEEu8; n];
             let mut out = Vec::new();
-            assert_eq!(frame_record(1, 0, &p, &mut out), k);
+            assert_eq!(frame_record(1, 0, 0, &p, &mut out), k);
             assert_eq!(out.len(), k as usize * BLOCK_SIZE);
             let mut total = 0;
             for i in 0..k as usize {
@@ -1314,8 +1536,8 @@ mod tests {
                 let plen = u32::from_le_bytes(b[20..24].try_into().unwrap()) as usize;
                 let want = (if i == 0 { FLAG_FIRST } else { 0 }) | (if i + 1 == k as usize { FLAG_LAST } else { 0 });
                 assert_eq!(b[24], want);
-                assert!(b[32..32 + plen].iter().all(|&x| x == 0xEE));
-                assert!(b[32 + plen..].iter().all(|&x| x == 0));
+                assert!(b[HEADER_SIZE..HEADER_SIZE + plen].iter().all(|&x| x == 0xEE));
+                assert!(b[HEADER_SIZE + plen..].iter().all(|&x| x == 0));
                 total += plen;
             }
             assert_eq!(total, n);
@@ -1366,7 +1588,7 @@ mod tests {
         // A torn byte anywhere in record 5's blocks (blocks 6..10) loses
         // record 5 and everything after it.
         for blk in 6..10 {
-            for off in [0usize, 13, 24, 30, 32, 4095] {
+            for off in [0usize, 13, 24, 30, 37, 40, 4095] {
                 let mut d = disk.clone();
                 d[blk * BLOCK_SIZE + off] ^= 0x40;
                 let (got, n) = recover(3, &d);
@@ -1403,5 +1625,39 @@ mod tests {
         let (got, n) = recover(3, &d);
         check_prefix(&got, &recs[..4]);
         assert_eq!(n, 6);
+    }
+
+    #[test]
+    fn tail_witness_tells_a_bad_block_from_a_torn_tail() {
+        let recs = sample();
+        let (disk, ends) = write_log(4, &recs);
+        // An intact log: no witness from where recovery stops.
+        let (_, n) = recover(4, &disk);
+        assert_eq!(tail_witness(4, &disk, n), None);
+        // A torn tail in the last record: the scan stops at its first block,
+        // and no later block claims more.
+        for blk in ends[4]..ends[5] {
+            let mut d = disk.clone();
+            d[blk * BLOCK_SIZE + 100] ^= 1;
+            let (_, n) = recover(4, &d);
+            assert_eq!(n as usize, ends[4]);
+            assert_eq!(tail_witness(4, &d, n), None);
+        }
+        // A bad block in an earlier record: the scan stops at that record,
+        // and a later block's mark shows the stop is inside the durable part.
+        for blk in 0..ends[4] {
+            let mut d = disk.clone();
+            d[blk * BLOCK_SIZE + 100] ^= 1;
+            let (got, n) = recover(4, &d);
+            let m = ends.iter().take_while(|&&e| e <= blk).count();
+            check_prefix(&got, &recs[..m]);
+            let (j, mark) = tail_witness(4, &d, n).expect("a witness");
+            assert!(j >= n && mark > n);
+            assert_eq!(mark as usize, ends[m]);
+        }
+        // Another generation's blocks are never a witness.
+        assert_eq!(tail_witness(5, &disk, 0), None);
+        // From past the end.
+        assert_eq!(tail_witness(4, &disk, 100), None);
     }
 }

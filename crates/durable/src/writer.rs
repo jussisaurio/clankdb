@@ -73,12 +73,31 @@ pub open spec fn pays(t: Seq<Fact>, g: u64) -> Seq<Seq<u8>>
     } else {
         let p = pays(t.drop_last(), g);
         match t.last() {
-            Fact::Framed(_, g2, _, pl) => if g2 == g {
+            Fact::Framed(_, g2, _, _, pl) => if g2 == g {
                 p.push(pl)
             } else {
                 p
             },
             _ => p,
+        }
+    }
+}
+
+/// The marks of the payloads framed into generation `g` so far.
+pub open spec fn marks(t: Seq<Fact>, g: u64) -> Seq<u64>
+    decreases t.len(),
+{
+    if t.len() == 0 {
+        Seq::empty()
+    } else {
+        let m = marks(t.drop_last(), g);
+        match t.last() {
+            Fact::Framed(_, g2, _, mk, _) => if g2 == g {
+                m.push(mk)
+            } else {
+                m
+            },
+            _ => m,
         }
     }
 }
@@ -92,7 +111,7 @@ pub open spec fn frs(t: Seq<Fact>) -> Seq<(u64, u64, Seq<u8>)>
     } else {
         let s = frs(t.drop_last());
         match t.last() {
-            Fact::Framed(e, g, _, pl) => s.push((e, g, pl)),
+            Fact::Framed(e, g, _, _, pl) => s.push((e, g, pl)),
             _ => s,
         }
     }
@@ -122,7 +141,7 @@ pub open spec fn last_epoch(e0: u64, t: Seq<Fact>) -> u64
         e0
     } else {
         match t.last() {
-            Fact::Framed(e, _, _, _) => e,
+            Fact::Framed(e, _, _, _, _) => e,
             _ => last_epoch(e0, t.drop_last()),
         }
     }
@@ -148,7 +167,7 @@ pub open spec fn cur_gen(g0: u64, t: Seq<Fact>) -> u64
 pub open spec fn log_durable(d: DiskM, t: Seq<Fact>, h: u64) -> bool {
     &&& d.files.contains_key(FileId::Log(h))
     &&& d.dnames.contains(FileId::Log(h))
-    &&& d.files[FileId::Log(h)].durable == flatten(pl_blocks(h, pays(t, h)))
+    &&& d.files[FileId::Log(h)].durable == flatten(pl_blocks(h, pays(t, h), marks(t, h)))
 }
 
 /// What the writer needs at the start: its first generation exists, is
@@ -174,19 +193,19 @@ pub open spec fn w_io(g: u64, io: IoV) -> bool {
     }
 }
 
-/// A write to generation `g` on disk `d`, with payloads `p` framed: it
-/// starts at the end of the file's contents, which are the frames of a
-/// prefix of `p`, and extends them to exactly the frames of `p`.
-pub open spec fn w_write(d: DiskM, g: u64, p: Seq<Seq<u8>>, io: IoV) -> bool {
+/// A write to generation `g` on disk `d`, with payloads `p` framed with
+/// marks `ms`: it starts at the end of the file's contents, which are the
+/// frames of a prefix of `p`, and extends them to exactly the frames of `p`.
+pub open spec fn w_write(d: DiskM, g: u64, p: Seq<Seq<u8>>, ms: Seq<u64>, io: IoV) -> bool {
     match io {
         IoV::WriteAt(f, off, b) => {
             &&& f == FileId::Log(g)
             &&& d.files.contains_key(f)
             &&& exists|k: int|
                 #![trigger p.take(k)]
-                0 <= k <= p.len() && d.files[f].data == flatten(pl_blocks(g, p.take(k))) && off
-                    == BLOCK_SIZE * pl_blocks(g, p.take(k)).len()
-            &&& d.files[f].data + b == flatten(pl_blocks(g, p))
+                0 <= k <= p.len() && d.files[f].data == flatten(pl_blocks(g, p.take(k), ms)) && off
+                    == BLOCK_SIZE * pl_blocks(g, p.take(k), ms).len()
+            &&& d.files[f].data + b == flatten(pl_blocks(g, p, ms))
         },
         _ => true,
     }
@@ -200,7 +219,8 @@ pub open spec fn w_write(d: DiskM, g: u64, p: Seq<Seq<u8>>, io: IoV) -> bool {
 ///   durable with exactly the frames of all its payloads (`log_durable`).
 /// P2 (append-only, contiguous): `Framed` numbers blocks contiguously from
 ///   0 per generation (as `pl_blocks`, i.e. as `frame_record` with
-///   consecutive first blocks) and epochs contiguously from `e0 + 1`. A
+///   consecutive first blocks) and epochs contiguously from `e0 + 1`, and
+///   its mark is at most the blocks of the generation that are durable. A
 ///   `WriteAt` goes only to the current generation, starts at the end of
 ///   the file's current contents, which is a whole-payload prefix of the
 ///   framed log, and extends it to exactly the framed log. Only generation
@@ -216,23 +236,25 @@ pub open spec fn writer_ok(d0: DiskM, g0: u64, e0: u64, t: Seq<Fact>, x: Fact) -
     let d = disk_of(d0, t);
     let g = cur_gen(g0, t);
     let p = pays(t, g);
+    let ms = marks(t, g);
     match x {
         Fact::Issue(io) => !failed(t) && match io {
             IoV::WriteAt(f, _, _) => {
                 &&& g0 <= g
                 &&& (g != g0 ==> created_synced(t, f))
-                &&& w_write(d, g, p, io)
+                &&& w_write(d, g, p, ms, io)
             },
             IoV::Sync(f) => f == FileId::Log(g) || (g < u64::MAX && f == FileId::Log((g + 1) as u64)),
             IoV::Create(f) => g < u64::MAX && f == FileId::Log((g + 1) as u64),
             IoV::SyncDir => true,
             _ => false,
         },
-        Fact::Framed(e, g2, b, pl) => {
+        Fact::Framed(e, g2, b, mk, pl) => {
             &&& !failed(t)
             &&& g2 == g
-            &&& b == pl_blocks(g, p).len()
-            &&& pl_blocks(g, p.push(pl)).len() <= u64::MAX
+            &&& b == pl_blocks(g, p, ms).len()
+            &&& mk as int * BLOCK_SIZE as int <= d.files[FileId::Log(g)].durable.len()
+            &&& pl_blocks(g, p.push(pl), ms.push(mk)).len() <= u64::MAX
             &&& e == last_epoch(e0, t) + 1
         },
         Fact::Publish(e) => {
@@ -255,7 +277,7 @@ pub open spec fn writer_ok(d0: DiskM, g0: u64, e0: u64, t: Seq<Fact>, x: Fact) -
             &&& d.files[FileId::Log(g2)].data == Seq::<u8>::empty()
             &&& d.files[FileId::Log(g2)].pending.len() == 0
         },
-        Fact::Done(io, _) => w_io(g, io) && w_write(d, g, p, io),
+        Fact::Done(io, _) => w_io(g, io) && w_write(d, g, p, ms, io),
         Fact::Poisoned => true,
         Fact::Fail => true,
         _ => false,
@@ -289,21 +311,30 @@ proof fn lemma_push(d0: DiskM, g0: u64, e0: u64, t: Seq<Fact>, x: Fact)
             _ => cur_gen(g0, t),
         }),
         last_epoch(e0, t.push(x)) == (match x {
-            Fact::Framed(e, _, _, _) => e,
+            Fact::Framed(e, _, _, _, _) => e,
             _ => last_epoch(e0, t),
         }),
         forall|h: u64|
             #[trigger] pays(t.push(x), h) == (match x {
-                Fact::Framed(_, g2, _, pl) => if g2 == h {
+                Fact::Framed(_, g2, _, _, pl) => if g2 == h {
                     pays(t, h).push(pl)
                 } else {
                     pays(t, h)
                 },
                 _ => pays(t, h),
             }),
+        forall|h: u64|
+            #[trigger] marks(t.push(x), h) == (match x {
+                Fact::Framed(_, g2, _, mk, _) => if g2 == h {
+                    marks(t, h).push(mk)
+                } else {
+                    marks(t, h)
+                },
+                _ => marks(t, h),
+            }),
         failed(t.push(x)) == (failed(t) || is_failure(x)),
         frs(t.push(x)) == (match x {
-            Fact::Framed(e, g, _, pl) => frs(t).push((e, g, pl)),
+            Fact::Framed(e, g, _, _, pl) => frs(t).push((e, g, pl)),
             _ => frs(t),
         }),
 {
@@ -312,7 +343,7 @@ proof fn lemma_push(d0: DiskM, g0: u64, e0: u64, t: Seq<Fact>, x: Fact)
     lemma_failed_push(t, x);
     assert forall|h: u64|
         #[trigger] pays(t.push(x), h) == (match x {
-            Fact::Framed(_, g2, _, pl) => if g2 == h {
+            Fact::Framed(_, g2, _, _, pl) => if g2 == h {
                 pays(t, h).push(pl)
             } else {
                 pays(t, h)
@@ -320,6 +351,28 @@ proof fn lemma_push(d0: DiskM, g0: u64, e0: u64, t: Seq<Fact>, x: Fact)
             _ => pays(t, h),
         }) by {
         assert(t.push(x).drop_last() =~= t);
+    }
+    assert forall|h: u64|
+        #[trigger] marks(t.push(x), h) == (match x {
+            Fact::Framed(_, g2, _, mk, _) => if g2 == h {
+                marks(t, h).push(mk)
+            } else {
+                marks(t, h)
+            },
+            _ => marks(t, h),
+        }) by {
+        assert(t.push(x).drop_last() =~= t);
+    }
+}
+
+/// Each payload has a mark.
+pub proof fn lemma_marks_len(t: Seq<Fact>, g: u64)
+    ensures
+        marks(t, g).len() == pays(t, g).len(),
+    decreases t.len(),
+{
+    if t.len() > 0 {
+        lemma_marks_len(t.drop_last(), g);
     }
 }
 
@@ -351,7 +404,7 @@ pub proof fn lemma_pays_frs(t: Seq<Fact>, g: u64)
         let t0 = t.drop_last();
         lemma_pays_frs(t0, g);
         match t.last() {
-            Fact::Framed(e, g2, _, pl) => {
+            Fact::Framed(e, g2, _, _, pl) => {
                 assert(frs(t).drop_last() =~= frs(t0));
             },
             _ => {},
@@ -522,7 +575,7 @@ pub open spec fn w_trace(g0: u64, e0: u64, t: Seq<Fact>) -> bool {
     &&& g0 <= g
     &&& sorted_g(f)
     &&& forall|k: int| 0 <= k < f.len() ==> g0 <= #[trigger] f[k].1 <= g
-    &&& forall|h: u64| #[trigger] pl_blocks(h, pays(t, h)).len() <= u64::MAX
+    &&& forall|h: u64| #[trigger] pl_blocks(h, pays(t, h), marks(t, h)).len() <= u64::MAX
     &&& nack(t) <= f.len()
     &&& nack(t) <= below(f, g as int) + acked_n(t, g)
     &&& forall|k: int| 0 <= k < t.len() ==> ack_le(#[trigger] t[k], e0 + nack(t))
@@ -560,7 +613,7 @@ pub proof fn lemma_w_trace(d0: DiskM, g0: u64, e0: u64, t: Seq<Fact>)
             }
         }
         match x {
-            Fact::Framed(e, g2, b, pl) => {
+            Fact::Framed(e, g2, b, mk, pl) => {
                 assert(f == f0.push((e, g2, pl)));
                 assert(f.drop_last() =~= f0);
                 assert forall|a: int, c: int| 0 <= a <= c < f.len() implies #[trigger] f[a].1 <= #[trigger] f[c].1 by {
@@ -575,8 +628,8 @@ pub proof fn lemma_w_trace(d0: DiskM, g0: u64, e0: u64, t: Seq<Fact>)
                         assert(f[k] == f0[k]);
                     }
                 }
-                assert forall|h: u64| #[trigger] pl_blocks(h, pays(t, h)).len() <= u64::MAX by {
-                    assert(pl_blocks(h, pays(t0, h)).len() <= u64::MAX);
+                assert forall|h: u64| #[trigger] pl_blocks(h, pays(t, h), marks(t, h)).len() <= u64::MAX by {
+                    assert(pl_blocks(h, pays(t0, h), marks(t0, h)).len() <= u64::MAX);
                 }
                 assert(below(f, g as int) == below(f0, g as int));
             },
@@ -584,19 +637,19 @@ pub proof fn lemma_w_trace(d0: DiskM, g0: u64, e0: u64, t: Seq<Fact>)
                 lemma_pays_frs(t0, g);
                 lemma_gen_pays(f0, g);
                 assert(below(f0, g + 1) == f0.len());
-                assert forall|h: u64| #[trigger] pl_blocks(h, pays(t, h)).len() <= u64::MAX by {
-                    assert(pl_blocks(h, pays(t0, h)).len() <= u64::MAX);
+                assert forall|h: u64| #[trigger] pl_blocks(h, pays(t, h), marks(t, h)).len() <= u64::MAX by {
+                    assert(pl_blocks(h, pays(t0, h), marks(t0, h)).len() <= u64::MAX);
                 }
             },
             Fact::Rotated(g2) => {
                 assert(below(f0, g + 1) == f0.len());
-                assert forall|h: u64| #[trigger] pl_blocks(h, pays(t, h)).len() <= u64::MAX by {
-                    assert(pl_blocks(h, pays(t0, h)).len() <= u64::MAX);
+                assert forall|h: u64| #[trigger] pl_blocks(h, pays(t, h), marks(t, h)).len() <= u64::MAX by {
+                    assert(pl_blocks(h, pays(t0, h), marks(t0, h)).len() <= u64::MAX);
                 }
             },
             _ => {
-                assert forall|h: u64| #[trigger] pl_blocks(h, pays(t, h)).len() <= u64::MAX by {
-                    assert(pl_blocks(h, pays(t0, h)).len() <= u64::MAX);
+                assert forall|h: u64| #[trigger] pl_blocks(h, pays(t, h), marks(t, h)).len() <= u64::MAX by {
+                    assert(pl_blocks(h, pays(t0, h), marks(t0, h)).len() <= u64::MAX);
                 }
             },
         }
@@ -694,7 +747,13 @@ impl LogWriter {
     /// after a failure, until it completes).
     closed spec fn wr_inv(&self) -> bool {
         let t = self.trace@;
-        self.outstanding() ==> w_write(disk_of(self.d0@, t), self.gen, pays(t, self.gen), self.io@)
+        self.outstanding() ==> w_write(
+            disk_of(self.d0@, t),
+            self.gen,
+            pays(t, self.gen),
+            marks(t, self.gen),
+            self.io@,
+        )
     }
 
     /// An IO command is outstanding.
@@ -717,16 +776,17 @@ impl LogWriter {
         let d = disk_of(self.d0@, t);
         let g = self.gen;
         let p = pays(t, g);
+        let ms = marks(t, g);
         let f = FileId::Log(g);
-        &&& self.next_block == pl_blocks(g, p).len()
+        &&& self.next_block == pl_blocks(g, p, ms).len()
         &&& self.next_block <= MAX_BLOCKS
         &&& self.nw@ <= p.len()
         &&& self.ns@ <= self.nw@
         &&& d.files.contains_key(f)
         &&& d.dnames.contains(f)
-        &&& d.files[f].data == flatten(pl_blocks(g, p.take(self.nw@ as int)))
-        &&& d.files[f].durable == flatten(pl_blocks(g, p.take(self.ns@ as int)))
-        &&& self.flushed == pl_blocks(g, p.take(self.nw@ as int)).len()
+        &&& d.files[f].data == flatten(pl_blocks(g, p.take(self.nw@ as int), ms))
+        &&& d.files[f].durable == flatten(pl_blocks(g, p.take(self.ns@ as int), ms))
+        &&& self.flushed == pl_blocks(g, p.take(self.nw@ as int), ms).len()
         &&& self.dirty == (self.nw@ < p.len())
         &&& forall|h: u64| self.g0@ <= h < g ==> #[trigger] log_durable(d, t, h)
         &&& (g != self.g0@ ==> created_synced(t, f))
@@ -738,10 +798,11 @@ impl LogWriter {
         let d = disk_of(self.d0@, t);
         let g = self.gen;
         let p = pays(t, g);
+        let ms = marks(t, g);
         let f = FileId::Log(g);
         let tf = FileId::Log(self.target);
         match self.phase {
-            WPhase::Idle => self.ns@ == self.nw@ && d.files[f].data + self.buf@ == flatten(pl_blocks(g, p)),
+            WPhase::Idle => self.ns@ == self.nw@ && d.files[f].data + self.buf@ == flatten(pl_blocks(g, p, ms)),
             WPhase::Write => {
                 &&& self.ns@ == self.nw@
                 &&& self.nw@ < p.len()
@@ -749,7 +810,7 @@ impl LogWriter {
                 &&& t.len() > 0
                 &&& t.last() == Fact::Issue(self.io@)
                 &&& self.io@ matches IoV::WriteAt(wf, off, b) && wf == f && off == BLOCK_SIZE * self.flushed
-                    && d.files[f].data + b == flatten(pl_blocks(g, p))
+                    && d.files[f].data + b == flatten(pl_blocks(g, p, ms))
             },
             WPhase::Sync => {
                 &&& self.nw@ == p.len()
@@ -967,6 +1028,7 @@ impl LogWriter {
                 _ => disk_of(old(self).d0@, old(self).trace@),
             }),
             forall|h: u64| #[trigger] pays(final(self).trace@, h) == pays(old(self).trace@, h),
+            forall|h: u64| #[trigger] marks(final(self).trace@, h) == marks(old(self).trace@, h),
             frs(final(self).trace@) == frs(old(self).trace@),
     {
         proof {
@@ -1026,10 +1088,11 @@ impl LogWriter {
         let ghost d = disk_of(self.d0@, t);
         let ghost g = self.gen;
         let ghost p = pays(t, g);
+        let ghost ms = marks(t, g);
         let mut bytes: Vec<u8> = Vec::new();
         core::mem::swap(&mut bytes, &mut self.buf);
         proof {
-            lemma_pl_prefix(g, p, self.nw@ as int);
+            lemma_pl_prefix(g, p, ms, self.nw@ as int);
             assert(self.flushed * 4096 <= MAX_BLOCKS * 4096) by (nonlinear_arith)
                 requires
                     self.flushed <= MAX_BLOCKS,
@@ -1040,8 +1103,8 @@ impl LogWriter {
         let ghost x = Fact::Issue(io@);
         proof {
             let k = self.nw@ as int;
-            assert(0 <= k <= p.len() && d.files[FileId::Log(g)].data == flatten(pl_blocks(g, p.take(k))) && off
-                == BLOCK_SIZE * pl_blocks(g, p.take(k)).len());
+            assert(0 <= k <= p.len() && d.files[FileId::Log(g)].data == flatten(pl_blocks(g, p.take(k), ms)) && off
+                == BLOCK_SIZE * pl_blocks(g, p.take(k), ms).len());
             assert(writer_ok(self.d0@, self.g0@, self.e0@, t, x));
         }
         self.push(Ghost(x), false);
@@ -1051,6 +1114,7 @@ impl LogWriter {
             let t2 = self.trace@;
             assert(disk_of(self.d0@, t2) == d);
             assert(pays(t2, g) == p);
+            assert(marks(t2, g) == ms);
             assert(self.buf@.len() == 0);
             assert(t2.last() == Fact::Issue(self.io@));
             assert forall|h: u64| self.g0@ <= h < g implies #[trigger] log_durable(d, t2, h) by {
@@ -1096,17 +1160,25 @@ impl LogWriter {
         let ghost d = disk_of(self.d0@, t);
         let ghost g = self.gen;
         let ghost p = pays(t, g);
-        let ghost x = Fact::Framed(e, self.gen, self.next_block, payload@);
+        let ghost ms = marks(t, g);
+        // The mark: the blocks written so far, all synced (the phase is Idle).
+        let mark = self.flushed;
+        let ghost x = Fact::Framed(e, self.gen, self.next_block, mark, payload@);
         let ghost old_buf = self.buf@;
+        let ghost ms2 = ms.push(mark);
         proof {
+            lemma_marks_len(t, g);
+            lemma_pl_len(g, p.take(self.nw@ as int), ms);
             lemma_nblocks_le(payload@.len());
-            lemma_pl_push(g, p, payload@);
-            lemma_frame_blocks(g, pl_blocks(g, p).len(), payload@);
+            lemma_pl_mark_push(g, p, ms, mark);
+            lemma_pl_push(g, p, ms2, payload@);
+            assert(mark_of(ms2, p.len() as int) == mark);
+            lemma_frame_blocks(g, pl_blocks(g, p, ms).len(), mark, payload@);
             assert(writer_ok(self.d0@, self.g0@, self.e0@, t, x));
             lemma_push(self.d0@, self.g0@, self.e0@, t, x);
             lemma_every_push(t, x, wq(self.d0@, self.g0@, self.e0@));
         }
-        let n = frame_record(self.gen, self.next_block, payload, &mut self.buf);
+        let n = frame_record(self.gen, self.next_block, mark, payload, &mut self.buf);
         self.trace = Ghost(self.trace@.push(x));
         self.next_block += n;
         self.epoch = e;
@@ -1115,12 +1187,12 @@ impl LogWriter {
             let t2 = self.trace@;
             let p2 = pays(t2, g);
             assert(p2 == p.push(payload@));
+            assert(marks(t2, g) == ms2);
             assert(disk_of(self.d0@, t2) == d);
-            lemma_pl_push(g, p, payload@);
-            let fr = frame(g, pl_blocks(g, p).len(), payload@);
-            lemma_frame_blocks(g, pl_blocks(g, p).len(), payload@);
-            lemma_flatten_cat(pl_blocks(g, p), fr);
+            let fr = frame(g, pl_blocks(g, p, ms).len(), mark, payload@);
+            lemma_flatten_cat(pl_blocks(g, p, ms), fr);
             assert(p2.take(self.nw@ as int) =~= p.take(self.nw@ as int));
+            lemma_pl_mark_push(g, p.take(self.nw@ as int), ms, mark);
             assert(d.files[FileId::Log(g)].data + self.buf@ =~= (d.files[FileId::Log(g)].data + old_buf)
                 + flatten(fr));
             assert forall|h: u64| self.g0@ <= h < g implies #[trigger] log_durable(d, t2, h) by {
@@ -1351,6 +1423,9 @@ impl LogWriter {
         if !outstanding {
             return self.fail_protocol();
         }
+        if ok && matches!(self.phase, WPhase::Write) {
+            return self.write_done();
+        }
         let ghost t0 = self.trace@;
         let ghost d0 = disk_of(self.d0@, t0);
         self.push(Ghost(x), !ok);
@@ -1362,9 +1437,11 @@ impl LogWriter {
         let ghost d1 = disk_of(self.d0@, t1);
         let ghost g = self.gen;
         let ghost p = pays(t1, g);
+        let ghost ms = marks(t1, g);
         let ghost f = FileId::Log(g);
         proof {
             assert(p == pays(t0, g));
+            assert(ms == marks(t0, g));
             assert forall|h: u64| self.g0@ <= h < g implies #[trigger] log_durable(d0, t1, h) by {
                 assert(log_durable(d0, t0, h));
             }
@@ -1373,44 +1450,6 @@ impl LogWriter {
             }
         }
         match self.phase {
-            WPhase::Write => {
-                proof {
-                    lemma_pl_blocks(g, p.take(self.nw@ as int));
-                    lemma_write_append(
-                        d0.files[f].data,
-                        match io {
-                            IoV::WriteAt(_, _, b) => b,
-                            _ => Seq::empty(),
-                        },
-                    );
-                    Self::lemma_take_all(p);
-                    assert(d1.files[f].data == flatten(pl_blocks(g, p)));
-                    assert forall|h: u64| self.g0@ <= h < g implies #[trigger] log_durable(d1, t1, h) by {
-                        assert(log_durable(d0, t1, h));
-                    }
-                }
-                self.flushed = self.next_block;
-                self.nw = Ghost(p.len());
-                self.dirty = false;
-                let io2 = Io::Sync(FileId::Log(self.gen));
-                let ghost x2 = Fact::Issue(io2@);
-                proof {
-                    assert(writer_ok(self.d0@, self.g0@, self.e0@, t1, x2));
-                }
-                self.push(Ghost(x2), false);
-                self.phase = WPhase::Sync;
-                self.io = Ghost(io2@);
-                proof {
-                    let t2 = self.trace@;
-                    assert forall|h: u64| self.g0@ <= h < g implies #[trigger] log_durable(d1, t2, h) by {
-                        assert(log_durable(d1, t1, h));
-                    }
-                    if g != self.g0@ {
-                        lemma_created_synced_push(t1, x2, f);
-                    }
-                }
-                WCmd::Io(io2)
-            },
             WPhase::Sync => {
                 self.ns = Ghost(self.nw@);
                 self.phase = WPhase::Ack;
@@ -1495,7 +1534,7 @@ impl LogWriter {
                         assert(t1[t1.len() - 1] == Fact::Done(IoV::SyncDir, ResV::Ok));
                     }
                     assert(pays(t1, tg) == Seq::<Seq<u8>>::empty());
-                    assert(pl_blocks(tg, Seq::<Seq<u8>>::empty()) == Seq::<Seq<u8>>::empty());
+                    assert(pl_blocks(tg, Seq::<Seq<u8>>::empty(), marks(t1, tg)) == Seq::<Seq<u8>>::empty());
                     assert(log_durable(d1, t1, g));
                     assert(writer_ok(self.d0@, self.g0@, self.e0@, t1, x2));
                     lemma_push(self.d0@, self.g0@, self.e0@, t1, x2);
@@ -1541,6 +1580,86 @@ impl LogWriter {
         }
     }
 
+    /// `io_done` of a write that succeeded: sync it.
+    fn write_done(&mut self) -> (c: WCmd)
+        requires
+            old(self).inv(),
+            !old(self).failed,
+            old(self).phase is Write,
+        ensures
+            final(self).inv(),
+            old(self).trace().is_prefix_of(final(self).trace()),
+            final(self).d0() == old(self).d0(),
+            final(self).g0() == old(self).g0(),
+            final(self).e0() == old(self).e0(),
+            w_cmd_ok(final(self).trace(), c),
+            frs(final(self).trace()) == frs(old(self).trace()),
+            c is Io ==> final(self).owed() == Some(c->Io_0@),
+            old(self).owed() matches Some(io) ==> disk_of(final(self).d0(), final(self).trace()) == io_effect(
+                disk_of(old(self).d0(), old(self).trace()),
+                io,
+                ResV::Ok,
+            ),
+    {
+        let ghost io = self.io@;
+        let ghost x = Fact::Done(io, ResV::Ok);
+        let ghost t0 = self.trace@;
+        let ghost d0 = disk_of(self.d0@, t0);
+        self.push(Ghost(x), false);
+        let ghost t1 = self.trace@;
+        let ghost d1 = disk_of(self.d0@, t1);
+        let ghost g = self.gen;
+        let ghost p = pays(t1, g);
+        let ghost ms = marks(t1, g);
+        let ghost f = FileId::Log(g);
+        proof {
+            assert(p == pays(t0, g));
+            assert(ms == marks(t0, g));
+            assert forall|h: u64| self.g0@ <= h < g implies #[trigger] log_durable(d0, t1, h) by {
+                assert(log_durable(d0, t0, h));
+            }
+            if g != self.g0@ {
+                lemma_created_synced_push(t0, x, f);
+            }
+        }
+        proof {
+            lemma_pl_len(g, p.take(self.nw@ as int), ms);
+            lemma_write_append(
+                d0.files[f].data,
+                match io {
+                    IoV::WriteAt(_, _, b) => b,
+                    _ => Seq::empty(),
+                },
+            );
+            Self::lemma_take_all(p);
+            assert(d1.files[f].data == flatten(pl_blocks(g, p, ms)));
+            assert forall|h: u64| self.g0@ <= h < g implies #[trigger] log_durable(d1, t1, h) by {
+                assert(log_durable(d0, t1, h));
+            }
+        }
+        self.flushed = self.next_block;
+        self.nw = Ghost(p.len());
+        self.dirty = false;
+        let io2 = Io::Sync(FileId::Log(self.gen));
+        let ghost x2 = Fact::Issue(io2@);
+        proof {
+            assert(writer_ok(self.d0@, self.g0@, self.e0@, t1, x2));
+        }
+        self.push(Ghost(x2), false);
+        self.phase = WPhase::Sync;
+        self.io = Ghost(io2@);
+        proof {
+            let t2 = self.trace@;
+            assert forall|h: u64| self.g0@ <= h < g implies #[trigger] log_durable(d1, t2, h) by {
+                assert(log_durable(d1, t1, h));
+            }
+            if g != self.g0@ {
+                lemma_created_synced_push(t1, x2, f);
+            }
+        }
+        WCmd::Io(io2)
+    }
+
 }
 
 // ------------------------------------------------------------- crashes
@@ -1562,22 +1681,28 @@ pub open spec fn acked_n(t: Seq<Fact>, h: u64) -> nat
 }
 
 /// Log file `h` on `d` holds durably the frames of the first `s` payloads
-/// of `p` (at least the `n` acknowledged ones) and holds the frames of the
-/// first `k`; each pending write puts whole blocks of the frames of `p`
-/// past the durable ones.
-pub open spec fn log_at(d: DiskM, h: u64, p: Seq<Seq<u8>>, n: nat, s: int, k: int) -> bool {
+/// of `p` with marks `ms` (at least the `n` acknowledged ones) and holds
+/// the frames of the first `k`; no mark is past the durable blocks; each
+/// pending write puts whole blocks of the frames of `p` past the durable
+/// ones.
+pub open spec fn log_at(d: DiskM, h: u64, p: Seq<Seq<u8>>, ms: Seq<u64>, n: nat, s: int, k: int) -> bool {
     let m = d.files[FileId::Log(h)];
     &&& n <= s <= k <= p.len()
-    &&& m.durable == flatten(pl_blocks(h, p.take(s)))
-    &&& m.data == flatten(pl_blocks(h, p.take(k)))
+    &&& m.durable == flatten(pl_blocks(h, p.take(s), ms))
+    &&& m.data == flatten(pl_blocks(h, p.take(k), ms))
+    &&& forall|j: int| 0 <= j < p.len() ==> #[trigger] mark_of(ms, j) <= pl_blocks(h, p.take(s), ms).len()
     &&& forall|j: int|
-        0 <= j < m.pending.len() ==> placed(flatten(pl_blocks(h, p)), m.durable.len() as int, #[trigger] m.pending[j])
+        0 <= j < m.pending.len() ==> placed(
+            flatten(pl_blocks(h, p, ms)),
+            m.durable.len() as int,
+            #[trigger] m.pending[j],
+        )
 }
 
-pub open spec fn log_ok(d: DiskM, h: u64, p: Seq<Seq<u8>>, n: nat) -> bool {
+pub open spec fn log_ok(d: DiskM, h: u64, p: Seq<Seq<u8>>, ms: Seq<u64>, n: nat) -> bool {
     &&& d.files.contains_key(FileId::Log(h))
     &&& d.dnames.contains(FileId::Log(h))
-    &&& exists|s: int, k: int| #[trigger] log_at(d, h, p, n, s, k)
+    &&& exists|s: int, k: int| #[trigger] log_at(d, h, p, ms, n, s, k)
 }
 
 /// THE WRITER'S CRASH INVARIANT, for trace `t` from disk `d0` and
@@ -1589,39 +1714,39 @@ pub open spec fn w_crash_inv(d0: DiskM, g0: u64, t: Seq<Fact>) -> bool {
     let g = cur_gen(g0, t);
     &&& g0 <= g
     &&& forall|h: u64| h > g ==> #[trigger] pays(t, h) == Seq::<Seq<u8>>::empty() && acked_n(t, h) == 0
-    &&& forall|h: u64| g0 <= h <= g ==> #[trigger] log_ok(disk_of(d0, t), h, pays(t, h), acked_n(t, h))
+    &&& forall|h: u64| g0 <= h <= g ==> #[trigger] log_ok(disk_of(d0, t), h, pays(t, h), marks(t, h), acked_n(t, h))
     &&& forall|h: u64| g0 <= h < g ==> #[trigger] log_durable(disk_of(d0, t), t, h)
 }
 
-pub proof fn lemma_log_same(d: DiskM, d2: DiskM, h: u64, p: Seq<Seq<u8>>, n: nat)
+pub proof fn lemma_log_same(d: DiskM, d2: DiskM, h: u64, p: Seq<Seq<u8>>, ms: Seq<u64>, n: nat)
     requires
-        log_ok(d, h, p, n),
+        log_ok(d, h, p, ms, n),
         d2.files.contains_key(FileId::Log(h)),
         d2.files[FileId::Log(h)] == d.files[FileId::Log(h)],
         d2.dnames.contains(FileId::Log(h)),
     ensures
-        log_ok(d2, h, p, n),
+        log_ok(d2, h, p, ms, n),
 {
-    let (s, k) = choose|s: int, k: int| #[trigger] log_at(d, h, p, n, s, k);
-    assert(log_at(d2, h, p, n, s, k));
+    let (s, k) = choose|s: int, k: int| #[trigger] log_at(d, h, p, ms, n, s, k);
+    assert(log_at(d2, h, p, ms, n, s, k));
 }
 
 /// A log whose durable frames are those of all its payloads has them all
 /// acknowledged.
-pub proof fn lemma_log_acked(d: DiskM, h: u64, p: Seq<Seq<u8>>, n: nat)
+pub proof fn lemma_log_acked(d: DiskM, h: u64, p: Seq<Seq<u8>>, ms: Seq<u64>, n: nat)
     requires
-        log_ok(d, h, p, n),
-        d.files[FileId::Log(h)].durable == flatten(pl_blocks(h, p)),
+        log_ok(d, h, p, ms, n),
+        d.files[FileId::Log(h)].durable == flatten(pl_blocks(h, p, ms)),
     ensures
-        log_ok(d, h, p, p.len()),
+        log_ok(d, h, p, ms, p.len()),
 {
-    let (s, k) = choose|s: int, k: int| #[trigger] log_at(d, h, p, n, s, k);
+    let (s, k) = choose|s: int, k: int| #[trigger] log_at(d, h, p, ms, n, s, k);
     if s < p.len() {
-        lemma_pl_mono(h, p, s);
-        lemma_pl_blocks(h, p.take(s));
-        lemma_pl_blocks(h, p);
+        lemma_pl_mono(h, p, ms, s);
+        lemma_pl_blocks(h, p.take(s), ms);
+        lemma_pl_blocks(h, p, ms);
     }
-    assert(log_at(d, h, p, p.len(), s, k));
+    assert(log_at(d, h, p, ms, p.len(), s, k));
 }
 
 proof fn lemma_acked_push(t: Seq<Fact>, x: Fact)
@@ -1693,7 +1818,8 @@ proof fn lemma_crash_framed(d0: DiskM, g0: u64, e0: u64, t: Seq<Fact>, x: Fact)
 {
     let t2 = t.push(x);
     let d = disk_of(d0, t);
-    let pl = x->Framed_3;
+    let mk = x->Framed_3;
+    let pl = x->Framed_4;
     let g = cur_gen(g0, t);
     lemma_push(d0, g0, e0, t, x);
     lemma_acked_push(t, x);
@@ -1703,30 +1829,54 @@ proof fn lemma_crash_framed(d0: DiskM, g0: u64, e0: u64, t: Seq<Fact>, x: Fact)
         disk_of(d0, t2),
         h,
         pays(t2, h),
+        marks(t2, h),
         acked_n(t2, h),
     ) by {
-        assert(log_ok(d, h, pays(t, h), acked_n(t, h)));
+        assert(log_ok(d, h, pays(t, h), marks(t, h), acked_n(t, h)));
         if h == g {
-            let p = pays(t, h);
-            let p2 = p.push(pl);
-            let n = acked_n(t, h);
-            let (s, k) = choose|s: int, k: int| #[trigger] log_at(d, h, p, n, s, k);
-            assert(p2.take(s) =~= p.take(s));
-            assert(p2.take(k) =~= p.take(k));
-            let fr = frame(h, pl_blocks(h, p).len(), pl);
-            lemma_pl_push(h, p, pl);
-            lemma_flatten_cat(pl_blocks(h, p), fr);
-            let m = d.files[FileId::Log(h)];
-            assert forall|j: int| 0 <= j < m.pending.len() implies placed(
-                flatten(pl_blocks(h, p2)),
-                m.durable.len() as int,
-                #[trigger] m.pending[j],
-            ) by {
-                lemma_placed_ext(flatten(pl_blocks(h, p)), flatten(fr), m.durable.len() as int, m.pending[j]);
-            }
-            assert(log_at(d, h, p2, n, s, k));
+            lemma_marks_len(t, h);
+            lemma_crash_framed_cur(d, h, pays(t, h), marks(t, h), acked_n(t, h), mk, pl);
         }
     }
+}
+
+/// A frame appended to the current generation keeps it a log file.
+proof fn lemma_crash_framed_cur(d: DiskM, h: u64, p: Seq<Seq<u8>>, ms: Seq<u64>, n: nat, mk: u64, pl: Seq<u8>)
+    requires
+        log_ok(d, h, p, ms, n),
+        ms.len() == p.len(),
+        mk as int * BLOCK_SIZE as int <= d.files[FileId::Log(h)].durable.len(),
+    ensures
+        log_ok(d, h, p.push(pl), ms.push(mk), n),
+{
+    let p2 = p.push(pl);
+    let ms2 = ms.push(mk);
+    let (s, k) = choose|s: int, k: int| #[trigger] log_at(d, h, p, ms, n, s, k);
+    assert(p2.take(s) =~= p.take(s));
+    assert(p2.take(k) =~= p.take(k));
+    lemma_pl_mark_push(h, p.take(s), ms, mk);
+    lemma_pl_mark_push(h, p.take(k), ms, mk);
+    lemma_pl_mark_push(h, p, ms, mk);
+    lemma_pl_blocks(h, p.take(s), ms);
+    let sb = pl_blocks(h, p.take(s), ms).len();
+    assert forall|j: int| 0 <= j < p2.len() implies #[trigger] mark_of(ms2, j) <= sb by {
+        if j < p.len() {
+            assert(mark_of(ms, j) <= sb);
+            assert(ms2[j] == ms[j]);
+        }
+    }
+    let fr = frame(h, pl_blocks(h, p, ms).len(), mk, pl);
+    lemma_pl_push(h, p, ms2, pl);
+    lemma_flatten_cat(pl_blocks(h, p, ms), fr);
+    let m = d.files[FileId::Log(h)];
+    assert forall|j: int| 0 <= j < m.pending.len() implies placed(
+        flatten(pl_blocks(h, p2, ms2)),
+        m.durable.len() as int,
+        #[trigger] m.pending[j],
+    ) by {
+        lemma_placed_ext(flatten(pl_blocks(h, p, ms)), flatten(fr), m.durable.len() as int, m.pending[j]);
+    }
+    assert(log_at(d, h, p2, ms2, n, s, k));
 }
 
 proof fn lemma_crash_acked(d0: DiskM, g0: u64, e0: u64, t: Seq<Fact>, x: Fact)
@@ -1747,11 +1897,12 @@ proof fn lemma_crash_acked(d0: DiskM, g0: u64, e0: u64, t: Seq<Fact>, x: Fact)
         disk_of(d0, t2),
         h,
         pays(t2, h),
+        marks(t2, h),
         acked_n(t2, h),
     ) by {
-        assert(log_ok(d, h, pays(t, h), acked_n(t, h)));
+        assert(log_ok(d, h, pays(t, h), marks(t, h), acked_n(t, h)));
         assert(log_durable(d, t, h));
-        lemma_log_acked(d, h, pays(t, h), acked_n(t, h));
+        lemma_log_acked(d, h, pays(t, h), marks(t, h), acked_n(t, h));
     }
 }
 
@@ -1774,62 +1925,100 @@ proof fn lemma_crash_rotated(d0: DiskM, g0: u64, e0: u64, t: Seq<Fact>, x: Fact)
         disk_of(d0, t2),
         h,
         pays(t2, h),
+        marks(t2, h),
         acked_n(t2, h),
     ) by {
         if h == gn {
             assert(pays(t, h) == Seq::<Seq<u8>>::empty() && acked_n(t, h) == 0);
             let e = Seq::<Seq<u8>>::empty();
             assert(e.take(0) =~= e);
-            assert(log_at(d, h, e, 0, 0, 0));
+            assert(log_at(d, h, e, marks(t2, h), 0, 0, 0));
         } else {
-            assert(log_ok(d, h, pays(t, h), acked_n(t, h)));
+            assert(log_ok(d, h, pays(t, h), marks(t, h), acked_n(t, h)));
         }
     }
 }
 
-/// A completed write to the current generation keeps it a log file.
-proof fn lemma_crash_write(d: DiskM, h: u64, p: Seq<Seq<u8>>, n: nat, io: IoV)
+/// A write of `b` at the end of file `m`'s data that extends it to `full`,
+/// where every pending write of `m` is placed: the file after it holds
+/// `full`, and every pending write, the new one too, is placed in it.
+proof fn lemma_write_end(m: FileM, off: int, b: Seq<u8>, full: Seq<u8>)
     requires
-        log_ok(d, h, p, n),
-        io is WriteAt,
-        w_write(d, h, p, io),
+        off == m.data.len(),
+        m.durable.len() <= off,
+        off % (BLOCK_SIZE as int) == 0,
+        b.len() % (BLOCK_SIZE as nat) == 0,
+        m.data + b == full,
+        forall|j: int| 0 <= j < m.pending.len() ==> placed(full, m.durable.len() as int, #[trigger] m.pending[j]),
     ensures
-        log_ok(io_effect(d, io, ResV::Ok), h, p, n),
+        write_into(m.data, off, b) == full,
+        forall|j: int|
+            0 <= j < m.pending.push((off, b)).len() ==> placed(
+                full,
+                m.durable.len() as int,
+                #[trigger] m.pending.push((off, b))[j],
+            ),
+{
+    lemma_write_append(m.data, b);
+    assert(full.subrange(off, off + b.len()) =~= b);
+    let pd = m.pending.push((off, b));
+    assert forall|j: int| 0 <= j < pd.len() implies placed(full, m.durable.len() as int, #[trigger] pd[j]) by {
+        if j < m.pending.len() {
+            assert(pd[j] == m.pending[j]);
+        }
+    }
+}
+
+/// A prefix of a prefix.
+proof fn lemma_take_take(p: Seq<Seq<u8>>, k: int, s: int)
+    requires
+        0 <= s <= k <= p.len(),
+    ensures
+        p.take(k).take(s) == p.take(s),
+{
+    assert(p.take(k).take(s) =~= p.take(s));
+}
+
+/// The flattened blocks of payloads `ps` are whole blocks.
+proof fn lemma_pl_len(gen: u64, ps: Seq<Seq<u8>>, ms: Seq<u64>)
+    ensures
+        flatten(pl_blocks(gen, ps, ms)).len() == BLOCK_SIZE * pl_blocks(gen, ps, ms).len(),
+{
+    lemma_pl_blocks(gen, ps, ms);
+}
+
+/// A completed write to the current generation keeps it a log file.
+proof fn lemma_crash_write(d: DiskM, h: u64, p: Seq<Seq<u8>>, ms: Seq<u64>, n: nat, io: IoV)
+    requires
+        log_ok(d, h, p, ms, n),
+        io is WriteAt,
+        w_write(d, h, p, ms, io),
+    ensures
+        log_ok(io_effect(d, io, ResV::Ok), h, p, ms, n),
 {
     let f = FileId::Log(h);
     let d2 = io_effect(d, io, ResV::Ok);
-    let (s, k) = choose|s: int, k: int| #[trigger] log_at(d, h, p, n, s, k);
+    let (s, k) = choose|s: int, k: int| #[trigger] log_at(d, h, p, ms, n, s, k);
     let m = d.files[f];
     let off = io->WriteAt_1;
     let b = io->WriteAt_2;
     let kw = choose|kw: int|
         #![trigger p.take(kw)]
-        0 <= kw <= p.len() && m.data == flatten(pl_blocks(h, p.take(kw))) && off == BLOCK_SIZE * pl_blocks(
+        0 <= kw <= p.len() && m.data == flatten(pl_blocks(h, p.take(kw), ms)) && off == BLOCK_SIZE * pl_blocks(
             h,
             p.take(kw),
+            ms,
         ).len();
-    let full = flatten(pl_blocks(h, p));
-    lemma_pl_blocks(h, p.take(kw));
-    lemma_pl_blocks(h, p.take(k));
-    lemma_pl_blocks(h, p.take(s));
-    lemma_pl_blocks(h, p);
-    lemma_pl_prefix(h, p.take(k), s);
-    assert(p.take(k).take(s) =~= p.take(s));
-    lemma_write_append(m.data, b);
-    assert(p.take(p.len() as int) =~= p);
-    assert(full.subrange(off as int, off + b.len()) =~= b);
-    assert(placed(full, m.durable.len() as int, (off as int, b)));
-    let m2 = d2.files[f];
-    assert forall|j: int| 0 <= j < m2.pending.len() implies placed(
-        full,
-        m2.durable.len() as int,
-        #[trigger] m2.pending[j],
-    ) by {
-        if j < m.pending.len() {
-            assert(m2.pending[j] == m.pending[j]);
-        }
-    }
-    assert(log_at(d2, h, p, n, s, p.len() as int));
+    let full = flatten(pl_blocks(h, p, ms));
+    lemma_pl_len(h, p.take(kw), ms);
+    lemma_pl_len(h, p.take(k), ms);
+    lemma_pl_len(h, p.take(s), ms);
+    lemma_pl_len(h, p, ms);
+    lemma_pl_prefix(h, p.take(k), ms, s);
+    lemma_take_take(p, k, s);
+    lemma_write_end(m, off as int, b, full);
+    LogWriter::lemma_take_all(p);
+    assert(log_at(d2, h, p, ms, n, s, p.len() as int));
 }
 
 proof fn lemma_crash_done(d0: DiskM, g0: u64, e0: u64, t: Seq<Fact>, x: Fact)
@@ -1849,20 +2038,29 @@ proof fn lemma_crash_done(d0: DiskM, g0: u64, e0: u64, t: Seq<Fact>, x: Fact)
     lemma_acked_push(t, x);
     lemma_crash_above(d0, g0, e0, t, x);
     lemma_crash_below(d0, g0, e0, t, x);
-    assert forall|h: u64| g0 <= h <= cur_gen(g0, t2) implies #[trigger] log_ok(d2, h, pays(t2, h), acked_n(t2, h)) by {
+    assert forall|h: u64| g0 <= h <= cur_gen(g0, t2) implies #[trigger] log_ok(
+        d2,
+        h,
+        pays(t2, h),
+        marks(t2, h),
+        acked_n(t2, h),
+    ) by {
         let p = pays(t, h);
+        let ms = marks(t, h);
         let n = acked_n(t, h);
         let f = FileId::Log(h);
-        assert(log_ok(d, h, p, n));
+        assert(log_ok(d, h, p, ms, n));
         if r is Err {
         } else if io_file(io) != Some(f) {
             lemma_keep(d, io, r, f);
-            lemma_log_same(d, d2, h, p, n);
+            lemma_log_same(d, d2, h, p, ms, n);
         } else if io is WriteAt {
-            lemma_crash_write(d, h, p, n, io);
+            lemma_crash_write(d, h, p, ms, n, io);
         } else if io is Sync {
-            let (s, k) = choose|s: int, k: int| #[trigger] log_at(d, h, p, n, s, k);
-            assert(log_at(d2, h, p, n, k, k));
+            let (s, k) = choose|s: int, k: int| #[trigger] log_at(d, h, p, ms, n, s, k);
+            lemma_pl_prefix(h, p.take(k), ms, s);
+            assert(p.take(k).take(s) =~= p.take(s));
+            assert(log_at(d2, h, p, ms, n, k, k));
         }
     }
 }
@@ -1889,9 +2087,10 @@ proof fn lemma_w_crash_step(d0: DiskM, g0: u64, e0: u64, t: Seq<Fact>, x: Fact)
                 disk_of(d0, t.push(x)),
                 h,
                 pays(t.push(x), h),
+                marks(t.push(x), h),
                 acked_n(t.push(x), h),
             ) by {
-                assert(log_ok(disk_of(d0, t), h, pays(t, h), acked_n(t, h)));
+                assert(log_ok(disk_of(d0, t), h, pays(t, h), marks(t, h), acked_n(t, h)));
             }
         },
     }
@@ -1910,7 +2109,7 @@ pub proof fn lemma_w_crash(d0: DiskM, g0: u64, e0: u64, t: Seq<Fact>)
     if t.len() == 0 {
         let e = Seq::<Seq<u8>>::empty();
         assert(e.take(0) =~= e);
-        assert(log_at(d0, g0, e, 0, 0, 0));
+        assert(log_at(d0, g0, e, Seq::<u64>::empty(), 0, 0, 0));
     } else {
         let t0 = t.drop_last();
         assert(t0.push(t.last()) =~= t);
@@ -1921,29 +2120,30 @@ pub proof fn lemma_w_crash(d0: DiskM, g0: u64, e0: u64, t: Seq<Fact>)
 }
 
 /// Log generation `h` is a file of crash image `c`, and wal's crash model
-/// admits it with at least the first `n` payloads of `p` durable.
-pub open spec fn log_survives(c: DiskM, h: u64, p: Seq<Seq<u8>>, n: nat) -> bool {
+/// admits it with marks `ms` and at least the first `n` payloads of `p`
+/// durable.
+pub open spec fn log_survives(c: DiskM, h: u64, p: Seq<Seq<u8>>, ms: Seq<u64>, n: nat) -> bool {
     &&& c.files.contains_key(FileId::Log(h))
-    &&& exists|s: nat| n <= s && #[trigger] pl_crash_ok(h, p, s, disk_blocks(c.files[FileId::Log(h)].data))
+    &&& exists|s: nat| n <= s && #[trigger] pl_crash_ok(h, p, ms, s, disk_blocks(c.files[FileId::Log(h)].data))
 }
 
 /// THE WRITER'S CRASH LEMMA. In a crash image `c` of a disk on which log
 /// generation `h` is as the crash invariant says, the file survives, and
 /// wal's crash model admits it with at least the `n` acknowledged payloads
 /// durable: `recover` returns a prefix of the payloads that holds them.
-pub proof fn lemma_log_crash(d: DiskM, c: DiskM, h: u64, p: Seq<Seq<u8>>, n: nat)
+pub proof fn lemma_log_crash(d: DiskM, c: DiskM, h: u64, p: Seq<Seq<u8>>, ms: Seq<u64>, n: nat)
     requires
-        log_ok(d, h, p, n),
+        log_ok(d, h, p, ms, n),
         crash_disk(d, c),
     ensures
-        log_survives(c, h, p, n),
+        log_survives(c, h, p, ms, n),
 {
     let f = FileId::Log(h);
-    let (s, k) = choose|s: int, k: int| #[trigger] log_at(d, h, p, n, s, k);
+    let (s, k) = choose|s: int, k: int| #[trigger] log_at(d, h, p, ms, n, s, k);
     assert(c.files.contains_key(f));
     let m = d.files[f];
-    lemma_crash_log(h, p, s as nat, m, c.files[f].data);
-    assert(pl_crash_ok(h, p, s as nat, disk_blocks(c.files[f].data)));
+    lemma_crash_log(h, p, ms, s as nat, m, c.files[f].data);
+    assert(pl_crash_ok(h, p, ms, s as nat, disk_blocks(c.files[f].data)));
 }
 
 } // verus!

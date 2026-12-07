@@ -2,8 +2,9 @@
 //!
 //! `plan_ok(c, sb, T)` describes a disk recovery must restart from: every
 //! file clean, the manifest naming `sb`, its checkpoint agreeing with `sb`,
-//! log generations `sb.log_gen .. T` present and no later one, and their
-//! epochs contiguous from the checkpoint's.
+//! log generations `sb.log_gen .. T` present and no later one, their
+//! epochs contiguous from the checkpoint's, and each cut where its records
+//! stop (`log_tail_ok`: no valid block after that claims more synced blocks).
 //!
 //! THE RESTART THEOREM (`theorem_restart`): on such a disk, given truthful
 //! results, recovery fails only for a reason the disk does not cause (`Io`,
@@ -72,6 +73,7 @@ pub open spec fn plan_ok(c: DiskM, sb: Superblock, t_gen: int) -> bool {
     &&& forall|h: u64, j: int|
         sb.log_gen <= h < t_gen && 0 <= j < log_recs(c, h).len() ==> (#[trigger] log_recs(c, h)[j]).0
             == start_ep(sb) + cat(c, sb.log_gen, h as int).len() + 1 + j
+    &&& forall|h: u64| sb.log_gen <= h < t_gen ==> #[trigger] log_tail_ok(c, h)
 }
 
 /// The failures a restart may report: none that the disk causes.
@@ -177,7 +179,6 @@ proof fn lemma_rinv(c: DiskM, sb: Superblock, t_gen: int, t: Seq<Fact>)
         rinv(c, sb, t),
     decreases t.len(),
 {
-    let mf = FileId::Manifest;
     let lo = sb.log_gen;
     if t.len() == 0 {
         assert(disk_of(c, t) == c);
@@ -195,50 +196,9 @@ proof fn lemma_rinv(c: DiskM, sb: Superblock, t_gen: int, t: Seq<Fact>)
     let s = rs(t);
     assert(s == rs_step(s1, x));
     match x {
-        Fact::Done(io, r) => {
-            assert(d == io_effect(d1, io, r));
-            assert(got(t) == got(t1));
-            let t2 = t1.drop_last();
-            assert(t2.push(Fact::Issue(io)) =~= t1);
-            lemma_every_pop(t2, Fact::Issue(io), rq(c));
-            assert(rec_ok(c, t2, Fact::Issue(io)));
-            assert(disk_of(c, t2) == d1);
-            assert(rs(t2) == s1);
-            if io is List && r is Names {
-                assert(t2.len() == 0);
-                assert(d1 == c);
-                assert(truthful(d1, x));
-                assert(s1.picked is None);
-                assert(got(t1) == got(t2));
-            }
-            assert forall|f: FileId| #[trigger]
-                c.files.contains_key(f) && (f == mf || s.picked is None || named(sb, f)) implies untouched(
-                c,
-                d,
-                f,
-            ) by {
-                assert(untouched(c, d1, f));
-                if !(r is Err) {
-                    if io == IoV::Create(f) {
-                        assert(s1.listed is Some);
-                        assert(listed(s1, f));
-                        if f == mf {
-                            assert(names_sb(d1.files[mf].data, sb));
-                        }
-                    }
-                    if let IoV::WriteAt(g, _, _) = io {
-                        if g == f {
-                            assert(d1.files[mf].data.len() >= 2 * SB_SLOT);
-                        }
-                    }
-                }
-                if io == IoV::Remove(f) && !(r is Err) {
-                    assert(named(s1.picked->Some_0, f));
-                }
-                lemma_untouched_done(c, d1, io, r, f);
-            }
-        },
+        Fact::Done(io, r) => lemma_rinv_done(c, sb, t_gen, t1, io, r),
         Fact::Picked(p) => {
+            let mf = FileId::Manifest;
             assert(d == d1);
             assert(got(t) == got(t1));
             assert(untouched(c, d1, mf));
@@ -246,42 +206,120 @@ proof fn lemma_rinv(c: DiskM, sb: Superblock, t_gen: int, t: Seq<Fact>)
             assert(cat(c, lo, lo as int) == Seq::<RecordV>::empty());
             assert(got(t) =~= Seq::<RecordV>::empty() + cat(c, lo, lo as int));
         },
-        Fact::Replay(f, recs) => {
-            assert(d == d1);
-            assert(got(t) == got(t1) + recs);
-            match f {
-                FileId::Ckpt(i) => {
-                    let ck = FileId::Ckpt(i);
-                    assert(untouched(c, d1, ck));
-                    assert(recs == ck_recs(c, sb));
-                    assert(cat(c, lo, lo as int) == Seq::<RecordV>::empty());
-                    assert(got(t) =~= ck_recs(c, sb) + cat(c, lo, s.next as int));
-                },
-                FileId::Log(g) => {
-                    let lg = FileId::Log(g);
-                    assert(listed(s1, lg));
-                    assert(c.files.contains_key(lg));
-                    assert(untouched(c, d1, lg));
-                    let n = choose|n: u64| #[trigger] recovered_from(g, d1.files[lg].durable, recs, n);
-                    assert(recs == log_recs(c, g));
-                    assert(cat(c, lo, g + 1) == cat(c, lo, g as int) + log_recs(c, g));
-                    let pre = if s1.ckpt {
-                        ck_recs(c, sb)
-                    } else {
-                        Seq::empty()
-                    };
-                    assert(got(t) =~= pre + cat(c, lo, s.next as int));
-                    if recs.len() > 0 {
-                        assert(recs[recs.len() - 1].0 == s1.ep + 1 + (recs.len() - 1));
-                    }
-                },
-                FileId::Manifest => {},
-            }
-        },
+        Fact::Replay(f, recs) => lemma_rinv_replay(c, sb, t_gen, t1, f, recs),
         _ => {
             assert(d == d1);
             assert(got(t) == got(t1));
         },
+    }
+}
+
+/// `lemma_rinv` for a completed command.
+proof fn lemma_rinv_done(c: DiskM, sb: Superblock, t_gen: int, t1: Seq<Fact>, io: IoV, r: ResV)
+    requires
+        every(t1, rq(c)),
+        rec_ok(c, t1, Fact::Done(io, r)),
+        truthful(disk_of(c, t1), Fact::Done(io, r)),
+        plan_ok(c, sb, t_gen),
+        rinv(c, sb, t1),
+    ensures
+        rinv(c, sb, t1.push(Fact::Done(io, r))),
+{
+    let mf = FileId::Manifest;
+    let x = Fact::Done(io, r);
+    let t = t1.push(x);
+    assert(t.drop_last() =~= t1);
+    let d1 = disk_of(c, t1);
+    let s1 = rs(t1);
+    let d = disk_of(c, t);
+    let s = rs(t);
+    assert(s == rs_step(s1, x));
+    assert(d == io_effect(d1, io, r));
+    assert(got(t) == got(t1));
+    let t2 = t1.drop_last();
+    assert(t2.push(Fact::Issue(io)) =~= t1);
+    lemma_every_pop(t2, Fact::Issue(io), rq(c));
+    assert(rec_ok(c, t2, Fact::Issue(io)));
+    assert(disk_of(c, t2) == d1);
+    assert(rs(t2) == s1);
+    if io is List && r is Names {
+        assert(t2.len() == 0);
+        assert(d1 == c);
+        assert(truthful(d1, x));
+        assert(s1.picked is None);
+        assert(got(t1) == got(t2));
+    }
+    assert forall|f: FileId| #[trigger]
+        c.files.contains_key(f) && (f == mf || s.picked is None || named(sb, f)) implies untouched(c, d, f) by {
+        assert(untouched(c, d1, f));
+        if !(r is Err) {
+            if io == IoV::Create(f) {
+                assert(s1.listed is Some);
+                assert(listed(s1, f));
+                if f == mf {
+                    assert(names_sb(d1.files[mf].data, sb));
+                }
+            }
+            if let IoV::WriteAt(g, _, _) = io {
+                if g == f {
+                    assert(d1.files[mf].data.len() >= 2 * SB_SLOT);
+                }
+            }
+        }
+        if io == IoV::Remove(f) && !(r is Err) {
+            assert(named(s1.picked->Some_0, f));
+        }
+        lemma_untouched_done(c, d1, io, r, f);
+    }
+}
+
+/// `lemma_rinv` for a replayed file.
+proof fn lemma_rinv_replay(c: DiskM, sb: Superblock, t_gen: int, t1: Seq<Fact>, f: FileId, recs: Seq<RecordV>)
+    requires
+        rec_ok(c, t1, Fact::Replay(f, recs)),
+        plan_ok(c, sb, t_gen),
+        rinv(c, sb, t1),
+    ensures
+        rinv(c, sb, t1.push(Fact::Replay(f, recs))),
+{
+    let lo = sb.log_gen;
+    let x = Fact::Replay(f, recs);
+    let t = t1.push(x);
+    assert(t.drop_last() =~= t1);
+    let d1 = disk_of(c, t1);
+    let s1 = rs(t1);
+    let d = disk_of(c, t);
+    let s = rs(t);
+    assert(s == rs_step(s1, x));
+    assert(d == d1);
+    assert(got(t) == got(t1) + recs);
+    match f {
+        FileId::Ckpt(i) => {
+            let ck = FileId::Ckpt(i);
+            assert(untouched(c, d1, ck));
+            assert(recs == ck_recs(c, sb));
+            assert(cat(c, lo, lo as int) == Seq::<RecordV>::empty());
+            assert(got(t) =~= ck_recs(c, sb) + cat(c, lo, s.next as int));
+        },
+        FileId::Log(g) => {
+            let lg = FileId::Log(g);
+            assert(listed(s1, lg));
+            assert(c.files.contains_key(lg));
+            assert(untouched(c, d1, lg));
+            let n = choose|n: u64| #[trigger] recovered_from(g, d1.files[lg].durable, recs, n);
+            assert(recs == log_recs(c, g));
+            assert(cat(c, lo, g + 1) == cat(c, lo, g as int) + log_recs(c, g));
+            let pre = if s1.ckpt {
+                ck_recs(c, sb)
+            } else {
+                Seq::empty()
+            };
+            assert(got(t) =~= pre + cat(c, lo, s.next as int));
+            if recs.len() > 0 {
+                assert(recs[recs.len() - 1].0 == s1.ep + 1 + (recs.len() - 1));
+            }
+        },
+        FileId::Manifest => {},
     }
 }
 
@@ -329,6 +367,12 @@ pub proof fn theorem_restart(c: DiskM, sb: Superblock, t_gen: int, t: Seq<Fact>)
                 let j = choose|j: int|
                     0 <= j < log_recs(d, s.next).len() && (#[trigger] log_recs(d, s.next)[j]).0 != s.ep + 1 + j;
                 assert(log_recs(c, s.next)[j].0 == start_ep(sb) + cat(c, lo, s.next as int).len() + 1 + j);
+            },
+            RFail::LogCut(..) => {
+                let lg = FileId::Log(s.next);
+                assert(c.files.contains_key(lg));
+                assert(untouched(c, d, lg));
+                assert(log_tail_ok(c, s.next));
             },
             RFail::StrayLog(h) => {
                 assert(!c.files.contains_key(FileId::Log(s.next)));
@@ -379,7 +423,7 @@ proof fn lemma_frs_prefix(s: Seq<Fact>, t: Seq<Fact>)
         let t1 = t.drop_last();
         assert(s =~= t1.subrange(0, s.len() as int));
         lemma_frs_prefix(s, t1);
-        if let Fact::Framed(e, g, _, pl) = t.last() {
+        if let Fact::Framed(e, g, _, _, pl) = t.last() {
             lemma_pre_push(frs(t1), (e, g, pl));
             lemma_pre_trans(frs(s), frs(t1), frs(t));
         }
@@ -495,26 +539,45 @@ proof fn lemma_cat_hr(d: DiskM, lo: u64, h: u64, hr: Seq<RecordV>, b: int)
     }
 }
 
-/// A log generation that survived with the payloads of records `w`, of
-/// which at least `n` durably, holds a prefix of `w` with at least `n`.
-proof fn lemma_gen_recs(c: DiskM, h: u64, w: Seq<RecordV>, n: nat) -> (m: int)
+/// A log generation that survived with the payloads of records `w` and
+/// marks `ms`, of which at least `n` durably, holds a prefix of `w` with at
+/// least `n`.
+proof fn lemma_gen_recs(c: DiskM, h: u64, w: Seq<RecordV>, ms: Seq<u64>, n: nat) -> (m: int)
     requires
-        log_survives(c, h, enc_records(w), n),
+        log_survives(c, h, enc_records(w), ms, n),
         forall|i: int| 0 <= i < w.len() ==> record_encodable(#[trigger] w[i]),
-        pl_blocks(h, enc_records(w)).len() <= u64::MAX,
+        pl_blocks(h, enc_records(w), ms).len() <= u64::MAX,
     ensures
         n <= m <= w.len(),
         log_recs(c, h) == w.take(m),
 {
     let d = disk_blocks(c.files[FileId::Log(h)].data);
-    let s = choose|s: nat| n <= s && #[trigger] pl_crash_ok(h, enc_records(w), s, d);
-    lemma_log_blocks_pl(h, w);
-    lemma_pl_crash_ok(h, w, s, d);
-    lemma_scan_crash(h, w, s, d);
+    let s = choose|s: nat| n <= s && #[trigger] pl_crash_ok(h, enc_records(w), ms, s, d);
+    lemma_log_blocks_pl(h, w, ms);
+    lemma_pl_crash_ok(h, w, ms, s, d);
+    lemma_scan_crash(h, w, ms, s, d);
     let m = choose|m: int|
         #![trigger w.take(m)]
-        s <= m <= w.len() && scan(h, d, 0, Seq::empty()) == (w.take(m), log_blocks(h, w.take(m)).len() as int);
+        s <= m <= w.len() && scan(h, d, 0, Seq::empty()) == (w.take(m), log_blocks(h, w.take(m), ms).len() as int);
     m
+}
+
+/// A log generation that survived with the payloads of records `w` and
+/// marks `ms` is cut where its records stop.
+proof fn lemma_gen_tail(c: DiskM, h: u64, w: Seq<RecordV>, ms: Seq<u64>, n: nat)
+    requires
+        log_survives(c, h, enc_records(w), ms, n),
+        forall|i: int| 0 <= i < w.len() ==> record_encodable(#[trigger] w[i]),
+        pl_blocks(h, enc_records(w), ms).len() <= u64::MAX,
+    ensures
+        log_tail_ok(c, h),
+{
+    let d = disk_blocks(c.files[FileId::Log(h)].data);
+    let s = choose|s: nat| n <= s && #[trigger] pl_crash_ok(h, enc_records(w), ms, s, d);
+    lemma_log_blocks_pl(h, w, ms);
+    lemma_pl_crash_ok(h, w, ms, s, d);
+    lemma_tail_crash(h, w, ms, s, d);
+    reveal(blocks_tail_ok);
 }
 
 /// The writer's payloads of generation `g` encode the records of its
@@ -549,7 +612,7 @@ proof fn lemma_logs_run(c: DiskM, g0: u64, e0: u64, wt: Seq<Fact>, hr: Seq<Recor
         forall|k: int| 0 <= k < frs(wt).len() ==> (#[trigger] frs(wt)[k]).2 == enc_record(hr[k]),
         forall|i: int| 0 <= i < hr.len() ==> record_encodable(#[trigger] hr[i]),
         forall|g: u64|
-            lo <= g < cur_gen(g0, wt) ==> #[trigger] log_survives(c, g, pays(wt, g), pays(wt, g).len()),
+            lo <= g < cur_gen(g0, wt) ==> #[trigger] log_survives(c, g, pays(wt, g), marks(wt, g), pays(wt, g).len()),
     ensures
         below(frs(wt), lo as int) <= below(frs(wt), h) <= frs(wt).len(),
         cat(c, lo, h) == hr.subrange(below(frs(wt), lo as int) as int, below(frs(wt), h) as int),
@@ -566,15 +629,65 @@ proof fn lemma_logs_run(c: DiskM, g0: u64, e0: u64, wt: Seq<Fact>, hr: Seq<Recor
         assert forall|i: int| 0 <= i < w.len() implies record_encodable(#[trigger] w[i]) by {
             assert(w[i] == hr[below(f, g as int) + i]);
         }
-        assert(pl_blocks(g, pays(wt, g)).len() <= u64::MAX);
-        assert(log_survives(c, g, pays(wt, g), pays(wt, g).len()));
-        let m = lemma_gen_recs(c, g, w, w.len());
+        assert(pl_blocks(g, pays(wt, g), marks(wt, g)).len() <= u64::MAX);
+        assert(log_survives(c, g, pays(wt, g), marks(wt, g), pays(wt, g).len()));
+        let m = lemma_gen_recs(c, g, w, marks(wt, g), w.len());
         assert(w.take(m) =~= w);
         assert(cat(c, lo, h) == cat(c, lo, h - 1) + log_recs(c, g));
         assert(cat(c, lo, h) =~= hr.subrange(below(f, lo as int) as int, below(f, h) as int));
     } else {
         assert(cat(c, lo, h) =~= hr.subrange(below(f, lo as int) as int, below(f, h) as int));
     }
+}
+
+/// `lemma_logs` when `lo` is past the writer's current generation: the
+/// generations from `lo` on hold no record.
+proof fn lemma_logs_past(c: DiskM, d0: DiskM, g0: u64, e0: u64, wt: Seq<Fact>, hr: Seq<RecordV>, lo: u64) -> (t_gen: int)
+    requires
+        every(wt, wq(d0, g0, e0)),
+        g0 <= lo,
+        cur_gen(g0, wt) < lo,
+        frs(wt).len() <= hr.len(),
+        forall|g: u64| g >= lo && g > cur_gen(g0, wt) + 1 ==> !#[trigger] c.files.contains_key(FileId::Log(g)),
+        cur_gen(g0, wt) < u64::MAX && cur_gen(g0, wt) + 1 >= lo && c.files.contains_key(
+            FileId::Log((cur_gen(g0, wt) + 1) as u64),
+        ) ==> log_recs(c, (cur_gen(g0, wt) + 1) as u64) == Seq::<RecordV>::empty(),
+    ensures
+        lo <= t_gen <= u64::MAX + 1,
+        forall|g: u64| g >= lo ==> (#[trigger] c.files.contains_key(FileId::Log(g)) <==> g < t_gen),
+        forall|h: int|
+            lo <= h <= t_gen ==> below(frs(wt), lo as int) + (#[trigger] cat(c, lo, h)).len() <= frs(wt).len()
+                && cat(c, lo, h) == hr.subrange(
+                below(frs(wt), lo as int) as int,
+                (below(frs(wt), lo as int) + cat(c, lo, h).len()) as int,
+            ),
+        nack(wt) <= below(frs(wt), lo as int) + cat(c, lo, t_gen).len(),
+{
+    let f = frs(wt);
+    let cur = cur_gen(g0, wt);
+    let b = below(f, lo as int);
+    lemma_w_trace(d0, g0, e0, wt);
+    lemma_below_eq(f, cur + 1, f.len() as int);
+    assert forall|k: int| 0 <= k < f.len() implies (#[trigger] f[k].1 < lo <==> k < f.len()) by {}
+    lemma_below_eq(f, lo as int, f.len() as int);
+    let t_gen = if lo == cur + 1 && c.files.contains_key(FileId::Log(lo)) {
+        lo + 1
+    } else {
+        lo as int
+    };
+    assert(cat(c, lo, lo as int) =~= Seq::<RecordV>::empty());
+    if t_gen == lo + 1 {
+        assert(cat(c, lo, lo + 1) == cat(c, lo, lo as int) + log_recs(c, lo));
+        assert(cat(c, lo, lo + 1) =~= Seq::<RecordV>::empty());
+    }
+    assert forall|h: int| lo <= h <= t_gen implies b + (#[trigger] cat(c, lo, h)).len() <= f.len() && cat(
+        c,
+        lo,
+        h,
+    ) == hr.subrange(b as int, (b + cat(c, lo, h).len()) as int) by {
+        assert(hr.subrange(b as int, b as int) =~= Seq::<RecordV>::empty());
+    }
+    t_gen
 }
 
 /// THE LOGS AFTER A CRASH. For a writer trace `wt` (from `g0` after
@@ -593,9 +706,9 @@ proof fn lemma_logs(c: DiskM, d0: DiskM, g0: u64, e0: u64, wt: Seq<Fact>, hr: Se
         forall|k: int| 0 <= k < frs(wt).len() ==> (#[trigger] frs(wt)[k]).2 == enc_record(hr[k]),
         forall|i: int| 0 <= i < hr.len() ==> record_encodable(#[trigger] hr[i]),
         forall|g: u64|
-            lo <= g <= cur_gen(g0, wt) ==> #[trigger] log_survives(c, g, pays(wt, g), acked_n(wt, g)),
+            lo <= g <= cur_gen(g0, wt) ==> #[trigger] log_survives(c, g, pays(wt, g), marks(wt, g), acked_n(wt, g)),
         forall|g: u64|
-            lo <= g < cur_gen(g0, wt) ==> #[trigger] log_survives(c, g, pays(wt, g), pays(wt, g).len()),
+            lo <= g < cur_gen(g0, wt) ==> #[trigger] log_survives(c, g, pays(wt, g), marks(wt, g), pays(wt, g).len()),
         forall|g: u64| g >= lo && g > cur_gen(g0, wt) + 1 ==> !#[trigger] c.files.contains_key(FileId::Log(g)),
         cur_gen(g0, wt) < u64::MAX && cur_gen(g0, wt) + 1 >= lo && c.files.contains_key(
             FileId::Log((cur_gen(g0, wt) + 1) as u64),
@@ -623,9 +736,9 @@ proof fn lemma_logs(c: DiskM, d0: DiskM, g0: u64, e0: u64, wt: Seq<Fact>, hr: Se
         assert forall|i: int| 0 <= i < w.len() implies record_encodable(#[trigger] w[i]) by {
             assert(w[i] == hr[below(f, cur as int) + i]);
         }
-        assert(pl_blocks(cur, pays(wt, cur)).len() <= u64::MAX);
-        assert(log_survives(c, cur, pays(wt, cur), acked_n(wt, cur)));
-        let m = lemma_gen_recs(c, cur, w, acked_n(wt, cur));
+        assert(pl_blocks(cur, pays(wt, cur), marks(wt, cur)).len() <= u64::MAX);
+        assert(log_survives(c, cur, pays(wt, cur), marks(wt, cur), acked_n(wt, cur)));
+        let m = lemma_gen_recs(c, cur, w, marks(wt, cur), acked_n(wt, cur));
         let n1 = below(f, cur as int) + m;
         assert(cat(c, lo, cur + 1) == cat(c, lo, cur as int) + log_recs(c, cur));
         assert(cat(c, lo, cur + 1) =~= hr.subrange(b as int, n1));
@@ -640,7 +753,7 @@ proof fn lemma_logs(c: DiskM, d0: DiskM, g0: u64, e0: u64, wt: Seq<Fact>, hr: Se
         }
         assert forall|g: u64| g >= lo implies (#[trigger] c.files.contains_key(FileId::Log(g)) <==> g < t_gen) by {
             if g <= cur {
-                assert(log_survives(c, g, pays(wt, g), acked_n(wt, g)));
+                assert(log_survives(c, g, pays(wt, g), marks(wt, g), acked_n(wt, g)));
             }
         }
         assert forall|h: int| lo <= h <= t_gen implies b + (#[trigger] cat(c, lo, h)).len() <= f.len() && cat(
@@ -654,26 +767,7 @@ proof fn lemma_logs(c: DiskM, d0: DiskM, g0: u64, e0: u64, wt: Seq<Fact>, hr: Se
         }
         t_gen
     } else {
-        assert forall|k: int| 0 <= k < f.len() implies (#[trigger] f[k].1 < lo <==> k < f.len()) by {}
-        lemma_below_eq(f, lo as int, f.len() as int);
-        let t_gen = if lo == cur + 1 && c.files.contains_key(FileId::Log(lo)) {
-            lo + 1
-        } else {
-            lo as int
-        };
-        assert(cat(c, lo, lo as int) =~= Seq::<RecordV>::empty());
-        if t_gen == lo + 1 {
-            assert(cat(c, lo, lo + 1) == cat(c, lo, lo as int) + log_recs(c, lo));
-            assert(cat(c, lo, lo + 1) =~= Seq::<RecordV>::empty());
-        }
-        assert forall|h: int| lo <= h <= t_gen implies b + (#[trigger] cat(c, lo, h)).len() <= f.len() && cat(
-            c,
-            lo,
-            h,
-        ) == hr.subrange(b as int, (b + cat(c, lo, h).len()) as int) by {
-            assert(hr.subrange(b as int, b as int) =~= Seq::<RecordV>::empty());
-        }
-        t_gen
+        lemma_logs_past(c, d0, g0, e0, wt, hr, lo)
     }
 }
 
@@ -695,6 +789,9 @@ proof fn lemma_above(d0: DiskM, g0: u64, e0: u64, sb0: Superblock, it: Seq<(bool
         cur_gen(g0, side(it, true)) < u64::MAX && cur_gen(g0, side(it, true)) + 1 >= lo && c.files.contains_key(
             FileId::Log((cur_gen(g0, side(it, true)) + 1) as u64),
         ) ==> log_recs(c, (cur_gen(g0, side(it, true)) + 1) as u64) == Seq::<RecordV>::empty(),
+        cur_gen(g0, side(it, true)) < u64::MAX && cur_gen(g0, side(it, true)) + 1 >= lo && c.files.contains_key(
+            FileId::Log((cur_gen(g0, side(it, true)) + 1) as u64),
+        ) ==> log_tail_ok(c, (cur_gen(g0, side(it, true)) + 1) as u64),
 {
     let wt = side(it, true);
     let rd = disk_of(d0, crate::compose::real(it));
@@ -717,6 +814,45 @@ proof fn lemma_above(d0: DiskM, g0: u64, e0: u64, sb0: Superblock, it: Seq<(bool
         let bl = disk_blocks(c.files[f].data);
         assert(bl.len() == 0);
         assert forall|j: int| !#[trigger] grp((cur + 1) as u64, bl, 0, j) by {}
+        assert(scan((cur + 1) as u64, bl, 0, Seq::empty()).1 == 0);
+        reveal(blocks_tail_ok);
+    }
+}
+
+/// Each log generation of crash image `c` from `lo` before `t_gen` is cut
+/// where its records stop: those through the writer's current generation
+/// survived as wal's crash model allows, and the one after it is empty.
+proof fn lemma_logs_tail(c: DiskM, d0: DiskM, g0: u64, e0: u64, wt: Seq<Fact>, hr: Seq<RecordV>, lo: u64, t_gen: int)
+    requires
+        every(wt, wq(d0, g0, e0)),
+        frs(wt).len() <= hr.len(),
+        forall|k: int| 0 <= k < frs(wt).len() ==> (#[trigger] frs(wt)[k]).2 == enc_record(hr[k]),
+        forall|i: int| 0 <= i < hr.len() ==> record_encodable(#[trigger] hr[i]),
+        forall|g: u64|
+            lo <= g <= cur_gen(g0, wt) ==> #[trigger] log_survives(c, g, pays(wt, g), marks(wt, g), acked_n(wt, g)),
+        forall|g: u64| g >= lo ==> (#[trigger] c.files.contains_key(FileId::Log(g)) <==> g < t_gen),
+        forall|g: u64| g >= lo && g > cur_gen(g0, wt) + 1 ==> !#[trigger] c.files.contains_key(FileId::Log(g)),
+        cur_gen(g0, wt) < u64::MAX && cur_gen(g0, wt) + 1 >= lo && c.files.contains_key(
+            FileId::Log((cur_gen(g0, wt) + 1) as u64),
+        ) ==> log_tail_ok(c, (cur_gen(g0, wt) + 1) as u64),
+    ensures
+        forall|h: u64| lo <= h < t_gen ==> #[trigger] log_tail_ok(c, h),
+{
+    let f = frs(wt);
+    let cur = cur_gen(g0, wt);
+    lemma_w_trace(d0, g0, e0, wt);
+    assert forall|h: u64| lo <= h < t_gen implies #[trigger] log_tail_ok(c, h) by {
+        assert(c.files.contains_key(FileId::Log(h)));
+        if h <= cur {
+            lemma_pays_w(wt, hr, h);
+            let w = hr.subrange(below(f, h as int) as int, below(f, h + 1) as int);
+            assert forall|i: int| 0 <= i < w.len() implies record_encodable(#[trigger] w[i]) by {
+                assert(w[i] == hr[below(f, h as int) + i]);
+            }
+            assert(pl_blocks(h, pays(wt, h), marks(wt, h)).len() <= u64::MAX);
+            assert(log_survives(c, h, pays(wt, h), marks(wt, h), acked_n(wt, h)));
+            lemma_gen_tail(c, h, w, marks(wt, h), acked_n(wt, h));
+        }
     }
 }
 
@@ -748,6 +884,7 @@ pub open spec fn tinv(a: DiskM, t: Seq<Fact>) -> bool {
         &&& (s.ckpt ==> sb.ckpt_id != 0 && settled(d, ck) && ck_ok(sb, d.files[ck].data))
         &&& (!s.ckpt && sb.ckpt_id != 0 ==> s.next == lo)
         &&& (forall|h: u64| lo <= h < s.next ==> #[trigger] settled(d, FileId::Log(h)))
+        &&& (forall|h: u64| lo <= h < s.next ==> #[trigger] log_tail_ok(d, h))
         &&& (forall|h: u64, j: int|
             lo <= h < s.next && 0 <= j < log_recs(d, h).len() ==> (#[trigger] log_recs(d, h)[j]).0 == start_ep(sb)
                 + cat(d, lo, h as int).len() + 1 + j)
@@ -841,6 +978,11 @@ proof fn lemma_tinv_done(a: DiskM, t1: Seq<Fact>, io: IoV, r: ResV)
             assert(settled(d1, FileId::Log(h)));
             assert(untouched(d1, d, FileId::Log(h)));
         }
+        assert forall|h: u64| lo <= h < s.next implies #[trigger] log_tail_ok(d, h) by {
+            assert(settled(d1, FileId::Log(h)));
+            assert(untouched(d1, d, FileId::Log(h)));
+            assert(log_tail_ok(d1, h));
+        }
         assert forall|h: u64, j: int|
             lo <= h < s.next && 0 <= j < log_recs(d, h).len() implies (#[trigger] log_recs(d, h)[j]).0 == start_ep(sb)
             + cat(d, lo, h as int).len() + 1 + j by {
@@ -858,7 +1000,37 @@ proof fn lemma_tinv_replay(a: DiskM, t1: Seq<Fact>, f: FileId, recs: Seq<RecordV
     ensures
         tinv(a, t1.push(Fact::Replay(f, recs))),
 {
+    if let FileId::Log(g) = f {
+        lemma_tinv_log(a, t1, g, recs);
+        return;
+    }
     let x = Fact::Replay(f, recs);
+    let t = t1.push(x);
+    assert(t.drop_last() =~= t1);
+    let d = disk_of(a, t);
+    let s = rs(t);
+    let sb = s.picked->Some_0;
+    let lo = sb.log_gen;
+    assert(s == rs_step(rs(t1), x));
+    assert(d == disk_of(a, t1));
+    assert(got(t) == got(t1) + recs);
+    if f is Ckpt {
+        assert(recs == ck_recs(d, sb));
+        assert(cat(d, lo, lo as int) == Seq::<RecordV>::empty());
+        assert(got(t) =~= ck_recs(d, sb) + cat(d, lo, s.next as int));
+    }
+}
+
+/// `tinv` across the replay of log generation `g`.
+proof fn lemma_tinv_log(a: DiskM, t1: Seq<Fact>, g: u64, recs: Seq<RecordV>)
+    requires
+        rec_ok(a, t1, Fact::Replay(FileId::Log(g), recs)),
+        tinv(a, t1),
+    ensures
+        tinv(a, t1.push(Fact::Replay(FileId::Log(g), recs))),
+{
+    let lg = FileId::Log(g);
+    let x = Fact::Replay(lg, recs);
     let t = t1.push(x);
     assert(t.drop_last() =~= t1);
     let d1 = disk_of(a, t1);
@@ -870,28 +1042,23 @@ proof fn lemma_tinv_replay(a: DiskM, t1: Seq<Fact>, f: FileId, recs: Seq<RecordV
     assert(s == rs_step(s1, x));
     assert(d == d1);
     assert(got(t) == got(t1) + recs);
-    match f {
-        FileId::Ckpt(i) => {
-            assert(recs == ck_recs(d, sb));
-            assert(cat(d, lo, lo as int) == Seq::<RecordV>::empty());
-            assert(got(t) =~= ck_recs(d, sb) + cat(d, lo, s.next as int));
-        },
-        FileId::Log(g) => {
-            let lg = FileId::Log(g);
-            let n = choose|n: u64| #[trigger] recovered_from(g, d1.files[lg].durable, recs, n);
-            assert(recs == log_recs(d, g));
-            assert(cat(d, lo, g + 1) == cat(d, lo, g as int) + log_recs(d, g));
-            let pre = if s1.ckpt {
-                ck_recs(d, sb)
-            } else {
-                Seq::empty()
-            };
-            assert(got(t) =~= pre + cat(d, lo, s.next as int));
-            if recs.len() > 0 {
-                assert(recs[recs.len() - 1].0 == s1.ep + 1 + (recs.len() - 1));
-            }
-        },
-        FileId::Manifest => {},
+    let n = choose|n: u64| #[trigger] recovered_from(g, d1.files[lg].durable, recs, n);
+    assert(recs == log_recs(d, g));
+    assert(cat(d, lo, g + 1) == cat(d, lo, g as int) + log_recs(d, g));
+    let pre = if s1.ckpt {
+        ck_recs(d, sb)
+    } else {
+        Seq::empty()
+    };
+    assert(got(t) =~= pre + cat(d, lo, s.next as int));
+    if recs.len() > 0 {
+        assert(recs[recs.len() - 1].0 == s1.ep + 1 + (recs.len() - 1));
+    }
+    assert(log_tail_ok(d1, g));
+    assert forall|h: u64| lo <= h < s.next implies #[trigger] log_tail_ok(d, h) by {
+        if h < g {
+            assert(log_tail_ok(d1, h));
+        }
     }
 }
 
@@ -1040,11 +1207,12 @@ proof fn lemma_first_logs(d0: DiskM, g0: u64, e0: u64, sb0: Superblock, it: Seq<
     ensures
         forall|h: u64| lo <= h < g0 ==> #[trigger] c.files.contains_key(FileId::Log(h)),
         forall|h: u64| lo <= h < g0 ==> #[trigger] log_recs(c, h) == log_recs(d0, h),
+        forall|h: u64| lo <= h < g0 ==> #[trigger] log_tail_ok(c, h) == log_tail_ok(d0, h),
 {
     let rd = disk_of(d0, crate::compose::real(it));
     let wd = disk_of(d0, side(it, true));
     assert forall|h: u64| lo <= h < g0 implies #[trigger] c.files.contains_key(FileId::Log(h)) && log_recs(c, h)
-        == log_recs(d0, h) by {
+        == log_recs(d0, h) && log_tail_ok(c, h) == log_tail_ok(d0, h) by {
         let lf = FileId::Log(h);
         assert(settled(d0, lf));
         assert(d0.files.dom().contains(lf));
@@ -1056,6 +1224,9 @@ proof fn lemma_first_logs(d0: DiskM, g0: u64, e0: u64, sb0: Superblock, it: Seq<
         assert(log_recs(c, h) == log_recs(d0, h));
     }
     assert forall|h: u64| lo <= h < g0 implies #[trigger] log_recs(c, h) == log_recs(d0, h) by {
+        assert(c.files.contains_key(FileId::Log(h)));
+    }
+    assert forall|h: u64| lo <= h < g0 implies #[trigger] log_tail_ok(c, h) == log_tail_ok(d0, h) by {
         assert(c.files.contains_key(FileId::Log(h)));
     }
 }
@@ -1134,6 +1305,9 @@ proof fn lemma_plan_a(
             &&& nack(side(it, true)) <= e - e0
         }),
 {
+    // Nothing here looks inside a block; unfolding block_valid in the scans
+    // of the checkpoint and the logs cost two thirds of this proof.
+    hide(clank_wal::block_valid);
     let w = en.writer();
     let ck = en.checkpointer();
     let d0 = disk_of(a, t1);
@@ -1155,6 +1329,13 @@ proof fn lemma_plan_a(
     assert(below(f, g0 as int) == 0);
     lemma_first_logs(d0, g0, e0, sb0, it, c, lo);
     lemma_cat_eq(c, d0, lo, g0 as int);
+    // The cuts.
+    lemma_logs_tail(c, d0, g0, e0, wt, hr, g0, t_gen);
+    assert forall|h: u64| lo <= h < t_gen implies #[trigger] log_tail_ok(c, h) by {
+        if h < g0 {
+            assert(log_tail_ok(d0, h));
+        }
+    }
     // The checkpoint.
     if sb0.ckpt_id != 0 {
         assert(settled(d0, ckf));
@@ -1244,6 +1425,7 @@ proof fn lemma_plan_b(
     lemma_above(d0, g0, e0, sb0, it, c, lo);
     lemma_w_trace(d0, g0, e0, wt);
     let t_gen = lemma_logs(c, d0, g0, e0, wt, hr, lo);
+    lemma_logs_tail(c, d0, g0, e0, wt, hr, lo, t_gen);
     lemma_fr_cut(co.trace(), lo, b);
     assert forall|k: int| 0 <= k < f.len() implies (#[trigger] f[k].1 < lo <==> k < b - e0) by {
         assert(f[k] == co_frs(co.trace()).subrange(0, f.len() as int)[k]);

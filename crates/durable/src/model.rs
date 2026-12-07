@@ -118,8 +118,9 @@ pub enum Fact {
     Issue(IoV),
     /// Its completion, reported by the driver.
     Done(IoV, ResV),
-    /// Log writer: epoch, generation, first block, payload.
-    Framed(u64, u64, u64, Seq<u8>),
+    /// Log writer: epoch, generation, first block, mark (the blocks of the
+    /// generation synced when it was framed), payload.
+    Framed(u64, u64, u64, u64, Seq<u8>),
     Publish(u64),
     Ack(u64),
     /// Log writer switched to this generation.
@@ -555,18 +556,46 @@ pub proof fn lemma_created_synced_push(t: Seq<Fact>, x: Fact, f: FileId)
 
 // ------------------------------------------------------------- framing
 
-/// The blocks of a log holding `ps` (opaque payloads), numbered from 0;
-/// exactly what `frame_record` produces when called with consecutive
-/// `first_block`s starting at 0. Mirrors `clank_wal::log_blocks`.
-pub open spec fn pl_blocks(gen: u64, ps: Seq<Seq<u8>>) -> Seq<Seq<u8>>
+/// The blocks of a log holding `ps` (opaque payloads) with marks `ms`,
+/// numbered from 0; exactly what `frame_record` produces when called with
+/// consecutive `first_block`s starting at 0 and payload `k`'s mark
+/// `mark_of(ms, k)`. Mirrors `clank_wal::log_blocks`.
+pub open spec fn pl_blocks(gen: u64, ps: Seq<Seq<u8>>, ms: Seq<u64>) -> Seq<Seq<u8>>
     decreases ps.len(),
 {
     if ps.len() == 0 {
         Seq::empty()
     } else {
-        let prev = pl_blocks(gen, ps.drop_last());
-        prev + frame(gen, prev.len(), ps.last())
+        let prev = pl_blocks(gen, ps.drop_last(), ms);
+        prev + frame(gen, prev.len(), mark_of(ms, ps.len() - 1), ps.last())
     }
+}
+
+/// The blocks of `ps` depend only on the marks of its payloads.
+pub proof fn lemma_pl_marks(gen: u64, ps: Seq<Seq<u8>>, ms: Seq<u64>, ms2: Seq<u64>)
+    requires
+        forall|k: int| 0 <= k < ps.len() ==> #[trigger] mark_of(ms, k) == mark_of(ms2, k),
+    ensures
+        pl_blocks(gen, ps, ms) == pl_blocks(gen, ps, ms2),
+    decreases ps.len(),
+{
+    if ps.len() > 0 {
+        lemma_pl_marks(gen, ps.drop_last(), ms, ms2);
+        assert(mark_of(ms, ps.len() - 1) == mark_of(ms2, ps.len() - 1));
+    }
+}
+
+/// A mark appended past the payloads leaves their blocks alone.
+pub proof fn lemma_pl_mark_push(gen: u64, ps: Seq<Seq<u8>>, ms: Seq<u64>, m: u64)
+    requires
+        ps.len() <= ms.len(),
+    ensures
+        pl_blocks(gen, ps, ms.push(m)) == pl_blocks(gen, ps, ms),
+{
+    assert forall|k: int| 0 <= k < ps.len() implies #[trigger] mark_of(ms.push(m), k) == mark_of(ms, k) by {
+        assert(ms.push(m)[k] == ms[k]);
+    }
+    lemma_pl_marks(gen, ps, ms.push(m), ms);
 }
 
 pub open spec fn enc_records(recs: Seq<RecordV>) -> Seq<Seq<u8>> {
@@ -574,22 +603,27 @@ pub open spec fn enc_records(recs: Seq<RecordV>) -> Seq<Seq<u8>> {
 }
 
 /// With encoded records as payloads, `pl_blocks` is wal's `log_blocks`.
-pub proof fn lemma_log_blocks_pl(gen: u64, recs: Seq<RecordV>)
+pub proof fn lemma_log_blocks_pl(gen: u64, recs: Seq<RecordV>, ms: Seq<u64>)
     ensures
-        log_blocks(gen, recs) == pl_blocks(gen, enc_records(recs)),
+        log_blocks(gen, recs, ms) == pl_blocks(gen, enc_records(recs), ms),
     decreases recs.len(),
 {
     if recs.len() > 0 {
-        lemma_log_blocks_pl(gen, recs.drop_last());
+        lemma_log_blocks_pl(gen, recs.drop_last(), ms);
         assert(enc_records(recs).drop_last() =~= enc_records(recs.drop_last()));
     } else {
         assert(enc_records(recs) =~= Seq::<Seq<u8>>::empty());
     }
 }
 
-pub proof fn lemma_pl_push(gen: u64, ps: Seq<Seq<u8>>, p: Seq<u8>)
+pub proof fn lemma_pl_push(gen: u64, ps: Seq<Seq<u8>>, ms: Seq<u64>, p: Seq<u8>)
     ensures
-        pl_blocks(gen, ps.push(p)) == pl_blocks(gen, ps) + frame(gen, pl_blocks(gen, ps).len(), p),
+        pl_blocks(gen, ps.push(p), ms) == pl_blocks(gen, ps, ms) + frame(
+            gen,
+            pl_blocks(gen, ps, ms).len(),
+            mark_of(ms, ps.len() as int),
+            p,
+        ),
 {
     assert(ps.push(p).drop_last() =~= ps);
 }
@@ -622,15 +656,15 @@ pub proof fn lemma_chunk_len(p: Seq<u8>, i: nat)
     if n > 0 {
         let q = ((n + PAYLOAD_MAX - 1) as int / (PAYLOAD_MAX as int)) as nat;
         assert(i + 1 <= q);
-        assert(q * 4064 <= n + 4063) by (nonlinear_arith)
+        assert(q * 4056 <= n + 4055) by (nonlinear_arith)
             requires
-                q == (n + 4063) as int / 4064int,
+                q == (n + 4055) as int / 4056int,
         ;
-        assert((i + 1) * 4064 <= q * 4064) by (nonlinear_arith)
+        assert((i + 1) * 4056 <= q * 4056) by (nonlinear_arith)
             requires
                 i + 1 <= q,
         ;
-        assert(i * 4064 + 4064 == (i + 1) * 4064) by (nonlinear_arith);
+        assert(i * 4056 + 4056 == (i + 1) * 4056) by (nonlinear_arith);
     } else {
         assert(i == 0);
     }
@@ -644,45 +678,46 @@ pub proof fn lemma_nblocks_le(n: nat)
         let q = ((n + PAYLOAD_MAX - 1) as int / (PAYLOAD_MAX as int));
         assert(q <= n) by (nonlinear_arith)
             requires
-                q == (n + 4063) as int / 4064int,
+                q == (n + 4055) as int / 4056int,
                 n >= 1,
         ;
         assert(q >= 1) by (nonlinear_arith)
             requires
-                q == (n + 4063) as int / 4064int,
+                q == (n + 4055) as int / 4056int,
                 n >= 1,
         ;
     }
 }
 
-pub proof fn lemma_block_len(gen: u64, no: u64, flags: u8, chunk: Seq<u8>)
+pub proof fn lemma_block_len(gen: u64, no: u64, mark: u64, flags: u8, chunk: Seq<u8>)
     requires
         chunk.len() <= PAYLOAD_MAX,
     ensures
-        block_bytes(gen, no, flags, chunk).len() == BLOCK_SIZE,
+        block_bytes(gen, no, mark, flags, chunk).len() == BLOCK_SIZE,
 {
-    let pre = header_prefix(gen, no, chunk.len() as u32, flags);
-    assert(pre.len() == 28);
+    let pre = header_prefix(gen, no, chunk.len() as u32, flags, mark);
+    assert(pre.len() == 36);
 }
 
 pub open spec fn all_blocks(s: Seq<Seq<u8>>) -> bool {
     forall|i: int| 0 <= i < s.len() ==> (#[trigger] s[i]).len() == BLOCK_SIZE
 }
 
-pub proof fn lemma_frame_blocks(gen: u64, first: nat, p: Seq<u8>)
+pub proof fn lemma_frame_blocks(gen: u64, first: nat, mark: u64, p: Seq<u8>)
     ensures
-        all_blocks(frame(gen, first, p)),
-        frame(gen, first, p).len() == nblocks(p.len()),
-        frame(gen, first, p).len() >= 1,
+        all_blocks(frame(gen, first, mark, p)),
+        frame(gen, first, mark, p).len() == nblocks(p.len()),
+        frame(gen, first, mark, p).len() >= 1,
 {
     let k = nblocks(p.len());
-    assert forall|i: int| 0 <= i < frame(gen, first, p).len() implies (#[trigger] frame(
+    assert forall|i: int| 0 <= i < frame(gen, first, mark, p).len() implies (#[trigger] frame(
         gen,
         first,
+        mark,
         p,
     )[i]).len() == BLOCK_SIZE by {
         lemma_chunk_len(p, i as nat);
-        lemma_block_len(gen, (first + i) as u64, frame_flags(i as nat, k), chunk_of(p, i as nat));
+        lemma_block_len(gen, (first + i) as u64, mark, frame_flags(i as nat, k), chunk_of(p, i as nat));
     }
     if p.len() > 0 {
         assert(((p.len() + PAYLOAD_MAX - 1) as int / (PAYLOAD_MAX as int)) >= 1);
@@ -704,17 +739,18 @@ pub proof fn lemma_flatten_len(s: Seq<Seq<u8>>)
     }
 }
 
-pub proof fn lemma_pl_blocks(gen: u64, ps: Seq<Seq<u8>>)
+pub proof fn lemma_pl_blocks(gen: u64, ps: Seq<Seq<u8>>, ms: Seq<u64>)
     ensures
-        all_blocks(pl_blocks(gen, ps)),
-        flatten(pl_blocks(gen, ps)).len() == BLOCK_SIZE * pl_blocks(gen, ps).len(),
+        all_blocks(pl_blocks(gen, ps, ms)),
+        flatten(pl_blocks(gen, ps, ms)).len() == BLOCK_SIZE * pl_blocks(gen, ps, ms).len(),
     decreases ps.len(),
 {
     if ps.len() > 0 {
-        lemma_pl_blocks(gen, ps.drop_last());
-        let prev = pl_blocks(gen, ps.drop_last());
-        let fr = frame(gen, prev.len(), ps.last());
-        lemma_frame_blocks(gen, prev.len(), ps.last());
+        lemma_pl_blocks(gen, ps.drop_last(), ms);
+        let prev = pl_blocks(gen, ps.drop_last(), ms);
+        let mk = mark_of(ms, ps.len() - 1);
+        let fr = frame(gen, prev.len(), mk, ps.last());
+        lemma_frame_blocks(gen, prev.len(), mk, ps.last());
         assert forall|i: int| 0 <= i < (prev + fr).len() implies (#[trigger] (prev + fr)[i]).len()
             == BLOCK_SIZE by {
             if i < prev.len() {
@@ -724,31 +760,31 @@ pub proof fn lemma_pl_blocks(gen: u64, ps: Seq<Seq<u8>>)
             }
         }
     }
-    lemma_flatten_len(pl_blocks(gen, ps));
+    lemma_flatten_len(pl_blocks(gen, ps, ms));
 }
 
 /// The blocks of a prefix of the payloads are a prefix of the blocks.
-pub proof fn lemma_pl_prefix(gen: u64, ps: Seq<Seq<u8>>, k: int)
+pub proof fn lemma_pl_prefix(gen: u64, ps: Seq<Seq<u8>>, ms: Seq<u64>, k: int)
     requires
         0 <= k <= ps.len(),
     ensures
-        pl_blocks(gen, ps.take(k)).len() <= pl_blocks(gen, ps).len(),
-        pl_blocks(gen, ps) == pl_blocks(gen, ps.take(k)) + pl_blocks(gen, ps).skip(
-            pl_blocks(gen, ps.take(k)).len() as int,
+        pl_blocks(gen, ps.take(k), ms).len() <= pl_blocks(gen, ps, ms).len(),
+        pl_blocks(gen, ps, ms) == pl_blocks(gen, ps.take(k), ms) + pl_blocks(gen, ps, ms).skip(
+            pl_blocks(gen, ps.take(k), ms).len() as int,
         ),
     decreases ps.len() - k,
 {
     if k == ps.len() {
         assert(ps.take(k) =~= ps);
-        assert(pl_blocks(gen, ps).skip(pl_blocks(gen, ps).len() as int) =~= Seq::<Seq<u8>>::empty());
-        assert(pl_blocks(gen, ps) + Seq::<Seq<u8>>::empty() =~= pl_blocks(gen, ps));
+        assert(pl_blocks(gen, ps, ms).skip(pl_blocks(gen, ps, ms).len() as int) =~= Seq::<Seq<u8>>::empty());
+        assert(pl_blocks(gen, ps, ms) + Seq::<Seq<u8>>::empty() =~= pl_blocks(gen, ps, ms));
     } else {
-        lemma_pl_prefix(gen, ps.drop_last(), k);
+        lemma_pl_prefix(gen, ps.drop_last(), ms, k);
         assert(ps.drop_last().take(k) =~= ps.take(k));
-        let a = pl_blocks(gen, ps.take(k));
-        let b = pl_blocks(gen, ps.drop_last());
-        let c = pl_blocks(gen, ps);
-        assert(c == b + frame(gen, b.len(), ps.last()));
+        let a = pl_blocks(gen, ps.take(k), ms);
+        let b = pl_blocks(gen, ps.drop_last(), ms);
+        let c = pl_blocks(gen, ps, ms);
+        assert(c == b + frame(gen, b.len(), mark_of(ms, ps.len() - 1), ps.last()));
         assert(c =~= a + c.skip(a.len() as int)) by {
             assert(b =~= a + b.skip(a.len() as int));
         }
@@ -1042,12 +1078,13 @@ pub open spec fn grown(d: Seq<u8>, full: Seq<u8>, v: Seq<u8>) -> bool {
             == zeros(BLOCK_SIZE as nat)
 }
 
-/// wal's crash model (`crash_ok`) for the log of opaque payloads `p`, of
-/// which the first `s` are durable.
-pub open spec fn pl_crash_ok(gen: u64, p: Seq<Seq<u8>>, s: nat, disk: Seq<Seq<u8>>) -> bool {
-    let intended = pl_blocks(gen, p);
-    let sb = pl_blocks(gen, p.take(s as int)).len();
+/// wal's crash model (`crash_ok`) for the log of opaque payloads `p` with
+/// marks `ms`, of which the first `s` are durable.
+pub open spec fn pl_crash_ok(gen: u64, p: Seq<Seq<u8>>, ms: Seq<u64>, s: nat, disk: Seq<Seq<u8>>) -> bool {
+    let intended = pl_blocks(gen, p, ms);
+    let sb = pl_blocks(gen, p.take(s as int), ms).len();
     &&& s <= p.len()
+    &&& forall|k: int| 0 <= k < p.len() ==> #[trigger] mark_of(ms, k) <= sb
     &&& sb <= disk.len()
     &&& forall|i: int| 0 <= i < sb ==> #[trigger] disk[i] == intended[i]
     &&& forall|i: int|
@@ -1059,17 +1096,18 @@ pub open spec fn pl_crash_ok(gen: u64, p: Seq<Seq<u8>>, s: nat, disk: Seq<Seq<u8
 }
 
 /// With encoded records as payloads, `pl_crash_ok` is wal's `crash_ok`.
-pub proof fn lemma_pl_crash_ok(gen: u64, recs: Seq<RecordV>, s: nat, disk: Seq<Seq<u8>>)
+pub proof fn lemma_pl_crash_ok(gen: u64, recs: Seq<RecordV>, ms: Seq<u64>, s: nat, disk: Seq<Seq<u8>>)
     requires
-        pl_crash_ok(gen, enc_records(recs), s, disk),
+        pl_crash_ok(gen, enc_records(recs), ms, s, disk),
         forall|i: int| 0 <= i < recs.len() ==> record_encodable(#[trigger] recs[i]),
-        log_blocks(gen, recs).len() <= u64::MAX,
+        log_blocks(gen, recs, ms).len() <= u64::MAX,
     ensures
-        crash_ok(gen, recs, s, disk),
+        crash_ok(gen, recs, ms, s, disk),
 {
-    lemma_log_blocks_pl(gen, recs);
-    lemma_log_blocks_pl(gen, recs.take(s as int));
+    lemma_log_blocks_pl(gen, recs, ms);
+    lemma_log_blocks_pl(gen, recs.take(s as int), ms);
     assert(enc_records(recs.take(s as int)) =~= enc_records(recs).take(s as int));
+    assert(enc_records(recs).len() == recs.len());
 }
 
 /// A zero page is no valid block: its length field would be the magic.
@@ -1080,10 +1118,11 @@ pub proof fn lemma_zero_invalid(gen: u64, no: u64)
     let b = zeros(BLOCK_SIZE as nat);
     if block_valid(gen, no, b) {
         let plen = spec_u32_from_le_bytes(b.subrange(20, 24));
-        let chunk = b.subrange(32, 32 + plen);
-        let pre = header_prefix(gen, no, chunk.len() as u32, b[24]);
+        let chunk = b.subrange(40, 40 + plen);
+        let mk = blk_mark(b);
+        let pre = header_prefix(gen, no, chunk.len() as u32, b[24], mk);
         let body = chunk + zeros((PAYLOAD_MAX - chunk.len()) as nat);
-        let bb = block_bytes(gen, no, b[24], chunk);
+        let bb = block_bytes(gen, no, mk, b[24], chunk);
         assert(bb == pre + spec_u32_to_le_bytes(spec_crc32c(pre + zeros(4) + body)) + body);
         assert(pre.subrange(0, 4) =~= spec_u32_to_le_bytes(MAGIC));
         assert(b.subrange(0, 4) =~= pre.subrange(0, 4));
@@ -1179,15 +1218,15 @@ pub proof fn lemma_placed_ext(full: Seq<u8>, more: Seq<u8>, lo: int, w: (int, Se
 }
 
 /// A proper prefix of the payloads has fewer blocks.
-pub proof fn lemma_pl_mono(gen: u64, ps: Seq<Seq<u8>>, k: int)
+pub proof fn lemma_pl_mono(gen: u64, ps: Seq<Seq<u8>>, ms: Seq<u64>, k: int)
     requires
         0 <= k < ps.len(),
     ensures
-        pl_blocks(gen, ps.take(k)).len() < pl_blocks(gen, ps).len(),
+        pl_blocks(gen, ps.take(k), ms).len() < pl_blocks(gen, ps, ms).len(),
 {
-    lemma_pl_prefix(gen, ps.drop_last(), k);
+    lemma_pl_prefix(gen, ps.drop_last(), ms, k);
     assert(ps.drop_last().take(k) =~= ps.take(k));
-    lemma_frame_blocks(gen, pl_blocks(gen, ps.drop_last()).len(), ps.last());
+    lemma_frame_blocks(gen, pl_blocks(gen, ps.drop_last(), ms).len(), mark_of(ms, ps.len() - 1), ps.last());
 }
 
 /// A log or checkpoint file with nothing pending crashes to its own blocks.
@@ -1221,33 +1260,35 @@ pub proof fn lemma_crash_clean(f: FileId, m: FileM, c: Seq<u8>)
 }
 
 /// THE LOG CRASH LEMMA. A log file whose durable contents are the frames
-/// of the first `s` payloads of `p`, and whose pending writes each put
-/// whole blocks of the frames of `p` past them, crashes only to images
-/// that wal's crash model admits, with those `s` payloads durable.
-pub proof fn lemma_crash_log(h: u64, p: Seq<Seq<u8>>, s: nat, m: FileM, c: Seq<u8>)
+/// of the first `s` payloads of `p` (with marks `ms`, none past them), and
+/// whose pending writes each put whole blocks of the frames of `p` past
+/// them, crashes only to images that wal's crash model admits, with those
+/// `s` payloads durable.
+pub proof fn lemma_crash_log(h: u64, p: Seq<Seq<u8>>, ms: Seq<u64>, s: nat, m: FileM, c: Seq<u8>)
     requires
         s <= p.len(),
-        m.durable == flatten(pl_blocks(h, p.take(s as int))),
+        m.durable == flatten(pl_blocks(h, p.take(s as int), ms)),
+        forall|k: int| 0 <= k < p.len() ==> #[trigger] mark_of(ms, k) <= pl_blocks(h, p.take(s as int), ms).len(),
         forall|k: int|
             0 <= k < m.pending.len() ==> placed(
-                flatten(pl_blocks(h, p)),
+                flatten(pl_blocks(h, p, ms)),
                 m.durable.len() as int,
                 #[trigger] m.pending[k],
             ),
         crash_file(FileId::Log(h), m, c),
     ensures
-        pl_crash_ok(h, p, s, disk_blocks(c)),
+        pl_crash_ok(h, p, ms, s, disk_blocks(c)),
 {
     let f = FileId::Log(h);
-    let ps = pl_blocks(h, p.take(s as int));
-    let pf = pl_blocks(h, p);
+    let ps = pl_blocks(h, p.take(s as int), ms);
+    let pf = pl_blocks(h, p, ms);
     let full = flatten(pf);
     let d = m.durable;
     let sb = ps.len();
     let disk = disk_blocks(c);
-    lemma_pl_prefix(h, p, s as int);
-    lemma_pl_blocks(h, p.take(s as int));
-    lemma_pl_blocks(h, p);
+    lemma_pl_prefix(h, p, ms, s as int);
+    lemma_pl_blocks(h, p.take(s as int), ms);
+    lemma_pl_blocks(h, p, ms);
     assert(grown(d, full, d)) by {
         assert(sb * BLOCK_SIZE <= pf.len() * BLOCK_SIZE) by (nonlinear_arith)
             requires
