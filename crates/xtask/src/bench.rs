@@ -489,7 +489,7 @@ pub fn table(r: &Value) -> String {
     };
     let mut t = format!(
         "Results of `cargo xtask bench` ({}, {}; {how}): ClankDB {}, SQLite {}, DuckDB {}. \
-         {} rows, T = {} threads, sync `{}`. {}\n\n",
+         {} rows, T = {} threads, sync `{}`{}. {}\n\n",
         s(&r["date"]),
         s(&r["machine"]),
         s(&r["versions"]["clank"]),
@@ -498,6 +498,9 @@ pub fn table(r: &Value) -> String {
         count(&set["rows"]),
         set["threads"],
         s(&set["sync"]),
+        set["seconds_per_phase"].as_f64().map_or_else(String::new, |x| format!(
+            ", {x} s per throughput phase (multi-thread phases timed from when every thread has connected)"
+        )),
         s(&r["note"]),
     );
     let mut rows: Vec<Row> = r["workloads"]

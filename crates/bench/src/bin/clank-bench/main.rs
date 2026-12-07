@@ -9,8 +9,8 @@
 //!   workloads.
 //!
 //! Report options: `--quick` (small sizes, for a smoke test), `--rows N`,
-//! `--threads T`, `--orders N`, `--records N`, `--seconds S` (the longest
-//! a throughput loop runs), `--sync full|barrier`, `--engines
+//! `--threads T`, `--orders N`, `--records N`, `--seconds S` (how long
+//! each throughput phase runs), `--sync full|barrier`, `--engines
 //! clank,sqlite,duckdb`, `--groups micro,tpch,ycsb,tpcc,clickbench`,
 //! `--hits CSV` and `--hits-rows N` (ClickBench data), `--dir DIR`
 //! (scratch space), `--commit REV` (recorded as ClankDB's version).
@@ -42,20 +42,20 @@ use engine::{Conn, Kind, V};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use workloads as w;
 
 struct Args {
     rows: i64,
     threads: usize,
-    lookups: usize,
-    ranges: usize,
-    commits: usize,
     orders: i64,
     records: i64,
+    /// The length of each YCSB client's list of operations, which it
+    /// cycles through.
     ycsb_ops: usize,
-    tpcc_txns: usize,
+    /// How long each throughput phase runs.
     seconds: f64,
     sync: SyncMode,
     engines: Vec<Kind>,
@@ -71,13 +71,9 @@ fn args(v: &[String]) -> Args {
     let mut a = Args {
         rows: 1_000_000,
         threads: 8,
-        lookups: 200_000,
-        ranges: 20_000,
-        commits: 2_000,
         orders: 1_500_000,
         records: 250_000,
-        ycsb_ops: 400_000,
-        tpcc_txns: 40_000,
+        ycsb_ops: 100_000,
         seconds: 5.0,
         sync: SyncMode::Full,
         engines: vec![Kind::Clank, Kind::Sqlite, Kind::Duckdb],
@@ -94,8 +90,7 @@ fn args(v: &[String]) -> Args {
         let num = || val().replace('_', "").parse::<u64>().unwrap_or_else(|_| panic!("{} takes a number", v[i]));
         match v[i].as_str() {
             "--quick" => {
-                (a.rows, a.lookups, a.ranges, a.commits) = (50_000, 20_000, 2_000, 200);
-                (a.orders, a.records, a.ycsb_ops, a.tpcc_txns) = (20_000, 20_000, 20_000, 2_000);
+                (a.rows, a.orders, a.records, a.ycsb_ops) = (50_000, 20_000, 20_000, 10_000);
                 (a.seconds, a.hits_rows) = (1.0, 50_000);
                 i += 1;
                 continue;
@@ -176,11 +171,13 @@ const fn m(name: &'static str, label: &'static str, unit: &'static str, higher_i
     Measure { name, label, unit, higher_is_better }
 }
 
-const MEASURES: [Measure; 18] = [
+const MEASURES: [Measure; 20] = [
     m("load", "bulk load, one transaction", "rows/s", true),
     m("checkpoint", "checkpoint after the load", "ms", false),
     m("lookup", "point lookup, 1 thread", "q/s", true),
     m("lookup_par", "point lookup, T threads", "q/s", true),
+    m("lookup_txn", "point lookup, 1000 per transaction, 1 thread", "q/s", true),
+    m("lookup_txn_par", "point lookup, 1000 per transaction, T threads", "q/s", true),
     m("range", "range sum (100 rows)", "q/s", true),
     m("scan", "scan + filter + aggregate", "ms", false),
     m("group", "GROUP BY (1000 groups)", "ms", false),
@@ -226,6 +223,9 @@ fn fresh_dir(a: &Args, tag: &str, kind: Kind) -> PathBuf {
     d
 }
 
+/// No bound on a phase's count: the clock (`Args::seconds`) ends it.
+const ALL: usize = usize::MAX;
+
 fn until(a: &Args) -> w::Until {
     Some(Instant::now() + Duration::from_secs_f64(a.seconds))
 }
@@ -239,27 +239,26 @@ fn micro(a: &Args, kind: Kind, vals: &mut Vals, checks: &mut Checks) {
     let (s, ()) = timed(|| w::t_load(c.as_mut(), a.rows));
     vals.insert("load", a.rows as f64 / s);
     vals.insert("checkpoint", timed(|| e.checkpoint()).0 * 1e3);
-    let (s, n) = timed(|| w::t_lookups(c.as_mut(), a.rows, a.lookups, 42, until(a)));
+    // Each throughput phase runs for `a.seconds`; `ALL` only bounds the count.
+    let (s, n) = timed(|| w::t_lookups(c.as_mut(), a.rows, ALL, 42, until(a)));
     vals.insert("lookup", n as f64 / s);
-    let (s, n) = timed(|| {
-        let u = until(a);
-        w::par(e.as_ref(), a.threads, |t, c| w::t_lookups(c, a.rows, a.lookups / a.threads, 1000 + t as u64, u))
-    });
+    let (s, n) = w::par(e.as_ref(), a.threads, a.seconds, |t, c, u| w::t_lookups(c, a.rows, ALL, 1000 + t as u64, u));
     vals.insert("lookup_par", n as f64 / s);
-    let (s, n) = timed(|| w::t_ranges(c.as_mut(), a.rows, a.ranges, until(a)));
+    let (s, n) = timed(|| w::t_lookups_txn(c.as_mut(), a.rows, ALL, 43, until(a)));
+    vals.insert("lookup_txn", n as f64 / s);
+    let (s, n) =
+        w::par(e.as_ref(), a.threads, a.seconds, |t, c, u| w::t_lookups_txn(c, a.rows, ALL, 2000 + t as u64, u));
+    vals.insert("lookup_txn_par", n as f64 / s);
+    let (s, n) = timed(|| w::t_ranges(c.as_mut(), a.rows, ALL, until(a)));
     vals.insert("range", n as f64 / s);
     for (name, sql) in [("scan", w::T_SCAN), ("group", w::T_GROUP)] {
         let rows = c.rows(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
         checks.insert(format!("micro {name}"), sorted(rows));
         vals.insert(name, best_ms(c.as_mut(), sql, 5));
     }
-    let per_thread = a.commits / a.threads;
-    let (s, n) = timed(|| w::t_commits(c.as_mut(), a.rows, per_thread, 76, until(a)));
+    let (s, n) = timed(|| w::t_commits(c.as_mut(), a.rows, ALL, 76, until(a)));
     vals.insert("commit", n as f64 / s);
-    let (s, n) = timed(|| {
-        let u = until(a);
-        w::par(e.as_ref(), a.threads, |t, c| w::t_commits(c, a.rows, per_thread, 77 + t as u64, u))
-    });
+    let (s, n) = w::par(e.as_ref(), a.threads, a.seconds, |t, c, u| w::t_commits(c, a.rows, ALL, 77 + t as u64, u));
     vals.insert("commit_par", n as f64 / s);
     drop(c);
     let (s, ()) = timed(|| {
@@ -300,14 +299,16 @@ fn ycsb(a: &Args, kind: Kind, vals: &mut Vals) {
     let (s, ()) = timed(|| w::ycsb_load(c.as_mut(), kind, a.records));
     eprintln!("  {}: YCSB-style load {s:.1} s", kind.name());
     e.checkpoint();
-    let next_key = AtomicI64::new(a.records);
+    // Each client inserts its own range of keys, above the loaded ones.
+    let mut next_key = a.records;
     for (name, y) in [("ycsb_a", w::Ycsb::A), ("ycsb_b", w::Ycsb::B), ("ycsb_c", w::Ycsb::C), ("ycsb_e", w::Ycsb::E)] {
-        let ops: Vec<Vec<w::Op>> =
-            (0..a.threads).map(|t| w::ycsb_ops(y, a.records, a.ycsb_ops / a.threads, t as u64, &next_key)).collect();
-        let (s, n) = timed(|| {
-            let u = until(a);
-            w::par(e.as_ref(), a.threads, |t, c| w::ycsb_run(c, &ops[t], u))
+        let ops: Vec<Mutex<Vec<w::Op>>> =
+            (0..a.threads).map(|t| Mutex::new(w::ycsb_ops(y, a.records, a.ycsb_ops, t as u64))).collect();
+        let (s, n) = w::par(e.as_ref(), a.threads, a.seconds, |t, c, u| {
+            let mut ops = ops[t].lock().expect("YCSB operations");
+            w::ycsb_run(c, &mut ops, ALL, next_key + ((t as i64) << 32), u)
         });
+        next_key += (a.threads as i64) << 32;
         vals.insert(name, n as f64 / s);
     }
     drop((c, e));
@@ -321,10 +322,8 @@ fn tpcc(a: &Args, kind: Kind, vals: &mut Vals) {
     w::tpcc_load(c.as_mut(), kind, a.threads as i64);
     e.checkpoint();
     let retries = AtomicUsize::new(0);
-    let (s, n) = timed(|| {
-        let u = until(a);
-        w::par(e.as_ref(), a.threads, |t, c| w::tpcc_terminal(c, kind, t as i64, a.tpcc_txns, u, &retries))
-    });
+    let (s, n) =
+        w::par(e.as_ref(), a.threads, a.seconds, |t, c, u| w::tpcc_terminal(c, kind, t as i64, ALL, u, &retries));
     vals.insert("tpcc", n as f64 / s);
     w::tpcc_check(c.as_mut(), a.threads as i64);
     eprintln!("  {}: TPC-C-style {n} transactions, {} retries", kind.name(), retries.load(Ordering::Relaxed));
@@ -641,11 +640,8 @@ fn report(a: &Args) {
             "settings": {
                 "sync": if a.sync == SyncMode::Full { "full" } else { "barrier" },
                 "threads": a.threads,
-                "seconds_per_loop": a.seconds,
+                "seconds_per_phase": a.seconds,
                 "rows": a.rows,
-                "lookups": a.lookups,
-                "ranges": a.ranges,
-                "commits": a.commits,
                 "tpch_orders": a.orders,
                 "ycsb_records": a.records,
                 "ycsb_ops": a.ycsb_ops,

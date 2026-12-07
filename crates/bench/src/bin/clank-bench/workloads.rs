@@ -6,8 +6,9 @@
 //! workload says how it differs from the real benchmark.
 use crate::engine::{Conn, Engine, Fail, Kind, Res, V};
 use clank::Value;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 /// The end of a timed run: a loop stops early when it passes this. The
 /// perf gate passes `None`, so its runs never read the clock.
@@ -177,25 +178,72 @@ pub fn t_lookups(c: &mut dyn Conn, rows: i64, n: usize, seed: u64, until: Until)
     n
 }
 
+/// How many point lookups `t_lookups_txn` runs in one read transaction.
+pub const LOOKUPS_PER_TXN: usize = 1000;
+
+/// Point lookups, `LOOKUPS_PER_TXN` to a read transaction; returns how
+/// many ran. Against `t_lookups`, this leaves out the cost of starting and
+/// ending a transaction per query (in SQLite, the WAL read lock), which is
+/// what a reader that wants throughput would do.
+pub fn t_lookups_txn(c: &mut dyn Conn, rows: i64, n: usize, seed: u64, until: Until) -> usize {
+    let mut rng = Rng(seed);
+    let mut done = 0;
+    while done < n && !until.is_some_and(|u| Instant::now() >= u) {
+        c.exec("BEGIN", &[]).expect("BEGIN");
+        let batch = LOOKUPS_PER_TXN.min(n - done);
+        for _ in 0..batch {
+            let k = rng.below(rows as u64) as i64;
+            assert_eq!(c.scan(T_LOOKUP, &[Value::Int(k)]).expect("lookup"), 1);
+        }
+        c.exec("COMMIT", &[]).expect("COMMIT");
+        done += batch;
+    }
+    done
+}
+
 /// Run `body(thread, connection)` on `threads` threads at once (each
 /// starts when all are connected); returns the sum of what they return.
-pub fn par(e: &dyn Engine, threads: usize, body: impl Fn(usize, &mut dyn Conn) -> usize + Sync) -> usize {
+/// Runs `body` on `threads` connections at once until `seconds` pass;
+/// returns the elapsed seconds and the sum of the counts. The clock starts
+/// once every thread has connected and stops when the last body returns,
+/// so it leaves out starting threads, connecting and disconnecting.
+pub fn par(
+    e: &dyn Engine,
+    threads: usize,
+    seconds: f64,
+    body: impl Fn(usize, &mut dyn Conn, Until) -> usize + Sync,
+) -> (f64, usize) {
     let ready = AtomicUsize::new(0);
+    let start = OnceLock::new();
     std::thread::scope(|s| {
         let hs: Vec<_> = (0..threads)
             .map(|t| {
-                let (ready, body) = (&ready, &body);
+                let (ready, start, body) = (&ready, &start, &body);
                 s.spawn(move || {
                     let mut c = e.connect();
                     ready.fetch_add(1, Ordering::SeqCst);
-                    while ready.load(Ordering::SeqCst) < threads {
-                        std::hint::spin_loop();
-                    }
-                    body(t, c.as_mut())
+                    let t0: Instant = loop {
+                        if let Some(t0) = start.get() {
+                            break *t0;
+                        }
+                        std::thread::yield_now();
+                    };
+                    let n = body(t, c.as_mut(), Some(t0 + Duration::from_secs_f64(seconds)));
+                    (n, Instant::now())
                 })
             })
             .collect();
-        hs.into_iter().map(|h| h.join().expect("bench thread")).sum()
+        while ready.load(Ordering::SeqCst) < threads {
+            std::thread::yield_now();
+        }
+        let t0 = *start.get_or_init(Instant::now);
+        let (mut n, mut end) = (0, t0);
+        for h in hs {
+            let (k, t) = h.join().expect("bench thread");
+            n += k;
+            end = end.max(t);
+        }
+        ((end - t0).as_secs_f64(), n)
     })
 }
 
@@ -417,8 +465,9 @@ pub enum Op {
     Insert(Vec<Value>),
 }
 
-/// The operations of one client, drawn before the clock starts.
-pub fn ycsb_ops(w: Ycsb, records: i64, n: usize, client: u64, next_key: &AtomicI64) -> Vec<Op> {
+/// The operations of one client, drawn before the clock starts. An
+/// insert's key is set when it runs (see `ycsb_run`).
+pub fn ycsb_ops(w: Ycsb, records: i64, n: usize, client: u64) -> Vec<Op> {
     let z = Zipf::new(records as u64);
     let mut rng = Rng(0xD1CE + client * 7919);
     (0..n)
@@ -437,7 +486,7 @@ pub fn ycsb_ops(w: Ycsb, records: i64, n: usize, client: u64, next_key: &AtomicI
                 Ycsb::C => Op::Read(z.next(&mut rng)),
                 Ycsb::E => {
                     if p < 5 {
-                        Op::Insert(ycsb_row(next_key.fetch_add(1, Ordering::Relaxed), &mut rng))
+                        Op::Insert(ycsb_row(0, &mut rng))
                     } else {
                         Op::Scan(z.next(&mut rng), rng.range(1, 100))
                     }
@@ -447,13 +496,16 @@ pub fn ycsb_ops(w: Ycsb, records: i64, n: usize, client: u64, next_key: &AtomicI
         .collect()
 }
 
-/// Run the operations; returns how many ran.
-pub fn ycsb_run(c: &mut dyn Conn, ops: &[Op], until: Until) -> usize {
-    for (i, op) in ops.iter().enumerate() {
+/// Runs `n` operations, cycling through `ops`; returns how many ran.
+/// Inserts take the keys `first_key`, `first_key + 1`, and so on, so a run
+/// that cycles never inserts a key twice.
+pub fn ycsb_run(c: &mut dyn Conn, ops: &mut [Op], n: usize, first_key: i64, until: Until) -> usize {
+    let mut key = first_key;
+    for i in 0..n {
         if over(i, until) {
             return i;
         }
-        match op {
+        match &mut ops[i % ops.len()] {
             Op::Read(k) => {
                 c.scan(YCSB_READ, &[Value::Int(*k)]).expect("read");
             },
@@ -461,10 +513,14 @@ pub fn ycsb_run(c: &mut dyn Conn, ops: &[Op], until: Until) -> usize {
             Op::Scan(k, n) => {
                 c.scan(YCSB_SCAN, &[Value::Int(*k), Value::Int(*n)]).expect("scan");
             },
-            Op::Insert(row) => exec_retry(c, YCSB_INSERT, row),
+            Op::Insert(row) => {
+                row[0] = Value::Int(key);
+                key += 1;
+                exec_retry(c, YCSB_INSERT, row);
+            },
         }
     }
-    ops.len()
+    n
 }
 
 // ------------------------------------------------------------ TPC-C-style

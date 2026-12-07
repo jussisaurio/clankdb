@@ -12,7 +12,7 @@ use crate::measure;
 use crate::workloads as w;
 use clank::vfs::SimVfs;
 use clank::Options;
-use std::sync::atomic::{AtomicI64, AtomicUsize};
+use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 
 /// Rows of table `t`.
@@ -73,8 +73,8 @@ pub fn run(name: &str) -> bool {
                 _ => w::Ycsb::E,
             };
             w::ycsb_load(c, k, RECORDS);
-            let ops = w::ycsb_ops(y, RECORDS, OPS, 0, &AtomicI64::new(RECORDS));
-            measured(|| w::ycsb_run(c, &ops, None));
+            let mut ops = w::ycsb_ops(y, RECORDS, OPS, 0);
+            measured(|| w::ycsb_run(c, &mut ops, OPS, RECORDS, None));
         },
         "tpcc" => {
             w::tpcc_load(c, k, 1);
