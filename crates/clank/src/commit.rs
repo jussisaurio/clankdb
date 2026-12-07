@@ -250,16 +250,42 @@ pub fn start(rec: Recovered, tun: Tunables, sim: Option<u64>) -> Result<Started>
         return Ok(Started { pipe: Arc::new(pipe), tx, threads: Vec::new() });
     }
     let pipe = Arc::new(pipe);
-    let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| {
-        std::thread::Builder::new().name(name.into()).spawn(f).map_err(Error::from)
+    // The only place a lane thread starts, so every lane runs under a guard.
+    let spawn = |name: &str, f: Box<dyn FnOnce(&Pipeline) + Send>| {
+        let p = pipe.clone();
+        std::thread::Builder::new().name(name.into()).spawn(move || LaneGuard(&p).run(f)).map_err(Error::from)
     };
-    let (p1, p2, p3) = (pipe.clone(), pipe.clone(), pipe.clone());
     let threads = vec![
-        spawn("clank-commit", Box::new(move || p1.commit_loop(rx, builder)))?,
-        spawn("clank-log", Box::new(move || p2.log_loop(log)))?,
-        spawn("clank-ckpt", Box::new(move || p3.ck_loop(ck)))?,
+        spawn("clank-commit", Box::new(move |p| p.commit_loop(rx, builder)))?,
+        spawn("clank-log", Box::new(move |p| p.log_loop(log)))?,
+        spawn("clank-ckpt", Box::new(move |p| p.ck_loop(ck)))?,
     ];
     Ok(Started { pipe, tx, threads })
+}
+
+/// Runs a lane thread. If the lane panics (a bug, or a panicking `Vfs`),
+/// the guard poisons the pipeline and closes it while the thread unwinds,
+/// so no client, checkpoint or shutdown waits for a lane that is gone.
+struct LaneGuard<'a>(&'a Pipeline);
+
+impl LaneGuard<'_> {
+    fn run(self, f: impl FnOnce(&Pipeline)) {
+        f(self.0);
+    }
+}
+
+impl Drop for LaneGuard<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let name = std::thread::current().name().unwrap_or("a lane").to_owned();
+            {
+                let mut g = lock(&self.0.sh);
+                let _ = g.eng.poison();
+                self.0.fail(&mut g, Error::Io(format!("internal: {name} panicked")));
+            }
+            self.0.close();
+        }
+    }
 }
 
 impl Pipeline {
@@ -304,7 +330,14 @@ impl Pipeline {
             None => self.signal.wait(epoch, &self.poison),
             Some(sim) => {
                 let mut s = lock(sim);
-                let _ = self.pump(&mut s, |_| (self.state.load().epoch >= epoch || self.poison.is_set()).then_some(()));
+                if let Err(e) =
+                    self.pump(&mut s, |_| (self.state.load().epoch >= epoch || self.poison.is_set()).then_some(()))
+                {
+                    // A stall: the next statement reports it.
+                    let mut g = lock(&self.sh);
+                    let _ = g.eng.poison();
+                    self.fail(&mut g, e);
+                }
             },
         }
     }
@@ -332,6 +365,10 @@ impl Pipeline {
                 loop {
                     if let Some(r) = take(&mut g) {
                         break r;
+                    }
+                    // The run may never end if its lane is gone.
+                    if let Err(e) = self.poison.check() {
+                        break Err(e);
                     }
                     g = wait(&self.done_cv, g);
                 }
@@ -410,7 +447,17 @@ impl Pipeline {
                     g.pending.push_back((ep.state, ep.acks));
                     self.log_cv.notify_one();
                 } else {
-                    reply_all(ep.acks, &self.stopped());
+                    // The engine failed, or it and the builder disagree on
+                    // the next epoch (a bug). The builder's head has moved
+                    // past an epoch that will never be published, so a
+                    // reader waiting for it would hang: poison.
+                    let e = match self.poison.check() {
+                        Err(e) => e,
+                        Ok(()) => Error::Io(format!("internal: the engine refused epoch {}", ep.epoch)),
+                    };
+                    let _ = g.eng.poison();
+                    self.fail(&mut g, e.clone());
+                    reply_all(ep.acks, &e);
                 }
             }
             if let Some((e, acks)) = failed {

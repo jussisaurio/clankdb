@@ -1,9 +1,11 @@
 //! Concurrency: invariants that hold only under serializable isolation.
 #![expect(clippy::disallowed_methods, reason = "test driver")]
-use clank::vfs::{SimVfs, StdVfs, SyncMode, Vfs};
+use clank::vfs::{SimVfs, StdVfs, SyncMode, VFile, Vfs};
 use clank::{Database, Error, Options, Value};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::io;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Barrier};
+use std::time::Duration;
 
 fn sim_db() -> Database {
     Database::open_with(Arc::new(SimVfs::new()) as Arc<dyn Vfs>, Options::default()).unwrap()
@@ -243,4 +245,111 @@ fn point_reads_do_not_conflict() {
         let r = t.execute("COMMIT");
         assert_eq!(matches!(r, Err(Error::Conflict)), expect_conflict, "{q} vs write of {other_key}: {r:?}");
     }
+}
+
+// ------------------------------------------------------------ liveness
+
+/// Which files panic on write: 0 none, 1 logs, 2 checkpoints.
+const LOGS: u8 = 1;
+const CKPTS: u8 = 2;
+
+/// A `Vfs` whose writes panic once armed for that kind of file.
+struct PanicVfs {
+    inner: SimVfs,
+    arm: Arc<AtomicU8>,
+}
+
+struct PanicFile {
+    inner: Arc<dyn VFile>,
+    arm: Arc<AtomicU8>,
+    kind: u8,
+}
+
+impl PanicVfs {
+    fn wrap(&self, name: &str, f: Arc<dyn VFile>) -> Arc<dyn VFile> {
+        let kind = match name {
+            n if n.starts_with("log.") => LOGS,
+            n if n.starts_with("ckpt.") => CKPTS,
+            _ => 0,
+        };
+        Arc::new(PanicFile { inner: f, arm: self.arm.clone(), kind })
+    }
+}
+
+impl Vfs for PanicVfs {
+    fn open(&self, name: &str) -> io::Result<Arc<dyn VFile>> {
+        Ok(self.wrap(name, self.inner.open(name)?))
+    }
+    fn create(&self, name: &str) -> io::Result<Arc<dyn VFile>> {
+        Ok(self.wrap(name, self.inner.create(name)?))
+    }
+    fn exists(&self, name: &str) -> bool {
+        self.inner.exists(name)
+    }
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.inner.remove(name)
+    }
+    fn list(&self) -> io::Result<Vec<String>> {
+        self.inner.list()
+    }
+    fn sync_dir(&self) -> io::Result<()> {
+        self.inner.sync_dir()
+    }
+}
+
+impl VFile for PanicFile {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read_at(off, buf)
+    }
+    fn write_at(&self, off: u64, data: &[u8]) -> io::Result<()> {
+        assert!(self.kind == 0 || self.arm.load(Ordering::SeqCst) != self.kind, "injected panic");
+        self.inner.write_at(off, data)
+    }
+    fn sync(&self) -> io::Result<()> {
+        self.inner.sync()
+    }
+    fn len(&self) -> io::Result<u64> {
+        self.inner.len()
+    }
+}
+
+/// Run `f` on its own thread; fail if it does not finish in time.
+fn within(f: impl FnOnce() + Send + 'static) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        f();
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(60)).expect("the database hung");
+}
+
+/// A lane thread that panics fails the database: commits, checkpoints and
+/// shutdown return instead of waiting for it.
+fn lane_panic(kind: u8) {
+    within(move || {
+        let arm = Arc::new(AtomicU8::new(0));
+        let vfs = PanicVfs { inner: SimVfs::new(), arm: arm.clone() };
+        let db = Database::open_with(Arc::new(vfs) as Arc<dyn Vfs>, Options::default()).unwrap();
+        let mut c = db.connect();
+        c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)").unwrap();
+        c.execute("INSERT INTO t VALUES (1)").unwrap();
+        arm.store(kind, Ordering::SeqCst);
+        if kind == LOGS {
+            assert!(c.execute("INSERT INTO t VALUES (2)").is_err());
+        }
+        assert!(db.checkpoint().is_err());
+        assert!(c.execute("INSERT INTO t VALUES (3)").is_err());
+        drop(c);
+        drop(db);
+    });
+}
+
+#[test]
+fn log_lane_panic_fails_the_database() {
+    lane_panic(LOGS);
+}
+
+#[test]
+fn checkpoint_lane_panic_fails_the_database() {
+    lane_panic(CKPTS);
 }

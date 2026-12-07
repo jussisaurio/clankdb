@@ -43,6 +43,29 @@ unverified; this file lists what to do about it.
   and recovery machines that this item changes.
   Done when: reopen time does not grow with the data (a test), and the
   crash tests pass with a buffer pool smaller than the data.
+- **Faults and batches in the simulator.** Two lane hangs (an epoch the
+  engine refused, a panicking lane) were found by reading, not by a test:
+  the simulator injects power cuts only, and each connection waits for its
+  own commit, so an epoch holds one transaction. Inject panics and single
+  failed writes, syncs and creates at random I/O points of a live
+  database; let a commit return a pending handle, so epochs batch several
+  transactions and conflict within a batch. The oracle is the stall check
+  (no lane can move and a caller still waits) plus the model.
+  Done when: counters show that each kind of fault, each failure branch of
+  `commit.rs` and batches of two or more occur in the default seeds, and
+  the tests assert those counters.
+- **Liveness of the engine.** Move the protocol bookkeeping of `commit.rs`
+  (pending epoch states and replies, the published head, which checkpoint
+  run serves a request) into `engine::Engine` as tickets. Prove that every
+  open ticket has an owner (a lane whose queue holds it, or the list of
+  answers a failed engine hands out), and that while a ticket is open, its
+  owner's next call is not `Idle` and a ranking measure decreases with
+  each call. With fair lanes, every caller is answered. The glue only
+  delivers the answers the engine returns.
+  After: End-to-end durability theorem (P6), which changes `engine.rs`.
+  Done when: the two lemmas are proven, and the trust ledger's liveness
+  entry lists only scheduling fairness, I/O calls that return, and the
+  wait loops in `commit.rs`.
 - **Machine size bounds.** The engine machine buffers at most a configured
   number of bytes (the writer applies backpressure to commits), and
   recovery replays a log of any size in bounded memory (a chunked
@@ -50,6 +73,13 @@ unverified; this file lists what to do about it.
   After: End-to-end durability theorem (P6).
   Done when: both bounds are proven, and a test recovers a log larger than
   the bound.
+- **Trusted preconditions listed.** `checks/hypotheses.txt` lists the
+  hypotheses of each top-level theorem and every `requires` of a verified
+  function that the glue calls (today unchecked: `Pool::fill`'s bytes,
+  `History::push`'s sorted keys). Each line names the test or argument
+  that covers it, and a lint rule keeps the list equal to the code, like
+  `checks/trust.txt`. Also check that each lemma DESIGN.md cites exists.
+  Done when: the rule is in `cargo xtask lint` and the list is complete.
 
 ## Later
 
@@ -114,17 +144,19 @@ unverified; this file lists what to do about it.
 - **Top-k for ORDER BY with LIMIT.** Keep the best `LIMIT + OFFSET` rows in
   a bounded heap instead of sorting all rows. Today such a query sorts every
   row and can exceed a small statement budget.
-- **Concurrent clients in the simulator.** Each simulated connection
-  waits for its own commit, so an epoch holds one transaction. Let a
-  commit return a pending handle, so the simulator also covers batches of
-  several transactions and conflicts within one batch.
-- **I/O errors without a crash in the simulator.** Inject single failed
-  writes, syncs and creates on a live database (not only power cuts), and
-  check that the database stops cleanly and recovers.
+- **Model-check the thread driver.** The simulator steps the lanes in one
+  thread, so the threaded driver's condition variables (lost or missed
+  wakeups) are tested only by the threaded tests. Run the commit driver
+  under a model checker for Rust concurrency (shuttle or loom).
+- **Barrier sync as a lemma.** Prove over `DiskM` the argument in DESIGN.md
+  that a power loss under `SyncMode::Barrier` leaves a disk that a crash
+  under `Full` could leave.
+- **Witnesses for the theorems.** For each top-level theorem, a lemma that
+  its hypotheses hold for some nontrivial input, so that no theorem is
+  vacuously true.
+- **One value order.** Prove that `val_cmp` and `val_lt` define the same
+  order (today they are linked only for equality).
 - **Pool budget in bytes.** The buffer pool counts leaves
   (`Options::pool_pages`), not bytes, and its frames and decoded leaves
   come from the global allocator. Size the pool in bytes and charge its
   frames to the database budget.
-- **Engine bookkeeping in the proof.** Move the pending epoch states and
-  replies, and which checkpoint run serves an explicit request, into
-  `engine::Engine` with ensures, so `commit.rs` keeps no protocol state.
