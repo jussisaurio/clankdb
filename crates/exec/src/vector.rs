@@ -149,7 +149,7 @@ pub open spec fn or_lane(x: Val, y: Val) -> Val {
 /// `n` itself; the comparison tells the compiler that `n <= BATCH`, which
 /// removes the bounds checks of the lane loops.
 #[inline(always)]
-fn clamp(n: usize) -> (r: usize)
+pub fn clamp(n: usize) -> (r: usize)
     requires
         n <= BATCH,
     ensures

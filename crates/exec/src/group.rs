@@ -2618,7 +2618,7 @@ fn tbl_batch_vec<'a>(
     if !vec_args(&plan.args, b, &keep, vs) {
         return None;
     }
-    let n = b.n;
+    let n = clamp(b.n);
     proof {
         assert forall|k: int| 0 <= k < vs@.len() implies vect_wf(#[trigger] vs@[k], n as int) by {
             assert(holds(plan.args@[k], *b, keep, vs@[k]));
