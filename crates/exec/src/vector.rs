@@ -159,13 +159,6 @@ fn clamp(n: usize) -> (r: usize)
     }
 }
 
-fn no_ints() -> (r: Ints)
-    ensures
-        forall|i: int| 0 <= i < BATCH ==> #[trigger] ilane(r, i) == Val::Null,
-{
-    Ints { vals: [0i64; BATCH], valid: [false; BATCH] }
-}
-
 fn no_bools() -> (r: Bools)
     ensures
         forall|i: int| 0 <= i < BATCH ==> #[trigger] blane(r, i) == Val::Null,
@@ -206,66 +199,110 @@ fn is_texty<'a>(v: &Vect<'a>) -> (r: bool)
     }
 }
 
-/// The lanes as integers; `None` if they are not integers or NULL.
-fn ints<'a>(v: Vect<'a>, n: usize) -> (r: Option<Ints>)
+/// Integer lanes `0 .. n`, borrowed in place: a leaf column's arrays from
+/// its row `lo`, or an `Ints`. An invalid lane is NULL.
+pub struct Lanes<'x> {
+    pub vals: &'x [i64],
+    pub valid: &'x [bool],
+}
+
+pub open spec fn lanes_wf<'x>(l: Lanes<'x>, n: int) -> bool {
+    l.vals@.len() == n && l.valid@.len() == n
+}
+
+pub open spec fn llane<'x>(l: Lanes<'x>, i: int) -> Val {
+    if l.valid@[i] {
+        Val::Int(l.vals@[i])
+    } else {
+        Val::Null
+    }
+}
+
+/// An integer operand: lanes, or one value in every lane.
+pub enum IntOpd<'x> {
+    Lanes(Lanes<'x>),
+    Scalar(i64),
+}
+
+pub open spec fn opd_wf<'x>(o: IntOpd<'x>, n: int) -> bool {
+    match o {
+        IntOpd::Lanes(l) => lanes_wf(l, n),
+        IntOpd::Scalar(_) => true,
+    }
+}
+
+pub open spec fn opd_lane<'x>(o: IntOpd<'x>, i: int) -> Val {
+    match o {
+        IntOpd::Lanes(l) => llane(l, i),
+        IntOpd::Scalar(k) => Val::Int(k),
+    }
+}
+
+/// The lanes of `v` as an integer operand, without a copy; `None` if they
+/// are not integers (an all-NULL operand is the caller's case).
+fn int_opd<'x, 'a>(v: &'x Vect<'a>, n: usize) -> (r: Option<IntOpd<'x>>)
     requires
         n <= BATCH,
-        vect_wf(v, n as int),
+        vect_wf(*v, n as int),
     ensures
-        r is Some ==> forall|i: int| 0 <= i < n ==> #[trigger] ilane(r->Some_0, i) == lane(v, i),
+        r is Some ==> opd_wf(r->Some_0, n as int),
+        r is Some ==> forall|i: int|
+            0 <= i < n ==> #[trigger] opd_lane(r->Some_0, i) == lane(*v, i),
 {
     match v {
-        Vect::Ints(x) => Some(x),
+        Vect::Ints(x) => {
+            let l = Lanes {
+                vals: vstd::slice::slice_subrange(x.vals.as_slice(), 0, n),
+                valid: vstd::slice::slice_subrange(x.valid.as_slice(), 0, n),
+            };
+            let r = IntOpd::Lanes(l);
+            assert forall|i: int| 0 <= i < n implies #[trigger] opd_lane(r, i) == lane(*v, i) by {
+                assert(l.vals@[i] == x.vals[i]);
+                assert(l.valid@[i] == x.valid[i]);
+            }
+            Some(r)
+        },
         Vect::Col(c, lo) => match c {
             Column::Int { vals, valid } => {
-                let src = vstd::slice::slice_subrange(vals.as_slice(), lo, lo + n);
-                let ok = vstd::slice::slice_subrange(valid.as_slice(), lo, lo + n);
-                let mut out_v = [0i64; BATCH];
-                let mut out_ok = [false; BATCH];
-                let n = clamp(n);
-                let mut k: usize = 0;
-                while k < n
-                    invariant
-                        k <= n,
-                        n <= BATCH,
-                        lo + n <= vals.len(),
-                        vals.len() == valid.len(),
-                        src@ == vals@.subrange(lo as int, lo + n),
-                        ok@ == valid@.subrange(lo as int, lo + n),
-                        forall|i: int|
-                            0 <= i < k ==> out_v[i] == vals[lo + i] && out_ok[i] == valid[lo + i],
-                    decreases n - k,
-                {
-                    out_v[k] = src[k];
-                    out_ok[k] = ok[k];
-                    k = k + 1;
+                let l = Lanes {
+                    vals: vstd::slice::slice_subrange(vals.as_slice(), *lo, *lo + n),
+                    valid: vstd::slice::slice_subrange(valid.as_slice(), *lo, *lo + n),
+                };
+                let r = IntOpd::Lanes(l);
+                assert forall|i: int| 0 <= i < n implies #[trigger] opd_lane(r, i) == lane(*v, i) by {
+                    assert(l.vals@[i] == vals[*lo + i]);
+                    assert(l.valid@[i] == valid[*lo + i]);
                 }
-                let r = Ints { vals: out_v, valid: out_ok };
-                assert forall|i: int| 0 <= i < n implies #[trigger] ilane(r, i) == lane(v, i) by {}
                 Some(r)
             },
             _ => None,
         },
         Vect::Lit(x) => match x {
-            Value::Int(k) => {
-                let r = Ints { vals: [*k; BATCH], valid: [true; BATCH] };
-                Some(r)
-            },
-            Value::Null => Some(no_ints()),
+            Value::Int(k) => Some(IntOpd::Scalar(*k)),
             _ => None,
         },
-        Vect::Null => Some(no_ints()),
-        Vect::Bools(_) => None,
+        _ => None,
+    }
+}
+
+/// The lanes of `v` as booleans, borrowed when they are a `Bools`.
+fn bools_ref<'x, 'a>(v: &'x Vect<'a>) -> (r: Option<&'x Bools>)
+    ensures
+        r is Some ==> forall|i: int| 0 <= i < BATCH ==> #[trigger] blane(*r->Some_0, i) == lane(*v, i),
+{
+    match v {
+        Vect::Bools(x) => Some(x),
+        _ => None,
     }
 }
 
 /// The lanes as booleans; `None` if they are not booleans or NULL.
-fn bools<'a>(v: Vect<'a>) -> (r: Option<Bools>)
+fn bools<'a>(v: &Vect<'a>) -> (r: Option<Bools>)
     ensures
-        r is Some ==> forall|i: int| 0 <= i < BATCH ==> #[trigger] blane(r->Some_0, i) == lane(v, i),
+        r is Some ==> forall|i: int| 0 <= i < BATCH ==> #[trigger] blane(r->Some_0, i) == lane(*v, i),
 {
     match v {
-        Vect::Bools(x) => Some(x),
+        Vect::Bools(x) => Some(Bools { vals: x.vals, valid: x.valid }),
         Vect::Lit(x) => match x {
             Value::Bool(t) => {
                 let x: i64 = if *t {
@@ -356,6 +393,7 @@ pub fn lane_ref<'a>(v: &Vect<'a>, i: usize, Ghost(n): Ghost<usize>) -> (r: ValRe
 }
 
 // ---- kernels ----
+#[inline(always)]
 fn arith_lane(op: BinOp, x: i64, y: i64) -> (r: (i64, bool))
     ensures
         r.1 ==> arith(op, x, y) == Ok(Val::Int(r.0)),
@@ -367,38 +405,54 @@ fn arith_lane(op: BinOp, x: i64, y: i64) -> (r: (i64, bool))
     }
 }
 
-/// `a op b` lane by lane; `None` if an active lane fails.
-fn arith_ints(op: BinOp, a: &Ints, b: &Ints, act: &[bool; BATCH], n: usize) -> (r: Option<Ints>)
+/// `a op b` over two lane operands; `None` if an active lane fails.
+/// Inlined once per operator by `arith_ll`, so that the operator's `match`
+/// folds away inside each loop.
+#[inline(always)]
+fn arith_ll_k(op: BinOp, a: &Lanes, b: &Lanes, act: &[bool; BATCH], n: usize) -> (r: Option<Ints>)
     requires
         n <= BATCH,
         is_arith(op),
+        lanes_wf(*a, n as int),
+        lanes_wf(*b, n as int),
     ensures
         r is Some ==> forall|i: int|
-            0 <= i < n && act[i] ==> eval_binary(op, ilane(*a, i), ilane(*b, i)) == Ok(
+            0 <= i < n && act[i] ==> eval_binary(op, llane(*a, i), llane(*b, i)) == Ok(
                 #[trigger] ilane(r->Some_0, i),
             ),
 {
+    let n = clamp(n);
+    let av = vstd::slice::slice_subrange(a.vals, 0, n);
+    let ao = vstd::slice::slice_subrange(a.valid, 0, n);
+    let bv = vstd::slice::slice_subrange(b.vals, 0, n);
+    let bo = vstd::slice::slice_subrange(b.valid, 0, n);
+    assert(av@ =~= a.vals@ && ao@ =~= a.valid@ && bv@ =~= b.vals@ && bo@ =~= b.valid@);
     let mut vals = [0i64; BATCH];
     let mut valid = [false; BATCH];
     let mut bad = false;
-    let n = clamp(n);
     let mut k: usize = 0;
     while k < n
         invariant
             k <= n,
             n <= BATCH,
-            forall|i: int| 0 <= i < k ==> valid[i] == (a.valid[i] && b.valid[i]),
+            av@ == a.vals@,
+            ao@ == a.valid@,
+            bv@ == b.vals@,
+            bo@ == b.valid@,
+            lanes_wf(*a, n as int),
+            lanes_wf(*b, n as int),
+            forall|i: int| 0 <= i < k ==> valid[i] == (a.valid@[i] && b.valid@[i]),
             !bad ==> forall|i: int|
-                0 <= i < k && act[i] && valid[i] ==> arith(op, a.vals[i], b.vals[i]) == Ok(
+                0 <= i < k && act[i] && valid[i] ==> arith(op, a.vals@[i], b.vals@[i]) == Ok(
                     Val::Int(vals[i]),
                 ),
         decreases n - k,
     {
-        let v = a.valid[k] && b.valid[k];
-        let (x, ok) = arith_lane(op, a.vals[k], b.vals[k]);
+        let v = ao[k] & bo[k];
+        let (x, ok) = arith_lane(op, av[k], bv[k]);
         vals[k] = x;
         valid[k] = v;
-        bad = bad || (act[k] && v && !ok);
+        bad = bad | (act[k] & v & !ok);
         k = k + 1;
     }
     if bad {
@@ -407,67 +461,391 @@ fn arith_ints(op: BinOp, a: &Ints, b: &Ints, act: &[bool; BATCH], n: usize) -> (
         let r = Ints { vals, valid };
         assert forall|i: int| 0 <= i < n && act[i] implies eval_binary(
             op,
-            ilane(*a, i),
-            ilane(*b, i),
+            llane(*a, i),
+            llane(*b, i),
         ) == Ok(#[trigger] ilane(r, i)) by {}
         Some(r)
     }
 }
 
-fn cmp_i64(op: BinOp, x: i64, y: i64) -> (r: bool)
-    ensures
-        r == cmp_holds(op, int_cmp(x as int, y as int)),
-{
-    match op {
-        BinOp::Eq => x == y,
-        BinOp::Ne => x != y,
-        BinOp::Lt => x < y,
-        BinOp::Le => x <= y,
-        BinOp::Gt => x > y,
-        BinOp::Ge => x >= y,
-        _ => false,
-    }
-}
-
-/// `a op b` for a comparison, lane by lane.
-fn cmp_ints(op: BinOp, a: &Ints, b: &Ints, n: usize) -> (r: Bools)
+/// `a op y` over a lane operand and a scalar; as `arith_ll_k`.
+#[inline(always)]
+fn arith_ls_k(op: BinOp, a: &Lanes, y: i64, act: &[bool; BATCH], n: usize) -> (r: Option<Ints>)
     requires
         n <= BATCH,
-        is_cmp(op),
+        is_arith(op),
+        lanes_wf(*a, n as int),
     ensures
-        forall|i: int|
-            0 <= i < n ==> eval_binary(op, ilane(*a, i), ilane(*b, i)) == Ok(
-                #[trigger] blane(r, i),
+        r is Some ==> forall|i: int|
+            0 <= i < n && act[i] ==> eval_binary(op, llane(*a, i), Val::Int(y)) == Ok(
+                #[trigger] ilane(r->Some_0, i),
             ),
 {
+    let n = clamp(n);
+    let av = vstd::slice::slice_subrange(a.vals, 0, n);
+    let ao = vstd::slice::slice_subrange(a.valid, 0, n);
+    assert(av@ =~= a.vals@ && ao@ =~= a.valid@);
     let mut vals = [0i64; BATCH];
     let mut valid = [false; BATCH];
-    let n = clamp(n);
+    let mut bad = false;
     let mut k: usize = 0;
     while k < n
         invariant
             k <= n,
             n <= BATCH,
-            forall|i: int|
-                0 <= i < k ==> valid[i] == (a.valid[i] && b.valid[i]) && (vals[i] != 0) == cmp_holds(
-                    op,
-                    int_cmp(a.vals[i] as int, b.vals[i] as int),
+            av@ == a.vals@,
+            ao@ == a.valid@,
+            lanes_wf(*a, n as int),
+            forall|i: int| 0 <= i < k ==> valid[i] == a.valid@[i],
+            !bad ==> forall|i: int|
+                0 <= i < k && act[i] && valid[i] ==> arith(op, a.vals@[i], y) == Ok(
+                    Val::Int(vals[i]),
                 ),
         decreases n - k,
     {
-        vals[k] = if cmp_i64(op, a.vals[k], b.vals[k]) {
+        let v = ao[k];
+        let (x, ok) = arith_lane(op, av[k], y);
+        vals[k] = x;
+        valid[k] = v;
+        bad = bad | (act[k] & v & !ok);
+        k = k + 1;
+    }
+    if bad {
+        None
+    } else {
+        let r = Ints { vals, valid };
+        assert forall|i: int| 0 <= i < n && act[i] implies eval_binary(
+            op,
+            llane(*a, i),
+            Val::Int(y),
+        ) == Ok(#[trigger] ilane(r, i)) by {}
+        Some(r)
+    }
+}
+
+/// `a op b` over two lane operands, one loop per operator.
+fn arith_ll(op: BinOp, a: &Lanes, b: &Lanes, act: &[bool; BATCH], n: usize) -> (r: Option<Ints>)
+    requires
+        n <= BATCH,
+        is_arith(op),
+        lanes_wf(*a, n as int),
+        lanes_wf(*b, n as int),
+    ensures
+        r is Some ==> forall|i: int|
+            0 <= i < n && act[i] ==> eval_binary(op, llane(*a, i), llane(*b, i)) == Ok(
+                #[trigger] ilane(r->Some_0, i),
+            ),
+{
+    match op {
+        BinOp::Add => arith_ll_k(BinOp::Add, a, b, act, n),
+        BinOp::Sub => arith_ll_k(BinOp::Sub, a, b, act, n),
+        BinOp::Mul => arith_ll_k(BinOp::Mul, a, b, act, n),
+        BinOp::Div => arith_ll_k(BinOp::Div, a, b, act, n),
+        _ => arith_ll_k(BinOp::Rem, a, b, act, n),
+    }
+}
+
+/// `a op y` over a lane operand and a scalar, one loop per operator.
+fn arith_ls(op: BinOp, a: &Lanes, y: i64, act: &[bool; BATCH], n: usize) -> (r: Option<Ints>)
+    requires
+        n <= BATCH,
+        is_arith(op),
+        lanes_wf(*a, n as int),
+    ensures
+        r is Some ==> forall|i: int|
+            0 <= i < n && act[i] ==> eval_binary(op, llane(*a, i), Val::Int(y)) == Ok(
+                #[trigger] ilane(r->Some_0, i),
+            ),
+{
+    match op {
+        BinOp::Add => arith_ls_k(BinOp::Add, a, y, act, n),
+        BinOp::Sub => arith_ls_k(BinOp::Sub, a, y, act, n),
+        BinOp::Mul => arith_ls_k(BinOp::Mul, a, y, act, n),
+        BinOp::Div => arith_ls_k(BinOp::Div, a, y, act, n),
+        _ => arith_ls_k(BinOp::Rem, a, y, act, n),
+    }
+}
+
+/// `a op b` over two integer operands; a scalar on the left is spread over
+/// the lanes first.
+fn arith_opd(op: BinOp, a: &IntOpd, b: &IntOpd, act: &[bool; BATCH], n: usize) -> (r: Option<
+    Ints,
+>)
+    requires
+        n <= BATCH,
+        is_arith(op),
+        opd_wf(*a, n as int),
+        opd_wf(*b, n as int),
+    ensures
+        r is Some ==> forall|i: int|
+            0 <= i < n && act[i] ==> eval_binary(op, opd_lane(*a, i), opd_lane(*b, i)) == Ok(
+                #[trigger] ilane(r->Some_0, i),
+            ),
+{
+    match a {
+        IntOpd::Lanes(x) => match b {
+            IntOpd::Lanes(y) => arith_ll(op, x, y, act, n),
+            IntOpd::Scalar(y) => arith_ls(op, x, *y, act, n),
+        },
+        IntOpd::Scalar(k) => {
+            let sv = [*k; BATCH];
+            let so = [true; BATCH];
+            let x = Lanes {
+                vals: vstd::slice::slice_subrange(sv.as_slice(), 0, n),
+                valid: vstd::slice::slice_subrange(so.as_slice(), 0, n),
+            };
+            assert forall|i: int| 0 <= i < n implies #[trigger] llane(x, i) == opd_lane(*a, i) by {
+                assert(x.vals@[i] == sv[i]);
+                assert(x.valid@[i] == so[i]);
+            }
+            let r = match b {
+                IntOpd::Lanes(y) => arith_ll(op, &x, y, act, n),
+                IntOpd::Scalar(y) => arith_ls(op, &x, *y, act, n),
+            };
+            match r {
+                Some(r) => {
+                    assert forall|i: int| 0 <= i < n && act[i] implies eval_binary(
+                        op,
+                        opd_lane(*a, i),
+                        opd_lane(*b, i),
+                    ) == Ok(#[trigger] ilane(r, i)) by {
+                        assert(llane(x, i) == opd_lane(*a, i));
+                    }
+                    Some(r)
+                },
+                None => None,
+            }
+        },
+    }
+}
+
+/// The orders that `op` accepts: less, equal, greater. Decided once per
+/// batch, so the lane loop has no branch on the operator.
+fn cmp_mask(op: BinOp) -> (r: (bool, bool, bool))
+    ensures
+        r.0 == cmp_holds(op, -1),
+        r.1 == cmp_holds(op, 0),
+        r.2 == cmp_holds(op, 1),
+{
+    match op {
+        BinOp::Eq => (false, true, false),
+        BinOp::Ne => (true, false, true),
+        BinOp::Lt => (true, false, false),
+        BinOp::Le => (true, true, false),
+        BinOp::Gt => (false, false, true),
+        BinOp::Ge => (false, true, true),
+        _ => (false, false, false),
+    }
+}
+
+/// `a op b` for a comparison of two lane operands.
+fn cmp_ll(op: BinOp, a: &Lanes, b: &Lanes, n: usize) -> (r: Bools)
+    requires
+        n <= BATCH,
+        is_cmp(op),
+        lanes_wf(*a, n as int),
+        lanes_wf(*b, n as int),
+    ensures
+        forall|i: int|
+            0 <= i < n ==> eval_binary(op, llane(*a, i), llane(*b, i)) == Ok(
+                #[trigger] blane(r, i),
+            ),
+{
+    let (lt, eq, gt) = cmp_mask(op);
+    let n = clamp(n);
+    let av = vstd::slice::slice_subrange(a.vals, 0, n);
+    let ao = vstd::slice::slice_subrange(a.valid, 0, n);
+    let bv = vstd::slice::slice_subrange(b.vals, 0, n);
+    let bo = vstd::slice::slice_subrange(b.valid, 0, n);
+    assert(av@ =~= a.vals@ && ao@ =~= a.valid@ && bv@ =~= b.vals@ && bo@ =~= b.valid@);
+    let mut vals = [0i64; BATCH];
+    let mut valid = [false; BATCH];
+    let mut k: usize = 0;
+    while k < n
+        invariant
+            k <= n,
+            n <= BATCH,
+            av@ == a.vals@,
+            ao@ == a.valid@,
+            bv@ == b.vals@,
+            bo@ == b.valid@,
+            lanes_wf(*a, n as int),
+            lanes_wf(*b, n as int),
+            lt == cmp_holds(op, -1),
+            eq == cmp_holds(op, 0),
+            gt == cmp_holds(op, 1),
+            forall|i: int|
+                0 <= i < k ==> valid[i] == (a.valid@[i] && b.valid@[i]) && (vals[i] != 0)
+                    == cmp_holds(op, int_cmp(a.vals@[i] as int, b.vals@[i] as int)),
+        decreases n - k,
+    {
+        let (x, y) = (av[k], bv[k]);
+        let t = (lt & (x < y)) | (eq & (x == y)) | (gt & (x > y));
+        vals[k] = if t {
             1
         } else {
             0
         };
-        valid[k] = a.valid[k] && b.valid[k];
+        valid[k] = ao[k] & bo[k];
         k = k + 1;
     }
     let r = Bools { vals, valid };
-    assert forall|i: int| 0 <= i < n implies eval_binary(op, ilane(*a, i), ilane(*b, i)) == Ok(
+    assert forall|i: int| 0 <= i < n implies eval_binary(op, llane(*a, i), llane(*b, i)) == Ok(
         #[trigger] blane(r, i),
     ) by {}
     r
+}
+
+/// `a op y` for a comparison of a lane operand with a scalar.
+fn cmp_ls(op: BinOp, a: &Lanes, y: i64, n: usize) -> (r: Bools)
+    requires
+        n <= BATCH,
+        is_cmp(op),
+        lanes_wf(*a, n as int),
+    ensures
+        forall|i: int|
+            0 <= i < n ==> eval_binary(op, llane(*a, i), Val::Int(y)) == Ok(
+                #[trigger] blane(r, i),
+            ),
+{
+    let (lt, eq, gt) = cmp_mask(op);
+    let n = clamp(n);
+    let av = vstd::slice::slice_subrange(a.vals, 0, n);
+    let ao = vstd::slice::slice_subrange(a.valid, 0, n);
+    assert(av@ =~= a.vals@ && ao@ =~= a.valid@);
+    let mut vals = [0i64; BATCH];
+    let mut valid = [false; BATCH];
+    let mut k: usize = 0;
+    while k < n
+        invariant
+            k <= n,
+            n <= BATCH,
+            av@ == a.vals@,
+            ao@ == a.valid@,
+            lanes_wf(*a, n as int),
+            lt == cmp_holds(op, -1),
+            eq == cmp_holds(op, 0),
+            gt == cmp_holds(op, 1),
+            forall|i: int|
+                0 <= i < k ==> valid[i] == a.valid@[i] && (vals[i] != 0) == cmp_holds(
+                    op,
+                    int_cmp(a.vals@[i] as int, y as int),
+                ),
+        decreases n - k,
+    {
+        let x = av[k];
+        let t = (lt & (x < y)) | (eq & (x == y)) | (gt & (x > y));
+        vals[k] = if t {
+            1
+        } else {
+            0
+        };
+        valid[k] = ao[k];
+        k = k + 1;
+    }
+    let r = Bools { vals, valid };
+    assert forall|i: int| 0 <= i < n implies eval_binary(op, llane(*a, i), Val::Int(y)) == Ok(
+        #[trigger] blane(r, i),
+    ) by {}
+    r
+}
+
+/// `a op b` for a comparison of two integer operands; a scalar on the left
+/// is spread over the lanes first.
+fn cmp_opd(op: BinOp, a: &IntOpd, b: &IntOpd, n: usize) -> (r: Bools)
+    requires
+        n <= BATCH,
+        is_cmp(op),
+        opd_wf(*a, n as int),
+        opd_wf(*b, n as int),
+    ensures
+        forall|i: int|
+            0 <= i < n ==> eval_binary(op, opd_lane(*a, i), opd_lane(*b, i)) == Ok(
+                #[trigger] blane(r, i),
+            ),
+{
+    match a {
+        IntOpd::Lanes(x) => match b {
+            IntOpd::Lanes(y) => cmp_ll(op, x, y, n),
+            IntOpd::Scalar(y) => cmp_ls(op, x, *y, n),
+        },
+        IntOpd::Scalar(k) => {
+            let sv = [*k; BATCH];
+            let so = [true; BATCH];
+            let x = Lanes {
+                vals: vstd::slice::slice_subrange(sv.as_slice(), 0, n),
+                valid: vstd::slice::slice_subrange(so.as_slice(), 0, n),
+            };
+            assert forall|i: int| 0 <= i < n implies #[trigger] llane(x, i) == opd_lane(*a, i) by {
+                assert(x.vals@[i] == sv[i]);
+                assert(x.valid@[i] == so[i]);
+            }
+            let r = match b {
+                IntOpd::Lanes(y) => cmp_ll(op, &x, y, n),
+                IntOpd::Scalar(y) => cmp_ls(op, &x, *y, n),
+            };
+            assert forall|i: int| 0 <= i < n implies eval_binary(
+                op,
+                opd_lane(*a, i),
+                opd_lane(*b, i),
+            ) == Ok(#[trigger] blane(r, i)) by {
+                assert(llane(x, i) == opd_lane(*a, i));
+            }
+            r
+        },
+    }
+}
+
+/// `-a` over a lane operand; `None` if an active lane overflows.
+fn neg_lanes(a: &Lanes, act: &[bool; BATCH], n: usize) -> (r: Option<Ints>)
+    requires
+        n <= BATCH,
+        lanes_wf(*a, n as int),
+    ensures
+        r is Some ==> forall|i: int|
+            0 <= i < n && act[i] ==> eval_unary(UnOp::Neg, llane(*a, i)) == Ok(
+                #[trigger] ilane(r->Some_0, i),
+            ),
+{
+    let n = clamp(n);
+    let av = vstd::slice::slice_subrange(a.vals, 0, n);
+    let ao = vstd::slice::slice_subrange(a.valid, 0, n);
+    assert(av@ =~= a.vals@ && ao@ =~= a.valid@);
+    let mut vals = [0i64; BATCH];
+    let mut valid = [false; BATCH];
+    let mut bad = false;
+    let mut k: usize = 0;
+    while k < n
+        invariant
+            k <= n,
+            n <= BATCH,
+            av@ == a.vals@,
+            ao@ == a.valid@,
+            lanes_wf(*a, n as int),
+            forall|i: int| 0 <= i < k ==> valid[i] == a.valid@[i],
+            !bad ==> forall|i: int|
+                0 <= i < k && act[i] && valid[i] ==> a.vals@[i] != i64::MIN && vals[i]
+                    == -a.vals@[i],
+        decreases n - k,
+    {
+        let y = av[k];
+        let v = ao[k];
+        if y == i64::MIN {
+            bad = bad | (act[k] & v);
+        } else {
+            vals[k] = -y;
+        }
+        valid[k] = v;
+        k = k + 1;
+    }
+    if bad {
+        None
+    } else {
+        let r = Ints { vals, valid };
+        assert forall|i: int| 0 <= i < n && act[i] implies eval_unary(UnOp::Neg, llane(*a, i))
+            == Ok(#[trigger] ilane(r, i)) by {}
+        Some(r)
+    }
 }
 
 /// A comparison of two text-or-NULL operands, lane by lane.
@@ -563,8 +941,8 @@ fn kleene(and: bool, a: &Bools, b: &Bools, n: usize) -> (r: Bools)
             decreases n - k,
         {
             let (av, ax, bv, bx) = (a.valid[k], a.vals[k] != 0, b.valid[k], b.vals[k] != 0);
-            valid[k] = (av && !ax) || (bv && !bx) || (av && bv);
-            vals[k] = if ax && bx {
+            valid[k] = (av & !ax) | (bv & !bx) | (av & bv);
+            vals[k] = if ax & bx {
                 1
             } else {
                 0
@@ -585,8 +963,8 @@ fn kleene(and: bool, a: &Bools, b: &Bools, n: usize) -> (r: Bools)
             decreases n - k,
         {
             let (av, ax, bv, bx) = (a.valid[k], a.vals[k] != 0, b.valid[k], b.vals[k] != 0);
-            valid[k] = (av && ax) || (bv && bx) || (av && bv);
-            vals[k] = if ax || bx {
+            valid[k] = (av & ax) | (bv & bx) | (av & bv);
+            vals[k] = if ax | bx {
                 1
             } else {
                 0
@@ -616,7 +994,7 @@ fn open_lanes(and: bool, a: &Bools, act: &[bool; BATCH], n: usize) -> (r: [bool;
             forall|i: int| 0 <= i < k ==> r[i] == (act[i] && blane(*a, i) != Val::Bool(!and)),
         decreases n - k,
     {
-        r[k] = act[k] && !(a.valid[k] && (a.vals[k] != 0) != and);
+        r[k] = act[k] & !(a.valid[k] & ((a.vals[k] != 0) != and));
         k = k + 1;
     }
     r
@@ -695,15 +1073,44 @@ fn nulls<'a>(v: &Vect<'a>, n: usize) -> (r: [bool; BATCH])
     r
 }
 
-/// A unary operator over the lanes; `None` if an active lane fails.
-fn vec_unary<'a>(op: UnOp, v: Vect<'a>, n: usize, act: &[bool; BATCH]) -> (r: Option<Vect<'a>>)
+/// NOT over boolean lanes.
+fn not_bools(x: &Bools, n: usize) -> (r: Bools)
     requires
         n <= BATCH,
-        vect_wf(v, n as int),
+    ensures
+        forall|i: int|
+            0 <= i < n ==> eval_unary(UnOp::Not, blane(*x, i)) == Ok(#[trigger] blane(r, i)),
+{
+    let mut vals = [0i64; BATCH];
+    let m = clamp(n);
+    let mut k: usize = 0;
+    while k < m
+        invariant
+            k <= m,
+            m == n,
+            n <= BATCH,
+            forall|i: int| 0 <= i < k ==> (vals[i] != 0) == (x.vals[i] == 0),
+        decreases m - k,
+    {
+        vals[k] = if x.vals[k] == 0 {
+            1
+        } else {
+            0
+        };
+        k = k + 1;
+    }
+    Bools { vals, valid: x.valid }
+}
+
+/// A unary operator over the lanes; `None` if an active lane fails.
+fn vec_unary<'a>(op: UnOp, v: &Vect<'a>, n: usize, act: &[bool; BATCH]) -> (r: Option<Vect<'a>>)
+    requires
+        n <= BATCH,
+        vect_wf(*v, n as int),
     ensures
         r is Some ==> vect_wf(r->Some_0, n as int),
         r is Some ==> forall|i: int|
-            0 <= i < n && act[i] ==> eval_unary(op, lane(v, i)) == Ok(
+            0 <= i < n && act[i] ==> eval_unary(op, lane(*v, i)) == Ok(
                 #[trigger] lane(r->Some_0, i),
             ),
 {
@@ -713,7 +1120,7 @@ fn vec_unary<'a>(op: UnOp, v: Vect<'a>, n: usize, act: &[bool; BATCH]) -> (r: Op
                 UnOp::IsNull => true,
                 _ => false,
             };
-            let nl = nulls(&v, n);
+            let nl = nulls(v, n);
             let mut vals = [0i64; BATCH];
             let m = clamp(n);
             let mut k: usize = 0;
@@ -736,68 +1143,52 @@ fn vec_unary<'a>(op: UnOp, v: Vect<'a>, n: usize, act: &[bool; BATCH]) -> (r: Op
             Some(Vect::Bools(r))
         },
         UnOp::Neg => {
-            if all_null(&v) {
+            if all_null(v) {
                 return Some(Vect::Null);
             }
-            let x = ints(v, n)?;
-            let mut vals = [0i64; BATCH];
-            let mut bad = false;
-            let m = clamp(n);
-            let mut k: usize = 0;
-            while k < m
-                invariant
-                    k <= m,
-                    m == n,
-                    n <= BATCH,
-                    !bad ==> forall|i: int|
-                        0 <= i < k && act[i] && x.valid[i] ==> x.vals[i] != i64::MIN && vals[i]
-                            == -x.vals[i],
-                decreases m - k,
-            {
-                let y = x.vals[k];
-                if y == i64::MIN {
-                    bad = bad || (act[k] && x.valid[k]);
-                } else {
-                    vals[k] = -y;
-                }
-                k = k + 1;
-            }
-            if bad {
-                return None;
-            }
-            let r = Ints { vals, valid: x.valid };
-            assert forall|i: int| 0 <= i < n && act[i] implies eval_unary(op, lane(v, i)) == Ok(
+            let x = int_opd(v, n)?;
+            let r = match x {
+                IntOpd::Lanes(l) => neg_lanes(&l, act, n)?,
+                IntOpd::Scalar(k) => {
+                    if k == i64::MIN {
+                        return None;
+                    }
+                    Ints { vals: [-k; BATCH], valid: [true; BATCH] }
+                },
+            };
+            assert forall|i: int| 0 <= i < n && act[i] implies eval_unary(op, lane(*v, i)) == Ok(
                 #[trigger] lane(Vect::Ints(r), i),
             ) by {
-                assert(ilane(x, i) == lane(v, i));
+                assert(opd_lane(x, i) == lane(*v, i));
             }
             Some(Vect::Ints(r))
         },
         UnOp::Not => {
-            let x = bools(v)?;
-            let mut vals = [0i64; BATCH];
-            let m = clamp(n);
-            let mut k: usize = 0;
-            while k < m
-                invariant
-                    k <= m,
-                    m == n,
-                    n <= BATCH,
-                    forall|i: int| 0 <= i < k ==> (vals[i] != 0) == (x.vals[i] == 0),
-                decreases m - k,
-            {
-                vals[k] = if x.vals[k] == 0 {
-                    1
-                } else {
-                    0
-                };
-                k = k + 1;
-            }
-            let r = Bools { vals, valid: x.valid };
-            assert forall|i: int| 0 <= i < n && act[i] implies eval_unary(op, lane(v, i)) == Ok(
+            let r = match bools_ref(v) {
+                Some(x) => {
+                    let r = not_bools(x, n);
+                    assert forall|i: int| 0 <= i < n implies eval_unary(op, lane(*v, i)) == Ok(
+                        #[trigger] blane(r, i),
+                    ) by {
+                        assert(blane(*x, i) == lane(*v, i));
+                    }
+                    r
+                },
+                None => {
+                    let x = bools(v)?;
+                    let r = not_bools(&x, n);
+                    assert forall|i: int| 0 <= i < n implies eval_unary(op, lane(*v, i)) == Ok(
+                        #[trigger] blane(r, i),
+                    ) by {
+                        assert(blane(x, i) == lane(*v, i));
+                    }
+                    r
+                },
+            };
+            assert forall|i: int| 0 <= i < n && act[i] implies eval_unary(op, lane(*v, i)) == Ok(
                 #[trigger] lane(Vect::Bools(r), i),
             ) by {
-                assert(blane(x, i) == lane(v, i));
+                assert(eval_unary(op, lane(*v, i)) == Ok(blane(r, i)));
             }
             Some(Vect::Bools(r))
         },
@@ -806,58 +1197,58 @@ fn vec_unary<'a>(op: UnOp, v: Vect<'a>, n: usize, act: &[bool; BATCH]) -> (r: Op
 
 /// A strict binary operator over the lanes; `None` if an active lane fails
 /// or the operator or operand types have no kernel.
-fn vec_strict<'a>(op: BinOp, va: Vect<'a>, vb: Vect<'a>, n: usize, act: &[bool; BATCH]) -> (r:
+fn vec_strict<'a>(op: BinOp, va: &Vect<'a>, vb: &Vect<'a>, n: usize, act: &[bool; BATCH]) -> (r:
     Option<Vect<'a>>)
     requires
         n <= BATCH,
-        vect_wf(va, n as int),
-        vect_wf(vb, n as int),
+        vect_wf(*va, n as int),
+        vect_wf(*vb, n as int),
     ensures
         r is Some ==> vect_wf(r->Some_0, n as int),
         r is Some ==> forall|i: int|
-            0 <= i < n && act[i] ==> eval_binary(op, lane(va, i), lane(vb, i)) == Ok(
+            0 <= i < n && act[i] ==> eval_binary(op, lane(*va, i), lane(*vb, i)) == Ok(
                 #[trigger] lane(r->Some_0, i),
             ),
 {
-    if all_null(&va) || all_null(&vb) {
+    if all_null(va) || all_null(vb) {
         return Some(Vect::Null);
     }
     if is_arith_exec(op) {
-        let xa = ints(va, n)?;
-        let xb = ints(vb, n)?;
-        let r = arith_ints(op, &xa, &xb, act, n)?;
+        let xa = int_opd(va, n)?;
+        let xb = int_opd(vb, n)?;
+        let r = arith_opd(op, &xa, &xb, act, n)?;
         assert forall|i: int| 0 <= i < n && act[i] implies eval_binary(
             op,
-            lane(va, i),
-            lane(vb, i),
+            lane(*va, i),
+            lane(*vb, i),
         ) == Ok(#[trigger] lane(Vect::Ints(r), i)) by {
-            assert(ilane(xa, i) == lane(va, i));
-            assert(ilane(xb, i) == lane(vb, i));
+            assert(opd_lane(xa, i) == lane(*va, i));
+            assert(opd_lane(xb, i) == lane(*vb, i));
             assert(ilane(r, i) == lane(Vect::Ints(r), i));
         }
         Some(Vect::Ints(r))
     } else if is_cmp_exec(op) {
-        if is_texty(&va) && is_texty(&vb) {
-            let r = cmp_texts(op, &va, &vb, n);
+        if is_texty(va) && is_texty(vb) {
+            let r = cmp_texts(op, va, vb, n);
             assert forall|i: int| 0 <= i < n && act[i] implies eval_binary(
                 op,
-                lane(va, i),
-                lane(vb, i),
+                lane(*va, i),
+                lane(*vb, i),
             ) == Ok(#[trigger] lane(Vect::Bools(r), i)) by {
                 assert(blane(r, i) == lane(Vect::Bools(r), i));
             }
             Some(Vect::Bools(r))
         } else {
-            let xa = ints(va, n)?;
-            let xb = ints(vb, n)?;
-            let r = cmp_ints(op, &xa, &xb, n);
+            let xa = int_opd(va, n)?;
+            let xb = int_opd(vb, n)?;
+            let r = cmp_opd(op, &xa, &xb, n);
             assert forall|i: int| 0 <= i < n && act[i] implies eval_binary(
                 op,
-                lane(va, i),
-                lane(vb, i),
+                lane(*va, i),
+                lane(*vb, i),
             ) == Ok(#[trigger] lane(Vect::Bools(r), i)) by {
-                assert(ilane(xa, i) == lane(va, i));
-                assert(ilane(xb, i) == lane(vb, i));
+                assert(opd_lane(xa, i) == lane(*va, i));
+                assert(opd_lane(xb, i) == lane(*vb, i));
                 assert(blane(r, i) == lane(Vect::Bools(r), i));
             }
             Some(Vect::Bools(r))
@@ -902,7 +1293,7 @@ pub fn vec_eval<'a>(e: &'a Expr, b: &Batch<'a>, act: &[bool; BATCH], depth: u32)
         Expr::Lit(v) => Some(Vect::Lit(v)),
         Expr::Unary(op, a) => {
             let va = vec_eval(a, b, act, depth - 1)?;
-            let r = vec_unary(*op, va, b.n, act)?;
+            let r = vec_unary(*op, &va, b.n, act)?;
             assert forall|i: int| 0 <= i < b.n && act[i] implies #[trigger] eval(*e, b.row(i)) == Ok(
                 lane(r, i),
             ) by {
@@ -912,27 +1303,29 @@ pub fn vec_eval<'a>(e: &'a Expr, b: &Batch<'a>, act: &[bool; BATCH], depth: u32)
         },
         Expr::Binary(op, x, y) => match op {
             BinOp::And | BinOp::Or => {
+                // Boolean operands are borrowed; a literal operand runs per
+                // row.
                 let and = match op {
                     BinOp::And => true,
                     _ => false,
                 };
                 let va = vec_eval(x, b, act, depth - 1)?;
-                let fa = bools(va)?;
-                let act2 = open_lanes(and, &fa, act, b.n);
+                let fa = bools_ref(&va)?;
+                let act2 = open_lanes(and, fa, act, b.n);
                 let vb = vec_eval(y, b, &act2, depth - 1)?;
-                let fb = bools(vb)?;
-                let k = kleene(and, &fa, &fb, b.n);
+                let fb = bools_ref(&vb)?;
+                let k = kleene(and, fa, fb, b.n);
                 let r = Vect::Bools(k);
                 assert forall|i: int| 0 <= i < b.n && act[i] implies #[trigger] eval(
                     *e,
                     b.row(i),
                 ) == Ok(lane(r, i)) by {
                     assert(eval(**x, b.row(i)) == Ok(lane(va, i)));
-                    assert(blane(fa, i) == lane(va, i));
+                    assert(blane(*fa, i) == lane(va, i));
                     assert(blane(k, i) == lane(r, i));
                     if act2[i] {
                         assert(eval(**y, b.row(i)) == Ok(lane(vb, i)));
-                        assert(blane(fb, i) == lane(vb, i));
+                        assert(blane(*fb, i) == lane(vb, i));
                     }
                 }
                 Some(r)
@@ -940,7 +1333,7 @@ pub fn vec_eval<'a>(e: &'a Expr, b: &Batch<'a>, act: &[bool; BATCH], depth: u32)
             _ => {
                 let va = vec_eval(x, b, act, depth - 1)?;
                 let vb = vec_eval(y, b, act, depth - 1)?;
-                let r = vec_strict(*op, va, vb, b.n, act)?;
+                let r = vec_strict(*op, &va, &vb, b.n, act)?;
                 assert forall|i: int| 0 <= i < b.n && act[i] implies #[trigger] eval(
                     *e,
                     b.row(i),
@@ -954,6 +1347,29 @@ pub fn vec_eval<'a>(e: &'a Expr, b: &Batch<'a>, act: &[bool; BATCH], depth: u32)
     }
 }
 
+/// Whether each lane of `f` is TRUE.
+fn true_lanes(f: &Bools, n: usize) -> (r: [bool; BATCH])
+    requires
+        n <= BATCH,
+    ensures
+        forall|i: int| 0 <= i < n ==> #[trigger] r[i] == (f.valid[i] && f.vals[i] != 0),
+{
+    let mut keep = [false; BATCH];
+    let n = clamp(n);
+    let mut k: usize = 0;
+    while k < n
+        invariant
+            k <= n,
+            n <= BATCH,
+            forall|i: int| 0 <= i < k ==> keep[i] == (f.valid[i] && f.vals[i] != 0),
+        decreases n - k,
+    {
+        keep[k] = f.valid[k] & (f.vals[k] != 0);
+        k = k + 1;
+    }
+    keep
+}
+
 /// The WHERE predicate over all lanes of `b`: `keep[i]` is whether row `i`
 /// passes. `None` sends the batch to the per-row path.
 pub fn vec_keep<'a>(pred: &'a Expr, b: &Batch<'a>) -> (r: Option<[bool; BATCH]>)
@@ -965,28 +1381,31 @@ pub fn vec_keep<'a>(pred: &'a Expr, b: &Batch<'a>) -> (r: Option<[bool; BATCH]>)
 {
     let all = [true; BATCH];
     let v = vec_eval(pred, b, &all, VEC_DEPTH)?;
-    let f = bools(v)?;
-    let mut keep = [false; BATCH];
-    let n = clamp(b.n);
-    let mut k: usize = 0;
-    while k < n
-        invariant
-            k <= n,
-            n <= BATCH,
-            forall|i: int| 0 <= i < k ==> keep[i] == (f.valid[i] && f.vals[i] != 0),
-        decreases n - k,
-    {
-        keep[k] = f.valid[k] && f.vals[k] != 0;
-        k = k + 1;
+    match bools_ref(&v) {
+        Some(f) => {
+            let keep = true_lanes(f, b.n);
+            assert forall|i: int| 0 <= i < b.n implies pred_holds(Some(*pred), b.row(i)) == Ok(
+                #[trigger] keep[i],
+            ) by {
+                assert(all[i]);
+                assert(eval(*pred, b.row(i)) == Ok(lane(v, i)));
+                assert(blane(*f, i) == lane(v, i));
+            }
+            Some(keep)
+        },
+        None => {
+            let f = bools(&v)?;
+            let keep = true_lanes(&f, b.n);
+            assert forall|i: int| 0 <= i < b.n implies pred_holds(Some(*pred), b.row(i)) == Ok(
+                #[trigger] keep[i],
+            ) by {
+                assert(all[i]);
+                assert(eval(*pred, b.row(i)) == Ok(lane(v, i)));
+                assert(blane(f, i) == lane(v, i));
+            }
+            Some(keep)
+        },
     }
-    assert forall|i: int| 0 <= i < b.n implies pred_holds(Some(*pred), b.row(i)) == Ok(
-        #[trigger] keep[i],
-    ) by {
-        assert(all[i]);
-        assert(eval(*pred, b.row(i)) == Ok(lane(v, i)));
-        assert(blane(f, i) == lane(v, i));
-    }
-    Some(keep)
 }
 
 /// Each expression of `args` over the active lanes of `b`, into `out`.
