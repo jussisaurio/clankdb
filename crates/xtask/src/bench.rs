@@ -25,10 +25,18 @@
 //! untrusted: it stays in `target/clickbench/`, the bench only parses it,
 //! and nothing in that directory is run.
 //!
+//! A workload that ClankDB cannot run is a row of the table too, marked
+//! unsupported: one for each row that a `missing` line of
+//! `checks/capabilities.txt` names (`unsupported`). The ClickBench rows
+//! there must name exactly the queries that `results.json` records as
+//! unsupported (`unsupported_errors`).
+//!
 //! `cargo xtask lint` renders the table from `results.json` and checks
 //! that DESIGN.md holds it unchanged (`lint`).
+use crate::capabilities::{self, Line, Status};
 use crate::Cx;
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -44,6 +52,8 @@ const MIN_RUNS: usize = 3;
 const MIN_PHASE_SECONDS: f64 = 5.0;
 /// The engines, by their names in the results.
 const ENGINES: [&str; 3] = ["clank", "sqlite", "duckdb"];
+/// ClankDB's cell on a row it cannot run.
+const UNSUPPORTED: &str = "unsupported";
 
 /// The value of `--name` in `args`.
 fn opt<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
@@ -290,7 +300,9 @@ fn read_json(path: &Path) -> Result<Value, String> {
 fn write_table(cx: &mut Cx) {
     let path = cx.root.join("DESIGN.md");
     let design = std::fs::read_to_string(&path).expect("read DESIGN.md");
-    match results(&cx.root).and_then(|r| splice(&design, &table(&r))) {
+    // The capabilities rule reports what is wrong with the list.
+    let (caps, _) = capabilities::read(&cx.root);
+    match results(&cx.root).and_then(|r| splice(&design, &table(&r, &caps))) {
         Ok(text) => {
             std::fs::write(&path, text).expect("write DESIGN.md");
             eprintln!("xtask: wrote the DESIGN.md table from {RESULTS}");
@@ -300,17 +312,89 @@ fn write_table(cx: &mut Cx) {
 }
 
 /// The lint rule: DESIGN.md's benchmark table is the one `results.json`
-/// gives.
+/// and `checks/capabilities.txt` give, and the two agree on the ClickBench
+/// queries that ClankDB cannot run.
 pub fn lint(cx: &mut Cx) {
     let design = std::fs::read_to_string(cx.root.join("DESIGN.md")).unwrap_or_default();
-    match results(&cx.root).and_then(|r| splice(&design, &table(&r))) {
+    let (caps, _) = capabilities::read(&cx.root);
+    let r = match results(&cx.root) {
+        Ok(r) => r,
+        Err(e) => return cx.fail(format!("bench: {e}")),
+    };
+    for e in unsupported_errors(&r, &caps) {
+        cx.fail(format!("bench: {e}"));
+    }
+    match splice(&design, &table(&r, &caps)) {
         Ok(text) if text == design => {},
         Ok(_) => cx.fail(format!(
-            "bench: the DESIGN.md benchmark table differs from {RESULTS}; \
+            "bench: the DESIGN.md benchmark table differs from {RESULTS} and checks/capabilities.txt; \
              `cargo xtask bench --table` writes it again"
         )),
         Err(e) => cx.fail(format!("bench: {e}")),
     }
+}
+
+/// Where the ClickBench queries that `results.json` records as unsupported
+/// and those that the rows of `checks/capabilities.txt` name differ.
+fn unsupported_errors(r: &Value, caps: &[Line]) -> Vec<String> {
+    let Some(per) = r["clickbench"]["per_query"].as_array() else { return Vec::new() };
+    let recorded: BTreeSet<u64> = per
+        .iter()
+        .filter(|q| q["clank_result"].as_str().is_some_and(|s| s.starts_with(UNSUPPORTED)))
+        .filter_map(|q| q["q"].as_u64())
+        .collect();
+    let named: BTreeSet<u64> =
+        missing_rows(caps).filter_map(|(_, row)| capabilities::clickbench(row)?.ok()).flatten().collect();
+    let mut errs = Vec::new();
+    for q in recorded.difference(&named) {
+        errs.push(format!(
+            "{RESULTS} records ClickBench Q{q} as unsupported, and no row of a `missing` line in \
+             checks/capabilities.txt names it; name it in the row of each capability it needs"
+        ));
+    }
+    for q in named.difference(&recorded) {
+        errs.push(format!(
+            "checks/capabilities.txt names ClickBench Q{q} in an unsupported row, and {RESULTS} \
+             records that ClankDB runs it; take it out of the row (and make the line `test NAME` if the \
+             capability is there)"
+        ));
+    }
+    errs
+}
+
+/// The rows that the `missing` lines name, with their line.
+fn missing_rows(caps: &[Line]) -> impl Iterator<Item = (&Line, &String)> {
+    caps.iter().filter(|l| matches!(l.status, Status::Missing(_))).flat_map(|l| l.rows.iter().map(move |r| (l, r)))
+}
+
+/// The rows marked unsupported: one for each row of a `missing` line of
+/// `checks/capabilities.txt`, labeled with the capability it needs. On a
+/// ClickBench row, SQLite's and DuckDB's values are the sums of their
+/// times on its queries.
+fn unsupported(r: &Value, caps: &[Line]) -> Vec<Row> {
+    let per = r["clickbench"]["per_query"].as_array();
+    missing_rows(caps)
+        .map(|(l, row)| {
+            let (unit, vals) = match capabilities::clickbench(row) {
+                Some(Ok(qs)) => {
+                    let sum = |k: &str| {
+                        let ms: Option<f64> =
+                            qs.iter().map(|q| per?.iter().find(|p| p["q"].as_u64() == Some(*q))?[k].as_f64()).sum();
+                        ms.map_or_else(|| "-".into(), num)
+                    };
+                    ("ms", [UNSUPPORTED.into(), sum("sqlite_ms"), sum("duckdb_ms")])
+                },
+                _ => ("-", [UNSUPPORTED.into(), "-".into(), "-".into()]),
+            };
+            Row {
+                label: format!("{row} (needs {})", l.name),
+                unit: unit.into(),
+                vals,
+                vs: [None, None],
+                unsupported: true,
+            }
+        })
+        .collect()
 }
 
 fn results(root: &Path) -> Result<Value, String> {
@@ -441,6 +525,8 @@ struct Row {
     unit: String,
     vals: [String; 3],
     vs: [Option<f64>; 2],
+    /// ClankDB cannot run the workload.
+    unsupported: bool,
 }
 
 impl Row {
@@ -454,9 +540,9 @@ fn opt_ratio(r: Option<f64>) -> String {
     r.map_or_else(|| "-".into(), ratio)
 }
 
-/// The sentence under the table: on how many rows ClankDB is ahead of the
-/// faster of SQLite and DuckDB, and the rows where it is behind, worst
-/// first.
+/// The sentences under the table: on how many rows ClankDB is ahead of the
+/// faster of SQLite and DuckDB, the rows where it is behind, worst first,
+/// and the rows it cannot run.
 fn summary(rows: &[Row]) -> String {
     let rated: Vec<(&Row, f64)> = rows.iter().filter_map(|r| Some((r, r.best()?))).collect();
     let even = |b: f64| ratio(b) == ratio(1.0);
@@ -466,23 +552,33 @@ fn summary(rows: &[Row]) -> String {
     let level = rated.len() - ahead - behind.len();
     let mut t = format!(
         "`vs best` is ClankDB against the faster of SQLite and DuckDB on the row. \
-         ClankDB is ahead of it on {ahead} of {} rows",
+         ClankDB is ahead of it on {ahead} of the {} rows it runs",
         rated.len()
     );
     if level > 0 {
         t.push_str(&format!(", even on {level}"));
     }
     if behind.is_empty() {
-        t.push_str(".\n");
+        t.push('.');
     } else {
         let list: Vec<String> = behind.iter().map(|(r, b)| format!("{} ({})", r.label, ratio(*b))).collect();
-        t.push_str(&format!(", and behind on {}: {}.\n", behind.len(), list.join("; ")));
+        t.push_str(&format!(", and behind on {}: {}.", behind.len(), list.join("; ")));
     }
+    let unsupported = rows.iter().filter(|r| r.unsupported).count();
+    if unsupported > 0 {
+        t.push_str(&format!(
+            " ClankDB cannot run the workloads of the {unsupported} rows marked {UNSUPPORTED}; each names the \
+             capability it needs, a `missing` line of `checks/capabilities.txt`. On such a ClickBench row, \
+             SQLite's and DuckDB's values are the sums of their times on its queries, and a query that needs \
+             several capabilities is in the row of each."
+        ));
+    }
+    t.push('\n');
     t
 }
 
-/// The DESIGN.md block for the results `r`.
-pub fn table(r: &Value) -> String {
+/// The DESIGN.md block for the results `r` and the capabilities `caps`.
+fn table(r: &Value, caps: &[Line]) -> String {
     let s = |v: &Value| v.as_str().unwrap_or("?").to_string();
     let set = &r["settings"];
     let runs = r["runs"].as_u64().unwrap_or(1);
@@ -522,6 +618,7 @@ pub fn table(r: &Value) -> String {
             unit: s(&w["unit"]),
             vals: ENGINES.map(|e| cell(&w[e])),
             vs: [w["vs_sqlite"].as_f64(), w["vs_duckdb"].as_f64()],
+            unsupported: false,
         })
         .collect();
     let cb = &r["clickbench"];
@@ -549,12 +646,14 @@ pub fn table(r: &Value) -> String {
             unit: "s".into(),
             vals: ENGINES.map(|e| load(e).map_or_else(|| "-".into(), num)),
             vs: [vs(load("sqlite")), vs(load("duckdb"))],
+            unsupported: false,
         });
         rows.push(Row {
             label: format!("ClickBench, sum of the {} queries all three run", ok.len()),
             unit: "ms".into(),
             vals: [num(cl), num(sq), num(du)],
             vs: [Some(sq / cl), Some(du / cl)],
+            unsupported: false,
         });
         click = format!(
             "\nClickBench: ClankDB runs {} of {} queries, each with the same result as SQLite's \
@@ -568,6 +667,7 @@ pub fn table(r: &Value) -> String {
             ratio(geo("duckdb_ms")),
         );
     }
+    rows.extend(unsupported(r, caps));
     t.push_str("| workload | unit | ClankDB | SQLite | DuckDB | vs SQLite | vs DuckDB | vs best |\n");
     t.push_str("|---|---|---|---|---|---|---|---|\n");
     for row in &rows {
@@ -673,6 +773,7 @@ mod tests {
             unit: String::new(),
             vals: Default::default(),
             vs,
+            unsupported: false,
         };
         let rows = [
             row("a", [Some(9.0), Some(0.5)]),
@@ -684,7 +785,74 @@ mod tests {
         assert_eq!(
             summary(&rows),
             "`vs best` is ClankDB against the faster of SQLite and DuckDB on the row. \
-             ClankDB is ahead of it on 1 of 4 rows, even on 1, and behind on 2: c (0.040×); a (0.50×).\n"
+             ClankDB is ahead of it on 1 of the 4 rows it runs, even on 1, and behind on 2: c (0.040×); a (0.50×).\n"
         );
+    }
+
+    fn caps(text: &str) -> Vec<Line> {
+        let (lines, errs) = capabilities::parse(text);
+        assert!(errs.is_empty(), "{errs:?}");
+        lines
+    }
+
+    #[test]
+    fn a_workload_that_clank_cannot_run_is_a_row_marked_unsupported() {
+        let r = serde_json::json!({
+            "settings": {"rows": 10}, "versions": {"clank": "0.1.0 (abc)"},
+            "workloads": [{"name": "w", "label": "W", "unit": "ms", "clank": 2.0, "sqlite": 4.0, "duckdb": 1.0,
+                           "vs_sqlite": 2.0, "vs_duckdb": 0.5}],
+            "clickbench": {"rows": 5, "queries": 43, "supported": 1,
+                           "load_s": {"clank": 1.0, "sqlite": 1.0, "duckdb": 1.0},
+                           "per_query": [
+                               {"q": 1, "clank_result": "exact", "clank_ms": 1.0, "sqlite_ms": 2.0, "duckdb_ms": 0.5},
+                               {"q": 2, "clank_result": "unsupported: AVG", "clank_ms": null, "sqlite_ms": 3.0,
+                                "duckdb_ms": 1.5},
+                               {"q": 3, "clank_result": "unsupported: LIKE", "clank_ms": null, "sqlite_ms": 4.0,
+                                "duckdb_ms": null}]},
+        });
+        let list = "a | test t\n\
+                    b | missing x | ClickBench Q2, Q3; a lookup\n\
+                    c | missing y | ClickBench Q2\n";
+        let t = table(&r, &caps(list));
+        for want in [
+            "| W | ms | 2.00 | 4.00 | 1.00 | 2.00× | 0.50× | 0.50× |\n",
+            "| ClickBench Q2, Q3 (needs b) | ms | unsupported | 7.00 | - | - | - | - |\n",
+            "| a lookup (needs b) | - | unsupported | - | - | - | - | - |\n",
+            "| ClickBench Q2 (needs c) | ms | unsupported | 3.00 | 1.50 | - | - | - |\n",
+            "ClankDB is ahead of it on 0 of the 3 rows it runs, even on 1, and behind on 2: W (0.50×); \
+             ClickBench, sum of the 1 queries all three run (0.50×). \
+             ClankDB cannot run the workloads of the 3 rows marked unsupported;",
+        ] {
+            assert!(t.contains(want), "no `{want}` in:\n{t}");
+        }
+        // The unsupported rows come last, in the order of the list.
+        let last: Vec<&str> = t.lines().filter(|l| l.starts_with("| ")).skip(4).collect();
+        assert!(last.len() == 3 && last[0].contains("Q2, Q3") && last[2].contains("(needs c)"), "{last:?}");
+        assert_eq!(unsupported_errors(&r, &caps(list)), Vec::<String>::new());
+        // The rows name exactly the queries that the results record as
+        // unsupported.
+        let e = unsupported_errors(&r, &caps("b | missing x | ClickBench Q1, Q2\n"));
+        assert_eq!(e.len(), 2, "{e:?}");
+        assert!(e[0].contains("records ClickBench Q3 as unsupported, and no row"), "{e:?}");
+        assert!(e[1].contains("names ClickBench Q1 in an unsupported row"), "{e:?}");
+        // A `test` line names no rows, and no row comes from one.
+        assert!(!table(&r, &caps("a | test t\n")).contains("unsupported |"));
+    }
+
+    #[test]
+    fn the_committed_results_render_with_the_capabilities() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let r = results(&root).expect("the committed results");
+        let (caps, errs) = capabilities::read(&root);
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(unsupported_errors(&r, &caps), Vec::<String>::new());
+        let t = table(&r, &caps);
+        let rows: Vec<(&Line, &String)> = missing_rows(&caps).collect();
+        assert!(rows.iter().any(|(_, row)| row.contains("TPC-H, the 14 of its 22 queries")));
+        for (l, row) in rows {
+            let want = format!("| {row} (needs {}) | ", l.name);
+            let line = t.lines().find(|x| x.starts_with(&want)).unwrap_or_else(|| panic!("no row `{want}`"));
+            assert!(line.contains(" | unsupported | "), "{line}");
+        }
     }
 }

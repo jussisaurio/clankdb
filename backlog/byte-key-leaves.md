@@ -19,7 +19,10 @@ and a run of a leaf copies as one slice of the buffer. A key leaves the
 leaf as a borrowed slice; only a key that is kept (in a read set, or as
 the result of an index lookup) is copied.
 
+The cost of byte keys on tables keyed by one INTEGER (load, reopen,
+range, ycsb_a and ycsb_b) is `backlog/word-keys-cost.md`.
+
 Area: storage
-Done when: the perf gate's `tpcc` makes at most 10% more allocations
-than with word keys (113,334) and at most twice the instructions
-(68,906,034).
+Done when: the perf gate's `tpcc` counts at most 1.25 times the
+instructions with word keys (68,906,034, so at most 86,132,542) and at
+most 10% more allocations (113,334, so at most 124,667).

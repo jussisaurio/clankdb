@@ -710,7 +710,7 @@ proof fn lemma_grp_step_merge_all(cs: Seq<AggCall>, a: Seq<CallAbs>, b: Seq<Call
 // Lemmas: tables
 // ===================================================================
 
-proof fn lemma_tbl_init_wf(q: GroupQ)
+pub(crate) proof fn lemma_tbl_init_wf(q: GroupQ)
     ensures
         tbl_wf(q, tbl_init(q), 0),
 {
@@ -776,7 +776,7 @@ proof fn lemma_tbl_row_wf(q: GroupQ, t: TblAbs, row: Seq<Val>, m: int)
     }
 }
 
-proof fn lemma_tbl_rows_wf(q: GroupQ, t: TblAbs, rows: Seq<Seq<Val>>, m: int)
+pub(crate) proof fn lemma_tbl_rows_wf(q: GroupQ, t: TblAbs, rows: Seq<Seq<Val>>, m: int)
     requires
         tbl_wf(q, t, m),
         0 <= m,
@@ -1363,7 +1363,8 @@ impl KeyIndex {
     }
 
     /// The position of `key`, if present. One bucket walk; a full compare
-    /// only on an equal hash.
+    /// only on an equal hash. Inlined: the lane loops call it per lane.
+    #[inline(always)]
     fn find<R: RowView>(&self, key: &R, h: u64) -> (r: Option<usize>)
         requires
             self.wf(),
@@ -2447,9 +2448,60 @@ fn dmap_set(dmap: &mut Vec<usize>, slot: usize, gi: usize, Ghost(keys): Ghost<Se
     }
 }
 
-/// `tbl_row_exec` on lane `i` of the argument batch `vs`, once WHERE has
-/// kept the row. A small integer key finds its group through `dmap`.
-fn tbl_lane_exec<'a>(
+/// `tbl_row_exec` without GROUP BY on lane `i` of the argument batch `vs`,
+/// once WHERE has kept the row: the one group, without a lookup.
+#[inline(always)]
+fn tbl_lane_one<'a>(
+    plan: &GroupAgg,
+    t: &mut GroupTable,
+    vs: &Vec<Vect<'a>>,
+    i: usize,
+    Ghost(n): Ghost<usize>,
+    Ghost(a0): Ghost<TblAbs>,
+) -> (r: Result<(), EvalError>)
+    requires
+        plan.wf(),
+        plan.nkeys == 0,
+        tbl_rep(plan.q(), *old(t), a0, 0),
+        vs@.len() == plan.args@.len(),
+        i < n <= BATCH,
+        forall|k: int| 0 <= k < vs@.len() ==> vect_wf(#[trigger] vs@[k], n as int),
+    ensures
+        match tbl_vals(plan.q(), a0, lane_row(vs@, i as int)) {
+            Ok(a1) => r is Ok && tbl_rep(plan.q(), *final(t), a1, 0) && a1.keys == a0.keys,
+            Err(e) => r == Err::<(), EvalError>(e),
+        },
+{
+    let ghost cs = plan.calls@;
+    let ghost vrow = lane_row(vs@, i as int);
+    let ghost key = vrow.take(plan.nkeys as int);
+    proof {
+        assert forall|c: int| 0 <= c < cs.len() implies call_wf(#[trigger] cs[c], vs@.len() as int) by {
+            assert(call_wf(plan.calls@[c], plan.args@.len() as int));
+        }
+        assert(key =~= Seq::<Val>::empty());
+        assert(a0.keys[0] == key);
+        assert(a0.keys.contains(key));
+    }
+    let ghost g0 = a0.grp[key];
+    grp_step_lanes(&plan.calls, &mut t.one, vs, i, Ghost(n), Ghost(g0), Ghost(0))?;
+    proof {
+        let g1 = grp_step(cs, g0, vrow, cs.len() as int)->Ok_0;
+        let a1 = TblAbs { keys: push_key(a0.keys, key), grp: a0.grp.insert(key, g1) };
+        assert(a1.keys == a0.keys);
+        assert forall|k: Seq<Val>| #[trigger] a1.grp.dom().contains(k) <==> a1.keys.contains(k) by {
+            assert(a0.grp.dom().contains(k) <==> a0.keys.contains(k));
+        }
+    }
+    Ok(())
+}
+
+/// `tbl_row_exec` with GROUP BY on lane `i` of the argument batch `vs`,
+/// once WHERE has kept the row. With `SMALL`, a one-column key that is a
+/// small integer finds its group through `dmap`, and the hash path is out
+/// of line.
+#[inline(always)]
+fn tbl_lane_exec<'a, const SMALL: bool>(
     plan: &GroupAgg,
     t: &mut GroupTable,
     vs: &Vec<Vect<'a>>,
@@ -2460,6 +2512,7 @@ fn tbl_lane_exec<'a>(
 ) -> (r: Result<(), EvalError>)
     requires
         plan.wf(),
+        plan.nkeys > 0,
         tbl_rep(plan.q(), *old(t), a0, 0),
         vs@.len() == plan.args@.len(),
         i < n <= BATCH,
@@ -2479,28 +2532,9 @@ fn tbl_lane_exec<'a>(
             assert(call_wf(plan.calls@[c], plan.args@.len() as int));
         }
     }
-    if plan.nkeys == 0 {
-        // The one group, without a lookup.
-        proof {
-            assert(key =~= Seq::<Val>::empty());
-            assert(a0.keys[0] == key);
-            assert(a0.keys.contains(key));
-        }
-        let ghost g0 = a0.grp[key];
-        grp_step_lanes(&plan.calls, &mut t.one, vs, i, Ghost(n), Ghost(g0), Ghost(0))?;
-        proof {
-            let g1 = grp_step(cs, g0, vrow, cs.len() as int)->Ok_0;
-            let a1 = TblAbs { keys: push_key(a0.keys, key), grp: a0.grp.insert(key, g1) };
-            assert(a1.keys == a0.keys);
-            assert forall|k: Seq<Val>| #[trigger] a1.grp.dom().contains(k) <==> a1.keys.contains(k) by {
-                assert(a0.grp.dom().contains(k) <==> a0.keys.contains(k));
-            }
-        }
-        return Ok(());
-    }
     // A one-column key that is a small non-negative integer: its slot.
     let mut slot: usize = DMAP_MAX;
-    if plan.nkeys == 1 {
+    if SMALL && plan.nkeys == 1 {
         if let ValRef::Int(x) = lane_ref(&vs[0], i, Ghost(n)) {
             if 0 <= x && x < DMAP_MAX as i64 {
                 slot = x as usize;
@@ -2515,11 +2549,53 @@ fn tbl_lane_exec<'a>(
         return Ok(());
     }
     let kr = LaneRow { vs, i, n: Ghost(n), nk: plan.nkeys };
-    assert(kr.row() == key);
-    let h = view_hash(&kr);
-    match t.idx.find(&kr, h) {
+    if SMALL {
+        tbl_lane_cold(plan, t, &kr, slot, dmap, Ghost(a0))
+    } else {
+        tbl_lane_new(plan, t, &kr, slot, dmap, Ghost(a0))
+    }
+}
+
+/// `tbl_lane_exec` past the small-key map: the key's hash, then its group
+/// (found, or new) and, for a small key, its `dmap` slot.
+#[inline(always)]
+fn tbl_lane_new<'a>(
+    plan: &GroupAgg,
+    t: &mut GroupTable,
+    kr: &LaneRow<'a, '_>,
+    slot: usize,
+    dmap: &mut Vec<usize>,
+    Ghost(a0): Ghost<TblAbs>,
+) -> (r: Result<(), EvalError>)
+    requires
+        plan.wf(),
+        plan.nkeys > 0,
+        tbl_rep(plan.q(), *old(t), a0, 0),
+        kr.wf(),
+        kr.nk == plan.nkeys,
+        kr.vs@.len() == plan.args@.len(),
+        dmap_ok(old(dmap)@, a0.keys),
+        slot < DMAP_MAX ==> kr.row() == seq![Val::Int(slot as i64)],
+    ensures
+        match tbl_vals(plan.q(), a0, lane_row(kr.vs@, kr.i as int)) {
+            Ok(a1) => r is Ok && tbl_rep(plan.q(), *final(t), a1, 0) && dmap_ok(final(dmap)@, a1.keys),
+            Err(e) => r == Err::<(), EvalError>(e),
+        },
+{
+    let vs = kr.vs;
+    let i = kr.i;
+    let ghost cs = plan.calls@;
+    let ghost vrow = lane_row(vs@, i as int);
+    let ghost key = vrow.take(plan.nkeys as int);
+    proof {
+        assert forall|c: int| 0 <= c < cs.len() implies call_wf(#[trigger] cs[c], vs@.len() as int) by {
+            assert(call_wf(plan.calls@[c], plan.args@.len() as int));
+        }
+    }
+    let h = view_hash(kr);
+    match t.idx.find(kr, h) {
         Some(gi) => {
-            tbl_lane_at(plan, t, gi, vs, i, Ghost(n), Ghost(a0))?;
+            tbl_lane_at(plan, t, gi, vs, i, kr.n, Ghost(a0))?;
             if slot < DMAP_MAX {
                 dmap_set(dmap, slot, gi, Ghost(a0.keys));
             }
@@ -2531,8 +2607,8 @@ fn tbl_lane_exec<'a>(
                 assert(!a0.grp.dom().contains(key));
             }
             let mut g = grp_new(&plan.calls, 0);
-            grp_step_lanes(&plan.calls, &mut g, vs, i, Ghost(n), Ghost(grp_init(cs)), Ghost(0))?;
-            let kv = view_vals(&kr);
+            grp_step_lanes(&plan.calls, &mut g, vs, i, kr.n, Ghost(grp_init(cs)), Ghost(0))?;
+            let kv = view_vals(kr);
             let gi = t.groups.len();
             t.idx.push(kv, h);
             t.groups.push(g);
@@ -2574,6 +2650,274 @@ fn tbl_lane_exec<'a>(
     Ok(())
 }
 
+/// `tbl_lane_new` out of line, for the loop over a one-column key, where
+/// `dmap` finds most groups: inlined there, the hash's constants were
+/// loaded on every lane.
+#[inline(never)]
+fn tbl_lane_cold<'a>(
+    plan: &GroupAgg,
+    t: &mut GroupTable,
+    kr: &LaneRow<'a, '_>,
+    slot: usize,
+    dmap: &mut Vec<usize>,
+    Ghost(a0): Ghost<TblAbs>,
+) -> (r: Result<(), EvalError>)
+    requires
+        plan.wf(),
+        plan.nkeys > 0,
+        tbl_rep(plan.q(), *old(t), a0, 0),
+        kr.wf(),
+        kr.nk == plan.nkeys,
+        kr.vs@.len() == plan.args@.len(),
+        dmap_ok(old(dmap)@, a0.keys),
+        slot < DMAP_MAX ==> kr.row() == seq![Val::Int(slot as i64)],
+    ensures
+        match tbl_vals(plan.q(), a0, lane_row(kr.vs@, kr.i as int)) {
+            Ok(a1) => r is Ok && tbl_rep(plan.q(), *final(t), a1, 0) && dmap_ok(final(dmap)@, a1.keys),
+            Err(e) => r == Err::<(), EvalError>(e),
+        },
+{
+    tbl_lane_new(plan, t, kr, slot, dmap, Ghost(a0))
+}
+
+/// The lane loop of `tbl_batch_vec` without GROUP BY: each kept lane into
+/// the one group. Out of line, so that its code is its own: beside the
+/// keyed loop, any change to that loop moved the registers of this one.
+#[inline(never)]
+fn tbl_lanes_one<'a>(
+    plan: &'a GroupAgg,
+    t: &mut GroupTable,
+    b: &Batch<'a>,
+    keep: &[bool; BATCH],
+    vs: &Vec<Vect<'a>>,
+    Ghost(a0): Ghost<TblAbs>,
+) -> (r: Result<(), EvalError>)
+    requires
+        plan.wf(),
+        plan.nkeys == 0,
+        b.wf(),
+        tbl_rep(plan.q(), *old(t), a0, 0),
+        vs@.len() == plan.args@.len(),
+        forall|k: int| 0 <= k < plan.args@.len() ==> #[trigger] holds(plan.args@[k], *b, *keep, vs@[k]),
+        forall|k: int| 0 <= k < vs@.len() ==> vect_wf(#[trigger] vs@[k], b.n as int),
+        forall|j: int| 0 <= j < b.n ==> pred_holds(plan.pred, b.row(j)) == Ok::<bool, EvalError>(#[trigger] keep[j]),
+    ensures
+        match tbl_rows_from(plan.q(), a0, batch_rows(*b)) {
+            Ok(a1) => r == Ok::<(), EvalError>(()) && tbl_rep(plan.q(), *final(t), a1, 0) && a1.keys == a0.keys,
+            Err(e) => r == Err::<(), EvalError>(e),
+        },
+{
+    let ghost q = plan.q();
+    let ghost rows = batch_rows(*b);
+    let n = clamp(b.n);
+    assert(rows.take(0) =~= Seq::<Seq<Val>>::empty());
+    let ghost mut cur = a0;
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            plan.wf(),
+            plan.nkeys == 0,
+            b.wf(),
+            n == b.n,
+            q == plan.q(),
+            rows == batch_rows(*b),
+            i <= n,
+            vs@.len() == plan.args@.len(),
+            forall|k: int| 0 <= k < plan.args@.len() ==> #[trigger] holds(plan.args@[k], *b, *keep, vs@[k]),
+            forall|k: int| 0 <= k < vs@.len() ==> vect_wf(#[trigger] vs@[k], n as int),
+            forall|j: int| 0 <= j < b.n ==> pred_holds(plan.pred, b.row(j)) == Ok::<bool, EvalError>(
+                #[trigger] keep[j],
+            ),
+            tbl_rep(q, *t, cur, 0),
+            cur.keys == a0.keys,
+            tbl_rows_from(q, a0, rows.take(i as int)) == Ok::<TblAbs, EvalError>(cur),
+        decreases n - i,
+    {
+        let ghost row = b.row(i as int);
+        proof {
+            assert(rows.take(i + 1).drop_last() =~= rows.take(i as int));
+            assert(rows.take(i + 1).last() == row);
+            assert(pred_holds(plan.pred, row) == Ok::<bool, EvalError>(keep[i as int]));
+        }
+        if keep[i] {
+            proof {
+                lemma_eval_list_lanes(plan.args@, vs@, *b, *keep, i as int);
+                assert(tbl_row(q, cur, row) == tbl_vals(q, cur, lane_row(vs@, i as int)));
+            }
+            match tbl_lane_one(plan, t, vs, i, Ghost(n), Ghost(cur)) {
+                Ok(()) => {
+                    proof {
+                        cur = tbl_row(q, cur, row)->Ok_0;
+                    }
+                },
+                Err(e) => {
+                    proof {
+                        assert(tbl_rows_from(q, a0, rows.take(i + 1)) == Err::<TblAbs, EvalError>(e));
+                        assert(rows.take(i + 1) + rows.skip(i + 1) =~= rows);
+                        lemma_tbl_rows_concat(q, a0, rows.take(i + 1), rows.skip(i + 1));
+                    }
+                    return Err(e);
+                },
+            }
+        } else {
+            assert(tbl_row(q, cur, row) == Ok::<TblAbs, EvalError>(cur));
+        }
+        i += 1;
+    }
+    assert(rows.take(n as int) =~= rows);
+    Ok(())
+}
+
+/// The lane loop of `tbl_batch_vec` with GROUP BY: each kept lane into its
+/// group. Each value of `SMALL` has its own copy out of line
+/// (`tbl_lanes_small`, `tbl_lanes_keyed`), as `tbl_lanes_one` is.
+#[inline(always)]
+fn tbl_lanes_in<'a, const SMALL: bool>(
+    plan: &'a GroupAgg,
+    t: &mut GroupTable,
+    b: &Batch<'a>,
+    keep: &[bool; BATCH],
+    vs: &Vec<Vect<'a>>,
+    dmap: &mut Vec<usize>,
+    Ghost(a0): Ghost<TblAbs>,
+) -> (r: Result<(), EvalError>)
+    requires
+        plan.wf(),
+        plan.nkeys > 0,
+        b.wf(),
+        tbl_rep(plan.q(), *old(t), a0, 0),
+        dmap_ok(old(dmap)@, a0.keys),
+        vs@.len() == plan.args@.len(),
+        forall|k: int| 0 <= k < plan.args@.len() ==> #[trigger] holds(plan.args@[k], *b, *keep, vs@[k]),
+        forall|k: int| 0 <= k < vs@.len() ==> vect_wf(#[trigger] vs@[k], b.n as int),
+        forall|j: int| 0 <= j < b.n ==> pred_holds(plan.pred, b.row(j)) == Ok::<bool, EvalError>(#[trigger] keep[j]),
+    ensures
+        match tbl_rows_from(plan.q(), a0, batch_rows(*b)) {
+            Ok(a1) => r == Ok::<(), EvalError>(()) && tbl_rep(plan.q(), *final(t), a1, 0) && dmap_ok(final(dmap)@, a1.keys),
+            Err(e) => r == Err::<(), EvalError>(e),
+        },
+{
+    let ghost q = plan.q();
+    let ghost rows = batch_rows(*b);
+    let n = clamp(b.n);
+    assert(rows.take(0) =~= Seq::<Seq<Val>>::empty());
+    let ghost mut cur = a0;
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            plan.wf(),
+            plan.nkeys > 0,
+            b.wf(),
+            n == b.n,
+            q == plan.q(),
+            rows == batch_rows(*b),
+            i <= n,
+            vs@.len() == plan.args@.len(),
+            forall|k: int| 0 <= k < plan.args@.len() ==> #[trigger] holds(plan.args@[k], *b, *keep, vs@[k]),
+            forall|k: int| 0 <= k < vs@.len() ==> vect_wf(#[trigger] vs@[k], n as int),
+            forall|j: int| 0 <= j < b.n ==> pred_holds(plan.pred, b.row(j)) == Ok::<bool, EvalError>(
+                #[trigger] keep[j],
+            ),
+            tbl_rep(q, *t, cur, 0),
+            dmap_ok(dmap@, cur.keys),
+            tbl_rows_from(q, a0, rows.take(i as int)) == Ok::<TblAbs, EvalError>(cur),
+        decreases n - i,
+    {
+        let ghost row = b.row(i as int);
+        proof {
+            assert(rows.take(i + 1).drop_last() =~= rows.take(i as int));
+            assert(rows.take(i + 1).last() == row);
+            assert(pred_holds(plan.pred, row) == Ok::<bool, EvalError>(keep[i as int]));
+        }
+        if keep[i] {
+            proof {
+                lemma_eval_list_lanes(plan.args@, vs@, *b, *keep, i as int);
+                assert(tbl_row(q, cur, row) == tbl_vals(q, cur, lane_row(vs@, i as int)));
+            }
+            match tbl_lane_exec::<SMALL>(plan, t, vs, i, Ghost(n), dmap, Ghost(cur)) {
+                Ok(()) => {
+                    proof {
+                        cur = tbl_row(q, cur, row)->Ok_0;
+                    }
+                },
+                Err(e) => {
+                    proof {
+                        assert(tbl_rows_from(q, a0, rows.take(i + 1)) == Err::<TblAbs, EvalError>(e));
+                        assert(rows.take(i + 1) + rows.skip(i + 1) =~= rows);
+                        lemma_tbl_rows_concat(q, a0, rows.take(i + 1), rows.skip(i + 1));
+                    }
+                    return Err(e);
+                },
+            }
+        } else {
+            assert(tbl_row(q, cur, row) == Ok::<TblAbs, EvalError>(cur));
+        }
+        i += 1;
+    }
+    assert(rows.take(n as int) =~= rows);
+    Ok(())
+}
+
+/// `tbl_lanes_in` for a one-column key, which may be small.
+#[inline(never)]
+fn tbl_lanes_small<'a>(
+    plan: &'a GroupAgg,
+    t: &mut GroupTable,
+    b: &Batch<'a>,
+    keep: &[bool; BATCH],
+    vs: &Vec<Vect<'a>>,
+    dmap: &mut Vec<usize>,
+    Ghost(a0): Ghost<TblAbs>,
+) -> (r: Result<(), EvalError>)
+    requires
+        plan.wf(),
+        plan.nkeys > 0,
+        b.wf(),
+        tbl_rep(plan.q(), *old(t), a0, 0),
+        dmap_ok(old(dmap)@, a0.keys),
+        vs@.len() == plan.args@.len(),
+        forall|k: int| 0 <= k < plan.args@.len() ==> #[trigger] holds(plan.args@[k], *b, *keep, vs@[k]),
+        forall|k: int| 0 <= k < vs@.len() ==> vect_wf(#[trigger] vs@[k], b.n as int),
+        forall|j: int| 0 <= j < b.n ==> pred_holds(plan.pred, b.row(j)) == Ok::<bool, EvalError>(#[trigger] keep[j]),
+    ensures
+        match tbl_rows_from(plan.q(), a0, batch_rows(*b)) {
+            Ok(a1) => r == Ok::<(), EvalError>(()) && tbl_rep(plan.q(), *final(t), a1, 0) && dmap_ok(final(dmap)@, a1.keys),
+            Err(e) => r == Err::<(), EvalError>(e),
+        },
+{
+    tbl_lanes_in::<true>(plan, t, b, keep, vs, dmap, Ghost(a0))
+}
+
+/// `tbl_lanes_in` for a key of more than one column.
+#[inline(never)]
+fn tbl_lanes_keyed<'a>(
+    plan: &'a GroupAgg,
+    t: &mut GroupTable,
+    b: &Batch<'a>,
+    keep: &[bool; BATCH],
+    vs: &Vec<Vect<'a>>,
+    dmap: &mut Vec<usize>,
+    Ghost(a0): Ghost<TblAbs>,
+) -> (r: Result<(), EvalError>)
+    requires
+        plan.wf(),
+        plan.nkeys > 0,
+        b.wf(),
+        tbl_rep(plan.q(), *old(t), a0, 0),
+        dmap_ok(old(dmap)@, a0.keys),
+        vs@.len() == plan.args@.len(),
+        forall|k: int| 0 <= k < plan.args@.len() ==> #[trigger] holds(plan.args@[k], *b, *keep, vs@[k]),
+        forall|k: int| 0 <= k < vs@.len() ==> vect_wf(#[trigger] vs@[k], b.n as int),
+        forall|j: int| 0 <= j < b.n ==> pred_holds(plan.pred, b.row(j)) == Ok::<bool, EvalError>(#[trigger] keep[j]),
+    ensures
+        match tbl_rows_from(plan.q(), a0, batch_rows(*b)) {
+            Ok(a1) => r == Ok::<(), EvalError>(()) && tbl_rep(plan.q(), *final(t), a1, 0) && dmap_ok(final(dmap)@, a1.keys),
+            Err(e) => r == Err::<(), EvalError>(e),
+        },
+{
+    tbl_lanes_in::<false>(plan, t, b, keep, vs, dmap, Ghost(a0))
+}
+
 /// Fold one batch into the table on the vector path: WHERE as a mask, the
 /// arguments as lanes, then each kept lane in order. `None` (a kernel
 /// declined or a lane would fail) leaves the table as it was, and the
@@ -2601,8 +2945,6 @@ fn tbl_batch_vec<'a>(
             Err(e) => r == Some(Err::<(), EvalError>(e)),
         },
 {
-    let ghost q = plan.q();
-    let ghost rows = batch_rows(*b);
     let keep: [bool; BATCH] = match &plan.pred {
         Some(p) => match vec_keep(p, b) {
             Some(k) => k,
@@ -2618,67 +2960,16 @@ fn tbl_batch_vec<'a>(
     if !vec_args(&plan.args, b, &keep, vs) {
         return None;
     }
-    let n = clamp(b.n);
-    proof {
-        assert forall|k: int| 0 <= k < vs@.len() implies vect_wf(#[trigger] vs@[k], n as int) by {
-            assert(holds(plan.args@[k], *b, keep, vs@[k]));
-        }
-        assert(rows.take(0) =~= Seq::<Seq<Val>>::empty());
+    assert forall|k: int| 0 <= k < vs@.len() implies vect_wf(#[trigger] vs@[k], b.n as int) by {
+        assert(holds(plan.args@[k], *b, keep, vs@[k]));
     }
-    let ghost mut cur = a0;
-    let mut i: usize = 0;
-    while i < n
-        invariant
-            plan.wf(),
-                b.wf(),
-            n == b.n,
-            q == plan.q(),
-            rows == batch_rows(*b),
-            i <= n,
-            vs@.len() == plan.args@.len(),
-            forall|k: int| 0 <= k < plan.args@.len() ==> #[trigger] holds(plan.args@[k], *b, keep, vs@[k]),
-            forall|k: int| 0 <= k < vs@.len() ==> vect_wf(#[trigger] vs@[k], n as int),
-            forall|j: int| 0 <= j < b.n ==> pred_holds(plan.pred, b.row(j)) == Ok::<bool, EvalError>(
-                #[trigger] keep[j],
-            ),
-            tbl_rep(q, *t, cur, 0),
-            dmap_ok(dmap@, cur.keys),
-            tbl_rows_from(q, a0, rows.take(i as int)) == Ok::<TblAbs, EvalError>(cur),
-        decreases n - i,
-    {
-        let ghost row = b.row(i as int);
-        proof {
-            assert(rows.take(i + 1).drop_last() =~= rows.take(i as int));
-            assert(rows.take(i + 1).last() == row);
-            assert(pred_holds(plan.pred, row) == Ok::<bool, EvalError>(keep[i as int]));
-        }
-        if keep[i] {
-            proof {
-                lemma_eval_list_lanes(plan.args@, vs@, *b, keep, i as int);
-                assert(tbl_row(q, cur, row) == tbl_vals(q, cur, lane_row(vs@, i as int)));
-            }
-            match tbl_lane_exec(plan, t, vs, i, Ghost(n), dmap, Ghost(cur)) {
-                Ok(()) => {
-                    proof {
-                        cur = tbl_row(q, cur, row)->Ok_0;
-                    }
-                },
-                Err(e) => {
-                    proof {
-                        assert(tbl_rows_from(q, a0, rows.take(i + 1)) == Err::<TblAbs, EvalError>(e));
-                        assert(rows.take(i + 1) + rows.skip(i + 1) =~= rows);
-                        lemma_tbl_rows_concat(q, a0, rows.take(i + 1), rows.skip(i + 1));
-                    }
-                    return Some(Err(e));
-                },
-            }
-        } else {
-            assert(tbl_row(q, cur, row) == Ok::<TblAbs, EvalError>(cur));
-        }
-        i += 1;
+    if plan.nkeys == 0 {
+        Some(tbl_lanes_one(plan, t, b, &keep, vs, Ghost(a0)))
+    } else if plan.nkeys == 1 {
+        Some(tbl_lanes_small(plan, t, b, &keep, vs, dmap, Ghost(a0)))
+    } else {
+        Some(tbl_lanes_keyed(plan, t, b, &keep, vs, dmap, Ghost(a0)))
     }
-    assert(rows.take(n as int) =~= rows);
-    Some(Ok(()))
 }
 
 /// Fold the rows of a scan into a new table. Without DISTINCT, a scan of
@@ -2696,6 +2987,9 @@ fn tbl_scan_leaves(slices: &[LeafSlice], plan: &GroupAgg, nsets: usize) -> (r: R
             Err(e) => r == Err::<GroupTable, EvalError>(e),
         },
 {
+    // Nothing here looks inside a predicate; unfolding them tripled the
+    // cost of this proof.
+    hide(pred_holds);
     let ghost q = plan.q();
     let ghost init = tbl_init(q);
     let mut t = tbl_new(plan, nsets);

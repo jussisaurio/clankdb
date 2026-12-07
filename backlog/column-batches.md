@@ -14,7 +14,7 @@ aggregation over join output too.
 
 Builds: DESIGN.md, The storage and query cores, Q3 (column batches) and the batches of S4.
 Area: query
-After: logical-plan
+After: plan-in-glue
 Done when: no operator takes or returns `Vec<Vec<Value>>`, an
 aggregation over a join runs the vector kernels (a test), and the
 contracts of the exec kernels are over batches.

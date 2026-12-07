@@ -411,36 +411,49 @@ pub open spec fn table(db: Db, t: nat) -> Seq<Row> {
     }
 }
 
-/// The number of columns of a plan's rows.
-pub open spec fn arity(p: Plan, db: Db) -> nat
+/// The number of columns of a plan's rows, given the number of columns of
+/// each table.
+pub open spec fn arity(p: Plan, w: Map<nat, nat>) -> nat
     decreases p,
 {
     match p {
-        Plan::Scan(t) => if db.widths.contains_key(t) {
-            db.widths[t]
+        Plan::Scan(t) => if w.contains_key(t) {
+            w[t]
         } else {
             0
         },
-        Plan::Filter(_, q) | Plan::Mark(_, q) | Plan::Distinct(q) => arity(*q, db),
+        Plan::Filter(_, q) | Plan::Mark(_, q) | Plan::Distinct(q) => arity(*q, w),
         Plan::Project(es, _) => es.len(),
-        Plan::Cross(l, r) => arity(*l, db) + arity(*r, db),
+        Plan::Cross(l, r) => arity(*l, w) + arity(*r, w),
         Plan::Join(k, _, l, r) => match k {
-            JoinKind::Left => arity(*l, db) + arity(*r, db),
-            _ => arity(*l, db),
+            JoinKind::Left => arity(*l, w) + arity(*r, w),
+            _ => arity(*l, w),
         },
         Plan::Aggregate(keys, aggs, _) => keys.len() + aggs.len(),
     }
 }
 
+/// The rows `p` keeps.
+pub open spec fn keeps(p: Expr) -> spec_fn(Row) -> bool {
+    |row: Row| holds(p, row) is Keep
+}
+
+/// The rows `p` does not drop.
+pub open spec fn passes(p: Expr) -> spec_fn(Row) -> bool {
+    |row: Row| !(holds(p, row) is Drop)
+}
+
+/// The errors of `p` on a row.
+pub open spec fn fails(p: Expr) -> spec_fn(Row) -> ISet<Fault> {
+    |row: Row| out_errs(holds(p, row))
+}
+
 pub open spec fn filter(p: Expr, r: Rel) -> Rel {
-    Rel {
-        good: r.good.filter(|row: Row| holds(p, row) is Keep),
-        errs: r.errs.union(errs_over(r.good, |row: Row| out_errs(holds(p, row)))),
-    }
+    Rel { good: r.good.filter(keeps(p)), errs: r.errs.union(errs_over(r.good, fails(p))) }
 }
 
 pub open spec fn mark(p: Expr, r: Rel) -> Rel {
-    Rel { good: r.good.filter(|row: Row| !(holds(p, row) is Drop)), errs: r.errs }
+    Rel { good: r.good.filter(passes(p)), errs: r.errs }
 }
 
 pub open spec fn evs(es: Seq<Expr>, row: Row) -> Seq<Ev> {
@@ -459,20 +472,40 @@ pub open spec fn evs_errs(v: Seq<Ev>) -> ISet<Fault> {
     ISet::new(|x: Fault| exists|i: int| 0 <= i < v.len() && errs_of(#[trigger] v[i]).contains(x))
 }
 
+/// The rows on which each of `es` gives a value.
+pub open spec fn proj_ok(es: Seq<Expr>) -> spec_fn(Row) -> bool {
+    |row: Row| evs_ok(evs(es, row))
+}
+
+/// The values of `es` on a row.
+pub open spec fn proj_row(es: Seq<Expr>) -> spec_fn(Row) -> Row {
+    |row: Row| evs_vals(evs(es, row))
+}
+
+/// The errors of `es` on a row.
+pub open spec fn proj_errs(es: Seq<Expr>) -> spec_fn(Row) -> ISet<Fault> {
+    |row: Row| evs_errs(evs(es, row))
+}
+
 pub open spec fn project(es: Seq<Expr>, r: Rel) -> Rel {
     Rel {
-        good: r.good.filter(|row: Row| evs_ok(evs(es, row))).map_values(
-            |row: Row| evs_vals(evs(es, row)),
-        ),
-        errs: r.errs.union(errs_over(r.good, |row: Row| evs_errs(evs(es, row)))),
+        good: r.good.filter(proj_ok(es)).map_values(proj_row(es)),
+        errs: r.errs.union(errs_over(r.good, proj_errs(es))),
     }
 }
 
+/// The row `a`, then a row.
+pub open spec fn after(a: Row) -> spec_fn(Row) -> Row {
+    |b: Row| a + b
+}
+
+/// A row, then each of `r`.
+pub open spec fn pairs(r: Seq<Row>) -> spec_fn(Row) -> Seq<Row> {
+    |a: Row| r.map_values(after(a))
+}
+
 pub open spec fn cross(l: Rel, r: Rel) -> Rel {
-    Rel {
-        good: l.good.flat_map(|a: Row| r.good.map_values(|b: Row| a + b)),
-        errs: l.errs.union(r.errs),
-    }
+    Rel { good: l.good.flat_map(pairs(r.good)), errs: l.errs.union(r.errs) }
 }
 
 pub open spec fn nulls(n: nat) -> Row {
@@ -603,14 +636,28 @@ pub open spec fn agg_ev(ag: Agg, rows: Seq<Row>) -> Ev {
     }
 }
 
+/// The errors of the argument of `ag` on `row`: those of its evaluation,
+/// and for SUM a value that is neither NULL nor an integer. COUNT(*) reads
+/// no argument.
+pub open spec fn agg_errs(ag: Agg, row: Row) -> ISet<Fault> {
+    if ag.f is CountStar {
+        ISet::empty()
+    } else {
+        match ev(ag.arg, row) {
+            Ev::Fail(s) => s,
+            Ev::Val(v) => if ag.f is Sum && !(v is Null) && !(v is Int) {
+                ISet::empty().insert(Fault::TypeMismatch)
+            } else {
+                ISet::empty()
+            },
+        }
+    }
+}
+
 /// The errors of the arguments of `aggs` on `row`.
 pub open spec fn arg_errs(aggs: Seq<Agg>, row: Row) -> ISet<Fault> {
     ISet::new(
-        |x: Fault|
-            exists|j: int|
-                0 <= j < aggs.len() && !(aggs[j].f is CountStar) && errs_of(
-                    ev(#[trigger] aggs[j].arg, row),
-                ).contains(x),
+        |x: Fault| exists|j: int| 0 <= j < aggs.len() && #[trigger] agg_errs(aggs[j], row).contains(x),
     )
 }
 
@@ -666,16 +713,18 @@ pub open spec fn meaning(p: Plan, db: Db) -> Rel
         Plan::Mark(e, q) => mark(e, meaning(*q, db)),
         Plan::Project(es, q) => project(es, meaning(*q, db)),
         Plan::Cross(l, r) => cross(meaning(*l, db), meaning(*r, db)),
-        Plan::Join(k, on, l, r) => join(k, on, meaning(*l, db), meaning(*r, db), arity(*r, db)),
+        Plan::Join(k, on, l, r) => join(k, on, meaning(*l, db), meaning(*r, db), arity(*r, db.widths)),
         Plan::Aggregate(keys, aggs, q) => aggregate(keys, aggs, meaning(*q, db)),
         Plan::Distinct(q) => distinct(meaning(*q, db)),
     }
 }
 
 /// The obligation of a rewrite of `p` into `q`: the same meaning on every
-/// snapshot.
-pub open spec fn equiv(p: Plan, q: Plan) -> bool {
-    forall|db: Db| db_wf(db) ==> #[trigger] same(meaning(p, db), meaning(q, db))
+/// snapshot whose tables have the widths `w`. A rewrite names columns by
+/// position, and the positions of a cross product's right side depend on
+/// the width of its left side, so a rewrite holds for one schema.
+pub open spec fn equiv(p: Plan, q: Plan, w: Map<nat, nat>) -> bool {
+    forall|db: Db| db_wf(db) && db.widths == w ==> #[trigger] same(meaning(p, db), meaning(q, db))
 }
 
 /// One ORDER BY key: a column of the body's rows.

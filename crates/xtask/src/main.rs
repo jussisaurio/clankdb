@@ -8,8 +8,12 @@
 //!   `requires` and what covers each (`checks/hypotheses.txt`, with the
 //!   `check` covers' order, `flow.rs`); the covers no rule checks
 //!   (`checks/covers.txt`); the code DESIGN.md and backlog items cite; the workloads in
-//!   `checks/perf.txt`; the DESIGN.md benchmark table. `--bless` writes
-//!   lower counts back to `checks/ratchet.txt` and `checks/covers.txt`,
+//!   `checks/perf.txt`; the DESIGN.md benchmark table, with a row marked
+//!   unsupported for each workload ClankDB cannot run; the capabilities of
+//!   a database, each with its test or its item, and the count of the
+//!   missing ones (`checks/capabilities.txt`, `checks/missing.txt`,
+//!   `capabilities.rs`). `--bless` writes lower counts back to
+//!   `checks/ratchet.txt`, `checks/covers.txt` and `checks/missing.txt`,
 //!   and the generated pool to BACKLOG.md.
 //! * `verify`: `cargo verus verify` in each verified crate, in the pinned
 //!   linux/arm64 image (`verify.rs`, `gate.rs`); the counts must equal
@@ -31,6 +35,7 @@
 
 mod backlog;
 mod bench;
+mod capabilities;
 mod counters;
 mod cover;
 mod flow;
@@ -236,7 +241,9 @@ impl Cx {
         clippy.args(["clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"]);
         self.run("cargo clippy (warnings are errors)", clippy);
         self.ratchet(bless);
-        self.hypotheses(bless);
+        let sources = self.scan_all();
+        self.hypotheses(&sources, bless);
+        capabilities::lint(self, &sources, bless);
     }
 
     fn collect(&mut self) -> Found {
@@ -656,15 +663,14 @@ impl Cx {
 
     /// `checks/hypotheses.txt`, `checks/covers.txt` and the code DESIGN.md and backlog items
     /// cites (see hyp.rs).
-    fn hypotheses(&mut self, bless: bool) {
+    fn hypotheses(&mut self, sources: &[hyp::Source], bless: bool) {
         eprintln!("xtask: hypotheses and citations");
-        let sources = self.scan_all();
         let design = std::fs::read_to_string(self.root.join("DESIGN.md")).expect("DESIGN.md");
-        for e in hyp::citations(&sources, "DESIGN.md", &design) {
+        for e in hyp::citations(sources, "DESIGN.md", &design) {
             self.fail(e);
         }
         for (slug, text) in self.backlog_files() {
-            for e in hyp::citations(&sources, &format!("backlog/{slug}.md"), &text) {
+            for e in hyp::citations(sources, &format!("backlog/{slug}.md"), &text) {
                 self.fail(e);
             }
         }
@@ -674,8 +680,8 @@ impl Cx {
             self.fail(e);
         }
         self.covers_ratchet(&list, bless);
-        let Some((callees, clippy)) = self.glue_calls(&sources) else { return };
-        for e in hyp::check(&sources, &callees, &clippy, &list, &design) {
+        let Some((callees, clippy)) = self.glue_calls(sources) else { return };
+        for e in hyp::check(sources, &callees, &clippy, &list, &design) {
             self.fail(e);
         }
     }

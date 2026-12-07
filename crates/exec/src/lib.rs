@@ -1,8 +1,12 @@
 //! Verified query kernels.
 //!
 //! * `expr`: SQL scalar expressions — the spec `eval` IS the semantics
-//!   (three-valued logic, short-circuit AND/OR, checked arithmetic, strict
-//!   typing), and `eval_row` is proven to compute it.
+//!   (three-valued logic, AND/OR that absorb an error when the other side
+//!   decides, checked arithmetic, strict typing), and `eval_row` is proven
+//!   to compute it.
+//! * `refine`: the proof that `eval`, and the WHERE test `ptest`, refine
+//!   the spec's `ev` and `test` on the lowered expression: a value is the
+//!   spec's value, an error is one the spec allows.
 //! * `select`: filter + project + limit over leaf slices, proven equal to a
 //!   left-to-right fold over the scanned rows.
 //! * `keyrange`: sound key-range extraction from predicates, the theorem
@@ -23,6 +27,20 @@
 //!   proven to match its order.
 //! * `par`: `par_map`, the one trusted scheduling primitive (functional
 //!   contract: result `i` is `f(items[i])`).
+//! * `lplan`: the plan the executor runs, whose view is a spec plan, and
+//!   `Planned`, a plan that only the proven rewrites of
+//!   `clank_spec::rewrite` change, so it keeps the meaning of the plan as
+//!   bound.
+//! * `lrun`: the executor over a plan, proven to refine its meaning, and
+//!   Theorem 3 (`theorem_query_results`): each outcome of a query is
+//!   allowed on its snapshot.
+//! * `lhash`: the hash join of a plan's hash node, on the build side the
+//!   node names, proven to give the rows of the mark of the key equality
+//!   over the cross product as a bag. A pair a key fails on, or whose keys
+//!   are of different types, is checked one by one; the build counts them,
+//!   so they cost nothing when there are none.
+//! * `lsort`: the sort of ORDER BY, a merge sort by `sort_order` proven to
+//!   give a permutation of its rows sorted as the spec says.
 //! * `join`: hash equi-join (proven equal to a nested-loop spec, and key
 //!   extraction proven to refine the whole-ON reference join), DISTINCT, and
 //!   the static totality check used for predicate pushdown (proven sound).
@@ -49,9 +67,15 @@ pub mod expr;
 pub mod group;
 pub mod join;
 pub mod keyrange;
+pub mod lagg;
+pub mod lhash;
+pub mod lplan;
+pub mod lrun;
+pub mod lsort;
 pub mod morsel;
 pub mod order;
 pub mod par;
+pub mod refine;
 pub mod scalar;
 pub mod select;
 pub mod vector;

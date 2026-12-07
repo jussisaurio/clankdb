@@ -147,15 +147,28 @@ fn null_logic_tables() {
 }
 
 #[test]
-fn short_circuit() {
+fn absorbing() {
     use BinOp::*;
     let boom = || bin(Div, int(1), int(0));
+    let ovf = || bin(Add, int(i64::MAX), int(1));
     assert_eq!(ev(&bin(And, boolean(false), boom())), Ok(Value::Bool(false)));
     assert_eq!(ev(&bin(Or, boolean(true), boom())), Ok(Value::Bool(true)));
     // a non-decisive left operand evaluates the right one
     assert_eq!(ev(&bin(And, boolean(true), boom())), Err(EvalError::DivByZero));
     assert_eq!(ev(&bin(And, null(), boom())), Err(EvalError::DivByZero));
     assert_eq!(ev(&bin(Or, null(), boom())), Err(EvalError::DivByZero));
+    // a failing left operand: a decisive right one absorbs the error
+    assert_eq!(ev(&bin(And, boom(), boolean(false))), Ok(Value::Bool(false)));
+    assert_eq!(ev(&bin(Or, boom(), boolean(true))), Ok(Value::Bool(true)));
+    assert_eq!(ev(&bin(And, boom(), boolean(true))), Err(EvalError::DivByZero));
+    assert_eq!(ev(&bin(And, boom(), null())), Err(EvalError::DivByZero));
+    assert_eq!(ev(&bin(Or, boom(), boolean(false))), Err(EvalError::DivByZero));
+    assert_eq!(ev(&bin(And, boom(), ovf())), Err(EvalError::DivByZero));
+    assert_eq!(ev(&bin(Or, ovf(), boom())), Err(EvalError::Overflow));
+    // ... and so does it after a non-boolean left operand
+    assert_eq!(ev(&bin(And, int(1), boolean(false))), Ok(Value::Bool(false)));
+    assert_eq!(ev(&bin(Or, text("x"), boolean(true))), Ok(Value::Bool(true)));
+    assert_eq!(ev(&bin(And, int(1), boom())), Err(EvalError::TypeMismatch));
     // first error wins (left to right)
     assert_eq!(ev(&bin(Add, bin(Add, int(i64::MAX), int(1)), boom())), Err(EvalError::Overflow));
     assert_eq!(ev(&bin(Lt, boom(), text("x"))), Err(EvalError::DivByZero));
@@ -177,8 +190,9 @@ fn type_errors() {
     assert_eq!(ev(&bin(And, boolean(true), int(1))), tm);
     assert_eq!(ev(&bin(Or, boolean(false), text("x"))), tm);
     assert_eq!(ev(&bin(Or, null(), int(0))), tm);
-    // ... but a decisive left operand never looks at the right one
+    // ... but a decisive operand on either side decides
     assert_eq!(ev(&bin(And, boolean(false), int(1))), Ok(Value::Bool(false)));
+    assert_eq!(ev(&bin(And, int(1), boolean(false))), Ok(Value::Bool(false)));
     // column references
     let row = [Value::Int(1), tv("x")];
     assert_eq!(eval_row(&col(1), &row), Ok(tv("x")));
@@ -242,15 +256,59 @@ fn plan(pred: Option<Expr>, proj: Vec<Expr>, limit: Option<u64>) -> SelectPlan {
     SelectPlan { pred, proj, limit }
 }
 
-/// WHERE over one row, as `pred_holds`: NULL drops the row.
+/// WHERE over one row, as `pred_holds`: only TRUE keeps the row.
 fn holds(pred: &Option<Expr>, row: &[Value]) -> Result<bool, EvalError> {
     match pred {
         None => Ok(true),
-        Some(e) => match eval_row(e, row)? {
-            Value::Bool(b) => Ok(b),
+        Some(e) => is(e, row, true),
+    }
+}
+
+/// Whether `e` is `t` on `row`, as `ptest`: AND, OR and NOT are taken
+/// apart, so a conjunct that is FALSE or NULL drops the row even when
+/// another one fails.
+fn is(e: &Expr, row: &[Value], t: bool) -> Result<bool, EvalError> {
+    match e {
+        Expr::Binary(op @ (BinOp::And | BinOp::Or), a, b) => {
+            let d = (*op == BinOp::And) != t;
+            match (is(a, row, t), is(b, row, t)) {
+                (Ok(x), _) if x == d => Ok(d),
+                (_, Ok(y)) if y == d => Ok(d),
+                (Err(e), _) => Err(e),
+                (Ok(_), y) => y,
+            }
+        },
+        Expr::Unary(UnOp::Not, a) => is(a, row, !t),
+        _ => match eval_row(e, row)? {
+            Value::Bool(b) => Ok(b == t),
             Value::Null => Ok(false),
             _ => Err(EvalError::TypeMismatch),
         },
+    }
+}
+
+/// WHERE takes AND, OR and NOT apart: FALSE and NULL both drop, whatever
+/// the other side does.
+#[test]
+fn where_tests() {
+    use BinOp::*;
+    let boom = || bin(Div, int(1), int(0));
+    let w = |e: Expr| pred_exec(&Some(e), &ValuesRow { vals: &[] });
+    // NULL AND err evaluates to the error, but drops the row
+    assert_eq!(ev(&bin(And, null(), boom())), Err(EvalError::DivByZero));
+    assert_eq!(w(bin(And, null(), boom())), Ok(false));
+    assert_eq!(w(bin(And, boom(), null())), Ok(false));
+    assert_eq!(w(bin(And, int(1), null())), Ok(false));
+    // NOT (a OR b) keeps a row only where a and b are both FALSE
+    assert_eq!(w(un(UnOp::Not, bin(Or, boolean(true), boom()))), Ok(false));
+    assert_eq!(w(un(UnOp::Not, bin(Or, null(), boom()))), Ok(false));
+    assert_eq!(w(un(UnOp::Not, bin(Or, boolean(false), boom()))), Err(EvalError::DivByZero));
+    assert_eq!(w(un(UnOp::Not, bin(And, boom(), boolean(false)))), Ok(true));
+    assert_eq!(w(bin(Or, boom(), boolean(true))), Ok(true));
+    assert_eq!(w(bin(Or, boom(), null())), Err(EvalError::DivByZero));
+    assert_eq!(w(int(1)), Err(EvalError::TypeMismatch));
+    for e in [bin(And, null(), boom()), bin(Or, boom(), null()), un(UnOp::Not, bin(Or, null(), boom()))] {
+        assert_eq!(w(e.clone()), holds(&Some(e), &[]));
     }
 }
 
@@ -1082,4 +1140,249 @@ fn vector_group_agrees() {
             assert_eq!(group_agg_leaves(&slices, &q, m), want, "leaves m={m} {:?} {:?}", q.pred, q.args);
         }
     }
+}
+
+// ===================================================================
+// running a plan
+// ===================================================================
+
+fn ints(rows: &[&[i64]]) -> Vec<Vec<Value>> {
+    rows.iter().map(|r| r.iter().map(|&v| Value::Int(v)).collect()).collect()
+}
+
+/// `SELECT DISTINCT a.1, b.1 FROM a, b WHERE a.0 = b.0 AND a.1 > 1`, run as
+/// bound and after the planner's rewrites (both conjuncts marked, `a.1 > 1`
+/// pushed to `a`, and `a.0 = b.0` made a hash node), with OFFSET and LIMIT.
+#[test]
+fn run_query_as_bound_and_planned() {
+    use crate::lplan::{Dir, LPlan, Planned, Step};
+    use crate::lrun::run_query;
+    let ts = vec![ints(&[&[1, 5], &[2, 1], &[3, 7], &[3, 7]]), ints(&[&[1, 10], &[3, 30], &[3, 31], &[4, 40]])];
+    let bound = || {
+        let pred = bin(BinOp::And, bin(BinOp::Eq, col(0), col(2)), bin(BinOp::Gt, col(1), int(1)));
+        let cross = LPlan::Cross(Box::new(LPlan::Scan(0)), Box::new(LPlan::Scan(1)));
+        let body = LPlan::Project(vec![col(1), col(3)], Box::new(LPlan::Filter(pred, Box::new(cross))));
+        Planned::new(LPlan::Distinct(Box::new(body)), vec![2, 2])
+    };
+    let run = |pl: &Planned, offset: usize, limit: Option<usize>| {
+        let Ok(mut rows) = run_query(pl, &ts, Global, &[], offset, limit, 2) else { panic!("the query fails") };
+        rows.sort_by_key(|r| format!("{r:?}"));
+        rows
+    };
+    let want = ints(&[&[5, 10], &[7, 30], &[7, 31]]);
+    assert_eq!(run(&bound(), 0, None), want);
+    let down = |n: usize| vec![Dir::Down; n];
+    let pl = bound().apply(&down(2), &Step::Mark(vec![true])).apply(&down(2), &Step::Mark(vec![false]));
+    let pl = pl.apply(&down(4), &Step::MarkLeft).apply(&down(3), &Step::Hash(true));
+    let hash = match pl.plan() {
+        LPlan::Distinct(p) => match &**p {
+            LPlan::Project(_, f) => match &**f {
+                LPlan::Filter(_, h) => matches!(&**h, LPlan::Hash(..)),
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    };
+    assert!(hash, "the planned plan has a hash node");
+    assert_eq!(run(&pl, 0, None), want);
+    assert_eq!(run(&pl, 1, Some(1)).len(), 1);
+    assert_eq!(run(&pl, 5, None).len(), 0);
+    // A failing predicate is an error of the query.
+    let bad = Planned::new(LPlan::Filter(bin(BinOp::Div, int(1), col(0)), Box::new(LPlan::Scan(0))), vec![2]);
+    assert!(run_query(&bad, &vec![ints(&[&[0, 0]])], Global, &[], 0, None, 2).is_err());
+    // Rows that do not have their table's width are corrupt.
+    let short = vec![ints(&[&[1]]), ints(&[&[1, 10]])];
+    assert!(run_query(&bound(), &short, Global, &[], 0, None, 2).is_err());
+}
+
+/// A hash node gives the rows of the mark of its key equality over the
+/// cross product, on either build side: NULL keys, keys of different types
+/// and failing keys (division by zero, a type error) included.
+#[test]
+fn hash_node_matches_mark() {
+    use crate::lplan::{LPlan, Planned};
+    use crate::lrun::run_query;
+    let row = |k: Value, t: i64| vec![k, Value::Int(t)];
+    let mixed = vec![
+        row(Value::Int(1), 0),
+        row(Value::Int(2), 1),
+        row(Value::Null, 2),
+        row(tv("t"), 3),
+        row(Value::Bool(true), 4),
+        row(Value::Int(0), 5),
+        row(Value::Int(1), 6),
+        row(Value::Int(10), 7),
+    ];
+    let ints = vec![row(Value::Int(1), 10), row(Value::Null, 11), row(Value::Int(5), 12), row(Value::Int(1), 13)];
+    let other = vec![row(tv("t"), 20), row(Value::Int(10), 21), row(Value::Bool(true), 22), row(Value::Int(2), 23)];
+    let nulls = vec![row(Value::Null, 30), row(Value::Null, 31)];
+    let ts = vec![mixed, ints, other, nulls, vec![]];
+    let div = |c: usize| bin(BinOp::Div, int(10), col(c));
+    // Each key pair, and the right key as the equality reads it.
+    let keys = [(col(0), col(0), col(2)), (div(0), col(0), col(2)), (col(0), div(0), div(2)), (div(0), div(0), div(2))];
+    let sorted = |pl: LPlan| {
+        let Ok(mut rows) = run_query(&Planned::new(pl, vec![2; 5]), &ts, Global, &[], 0, None, 4) else {
+            panic!("the join fails")
+        };
+        rows.sort_by_key(|r| format!("{r:?}"));
+        rows
+    };
+    let mut found = 0;
+    for l in 0..ts.len() {
+        for r in 0..ts.len() {
+            for (lk, rk, shifted) in &keys {
+                let eq = bin(BinOp::Eq, lk.clone(), shifted.clone());
+                let cross = LPlan::Cross(Box::new(LPlan::Scan(l)), Box::new(LPlan::Scan(r)));
+                let want = sorted(LPlan::Mark(eq, Box::new(cross)));
+                for bl in [false, true] {
+                    let (a, b) = (Box::new(LPlan::Scan(l)), Box::new(LPlan::Scan(r)));
+                    let got = sorted(LPlan::Hash(lk.clone(), rk.clone(), 2, bl, a, b));
+                    assert_eq!(got, want, "tables {l} and {r}, build left {bl}");
+                }
+                found += want.len();
+            }
+        }
+    }
+    assert!(found > 0);
+}
+
+/// ORDER BY in `run_query` gives the rows that a stable sort by
+/// `sort_order` gives, through OFFSET and LIMIT and cut to the width: NULLs
+/// first and last, DESC, ties, values of every type, and a key beyond the
+/// rows an error.
+#[test]
+fn run_query_orders_rows() {
+    use crate::lplan::{LPlan, Planned};
+    use crate::lrun::run_query;
+    use crate::order::{sort_order, SortKey};
+    let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let val = |r: u64| match r % 6 {
+        0 => Value::Null,
+        1 => Value::Bool(r % 12 < 6),
+        2 => tv(["a", "b", "ab", ""][(r / 6 % 4) as usize]),
+        _ => Value::Int((r / 6 % 7) as i64 - 3),
+    };
+    let mut rows = Vec::new();
+    for i in 0..1000 {
+        let (x, y) = (next(), next());
+        rows.push(vec![val(x), val(y), Value::Int(i)]);
+    }
+    let ts = vec![rows.clone()];
+    let pl = Planned::new(LPlan::Scan(0), vec![3]);
+    let key = |col: usize, desc: bool, nulls_first: bool| SortKey { col, desc, nulls_first };
+    let orders = [
+        vec![key(0, false, true)],
+        vec![key(0, true, false), key(1, false, false)],
+        vec![key(1, true, true), key(0, false, true), key(2, true, false)],
+    ];
+    for keys in &orders {
+        for (offset, limit) in [(0, None), (10, Some(25)), (990, Some(50)), (2000, None)] {
+            let mut want = rows.clone();
+            want.sort_by(|a, b| sort_order(keys, a, b));
+            let want: Vec<Vec<Value>> = want.into_iter().skip(offset).take(limit.unwrap_or(usize::MAX)).collect();
+            let Ok(got) = run_query(&pl, &ts, Global, keys, offset, limit, 3) else { panic!("the query fails") };
+            assert_eq!(got, want, "keys {keys:?}, offset {offset}, limit {limit:?}");
+        }
+    }
+    // A key beyond the rows is corrupt.
+    assert!(run_query(&pl, &ts, Global, &[key(3, false, false)], 0, None, 3).is_err());
+}
+
+/// An aggregate node gives what the glue's fold (`group_agg_rows`) and the
+/// reference give over the same rows, error included: COUNT(*) (whose
+/// argument is not read, and which is never DISTINCT), DISTINCT, NULLs, no
+/// rows, SUM over text and a failing key.
+#[test]
+fn aggregate_node_matches_fold() {
+    use crate::lplan::{LAgg, LPlan, Planned};
+    use crate::lrun::run_query;
+    use clank_spec::plan::{Fault, QueryError};
+    use AggFn::*;
+    use BinOp::*;
+    let same_err = |e: &EvalError, q: &QueryError| match (e, q) {
+        (EvalError::Overflow, QueryError::Fault(Fault::Overflow))
+        | (EvalError::DivByZero, QueryError::Fault(Fault::DivByZero))
+        | (EvalError::TypeMismatch, QueryError::Fault(Fault::TypeMismatch))
+        | (EvalError::BadColumn, QueryError::Fault(Fault::BadColumn))
+        | (EvalError::OutOfMemory, QueryError::OutOfMemory) => true,
+        _ => false,
+    };
+    // Rows `[a, b, t]`: a = i % 4 (NULL when 7 divides i), b = i % 5 (NULL
+    // when 3 divides i), t = "r<i % 6>".
+    let rows: Vec<Vec<Value>> = (0..40i64)
+        .map(|i| {
+            let a = if i % 7 == 0 { Value::Null } else { Value::Int(i % 4) };
+            let b = if i % 3 == 0 { Value::Null } else { Value::Int(i % 5) };
+            vec![a, b, tv(&format!("r{}", i % 6))]
+        })
+        .collect();
+    let agg = |f: AggFn, arg: Expr, distinct: bool| LAgg { f, arg, distinct };
+    let all = || {
+        vec![
+            agg(CountStar, bin(Div, int(1), int(0)), true),
+            agg(Count, col(1), false),
+            agg(Count, col(1), true),
+            agg(Sum, col(1), false),
+            agg(Sum, col(1), true),
+            agg(Min, col(2), false),
+            agg(Max, col(1), false),
+            agg(Max, col(2), true),
+            agg(Min, col(0), true),
+        ]
+    };
+    // (keys, aggregates, rows, expected error)
+    type Case = (Vec<Expr>, Vec<LAgg>, Vec<Vec<Value>>, Option<EvalError>);
+    let cases: Vec<Case> = vec![
+        (vec![], all(), rows.clone(), None),
+        (vec![col(0)], all(), rows.clone(), None),
+        (vec![col(0), bin(Rem, col(1), int(2))], all(), rows.clone(), None),
+        (vec![], all(), vec![], None),
+        (vec![col(0)], all(), vec![], None),
+        // SUM over text.
+        (vec![col(0)], vec![agg(Sum, col(2), false)], rows.clone(), Some(EvalError::TypeMismatch)),
+        (vec![], vec![agg(Sum, col(2), true)], rows.clone(), Some(EvalError::TypeMismatch)),
+        // A key that divides by b = 0 (first at row 5) and SUM over text
+        // (row 0): the fold reports the first in row order.
+        (vec![bin(Div, int(10), col(1))], vec![agg(Count, col(1), false)], rows.clone(), Some(EvalError::DivByZero)),
+        (vec![bin(Div, int(10), col(1))], vec![agg(Sum, col(2), false)], rows.clone(), Some(EvalError::TypeMismatch)),
+    ];
+    for (keys, aggs, rows, err) in cases {
+        let nk = keys.len();
+        let mut args = keys.clone();
+        let mut calls = Vec::new();
+        for (j, a) in aggs.iter().enumerate() {
+            let star = a.f == CountStar;
+            args.push(if star { null() } else { a.arg.clone() });
+            calls.push(AggCall { f: a.f, arg: Some(nk + j), distinct: !star && a.distinct });
+        }
+        let q = GroupAgg { pred: None, args, nkeys: nk, calls };
+        let want = group_agg_rows(&rows, &q, 7);
+        assert_eq!(want.as_ref().err(), err.as_ref(), "{keys:?}");
+        assert_eq!(want, group_ref(&rows, &q), "reference {keys:?}");
+        let width = nk + aggs.len();
+        let pl = Planned::new(LPlan::Aggregate(keys.clone(), aggs, Box::new(LPlan::Scan(0))), vec![3]);
+        match (run_query(&pl, &vec![rows.clone()], Global, &[], 0, None, width), &want) {
+            (Ok(got), Ok(want)) => assert_eq!(&got, want, "{keys:?}"),
+            (Err(got), Err(want)) => assert!(same_err(want, &got), "{keys:?}: {want:?}"),
+            (got, _) => panic!("{keys:?}: the node gives {:?}", got.is_ok()),
+        }
+    }
+    // No rows and no key: one group, COUNT(*) 0 and SUM NULL.
+    let pl = Planned::new(
+        LPlan::Aggregate(
+            vec![],
+            vec![agg(CountStar, null(), false), agg(Sum, col(1), false)],
+            Box::new(LPlan::Scan(0)),
+        ),
+        vec![3],
+    );
+    let Ok(got) = run_query(&pl, &vec![vec![]], Global, &[], 0, None, 2) else { panic!("the query fails") };
+    assert_eq!(got, vec![vec![Value::Int(0), Value::Null]]);
 }

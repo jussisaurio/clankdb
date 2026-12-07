@@ -1,0 +1,96 @@
+# The basic capabilities of an in-process SQL database: what an honest
+# review against SQLite and DuckDB expects. One line each, in one of these
+# forms:
+#
+#   capability | test NAME
+#   capability | missing ITEM
+#   capability | missing ITEM | ROW; ROW
+#
+# `test NAME` names the `#[test]` function that shows the capability. It
+# must exist and run under `cargo xtask test`. A test of a toy case (such
+# as composite keys packed into one integer) does not show it: when in
+# doubt, the line is `missing`. `missing ITEM` names `backlog/ITEM.md`, the
+# item that adds the capability. Each ROW is a workload that ClankDB cannot
+# run without it: the DESIGN.md scoreboard shows the ROW as a row marked
+# unsupported. A ROW `ClickBench Q3, Q4` names ClickBench queries; the
+# ClickBench rows together name exactly the queries that
+# `crates/bench/results.json` records as unsupported. A query that needs
+# several capabilities is in the row of each.
+#
+# `checks/missing.txt` holds the count of `missing` lines. It may only go
+# down: `cargo xtask lint --bless` writes a lower count, and a rise is a
+# hand edit.
+
+# Durability and storage
+committed transactions survive a crash | test crash_recovery_matches_model
+an I/O error fails the commit, and reopen recovers | test page_write_failure_in_commit_is_io
+a corrupt page read is detected, not used | test flipped_page_bit_is_detected
+a corrupt checkpoint is reported at open | test corrupt_checkpoint_is_reported
+a second open of the same files, from any process, is refused | missing file-lock
+a table larger than memory | missing pages-are-the-truth
+reopen without a replay of the whole database | missing pages-are-the-truth
+a checkpoint that writes only the changed pages | missing pages-are-the-truth
+a write that costs the size of its change | missing writes-cost-the-change
+
+# Transactions
+BEGIN, COMMIT and ROLLBACK | test simulation_matches_model
+a failed statement changes nothing | test failed_write_changes_nothing
+serializable isolation | test no_write_skew
+readers see a stable snapshot while writers commit | test snapshot_stability
+writers of different rows, found by primary key, do not conflict | test point_reads_do_not_conflict
+writers of different rows, found through an index, do not conflict | test writers_through_one_index_do_not_conflict
+DDL in a transaction | test ddl_in_a_transaction_replans
+
+# Schema and types
+CREATE TABLE and DROP TABLE | test ddl_on_the_same_connection_replans
+ALTER TABLE | missing schema-changes
+CREATE TABLE AS SELECT | missing schema-changes
+INTEGER and TEXT columns | test agrees_with_sqlite
+REAL columns | missing real-and-avg
+DECIMAL columns | missing column-types
+DATE and TIMESTAMP columns | missing column-types
+BLOB columns | missing column-types
+NOT NULL | test a_null_in_a_not_null_column_fails
+an INTEGER primary key, unique, with automatic ids | test concurrent_inserts
+composite primary keys | test composite_key_orders_unique_and_not_null
+text primary keys | test text_key_orders_by_bytes
+secondary indexes | test index_lookups_match_a_scan
+UNIQUE constraints | missing constraints
+DEFAULT values | missing constraints
+CHECK constraints | missing constraints
+foreign keys | missing constraints
+INSERT with ON CONFLICT (upsert) | missing constraints
+views | missing subqueries
+
+# Queries
+WHERE with comparisons, AND, OR, NOT, BETWEEN and IN lists | test agrees_with_sqlite
+ORDER BY, LIMIT and OFFSET | test agrees_with_sqlite
+NULL in comparisons and logic | test null_logic_tables
+GROUP BY, HAVING and DISTINCT | test agrees_with_sqlite
+GROUP BY an output alias | missing clickbench-sql | ClickBench Q19, Q29, Q40
+count, sum, min and max, with DISTINCT | test agrees_with_sqlite
+AVG | missing real-and-avg | ClickBench Q3, Q4, Q10, Q28, Q29, Q31, Q32, Q33
+inner, cross and self joins | test agrees_with_sqlite
+LEFT JOIN | test agrees_with_sqlite
+RIGHT and FULL OUTER JOIN | missing outer-joins
+subqueries | missing subqueries | ClickBench Q29; TPC-H, the 14 of its 22 queries with a subquery
+WITH (common table expressions) | missing subqueries
+UNION, INTERSECT and EXCEPT | missing subqueries
+window functions | missing window-functions
+CASE | missing clickbench-sql | ClickBench Q40
+LIKE | missing clickbench-sql | ClickBench Q21, Q22, Q23, Q24
+string functions such as length, substr and instr | missing scalar-functions | ClickBench Q28, Q29
+CAST, COALESCE and other scalar functions | missing scalar-functions
+date and time functions | missing clickbench-sql | ClickBench Q19, Q43
+INSERT, UPDATE and DELETE | test agrees_with_sqlite
+INSERT from a SELECT | test insert_from_a_select
+prepared statements with parameters | test repeated_query_plans_once
+EXPLAIN | missing explain
+
+# Memory and execution
+a memory limit that fails a statement and leaves the database usable | test query_limit
+ORDER BY with LIMIT under a small memory budget | missing top-k
+a query whose state is larger than memory | missing spill
+results streamed, not built in memory | missing streaming-results
+a large query runs on several threads | test large_joins_agree_with_sqlite
+load a CSV file | missing bulk-load

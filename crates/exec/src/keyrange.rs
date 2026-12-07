@@ -406,17 +406,6 @@ pub proof fn lemma_restricts_select(
 // Exact key ranges: dropping the conjuncts the range already decides
 // ===================================================================
 
-/// How AND, OR and WHERE read an evaluation result: booleans and NULL as
-/// themselves, any other value as a type error.
-pub open spec fn as_bool(r: Result<Val, EvalError>) -> Result<Val, EvalError> {
-    match r {
-        Ok(Val::Bool(b)) => Ok(Val::Bool(b)),
-        Ok(Val::Null) => Ok(Val::Null),
-        Ok(_) => Err(EvalError::TypeMismatch),
-        Err(e) => Err(e),
-    }
-}
-
 /// The row's key column holds an Int inside `[lo, hi]`.
 pub open spec fn col_in(row: Seq<Val>, k: nat, lo: i64, hi: i64) -> bool {
     k < row.len() && row[k as int] is Int && lo <= row[k as int]->Int_0 && row[k as int]->Int_0
@@ -424,13 +413,13 @@ pub open spec fn col_in(row: Seq<Val>, k: nat, lo: i64, hi: i64) -> bool {
 }
 
 /// On every row whose key is in `[lo, hi]`, the residual decides exactly as
-/// `pred` does: `None` means `pred` is TRUE there; `Some(r)` means `r` and
-/// `pred` have the same boolean reading (same truth value, same error).
+/// `pred` does: `None` means `pred` holds there; `Some(r)` means `r` and
+/// `pred` filter alike (`ptest`: same decision, same error).
 pub open spec fn residual_exact(pred: Expr, rest: Option<Expr>, k: nat, lo: i64, hi: i64) -> bool {
     forall|row: Seq<Val>| #[trigger]
         col_in(row, k, lo, hi) ==> match rest {
-            None => eval(pred, row) == Ok::<Val, EvalError>(Val::Bool(true)),
-            Some(r) => as_bool(eval(r, row)) == as_bool(eval(pred, row)),
+            None => ptest(pred, row, true) == Ok::<bool, EvalError>(true),
+            Some(r) => ptest(r, row, true) == ptest(pred, row, true),
         }
 }
 
@@ -536,8 +525,8 @@ fn split(e: Expr, k: usize) -> (r: (i64, i64, Option<Expr>))
             (Some(x), Some(y)) => Some(Expr::Binary(BinOp::And, Box::new(x), Box::new(y))),
         };
         assert forall|row: Seq<Val>| #[trigger] col_in(row, k as nat, lo, hi) implies match rest {
-            None => eval(ge, row) == Ok::<Val, EvalError>(Val::Bool(true)),
-            Some(r) => as_bool(eval(r, row)) == as_bool(eval(ge, row)),
+            None => ptest(ge, row, true) == Ok::<bool, EvalError>(true),
+            Some(r) => ptest(r, row, true) == ptest(ge, row, true),
         } by {
             assert(col_in(row, k as nat, l1, h1));
             assert(col_in(row, k as nat, l2, h2));
@@ -545,7 +534,16 @@ fn split(e: Expr, k: usize) -> (r: (i64, i64, Option<Expr>))
         (lo, hi, rest)
     } else {
         match cmp_exact(&e, k) {
-            Some((lo, hi)) => (lo, hi, None),
+            Some((lo, hi)) => {
+                assert forall|row: Seq<Val>| #[trigger] col_in(row, k as nat, lo, hi) implies ptest(
+                    ge,
+                    row,
+                    true,
+                ) == Ok::<bool, EvalError>(true) by {
+                    lemma_ptest_eval(ge, row, true);
+                }
+                (lo, hi, None)
+            },
             None => {
                 let (lo, hi) = range(&e, k);
                 (lo, hi, Some(e))
@@ -678,12 +676,14 @@ pub proof fn lemma_word_restricts(
             if in_range(rows[i], enc_int(l), hi) {
                 assert(col_in(row, k, l, h));
                 lemma_residual_holds(pred, rest, k, l, h, row);
-            } else {
-                assert(eval(pred, row) != Ok::<Val, EvalError>(Val::Bool(true)));
+            } else if ptest(pred, row, true) == Ok::<bool, EvalError>(true) {
+                lemma_ptest_true(pred, row, true);
             }
         } else {
             assert(!in_range(rows[i], enc_int(l), hi));
-            assert(eval(pred, row) != Ok::<Val, EvalError>(Val::Bool(true)));
+            if ptest(pred, row, true) == Ok::<bool, EvalError>(true) {
+                lemma_ptest_true(pred, row, true);
+            }
         }
     }
 }
@@ -731,20 +731,23 @@ proof fn lemma_eq_true(a: Val, b: Val)
     }
 }
 
-/// On every row where `p` is TRUE, the key column `idx[i]` holds `vals[i]`.
+/// On every row where `p` holds (`ptest`, WHERE's reading), the key column
+/// `idx[i]` holds `vals[i]`.
 pub open spec fn fixes(p: Expr, idx: Seq<nat>, vals: Seq<Val>) -> bool {
     forall|row: Seq<Val>, i: int|
-        #![trigger eval(p, row), vals[i]]
-        0 <= i < vals.len() && eval(p, row) == Ok::<Val, EvalError>(Val::Bool(true)) ==> idx[i]
+        #![trigger ptest(p, row, true), vals[i]]
+        0 <= i < vals.len() && ptest(p, row, true) == Ok::<bool, EvalError>(true) ==> idx[i]
             < row.len() && row[idx[i] as int] == vals[i]
 }
 
 /// The value that a conjunct `Col(c) = v` or `v = Col(c)` (`v` a literal)
-/// of the top-level AND of `e` fixes column `c` to.
+/// of the top-level AND of `e` fixes column `c` to: where `e` holds, a
+/// conjunct of its top-level AND holds, and `Col(c) = v` holds only where
+/// it evaluates to TRUE.
 fn eq_lit(e: &Expr, c: usize) -> (r: Option<Value>)
     ensures
         r matches Some(v) ==> forall|row: Seq<Val>|
-            #[trigger] eval(*e, row) == Ok::<Val, EvalError>(Val::Bool(true)) ==> c < row.len()
+            #[trigger] ptest(*e, row, true) == Ok::<bool, EvalError>(true) ==> c < row.len()
                 && row[c as int] == v@,
     decreases e,
 {
@@ -752,20 +755,20 @@ fn eq_lit(e: &Expr, c: usize) -> (r: Option<Value>)
         Expr::Binary(BinOp::And, a, b) => match eq_lit(a, c) {
             Some(v) => {
                 assert forall|row: Seq<Val>|
-                    #[trigger] eval(*e, row) == Ok::<Val, EvalError>(
-                        Val::Bool(true),
+                    #[trigger] ptest(*e, row, true) == Ok::<bool, EvalError>(
+                        true,
                     ) implies c < row.len() && row[c as int] == v@ by {
-                    assert(eval(**a, row) == Ok::<Val, EvalError>(Val::Bool(true)));
+                    assert(ptest(**a, row, true) == Ok::<bool, EvalError>(true));
                 }
                 Some(v)
             },
             None => match eq_lit(b, c) {
                 Some(v) => {
                     assert forall|row: Seq<Val>|
-                        #[trigger] eval(*e, row) == Ok::<Val, EvalError>(
-                            Val::Bool(true),
+                        #[trigger] ptest(*e, row, true) == Ok::<bool, EvalError>(
+                            true,
                         ) implies c < row.len() && row[c as int] == v@ by {
-                        assert(eval(**b, row) == Ok::<Val, EvalError>(Val::Bool(true)));
+                        assert(ptest(**b, row, true) == Ok::<bool, EvalError>(true));
                     }
                     Some(v)
                 },
@@ -778,9 +781,10 @@ fn eq_lit(e: &Expr, c: usize) -> (r: Option<Value>)
                     return None;
                 }
                 assert forall|row: Seq<Val>|
-                    #[trigger] eval(*e, row) == Ok::<Val, EvalError>(
-                        Val::Bool(true),
+                    #[trigger] ptest(*e, row, true) == Ok::<bool, EvalError>(
+                        true,
                     ) implies c < row.len() && row[c as int] == v@ by {
+                    assert(eval(*e, row) == Ok::<Val, EvalError>(Val::Bool(true)));
                     assert(c < row.len());
                     assert(eval(**a, row) == Ok::<Val, EvalError>(row[c as int]));
                     assert(eval(**b, row) == Ok::<Val, EvalError>(v@));
@@ -793,9 +797,10 @@ fn eq_lit(e: &Expr, c: usize) -> (r: Option<Value>)
                     return None;
                 }
                 assert forall|row: Seq<Val>|
-                    #[trigger] eval(*e, row) == Ok::<Val, EvalError>(
-                        Val::Bool(true),
+                    #[trigger] ptest(*e, row, true) == Ok::<bool, EvalError>(
+                        true,
                     ) implies c < row.len() && row[c as int] == v@ by {
+                    assert(eval(*e, row) == Ok::<Val, EvalError>(Val::Bool(true)));
                     assert(eval(**a, row) == Ok::<Val, EvalError>(v@));
                     assert(c < row.len());
                     assert(eval(**b, row) == Ok::<Val, EvalError>(row[c as int]));
@@ -815,7 +820,7 @@ proof fn lemma_fixes_push(p: Expr, idx: Seq<nat>, vals: Seq<Val>, v: Val)
         fixes(p, idx, vals),
         vals.len() < idx.len(),
         forall|row: Seq<Val>|
-            #[trigger] eval(p, row) == Ok::<Val, EvalError>(Val::Bool(true)) ==> idx[vals.len() as int]
+            #[trigger] ptest(p, row, true) == Ok::<bool, EvalError>(true) ==> idx[vals.len() as int]
                 < row.len() && row[idx[vals.len() as int] as int] == v,
     ensures
         fixes(p, idx, vals.push(v)),
@@ -824,9 +829,9 @@ proof fn lemma_fixes_push(p: Expr, idx: Seq<nat>, vals: Seq<Val>, v: Val)
     // Triggered on `idx[i]` too: the goal `idx[i] < row.len()` does not
     // mention `w[i]`.
     assert forall|row: Seq<Val>, i: int|
-        #![trigger eval(p, row), w[i]]
-        #![trigger eval(p, row), idx[i]]
-        0 <= i < w.len() && eval(p, row) == Ok::<Val, EvalError>(Val::Bool(true)) implies idx[i]
+        #![trigger ptest(p, row, true), w[i]]
+        #![trigger ptest(p, row, true), idx[i]]
+        0 <= i < w.len() && ptest(p, row, true) == Ok::<bool, EvalError>(true) implies idx[i]
             < row.len() && row[idx[i] as int] == w[i] by {
         if i < vals.len() {
             assert(w[i] == vals[i]);
@@ -915,7 +920,7 @@ fn prefix_key(d: &KeyDef, vals: &Vec<Value>) -> (r: Option<Key>)
     r
 }
 
-/// A predicate that fixes the leading key columns to `vals` is TRUE only on
+/// A predicate that fixes the leading key columns to `vals` holds only on
 /// rows whose key starts with `p`, the key prefix of `vals`: the rows of
 /// `[p, prefix_end(p))`. With the whole predicate as the residual, that
 /// range restricts the scan.
@@ -936,7 +941,7 @@ pub proof fn lemma_prefix_restricts(rows: Seq<Entry>, d: KeyDefV, pred: Expr, va
     } by {
         let row = rows[i].1;
         let key = rows[i].0;
-        if eval(pred, row) == Ok::<Val, EvalError>(Val::Bool(true)) {
+        if ptest(pred, row, true) == Ok::<bool, EvalError>(true) {
             assert(row_key(d, row) == Some(key));
             let pr = project(row, d.idx);
             assert(pr.len() == d.cols.len());

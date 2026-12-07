@@ -1389,6 +1389,7 @@ pub fn vec_keep<'a>(pred: &'a Expr, b: &Batch<'a>) -> (r: Option<[bool; BATCH]>)
                 assert(all[i]);
                 assert(eval(*pred, b.row(i)) == Ok(lane(*v, i)));
                 assert(blane(*f, i) == lane(*v, i));
+                lemma_ptest_eval(*pred, b.row(i), true);
             }
             Some(keep)
         },
@@ -1401,6 +1402,7 @@ pub fn vec_keep<'a>(pred: &'a Expr, b: &Batch<'a>) -> (r: Option<[bool; BATCH]>)
                 assert(all[i]);
                 assert(eval(*pred, b.row(i)) == Ok(lane(*v, i)));
                 assert(blane(f, i) == lane(*v, i));
+                lemma_ptest_eval(*pred, b.row(i), true);
             }
             Some(keep)
         },

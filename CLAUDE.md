@@ -120,6 +120,13 @@ the code exactly, so an addition is always a visible, reviewed line.
   verified ones; the theorem status block is generated (see Hypotheses).
 * **Citations**: each lemma, theorem and qualified lower-case name (such as
   `Pool::fill`) that `DESIGN.md` cites in backticks exists in the code.
+* **Capabilities** (`checks/capabilities.txt`, `checks/missing.txt`): one
+  line per basic capability of an in-process SQL database, with the
+  `#[test]` that shows it (not a toy case), or `missing` and the
+  `backlog/` item that adds it. When in doubt, it is missing. The count of
+  `missing` lines never goes up; `cargo xtask lint --bless` records
+  decreases. A workload that ClankDB cannot run is a benchmark row marked
+  unsupported, named on the `missing` line of the capability it needs.
 * **Backlog**: every item of work is a file in `backlog/` (`# Title`,
   `Area:`, `Done when:`, optional `After:`), with no limit. `BACKLOG.md`
   is the plan: Now (at most 3, each with an `Owner:`), Next (at most 7,

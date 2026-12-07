@@ -31,6 +31,7 @@ on two words), a batch whose keys are all words carried as words
 compares that test the shapes once per batch rather than per key.
 
 Area: storage
-Done when: the perf gate's `load`, `reopen` and `range` count at most 1%
-more instructions than at the commit before byte keys (101,348,718,
-43,771,497 and 10,891,591).
+Done when: the perf gate's `load`, `reopen`, `range`, `ycsb_a` and
+`ycsb_b` count at most the instructions of their `checks/perf.txt` lines
+before byte keys (on main at 4997694: 101,348,718, 43,771,478,
+10,018,771, 346,051,406 and 52,025,921).

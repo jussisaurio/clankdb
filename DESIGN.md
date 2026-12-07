@@ -17,8 +17,9 @@ backlog item.
 ## Principles
 
 1. **The spec is the semantics.** SQL scalar semantics is the spec function
-   `eval` (three-valued logic, short-circuit AND/OR, checked arithmetic,
-   strict typing). Table semantics is `apply_ops` over strictly sorted
+   `eval` (three-valued logic, AND/OR that a decisive operand decides even
+   when the other fails, checked arithmetic, strict typing), which refines
+   the spec's `ev` (Q1). Table semantics is `apply_ops` over strictly sorted
    `(key, row)` sequences. Commit semantics is `decisions`. Exec code is
    proven to compute these; there is no second, informal definition.
 2. **Small verified kernels, thin glue.** The engine crate (`clank`) is
@@ -80,7 +81,7 @@ None of the four is one Verus statement about the running engine yet:
 |---|---|---|
 | 1. Durability | yes, to the tables that the records recovery hands out give: `theorem_durable_tables`, over `DiskM`, every run of the engine machine and every crash image; they are the first recovery's tables with the submitted records applied, given that each checkpoint image gives the tables at its epoch (`images_hold`); one run meets all its hypotheses (`witness::witness_durable`) | the drivers that run the machines are glue; so are the loops that call the verified replay (recovery hands every record to `Tables::replay`, in order; the commit lane applies each epoch with `Tables::apply_parts`, in order), `checkpoint_image`, and the catalog |
 | 2. Serializability | yes, for the kernel: `theorem_serializable` over `decisions` | its hypothesis (read-set recording) is an argument in the trust ledger |
-| 3. Query results | no: per kernel: `select`, aggregation, join, DISTINCT, the comparators | binding, planning and the composition of kernels are glue |
+| 3. Query results | yes, from the plan to the result: `theorem_query_results`; a run of a plan that means the same as the query's body (`Planned::plan`), whose result refines the plan's meaning (`run_plan`), gives through OFFSET, LIMIT and the width an outcome `allowed` on the snapshot, for each permutation of the rows sorted by the ORDER BY keys; `run_query` meets the hypotheses, sorting with `sort_rows`, and one run meets them all (`witness_query_results`) | the glue does not run plans yet: binding, planning and the composition of kernels are glue, and so is its ORDER BY sort (std's, with verified comparators) |
 | 4. Resources | no: per kernel: the spec result or `OutOfMemory` | partial (Memory limits) |
 
 Most contracts are partial: they say what holds if the call succeeds.
@@ -169,9 +170,16 @@ proven (liveness, in the trust ledger).
 3. **Query results.** A result equals the spec evaluation of its plan over
    the snapshot that the query reads. [Proven for scans, filters,
    projection and aggregation, GROUP BY and DISTINCT aggregates included.
-   ORDER BY and the sort of groups into key order use verified
-   comparators, each proven to match a total order; the sort algorithm is
-   std's (trusted). Binding and planning are glue.]
+   Stated from the plan to the result as `theorem_query_results`: a run
+   of a plan that means the same as the query's body, whose result
+   refines the plan's meaning (`run_plan`, over scans, filters, marks,
+   projection, cross products, hash nodes and DISTINCT), sorted by the
+   ORDER BY keys as a permutation of its rows, gives an outcome `allowed`
+   on the snapshot. `run_query` sorts with `sort_rows`, a verified merge
+   sort. The glue does not run plans yet: binding and planning are glue,
+   and its ORDER BY and the sort of groups into key order use std's sorts
+   (trusted) with verified comparators, each proven to match a total
+   order.]
 4. **Resources.** The engine stays within its memory limit and never aborts
    on allocation failure: an over-budget query fails with an error.
    [Partial. The verified scan, filter, projection, join and DISTINCT
@@ -376,7 +384,8 @@ A predicate (WHERE, ON, HAVING) keeps a row, drops it, or fails
 (`test`), so a conjunct that drops the row hides the errors of the
 others at any depth. An executor may evaluate the conjuncts in any order
 and stop at the first that drops. This replaces short-circuit evaluation
-in a fixed order (principle 1). Builds: `backlog/logical-plan.md`.
+in a fixed order (principle 1). The executor's evaluation refines the
+spec's (`lemma_eval_refines`, `lemma_pred_refines`).
 
 ### Q2. Plans and rewrites
 
@@ -400,19 +409,37 @@ The meaning of each operator (`meaning`):
   errors.
 * Aggregate: it reads every row, so an error makes it fail, with no good
   rows. With no GROUP BY there is one group, also over no rows. SUM is
-  exact; only its result must fit.
+  exact; only its result must fit. SUM over a value that is not NULL and
+  not an integer is an error of that row (`agg_errs`), as the fold
+  reports it, not of its group. COUNT(*) reads no argument.
 * Distinct: one of each row.
 
-A rewrite of plan p into q has the obligation equiv(p, q): the same bag
-of good rows and the same errors on every snapshot. The executor runs a
+A rewrite of plan p into q has the obligation equiv(p, q, w): the same
+bag of good rows and the same errors on every snapshot whose tables have
+the widths w. A rewrite names columns by position, and the positions on
+the right of a cross product move with the width of its left side, so
+the obligation on every snapshot (the first statement) is false for
+commutativity; the proofs found this. Each rewrite is a lemma in
+`clank_spec::rewrite`: mark pushdown (`lemma_mark_intro`,
+`lemma_mark_cross_left`, `lemma_mark_cross_right`), join order
+(`lemma_cross_assoc`, `lemma_cross_comm`), the hash join
+(`lemma_hash_join`, `lemma_build_side`), projection pruning
+(`lemma_project_cols`, `lemma_filter_cols`, `lemma_cross_cols`) and
+congruence (`lemma_equiv_congr`, `lemma_equiv_congr_agg`). An aggregate
+is the same on each order of its group because the order of values is a
+strict total order (`lemma_extreme_bag`). The executor runs a
 planned query, a plan with the ghost original and the invariant that
 the two are equivalent, which only the verified rewrites make. So the
 optimizer (which rewrites, the join order, the build side) is untrusted,
 and binding (SQL to the original plan) is glue. Choices the meaning
 leaves open:
 
-* A hash join builds on either side. A probe row whose key fails goes
-  to a nested loop, so the join is exact.
+* A hash join builds on either side. It is a mark of the key equality
+  over the cross product: for each left row, the right rows whose key
+  does not drop the pair. A pair whose key fails, or whose keys have
+  different types, is checked one by one (`lemma_key_out`), and the
+  filter above, which keeps the equality, reports its errors. So the
+  join is exact.
 * An executor stops early (LIMIT without ORDER BY) only where the query
   allows it (below).
 * Each operator's meaning is additive over a split of its input bag (an
@@ -426,8 +453,9 @@ any of the good rows, as many as OFFSET and LIMIT give, and with an
 error only when LIMIT is reached anyway. Theorem 3 becomes: each
 outcome of a query is allowed on its snapshot. Determinism is of bags
 (principle 4): the order of rows without ORDER BY, and which error a
-query reports, can change with the schedule. Builds:
-`backlog/logical-plan.md`.
+query reports, can change with the schedule. Theorem 3 is proven for
+`run_query`; that the glue runs every query through it builds
+`backlog/plan-in-glue.md`.
 
 ### Q3. Column batches
 
@@ -1100,7 +1128,14 @@ Not under a budget yet (`backlog/query-state-budget.md`):
 
 * **Expressions** bind to the verified expression language; constructs it
   cannot express exactly are rejected, never approximated (BETWEEN and IN
-  lower to their textbook definitions).
+  lower to their textbook definitions). `eval` follows Q1: when one side
+  of AND or OR fails, it evaluates the other and returns FALSE (OR: TRUE)
+  if that side decides, else the error; a run without errors evaluates as
+  before, left to right, and stops at a decisive left side. WHERE and ON
+  take AND, OR and NOT apart as `test` does (`ptest`, `test_in`).
+  `lemma_eval_refines` and `lemma_pred_refines` prove that both refine the
+  spec on the lowered expression: a value is the spec's value, an error
+  is one of the spec's errors.
 * **Plans**: a connection keeps the parsed statements of each SQL text and
   the plan of each SELECT in it. Binding reads the definitions of the named
   tables and no parameter value. A parameter stays a `Param` node until a
@@ -1155,7 +1190,7 @@ Not under a budget yet (`backlog/query-state-budget.md`):
   OR, an expression deeper than `VEC_DEPTH`). Then that batch and the rest
   of the scan run on the verified per-row path, so the vector proof covers
   only batches without an error, and the first error in row order, LIMIT
-  and short-circuit stay exact. AND and OR evaluate their right side only on the lanes that their
+  and the error rules of AND and OR stay exact. AND and OR evaluate their right side only on the lanes that their
   left side leaves open, so a guard like `x <> 0 AND y / x > 1` stays on
   the vector path. `select` keeps a mask per batch and projects each kept
   row as before. Aggregation folds each kept lane into its group through a
@@ -1203,7 +1238,11 @@ Not under a budget yet (`backlog/query-state-budget.md`):
   `lemma_step_err`: a value accepted once is accepted from every state, so
   taking it in a later morsel instead of an earlier one cannot change an
   error. Each row does one hash lookup of its group key, and copies the key
-  only when the group is new.
+  only when the group is new. `lemma_group_agg` (`clank_exec::lagg`)
+  proves that the fold refines the spec's `aggregate` (`rel_ok`): a failed
+  fold names an error of some row, and a fold without one has the groups
+  of `group_keys`, each with the `agg_ev` of its rows. `run_plan` runs the
+  aggregate node with `group_agg_rows` (`agg_rows`).
 * **DISTINCT**: first occurrences in order, NULLs equal; applied before
   ORDER BY, which must use output columns only.
 * **Order** (`clank_exec::order`): there is one order on values, `val_lt`.
@@ -1228,6 +1267,10 @@ Not under a budget yet (`backlog/query-state-budget.md`):
   this: since Rust 1.81 a sort may panic when its comparator is not a total
   order. Text compares eight bytes at a time as big-endian words
   (`bytes_cmp_exec`, proven equal to the bytewise `bytes_cmp`).
+  `run_query` does not trust a sort: `sort_rows` (`clank_exec::lsort`) is
+  a stable merge sort by `sort_order`, proven to keep its rows as a bag and
+  to leave them sorted as the spec's `sorted` (`lemma_sorted_spec`). It
+  runs on one thread.
 * **Joins**: left-deep chains of inner, LEFT and comma/CROSS joins. Each step
   is a hash join (key columns from `l.x = r.y` conjuncts; build side = the new
   table) with a residual predicate, and LEFT JOIN padding. `join_morsels`
@@ -1257,14 +1300,14 @@ evaluating it as a residual on all pairs.
 
 | crate         | verified items | what is proven                                                     |
 |---------------|---------------:|--------------------------------------------------------------------|
-| `clank-spec`  | 156 | value model, the meaning of byte keys and of plans (`clank_spec::keyenc`, `clank_spec::plan`); the key encoding keeps the order of the values and is injective (`proof_enc_keeps_order`, `proof_enc_injective`); `Key` (a word or bytes, viewed as bytes) and its order `key_less`; `KeyDef::key_of` = `row_key`; `apply_ops`, catalog and key lemmas, `apply_ops` keeps `pk_consistent` (`lemma_apply_pk`) and its check `ops_pk_ok`, fallible growth (`try_push`, `try_filled`); the content of a secondary index (`clank_spec::index`): the index key of a row determines its table key (`lemma_index_key_injective`), and the changes `index_ops` of a sorted batch, applied to the index of a table, give the index of the changed table (`lemma_index_ops`) |
+| `clank-spec`  | 265 | value model, the meaning of byte keys and of plans (`clank_spec::keyenc`, `clank_spec::plan`), the rewrites of plans, each proven to keep the meaning (`clank_spec::rewrite`, `clank_spec::congr`); the key encoding keeps the order of the values and is injective (`proof_enc_keeps_order`, `proof_enc_injective`); `Key` (a word or bytes, viewed as bytes) and its order `key_less`; `KeyDef::key_of` = `row_key`; `apply_ops`, catalog and key lemmas, `apply_ops` keeps `pk_consistent` (`lemma_apply_pk`) and its check `ops_pk_ok`, fallible growth (`try_push`, `try_filled`); the content of a secondary index (`clank_spec::index`): the index key of a row determines its table key (`lemma_index_key_injective`), and the changes `index_ops` of a sorted batch, applied to the index of a table, give the index of the changed table (`lemma_index_ops`) |
 | `clank-store` | 271 | `Storage` interface over byte keys; `Keyed` (type invariant `pk_consistent`: each tree key is the encoding of its row's key columns, kept by `Keyed::apply_checked`); PAX leaf (keys as words or as byte strings, `Keys`) and COW B+tree over a page store refine `entries`/`apply_ops`/`entries_in_range`; leaf codec (`decode` accepts exactly the encodings); buffer pool (capacity, no pinned or dirty eviction, refines a map from page to bytes) |
 | `clank-txn`   |  98 | `validate_batch` (its union of committed writes is a `WriteSet`, whose type invariant is the key order `History::push` needs), `coalesce` and `coalesce_checked`, `OpRuns` (`into_ops` = right-biased union of the batches pushed), `theorem_serializable` and its witness (`witness_serializable`) |
 | `clank-wal`   | 202 | codec round-trip (keys, key definitions and index definitions included), an encoding has one record (`lemma_record_inj`), `encode_parts` = `enc_record` of the parts' operations, `into_parts` makes well-formed parts with the given operations and well-formed parts are the grouping of their operations (`lemma_into_parts_inv`), block framing, `recover` under `crash_ok` and as a function (`scan`, `lemma_scan_crash`), no block past a crash's torn tail has a mark past it (`lemma_tail_crash`, checked by `tail_witness`), superblock codec; the tables a log gives, with the id and key columns of their indexes (`apply_log`, `replay`, `tables_of`; `lemma_apply_log_cat`, `lemma_replay_cat`) |
 | `clank-state` | 48 | `Tables` of `Indexed` table versions (type invariant: the rows keep `Keyed::inv`, and each index tree holds exactly the index of the rows, `index_holds`); `Indexed::apply` applies a batch to the rows and its index changes, derived from the old rows (`index_ops_of`), to each index in the same version; `Indexed::add_index` builds an index from the rows; `Tables::apply_parts` gives `apply_log` of the parts' operations and `Tables::replay` gives `replay` of one record and returns its parts, each fails when the spec is `None`, fails with `ReplayError::Invalid` only then, and otherwise fails only with a storage error; a sorted batch does what its writes do one by one (`lemma_writes`) |
 | `clank-durable` | 356 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model; committer (P7, `lemma_seals`); engine machine (P8, `Engine::lemma_safe`, `cut_ok`; log GC through checkpoint plus recovery, `Engine::lemma_gc`); writer/checkpointer IO disjointness (`lemma_ckpt_keeps_writer`, `lemma_writer_keeps_ckpt`); the lift to one disk over every interleaving of their IO (P6, `Engine::lemma_lift`); recovery leaves no newer log generation or checkpoint (`Recovery::finish`); crash images of the log generations meet wal's `crash_ok` with every acknowledged payload durable (`Engine::lemma_crash`); crash images of the manifest name the start or a requested superblock, whose checkpoint survives with exactly its image (`Engine::lemma_crash_ck`); the frames carry the submitted payloads in epoch order (`Engine::lemma_safe`, `frs`, `co_frs`); recovery on a plan disk (`theorem_restart`) and on every crash image of every engine run, to the records it hands out (Theorem 1, `theorem_durable`) and to the tables they give (`theorem_durable_tables`, `images_hold`); payloads and checkpoint images framed by construction (`Payload`, `CkptImage`, `lemma_imgs_ok`); a run that meets every hypothesis of Theorem 1 (`witness::witness_durable`) |
-| `clank-exec`  | 485 | `eval`, `select`, `pred_exec`, `split_key_range`, `scan_where` (the restricted scan selects and aggregates as the whole table; a range of word keys, or the byte range of an equality prefix of the key columns, `lemma_prefix_restricts`), aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), morsel-parallel SELECT: `select_morsels` = `select_spec`, `project_morsels` = `sel_rows`, `filter_morsels` = `filter_spec`, `join_morsels` = `join_spec`, errors included (`lemma_chunks`, `concat_rows`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound`, the comparators `val_order`/`row_order`/`sort_order` match `val_lt`/`row_lt`/`sort_lt`, each a strict total order, and `keys_fit` checks `sort_order`'s precondition; the vector path: `vec_eval` = `eval` on every active lane, `vec_keep` = `pred_holds`, and the batch fold with direct-indexed keys = the per-row fold (`lemma_eval_list_lanes`, `lemma_dmap_keys`) |
-| **total**     | **1616** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
+| `clank-exec`  | 614 | `eval`, `select`, `pred_exec`, `eval` and `pred_exec` refine the spec's `ev` and `holds` (`lemma_eval_refines`, `lemma_pred_refines`), `split_key_range`, `scan_where` (the restricted scan selects and aggregates as the whole table; a range of word keys, or the byte range of an equality prefix of the key columns, `lemma_prefix_restricts`), aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), morsel-parallel SELECT: `select_morsels` = `select_spec`, `project_morsels` = `sel_rows`, `filter_morsels` = `filter_spec`, `join_morsels` = `join_spec`, errors included (`lemma_chunks`, `concat_rows`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound`, the comparators `val_order`/`row_order`/`sort_order` match `val_lt`/`row_lt`/`sort_lt`, each a strict total order, and `keys_fit` checks `sort_order`'s precondition; the vector path: `vec_eval` = `eval` on every active lane, `vec_keep` = `pred_holds`, and the batch fold with direct-indexed keys = the per-row fold (`lemma_eval_list_lanes`, `lemma_dmap_keys`); the plan the executor runs (`LPlan`, a view to the spec plan) and `Planned`, which only the proven rewrites change (`Planned::apply`), so it keeps the meaning of the plan as bound; `run_plan` refines the meaning of the plan it runs (`rel_ok`), its hash node by a hash join on the side the node builds (`hash_rows`, `lemma_hash_rows`), its aggregate node by the morsel-parallel fold, which refines the spec's `aggregate` (`agg_rows`, `lemma_group_agg`), `sort_rows` (ORDER BY: a merge sort by `sort_order` that keeps the rows as a bag and leaves them sorted as the spec's `sorted`, `lemma_sorted_spec`), and `theorem_query_results` (Theorem 3) |
+| **total**     | **1854** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
 
 `cargo xtask verify` runs Verus on each crate in the image that
 `crates/bench/Dockerfile` defines (linux/arm64 on every machine; the
@@ -1341,8 +1384,9 @@ arm64 counts the same as the image.
 ## Deterministic checks
 
 `cargo xtask lint | verify | test | all` (commands in CLAUDE.md), and
-`cargo xtask perf | bench` (Benchmarks). The rules are data in `checks/`.
-A rule fails when the code and its list differ in either direction, so
+`cargo xtask perf | bench` (Benchmarks). The rules are data in `checks/`,
+and this section lists them all: these are the guardrails (CLAUDE.md
+says each in one bullet under Rules). A rule fails when the code and its list differ in either direction, so
 each list is exact and every addition shows as a line in the diff. The
 lint checks the lists' bookkeeping. For the covers in `hypotheses.txt`
 it also checks part of the argument: a `test` must run the call and a
@@ -1461,7 +1505,19 @@ it also checks part of the argument: a `test` must run the call and a
   gate (see Benchmarks). The lint checks only that it lists exactly the
   bench's workloads; `cargo xtask perf` runs the gate, in Docker.
 * The benchmark table under Benchmarks is the one
-  `crates/bench/results.json` gives.
+  `crates/bench/results.json` and `capabilities.txt` give.
+* `capabilities.txt`: the basic capabilities of an in-process SQL
+  database, as a review against SQLite and DuckDB would list them. The
+  other lists check the code against its own claims; this one checks the
+  claims against what a database needs. Each line names the `#[test]`
+  that shows the capability (it must exist and not be `#[ignore]`d; a
+  test of a toy case does not count), or says `missing` and names the
+  item in `backlog/` that adds it. `missing.txt` counts the `missing`
+  lines; the count only goes down, and `cargo xtask lint --bless` writes
+  a lower one. A `missing` line may name the workloads that ClankDB
+  cannot run without the capability. The benchmark table shows each as a
+  row marked unsupported, and the ClickBench queries these rows name
+  must be exactly those that `results.json` records as unsupported.
 
 Also: rustfmt, and clippy with warnings as errors. CI
 (`.github/workflows/ci.yml`) and the git hooks in `.githooks` run them.
@@ -1477,12 +1533,15 @@ SQLite (through `rusqlite`) and DuckDB (through the `duckdb` crate), all
 three in process and built from bundled source, and checks that they
 give the same answers. `cargo xtask bench` runs it at full size and
 writes `crates/bench/results.json`. The table below is generated from
-that file, and `cargo xtask lint` fails if they differ.
+that file and `checks/capabilities.txt`, and `cargo xtask lint` fails if
+they differ.
 
 The workloads are in `crates/bench/src/bin/clank-bench/workloads.rs`.
 Each TPC-style workload says there how it differs from the real one. The
 SQL stays inside what ClankDB implements: INTEGER-family and TEXT
-columns, and count, sum, min and max.
+columns, and count, sum, min and max. A workload that needs more is a
+row marked unsupported, which names the capability it needs (a
+`missing` line of `checks/capabilities.txt`).
 
 * Micro, on one table of `rows` rows: bulk load, checkpoint, point
   lookups, 100-row range sums, a scan with a filter and an aggregate,
@@ -1511,11 +1570,12 @@ columns, and count, sum, min and max.
   schema and queries (DuckDB runs its own). ClankDB's schema stores the
   Date, TIMESTAMP, CHAR and VARCHAR columns as TEXT and has no composite
   primary key. The 15 queries that ClankDB cannot run are reported as
-  unsupported (`backlog/clickbench-sql.md`). Each ClankDB result must
-  equal SQLite's, row for row. The exceptions are the 7 queries whose
-  answer is not unique on this data (ties under ORDER BY ... LIMIT, and
-  Q18, which has a LIMIT without ORDER BY); `clickbench::compare`
-  defines what a correct answer is for them. The source and license of
+  unsupported (`backlog/clickbench-sql.md`), in a row for each capability
+  they need. Each ClankDB result must equal SQLite's, row for row. The
+  exceptions are the 7 queries whose answer is not unique on this data
+  (ties under ORDER BY ... LIMIT, and Q18, which has a LIMIT without
+  ORDER BY); `clickbench::compare` defines what a correct answer is for
+  them. The source and license of
   the query files are in `crates/bench/clickbench/NOTICE`.
 
 All three engines are durable at each commit and hold the data in memory
@@ -1548,8 +1608,16 @@ Results of `cargo xtask bench` (2026-12-07, Apple M4 Pro, 14 cores, 48 GB, macos
 | TPC-C-style New-Order + Payment, T threads | txn/s | 918 | 213 | 221 | 4.31× | 4.15× | 4.15× |
 | ClickBench load (999 977 rows) | s | 14.4 | 13.3 | 13.9 | 0.92× | 0.96× | 0.92× |
 | ClickBench, sum of the 28 queries all three run | ms | 1.27K | 4.46K | 225 | 3.51× | 0.18× | 0.18× |
+| ClickBench Q19, Q29, Q40 (needs GROUP BY an output alias) | ms | unsupported | 1.83K | 124 | - | - | - |
+| ClickBench Q3, Q4, Q10, Q28, Q29, Q31, Q32, Q33 (needs AVG) | ms | unsupported | 2.06K | 135 | - | - | - |
+| ClickBench Q29 (needs subqueries) | ms | unsupported | 999 | 63.2 | - | - | - |
+| TPC-H, the 14 of its 22 queries with a subquery (needs subqueries) | - | unsupported | - | - | - | - | - |
+| ClickBench Q40 (needs CASE) | ms | unsupported | 413 | 38.5 | - | - | - |
+| ClickBench Q21, Q22, Q23, Q24 (needs LIKE) | ms | unsupported | 436 | 44.4 | - | - | - |
+| ClickBench Q28, Q29 (needs string functions such as length, substr and instr) | ms | unsupported | 1.13K | 71.2 | - | - | - |
+| ClickBench Q19, Q43 (needs date and time functions) | ms | unsupported | 672 | 28.5 | - | - | - |
 
-`vs best` is ClankDB against the faster of SQLite and DuckDB on the row. ClankDB is ahead of it on 10 of 20 rows, and behind on 10: close, reopen, first query (0.0024×); checkpoint after the load (0.0041×); TPC-H-style Q3 (0.044×); GROUP BY (1000 groups) (0.16×); ClickBench, sum of the 28 queries all three run (0.18×); TPC-H-style Q6 (0.28×); TPC-H-style Q1 (0.31×); scan + filter + aggregate (0.63×); durable 1-row commits, 1 thread (0.89×); ClickBench load (999 977 rows) (0.92×).
+`vs best` is ClankDB against the faster of SQLite and DuckDB on the row. ClankDB is ahead of it on 10 of the 20 rows it runs, and behind on 10: close, reopen, first query (0.0024×); checkpoint after the load (0.0041×); TPC-H-style Q3 (0.044×); GROUP BY (1000 groups) (0.16×); ClickBench, sum of the 28 queries all three run (0.18×); TPC-H-style Q6 (0.28×); TPC-H-style Q1 (0.31×); scan + filter + aggregate (0.63×); durable 1-row commits, 1 thread (0.89×); ClickBench load (999 977 rows) (0.92×). ClankDB cannot run the workloads of the 8 rows marked unsupported; each names the capability it needs, a `missing` line of `checks/capabilities.txt`. On such a ClickBench row, SQLite's and DuckDB's values are the sums of their times on its queries, and a query that needs several capabilities is in the row of each.
 
 ClickBench: ClankDB runs 28 of 43 queries, each with the same result as SQLite's (`clickbench::compare`). Over the 28 queries all three engines run, the geometric mean of the per-query ratios is 6.95× against SQLite and 0.38× against DuckDB. Per-query times are in `crates/bench/results.json`.
 <!-- bench:end -->

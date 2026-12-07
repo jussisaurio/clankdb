@@ -38,7 +38,7 @@ fails when it differs.
 |---|---|---|---|---|---|
 | Durability | `theorem_durable_tables` | 2 | 0 | 5 | 0 |
 | Serializability | `theorem_serializable` | 2 | 0 | 2 | 0 |
-| Query results | not yet: a theorem per kernel; binding, planning and their composition are glue | 2 | 1 | 4 | 0 |
+| Query results | `theorem_query_results` | 2 | 1 | 4 | 0 |
 | Resources | not yet: a theorem per kernel (the spec result or `OutOfMemory`); the bound itself is open | 0 | 0 | 3 | 1 |
 <!-- /theorems -->
 

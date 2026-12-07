@@ -2,10 +2,10 @@
 # items each reports. `cargo xtask verify` fails on any difference, and
 # `cargo xtask lint` checks that DESIGN.md's verification table matches.
 # dir | crate | verified items
-crates/spec  | clank-spec  | 156
+crates/spec  | clank-spec  | 265
 crates/store | clank-store | 271
 crates/txn   | clank-txn   | 98
 crates/wal   | clank-wal   | 202
 crates/state | clank-state | 48
-crates/exec  | clank-exec  | 485
+crates/exec  | clank-exec  | 614
 crates/durable | clank-durable | 356

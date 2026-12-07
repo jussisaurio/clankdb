@@ -153,19 +153,13 @@ lemma | clank_exec::agg::lemma_fold_merge | design Query execution (Aggregation:
 requires | clank_exec::group::lemma_group_scalar | q.nkeys == 0, all_plain(q.cs)
 lemma | clank_exec::group::lemma_group_scalar | design Query execution (Aggregation: the glue runs an aggregate without GROUP BY as a query with no keys); test agrees_with_sqlite
 requires | clank_exec::join::lemma_sty_prefix | cols_below(e, n), n <= types.len()
-lemma | clank_exec::join::lemma_sty_prefix | design Trust ledger (Verified kernels with open obligations: the planner's conjunct split, key selection and column types, the item backlog/logical-plan.md); test large_joins_agree_with_sqlite
+lemma | clank_exec::join::lemma_sty_prefix | design Trust ledger (Verified kernels with open obligations: the planner's conjunct split, key selection and column types, the item backlog/plan-in-glue.md); test large_joins_agree_with_sqlite
 requires | clank_exec::join::theorem_and_shape | conj_spec(e1) == conj_spec(e2)
 lemma | clank_exec::join::theorem_and_shape | design Query execution (Joins: a check of the conjunct spec, which no code relies on)
 requires | clank_exec::join::theorem_planner_join_refines | sel.len() == conj_spec(on).len(), forall|i: int| 0 <= i < sel.len() && sel[i] ==> (#[trigger] equi_key_spec(conj_spec(on)[i], lw)) is Some, forall|i: int| 0 <= i < ls.len() ==> (#[trigger] ls[i]).len() == lw, forall|i: int, j: int| 0 <= i < ls.len() && 0 <= j < rs.len() ==> row_fits(#[trigger] ls[i] + #[trigger] rs[j], types), ref_join(ls, rs, on, left_outer, w) is Ok
-lemma | clank_exec::join::theorem_planner_join_refines | design Trust ledger (Verified kernels with open obligations: the planner's conjunct split, key selection and column types, the item backlog/logical-plan.md); test large_joins_agree_with_sqlite
-requires | clank_exec::join::theorem_pred_total_sound | pred_total_spec(e, types), row_fits(row, types)
-lemma | clank_exec::join::theorem_pred_total_sound | design Trust ledger (Verified kernels with open obligations: the planner's conjunct split, key selection and column types, the item backlog/logical-plan.md); test large_joins_agree_with_sqlite
+lemma | clank_exec::join::theorem_planner_join_refines | design Trust ledger (Verified kernels with open obligations: the planner's conjunct split, key selection and column types, the item backlog/plan-in-glue.md); test large_joins_agree_with_sqlite
 requires | clank_exec::order::lemma_row_lt_trans | row_lt(a, b), row_lt(b, c)
 lemma | clank_exec::order::lemma_row_lt_trans | design Query execution (Order: std's sorts need a total order); test agrees_with_sqlite
-requires | clank_exec::order::lemma_sort_eq_congr | sort_eq(keys, b, c)
-lemma | clank_exec::order::lemma_sort_eq_congr | design Query execution (Order: std's sorts need a total order); test agrees_with_sqlite
-requires | clank_exec::order::lemma_sort_lt_trans | sort_lt(keys, a, b), sort_lt(keys, b, c)
-lemma | clank_exec::order::lemma_sort_lt_trans | design Query execution (Order: std's sorts need a total order); test agrees_with_sqlite
 requires | clank_txn::coalesce::lemma_apply_coalesce | keys_sorted(base), ops_sorted(a), ops_sorted(b), ops_sorted(c), ops_map(c) == ops_map(a).union_prefer_right(ops_map(b))
 lemma | clank_txn::coalesce::lemma_apply_coalesce | design Transactions (the epoch commit merges the committed write sets of a batch); test bank_transfers_preserve_total; test concurrent_inserts
 requires | clank_txn::runs::lemma_apply_runs | keys_sorted(base), batches_sorted(rs), ops_sorted(c), ops_map(c) == runs_map(rs)
@@ -180,7 +174,8 @@ statement | Durability | clank_durable::rebuild::theorem_durable_tables | every(
 witness | Durability | clank_durable::witness::witness_durable | recovery on an empty in-memory directory, one epoch committed through the engine until acknowledged, a crash image, and recovery from it (the test theorem_witness_runs runs it)
 statement | Serializability | clank_txn::theory::theorem_serializable | history_explains(h, states, ws), progs.len() == reqs.len(), forall|i: int| 0 <= i < reqs.len() ==> program_wf(#[trigger] progs[i]) && reqs[i].1 == progs[i].reads && reqs[i].2 == progs[i].writes
 witness | Serializability | clank_txn::theory::witness_serializable | one epoch of history and a batch of four requests that commit, abort on the history, abort on an earlier request of the batch, and commit
-statement | Query results | open | a theorem per kernel; binding, planning and their composition are glue
+statement | Query results | clank_exec::lrun::theorem_query_results | sp::db_wf(db), sp::equiv(run, q.body, db.widths), rel_ok(r, sp::meaning(run, db))
+witness | Query results | clank_exec::lrun::witness_query_results | one table of one row, the query that scans it with no ORDER BY, OFFSET or LIMIT, and a run of the plan as bound that gives the row
 statement | Resources | open | a theorem per kernel (the spec result or `OutOfMemory`); the bound itself is open
 theorem | Durability | the disk and the OS behave as `crash_ok` and `DiskM` say: synced blocks read back, fsync and directory fsync are honoured, a failed operation has no effect, a power loss leaves a disk that `crash_disk` allows | design Trust ledger (Environment assumptions); test crash_recovery_matches_model
 theorem | Durability | the drivers execute each `Io` command as issued, once, and report its result truthfully (`truthful`), with a complete directory listing | design Trust ledger (the durability drivers bullet); test crash_recovery_matches_model

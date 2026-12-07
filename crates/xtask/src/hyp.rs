@@ -346,6 +346,13 @@ fn test_errors(sources: &[Source], target: &str, guard: &Guard) -> Vec<String> {
     }
 }
 
+/// Why the `#[test]` function `target` (`name` or `Type::name`) cannot
+/// show a claim: it does not exist, or `cargo xtask test` does not run it.
+/// `None` when it runs.
+pub fn test_runs(sources: &[Source], target: &str) -> Option<String> {
+    test_errors(sources, target, &Guard::Claim).into_iter().next()
+}
+
 /// How the function `check` (`name` or `Type::name`) says that it passed,
 /// from its return type: `bool`, or a `Result` or an `Option` of anything
 /// but a `bool` (whose `Ok(false)` would pass a `?`).
@@ -1615,6 +1622,11 @@ theorem | Durability | the disk works | design Trust ledger (a comment); check f
         // The coverage step runs the test of a `call` or `impl` line, so it
         // must name one test, in a target cargo can build.
         assert!(errs("test twice; test nested", &Guard::Claim).is_empty());
+        // The test of a capability (capabilities.rs) is a claim's test.
+        assert_eq!(test_runs(&s, "pool_works"), None);
+        assert_eq!(test_runs(&s, "twice"), None);
+        assert!(test_runs(&s, "slow").is_some_and(|e| e.contains("`slow` is `#[ignore]`d")));
+        assert!(test_runs(&s, "helper").is_some_and(|e| e.contains("`helper` is not a `#[test]` function")));
         let e = errs("test twice; test nested", &call);
         assert!(e.len() == 2 && e[0].contains("2 tests are named `twice`"), "{e:?}");
         assert!(e[1].contains("cannot run a test in crates/clank/tests/common/mod.rs"), "{e:?}");

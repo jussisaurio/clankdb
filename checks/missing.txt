@@ -1,0 +1,3 @@
+# The count of `missing` lines in checks/capabilities.txt. It may only go down:
+# `cargo xtask lint --bless` writes a lower count, and a rise is a hand edit.
+missing | 34

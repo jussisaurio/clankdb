@@ -24,17 +24,18 @@ what to do about it.
 
 ## Now
 
-- [Capabilities a database must have](backlog/capabilities.md). Owner: capabilities agent.
-- [A verified logical plan](backlog/logical-plan.md). Owner: query agent.
+- [The glue runs the logical plan](backlog/plan-in-glue.md). Owner: query agent.
+- [Byte keys in a leaf as one buffer](backlog/byte-key-leaves.md). Owner: storage agent.
 
 ## Next
 
-1. [Pages are the source of truth](backlog/pages-are-the-truth.md)
-2. [Column batches between operators](backlog/column-batches.md)
-3. [A write costs the size of its change](backlog/writes-cost-the-change.md)
-4. [Floating point and AVG](backlog/real-and-avg.md)
-5. [A failed sync leaves the file unknown](backlog/failed-sync.md)
-6. [One value order](backlog/one-value-order.md)
+1. [Word keys at the cost of integer keys](backlog/word-keys-cost.md)
+2. [Pages are the source of truth](backlog/pages-are-the-truth.md)
+3. [Column batches between operators](backlog/column-batches.md)
+4. [A write costs the size of its change](backlog/writes-cost-the-change.md)
+5. [Floating point and AVG](backlog/real-and-avg.md)
+6. [A failed sync leaves the file unknown](backlog/failed-sync.md)
+7. [One value order](backlog/one-value-order.md)
 
 ## Pool
 
@@ -43,9 +44,9 @@ what to do about it.
 ### storage
 
 - [A verified lookup through an index](backlog/verified-index-lookup.md)
-- [Byte keys in a leaf as one buffer](backlog/byte-key-leaves.md)
+- [ALTER TABLE and CREATE TABLE AS](backlog/schema-changes.md)
 - [Point lookups at scale](backlog/point-lookups-at-scale.md)
-- [Word keys at the cost of integer keys](backlog/word-keys-cost.md)
+- [UNIQUE, CHECK, DEFAULT, foreign keys and upsert](backlog/constraints.md)
 
 ### durability
 
@@ -56,22 +57,31 @@ what to do about it.
 - [Machine size bounds](backlog/machine-size-bounds.md)
 - [Model-check the thread driver](backlog/model-check-driver.md)
 - [Pipelined commits](backlog/pipelined-commits.md)
+- [Refuse a second open of the same files](backlog/file-lock.md)
 
 ### query
 
 - [Byte compare as fast as memcmp](backlog/byte-compare.md)
 - [ClickBench SQL](backlog/clickbench-sql.md)
+- [DECIMAL, DATE, TIMESTAMP and BLOB](backlog/column-types.md)
+- [EXPLAIN](backlog/explain.md)
 - [Faster joins](backlog/faster-joins.md)
 - [Index scans, and DROP INDEX](backlog/index-scans.md)
+- [Load a CSV file](backlog/bulk-load.md)
 - [Morsel parallelism](backlog/morsel-parallelism.md)
+- [RIGHT and FULL OUTER JOIN](backlog/outer-joins.md)
+- [Scalar functions and CAST](backlog/scalar-functions.md)
 - [Scans at DuckDB's speed](backlog/scans-at-duckdb-speed.md)
+- [Subqueries, WITH, set operations and views](backlog/subqueries.md)
 - [Top-k for ORDER BY with LIMIT](backlog/top-k.md)
+- [Window functions](backlog/window-functions.md)
 
 ### memory
 
 - [Pool budget in bytes](backlog/pool-budget-in-bytes.md)
 - [Query state and writes under the budget](backlog/query-state-budget.md)
 - [Spill to storage](backlog/spill.md)
+- [Stream query results](backlog/streaming-results.md)
 
 ### checks
 

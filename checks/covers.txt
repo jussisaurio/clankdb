@@ -2,5 +2,5 @@
 # `design` item, and each `test` item on a `theorem` or `lemma` line (no call for the
 # coverage step to find). Each may only go down. `cargo xtask lint --bless` writes
 # lower counts.
-design | 34
-test without a guarded call | 36
+design | 31
+test without a guarded call | 33
