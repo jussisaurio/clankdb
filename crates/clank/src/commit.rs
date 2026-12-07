@@ -416,13 +416,15 @@ impl Pipeline {
             if let Some((e, acks)) = failed {
                 // A failed page write is an I/O error. Any other failure is
                 // a bug if validation is sound; never let it go silent.
-                reply_all(acks, &e);
+                // Poison before replying: a client that sees the error must
+                // not be able to run a statement before the poison is set.
                 let _ = g.eng.poison();
-                let why = match e {
-                    Error::Io(_) => e,
-                    e => Error::Io(format!("internal: commit apply failed: {e}")),
+                let why = match &e {
+                    Error::Io(_) => e.clone(),
+                    other => Error::Io(format!("internal: commit apply failed: {other}")),
                 };
                 self.fail(&mut g, why);
+                reply_all(acks, &e);
             }
         }
         // Free the applied rows outside the lock, while the log lane writes.
