@@ -4,10 +4,11 @@
 //! thread: the database is in simulation mode (no background threads)
 //! over the in-memory `SimVfs`, and rayon's pool is the main thread alone.
 //! The xtask runs `clank-bench perf <name>` under Callgrind with
-//! `--toggle-collect` on the workload's region function, so the setup is
-//! not counted. A region function is `#[inline(never)]` and defines no
-//! closure, so Callgrind sees exactly one function by that name.
-use crate::engine::{Clank, Conn, Engine, Kind};
+//! collection off; the workload sets up, then measures its region
+//! (`measured`): Callgrind collects only between the region's two client
+//! requests, and the workload prints the region's allocations (`measure`).
+use crate::engine::{Clank, Engine, Kind};
+use crate::measure;
 use crate::workloads as w;
 use clank::vfs::SimVfs;
 use clank::Options;
@@ -22,93 +23,27 @@ const ORDERS: i64 = 2_000;
 const RECORDS: i64 = 5_000;
 const OPS: usize = 1_000;
 
-/// The workloads, and the function Callgrind counts for each.
-pub const WORKLOADS: [(&str, &str); 15] = [
-    ("load", "clank_bench::perf::region_load"),
-    ("lookup", "clank_bench::perf::region_lookup"),
-    ("scan", "clank_bench::perf::region_scan"),
-    ("group", "clank_bench::perf::region_group"),
-    ("range", "clank_bench::perf::region_range"),
-    ("commit", "clank_bench::perf::region_commit"),
-    ("reopen", "clank_bench::perf::region_reopen"),
-    ("tpch_q1", "clank_bench::perf::region_tpch_q1"),
-    ("tpch_q6", "clank_bench::perf::region_tpch_q6"),
-    ("tpch_q3", "clank_bench::perf::region_tpch_q3"),
-    ("ycsb_a", "clank_bench::perf::region_ycsb"),
-    ("ycsb_b", "clank_bench::perf::region_ycsb"),
-    ("ycsb_c", "clank_bench::perf::region_ycsb"),
-    ("ycsb_e", "clank_bench::perf::region_ycsb"),
-    ("tpcc", "clank_bench::perf::region_tpcc"),
+/// The workloads.
+pub const WORKLOADS: [&str; 15] = [
+    "load", "lookup", "scan", "group", "range", "commit", "reopen", "tpch_q1", "tpch_q6", "tpch_q3", "ycsb_a",
+    "ycsb_b", "ycsb_c", "ycsb_e", "tpcc",
 ];
 
-#[inline(never)]
-fn region_load(c: &mut dyn Conn) {
-    w::t_load(c, ROWS);
-}
-
-#[inline(never)]
-fn region_lookup(c: &mut dyn Conn) {
-    w::t_lookups(c, ROWS, 2_000, 42, None);
-}
-
-#[inline(never)]
-fn region_scan(c: &mut dyn Conn) {
-    w::t_scan(c);
-}
-
-#[inline(never)]
-fn region_group(c: &mut dyn Conn) {
-    w::t_group(c);
-}
-
-#[inline(never)]
-fn region_range(c: &mut dyn Conn) {
-    w::t_ranges(c, ROWS, 500, None);
-}
-
-#[inline(never)]
-fn region_commit(c: &mut dyn Conn) {
-    w::t_commits(c, ROWS, 200, 76, None);
-}
-
-#[inline(never)]
-fn region_reopen(e: &mut Clank) {
-    e.reopen();
-    let mut c = e.connect();
-    w::t_lookups(c.as_mut(), ROWS, 1, 9, None);
-}
-
-#[inline(never)]
-fn region_tpch_q1(c: &mut dyn Conn) {
-    c.scan(w::TPCH_Q1, &[]).expect("Q1");
-}
-
-#[inline(never)]
-fn region_tpch_q6(c: &mut dyn Conn) {
-    c.scan(w::TPCH_Q6, &[]).expect("Q6");
-}
-
-#[inline(never)]
-fn region_tpch_q3(c: &mut dyn Conn) {
-    c.scan(w::TPCH_Q3, &[]).expect("Q3");
-}
-
-/// The four YCSB-style workloads share one region function: their
-/// bodies would be identical, and the linker folds identical functions
-/// into one symbol.
-#[inline(never)]
-fn region_ycsb(c: &mut dyn Conn, ops: &[w::Op]) {
-    w::ycsb_run(c, ops, None);
-}
-
-#[inline(never)]
-fn region_tpcc(c: &mut dyn Conn) {
-    w::tpcc_terminal(c, Kind::Clank, 0, 100, None, &AtomicUsize::new(0));
+/// Run `region` with Callgrind collecting, and print its allocations,
+/// `allocations <n>`, for the xtask (`measure`). The region's result is a
+/// count of rows or operations, dropped after the measurement.
+fn measured<T>(region: impl FnOnce() -> T) {
+    let before = measure::allocations();
+    measure::collect();
+    let result = region();
+    measure::collect();
+    drop(result);
+    println!("allocations {}", measure::allocations().wrapping_sub(before));
 }
 
 /// Run workload `name` once. False if there is no such workload.
 pub fn run(name: &str) -> bool {
-    if !WORKLOADS.iter().any(|(n, _)| *n == name) {
+    if !WORKLOADS.contains(&name) {
         return false;
     }
     rayon::ThreadPoolBuilder::new().num_threads(1).use_current_thread().build_global().expect("rayon pool");
@@ -120,14 +55,14 @@ pub fn run(name: &str) -> bool {
     match name {
         "load" => {
             w::create(c, k, w::T_DDL);
-            region_load(c);
+            measured(|| w::t_load(c, ROWS));
         },
         "tpch_q1" | "tpch_q6" | "tpch_q3" => {
             w::tpch_load(c, k, ORDERS);
             match name {
-                "tpch_q1" => region_tpch_q1(c),
-                "tpch_q6" => region_tpch_q6(c),
-                _ => region_tpch_q3(c),
+                "tpch_q1" => measured(|| c.scan(w::TPCH_Q1, &[]).expect("Q1")),
+                "tpch_q6" => measured(|| c.scan(w::TPCH_Q6, &[]).expect("Q6")),
+                _ => measured(|| c.scan(w::TPCH_Q3, &[]).expect("Q3")),
             }
         },
         "ycsb_a" | "ycsb_b" | "ycsb_c" | "ycsb_e" => {
@@ -139,25 +74,29 @@ pub fn run(name: &str) -> bool {
             };
             w::ycsb_load(c, k, RECORDS);
             let ops = w::ycsb_ops(y, RECORDS, OPS, 0, &AtomicI64::new(RECORDS));
-            region_ycsb(c, &ops);
+            measured(|| w::ycsb_run(c, &ops, None));
         },
         "tpcc" => {
             w::tpcc_load(c, k, 1);
-            region_tpcc(c);
+            measured(|| w::tpcc_terminal(c, Kind::Clank, 0, 100, None, &AtomicUsize::new(0)));
         },
         _ => {
             w::create(c, k, w::T_DDL);
             w::t_load(c, ROWS);
             match name {
-                "lookup" => region_lookup(c),
-                "scan" => region_scan(c),
-                "group" => region_group(c),
-                "range" => region_range(c),
-                "commit" => region_commit(c),
+                "lookup" => measured(|| w::t_lookups(c, ROWS, 2_000, 42, None)),
+                "scan" => measured(|| w::t_scan(c)),
+                "group" => measured(|| w::t_group(c)),
+                "range" => measured(|| w::t_ranges(c, ROWS, 500, None)),
+                "commit" => measured(|| w::t_commits(c, ROWS, 200, 76, None)),
                 _ => {
                     e.checkpoint();
                     drop(conn);
-                    region_reopen(&mut e);
+                    measured(|| {
+                        e.reopen();
+                        let mut c = e.connect();
+                        w::t_lookups(c.as_mut(), ROWS, 1, 9, None);
+                    });
                 },
             }
         },

@@ -5,8 +5,8 @@
 //!   as JSON. `cargo xtask bench` runs this and commits the results file
 //!   (`crates/bench/results.json`) and the DESIGN.md table made from it.
 //! * `clank-bench perf <workload>`: one workload of the instruction-count
-//!   gate, at its small fixed size (see `perf`). `perf --list` prints each
-//!   workload and the function Callgrind counts for it.
+//!   gate, at its small fixed size (see `perf`). `perf --list` prints the
+//!   workloads.
 //!
 //! Report options: `--quick` (small sizes, for a smoke test), `--rows N`,
 //! `--threads T`, `--orders N`, `--records N`, `--seconds S` (the longest
@@ -28,11 +28,12 @@
 //! queries, scans and aggregates must give equal rows; TPC-C-style
 //! counters must agree with the orders written), and ClickBench compares
 //! every ClankDB result with SQLite's.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![expect(clippy::disallowed_methods, clippy::disallowed_types, reason = "benchmark driver: files, threads and clocks")]
 
 mod clickbench;
 mod engine;
+mod measure;
 mod perf;
 mod workloads;
 
@@ -135,13 +136,16 @@ fn args(v: &[String]) -> Args {
     a
 }
 
+#[global_allocator]
+static ALLOC: measure::Counting = measure::Counting;
+
 fn main() {
     let v: Vec<String> = std::env::args().skip(1).collect();
     match v.first().map(String::as_str) {
         Some("perf") => match v.get(1).map(String::as_str) {
             Some("--list") => {
-                for (name, region) in perf::WORKLOADS {
-                    println!("{name} {region}");
+                for name in perf::WORKLOADS {
+                    println!("{name}");
                 }
             },
             Some(name) if perf::run(name) => {},

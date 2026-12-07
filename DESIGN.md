@@ -1062,15 +1062,29 @@ gate must find, so the gate counts instructions and allocations instead.
 `crates/bench/Dockerfile` defines, and runs each workload of the bench's
 `perf` module under Callgrind, at a small fixed size (20 000 rows, 2 000
 TPC-H orders, 5 000 YCSB records and 1 000 operations, 100 TPC-C
-transactions), on one thread, with fixed seeds. Callgrind counts only
-the workload's region function (`--toggle-collect` on one
-`#[inline(never)]` function per workload), so the setup is not counted.
-Per workload, `checks/perf.txt` holds two counts:
+transactions), on one thread, with fixed seeds. Both counts are of the
+workload's region alone, not of its setup or teardown, and the bench
+takes both itself (`crates/bench/src/bin/clank-bench/measure.rs`). Per
+workload, `checks/perf.txt` holds:
 
-* instructions: Callgrind's total (`Ir`) in the region;
-* allocations: the calls into glibc's allocation functions (`malloc`,
-  `calloc`, `realloc`, `posix_memalign` and the other aligned forms) from
-  code outside them, in the region. No counting allocator is installed.
+* instructions: Callgrind's total (`Ir`) in the region. Callgrind starts
+  with collection off, and the bench switches it on and off around the
+  region with Callgrind's client request (`CALLGRIND_TOGGLE_COLLECT`,
+  five instructions that change nothing outside Valgrind);
+* allocations: the allocating calls (`alloc`, `alloc_zeroed`, `realloc`)
+  the region makes. The bench's global allocator is the system one with
+  a thread-local count, read before and after the region and printed for
+  the xtask.
+
+Neither count depends on how Callgrind tracks calls and returns, which
+moves with code generation. The gate used to depend on it, and was wrong
+both ways. `--toggle-collect` on a region function missed the function's
+return, so most workloads also counted the teardown of the connection
+and the database after the region (1.4M instructions with the 20 000-row
+table, 39% of TPC-H Q6's count). Callgrind's call counts into `malloc`
+included calls outside the region (most of a 20 000-row load's
+allocations showed up in every workload that loads it) and charged tail
+calls to whichever function Callgrind took for the caller.
 
 The gate fails when an instruction count rises more than 1% above its
 line, or an allocation count rises at all. `--bless` writes decreases;

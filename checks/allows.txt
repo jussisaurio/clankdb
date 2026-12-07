@@ -15,6 +15,8 @@ crates/durable/src/ckpt.rs | dead_code | ghost fields are erased in rustc builds
 crates/durable/src/committer.rs | dead_code | ghost fields are erased in rustc builds, so they are never read
 crates/durable/src/recovery.rs | dead_code | ghost fields are erased in rustc builds, so they are never read
 crates/durable/src/writer.rs | dead_code | ghost fields are erased in rustc builds, so they are never read
+crates/bench/src/bin/clank-bench/measure.rs | unsafe_code | GlobalAlloc is an unsafe trait: the perf gate's allocation count wraps the system allocator
+crates/bench/src/bin/clank-bench/measure.rs | unsafe_code | asm!: Callgrind's client request that switches collection on and off around a perf region
 crates/clank/src/vfs.rs   | unsafe_code | fcntl(F_BARRIERFSYNC): std has no wrapper, and nix would trust far more unsafe code than this one call
 crates/clank/src/vfs.rs   | clippy::len_without_is_empty | a file's length is an I/O call; emptiness is not a separate question
 crates/clank/src/vfs.rs   | clippy::should_implement_trait | an infinite generator, not an Iterator

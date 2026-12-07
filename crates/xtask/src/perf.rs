@@ -2,13 +2,23 @@
 //!
 //! Each workload of `clank-bench perf` (the bench's `perf` module) runs at
 //! a small fixed size, on one thread, with fixed seeds, under Callgrind in
-//! the image `crates/bench/Dockerfile` defines. Callgrind counts only the
-//! workload's region function (`--toggle-collect`), so the setup is not
-//! counted. Two counts per workload:
+//! the image `crates/bench/Dockerfile` defines. Two counts per workload,
+//! both of its region alone, not of its setup (the bench's `measure`
+//! module):
 //!
-//! * instructions: Callgrind's `Ir` total;
-//! * allocations: the calls into glibc's allocation entries (`ALLOCATORS`)
-//!   from code outside them, so `realloc` calling itself counts once.
+//! * instructions: Callgrind's `Ir` total. Callgrind starts with
+//!   collection off, and the bench switches it on and off around the
+//!   region with a client request.
+//! * allocations: the allocating calls (`alloc`, `alloc_zeroed`,
+//!   `realloc`) the region makes, which the bench counts itself and prints
+//!   as `allocations <n>`.
+//!
+//! Nothing depends on Callgrind's tracking of calls and returns, which
+//! moves with code generation: `--toggle-collect` on a region function
+//! once also counted the teardown after it in most workloads, because
+//! Callgrind missed the function's return, and its call counts charged
+//! `malloc` calls to the wrong callers and included calls outside the
+//! region.
 //!
 //! `checks/perf.txt` holds the counts. The gate fails when an instruction
 //! count rises more than `TOLERANCE_PERMILLE` above its line, or an
@@ -47,69 +57,30 @@ const OUT: &str = "target/perf/out";
 /// can add up to before someone records a new baseline.
 const TOLERANCE_PERMILLE: u64 = 10;
 
-/// glibc's allocation entry points.
-const ALLOCATORS: [&str; 8] =
-    ["malloc", "calloc", "realloc", "posix_memalign", "aligned_alloc", "memalign", "valloc", "pvalloc"];
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Counts {
     pub instructions: u64,
     pub allocations: u64,
 }
 
-/// The function name without Callgrind's recursion suffix (`malloc'2`).
-fn base(name: &str) -> &str {
-    match name.rsplit_once('\'') {
-        Some((b, n)) if !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()) => b,
-        _ => name,
-    }
+/// The instruction total of one Callgrind output file (its `summary:`
+/// line; format: valgrind's docs/callgrind-format).
+pub fn parse_callgrind(text: &str) -> Result<u64, String> {
+    text.lines()
+        .find_map(|l| l.strip_prefix("summary:"))
+        .and_then(|v| v.split_whitespace().next())
+        .and_then(|n| n.parse::<u64>().ok())
+        .ok_or_else(|| "no `summary:` line".to_string())
 }
 
-/// The counts of one Callgrind output file (format: valgrind's
-/// docs/callgrind-format; names may be compressed as `(id) name`, then
-/// `(id)`).
-pub fn parse_callgrind(text: &str) -> Result<Counts, String> {
-    let mut names: BTreeMap<&str, &str> = BTreeMap::new();
-    let mut caller = "";
-    let mut callee = "";
-    let mut instructions = None;
-    let mut allocations = 0u64;
-    for line in text.lines() {
-        if let Some(v) = line.strip_prefix("summary:") {
-            instructions = v.split_whitespace().next().and_then(|n| n.parse::<u64>().ok());
-            continue;
-        }
-        let (is_call, spec) = match (line.strip_prefix("fn="), line.strip_prefix("cfn=")) {
-            (Some(s), _) => (false, s),
-            (_, Some(s)) => (true, s),
-            _ => {
-                if let Some(c) = line.strip_prefix("calls=") {
-                    if ALLOCATORS.contains(&base(callee)) && !ALLOCATORS.contains(&base(caller)) {
-                        let n = c.split_whitespace().next().and_then(|n| n.parse::<u64>().ok());
-                        allocations += n.ok_or_else(|| format!("bad line `{line}`"))?;
-                    }
-                }
-                continue;
-            },
-        };
-        let name = match spec.strip_prefix('(').and_then(|s| s.split_once(')')) {
-            Some((id, rest)) => {
-                let rest = rest.trim_start();
-                if !rest.is_empty() {
-                    names.insert(id, rest);
-                }
-                *names.get(id).ok_or_else(|| format!("undefined name `({id})`"))?
-            },
-            None => spec,
-        };
-        if is_call {
-            callee = name;
-        } else {
-            caller = name;
-        }
+/// The region's allocation count that `clank-bench perf` prints on its
+/// standard output: exactly one line `allocations <n>`.
+pub fn parse_allocations(stdout: &str) -> Result<u64, String> {
+    let mut found = stdout.lines().filter_map(|l| l.strip_prefix("allocations "));
+    match (found.next(), found.next()) {
+        (Some(n), None) => n.trim().parse::<u64>().map_err(|_| format!("bad line `allocations {n}`")),
+        _ => Err("expected exactly one `allocations <n>` line on standard output".to_string()),
     }
-    let instructions = instructions.ok_or("no `summary:` line")?;
-    Ok(Counts { instructions, allocations })
 }
 
 /// `checks/perf.txt`: `workload | instructions | allocations`.
@@ -162,16 +133,18 @@ fn header(root: &Path) -> String {
         .collect()
 }
 
-/// The workload names in the bench's `WORKLOADS` table, read from source.
+/// The workload names in the bench's `WORKLOADS` table, read from source:
+/// the string literals between `pub const WORKLOADS` and the next `];`.
 fn source_workloads(root: &Path) -> Vec<String> {
-    let src = std::fs::read_to_string(root.join(WORKLOADS_SRC)).unwrap_or_default();
-    src.lines()
-        .filter_map(|l| {
-            let rest = l.trim().strip_prefix("(\"")?;
-            let (name, rest) = rest.split_once('"')?;
-            rest.trim_start().starts_with(", \"clank_bench::perf::region_").then(|| name.to_string())
-        })
-        .collect()
+    parse_workloads(&std::fs::read_to_string(root.join(WORKLOADS_SRC)).unwrap_or_default())
+}
+
+fn parse_workloads(src: &str) -> Vec<String> {
+    let Some((_, table)) = src.split_once("pub const WORKLOADS") else { return Vec::new() };
+    let Some((table, _)) = table.split_once("];") else { return Vec::new() };
+    let Some((_, items)) = table.split_once('[') else { return Vec::new() };
+    let Some((_, items)) = items.split_once('[') else { return Vec::new() };
+    items.split('"').skip(1).step_by(2).map(String::from).collect()
 }
 
 /// The lint rule: `checks/perf.txt` lists exactly the bench's workloads.
@@ -248,28 +221,32 @@ pub fn run(cx: &mut Cx, bless: bool) {
     let _ = std::fs::remove_dir_all(&out_dir);
     std::fs::create_dir_all(&out_dir).expect("create target/perf/out");
     let mut measured = Vec::new();
-    for line in list.lines() {
-        let Some((name, region)) = line.split_once(' ') else { continue };
+    for name in list.lines().map(str::trim).filter(|l| !l.is_empty()) {
         eprintln!("xtask: perf {name}");
         let mut c = docker_run(&root, &user, false);
         c.args(["env", "-i", "PATH=/usr/bin:/bin", "LD_PRELOAD=/opt/clank-perf/fixed-random.so"]);
         c.args(["GLIBC_TUNABLES=glibc.cpu.name=generic", "valgrind", "--tool=callgrind", "--collect-atstart=no"]);
-        c.arg(format!("--toggle-collect={region}"));
         c.arg(format!("--callgrind-out-file=/work/{OUT}/{name}.cg"));
         c.args([BIN, "perf", name]);
-        if let Err(e) = output(&mut c) {
-            cx.fail(format!("perf: {name} failed under Callgrind:\n{e}"));
-            continue;
-        }
+        let stdout = match output(&mut c) {
+            Ok(s) => s,
+            Err(e) => {
+                cx.fail(format!("perf: {name} failed under Callgrind:\n{e}"));
+                continue;
+            },
+        };
         let file = out_dir.join(format!("{name}.cg"));
         let text = std::fs::read_to_string(&file).unwrap_or_default();
-        match parse_callgrind(&text) {
-            Ok(c) if c.instructions == 0 => cx.fail(format!(
-                "perf: {name}: Callgrind counted nothing; is `{region}` a function of its own \
-                 (#[inline(never)], not folded with an identical one)?"
+        match (parse_callgrind(&text), parse_allocations(&stdout)) {
+            (Ok(0), _) => cx.fail(format!(
+                "perf: {name}: Callgrind counted nothing; did the bench's client requests \
+                 (`measure::collect`, arm64 only) run around the region?"
             )),
-            Ok(c) => measured.push((name.to_string(), c)),
-            Err(e) => cx.fail(format!("perf: {}: {e}", file.display())),
+            (Ok(instructions), Ok(allocations)) => {
+                measured.push((name.to_string(), Counts { instructions, allocations }))
+            },
+            (Err(e), _) => cx.fail(format!("perf: {}: {e}", file.display())),
+            (_, Err(e)) => cx.fail(format!("perf: {name}: {e}")),
         }
     }
     if !cx.errors.is_empty() {
@@ -351,11 +328,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_compressed_names_and_skips_calls_inside_the_allocator() {
-        let text = "events: Ir\nsummary: 1000\nfn=(1) main\n1 10\ncfn=(2) malloc\ncalls=3 0\n1 30\n\
-                    fn=(2)\ncfn=(2)\ncalls=5 0\n1 5\nfn=(3) realloc'2\ncfn=(4) malloc'2\ncalls=7 0\n1 1\n\
-                    fn=(1)\ncfn=(4)\ncalls=2 0\n1 2\ncfn=(5) free\ncalls=9 0\n1 9\n";
-        assert_eq!(parse_callgrind(text), Ok(Counts { instructions: 1000, allocations: 5 }));
+    fn reads_the_workload_table() {
+        let src =
+            "x\npub const WORKLOADS: [&str; 3] = [\n    \"load\", \"scan\",\n    \"tpcc\",\n];\nlet y = [\"no\"];\n";
+        assert_eq!(parse_workloads(src), ["load", "scan", "tpcc"]);
+        assert!(parse_workloads("pub const OTHER: [&str; 1] = [\"a\"];").is_empty());
+    }
+
+    #[test]
+    fn reads_the_summary_and_the_allocation_line() {
+        assert_eq!(parse_callgrind("events: Ir\nsummary: 1000\nfn=(1) main\n1 10\n"), Ok(1000));
+        assert!(parse_callgrind("events: Ir\n").is_err());
+        assert_eq!(parse_allocations("x\nallocations 216\n"), Ok(216));
+        assert!(parse_allocations("").is_err());
+        assert!(parse_allocations("allocations 1\nallocations 2\n").is_err());
+        assert!(parse_allocations("allocations x\n").is_err());
     }
 
     #[test]

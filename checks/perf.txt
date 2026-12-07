@@ -2,12 +2,12 @@
 #
 # Each workload of `clank-bench perf` (crates/bench/src/bin/clank-bench/
 # perf.rs) runs at a small fixed size, on one thread, with fixed seeds,
-# under Callgrind in the image crates/bench/Dockerfile defines. Callgrind
-# counts only the workload's region function. Per workload:
-#   instructions: Callgrind's Ir total;
-#   allocations: calls into glibc's allocation functions (malloc, calloc,
-#     realloc, posix_memalign, aligned_alloc, memalign, valloc, pvalloc)
-#     from code outside them.
+# under Callgrind in the image crates/bench/Dockerfile defines. Both counts
+# are of the workload's region alone, which the bench marks (measure.rs):
+#   instructions: Callgrind's Ir total, collected only between the bench's
+#     two client requests around the region;
+#   allocations: the region's allocating calls (alloc, alloc_zeroed,
+#     realloc), which the bench counts itself and prints.
 #
 # The gate fails when an instruction count rises more than 1% above its
 # line, or an allocation count rises at all. In the image the counts repeat
@@ -17,18 +17,18 @@
 # line. Numbers may use `_` between digits.
 #
 # workload | instructions | allocations
-load    |   101_900_804 |   119_754
-lookup  |    12_647_570 |    79_313
-scan    |    11_075_466 |    57_422
-group   |    24_088_606 |    88_178
-range   |    15_724_608 |    69_361
-commit  |    69_105_513 |    88_015
-reopen  |    43_935_543 |   121_205
-tpch_q1 |    23_961_645 |   117_936
-tpch_q6 |     8_509_518 |   101_405
-tpch_q3 |    17_710_514 |   117_332
-ycsb_a  |   770_968_742 |   144_713
-ycsb_b  |    89_641_603 |    57_856
-ycsb_c  |    14_661_185 |    42_853
-ycsb_e  |   356_538_948 |   385_448
-tpcc    |    91_081_775 |   189_944
+load    |   101_349_046 |   119_966
+lookup  |    11_412_567 |    22_102
+scan    |     9_689_268 |       216
+group   |    22_702_267 |    29_803
+range   |    14_421_165 |    12_143
+commit  |    67_857_512 |    31_133
+reopen  |    43_967_642 |    41_534
+tpch_q1 |    20_679_055 |    16_166
+tpch_q6 |     5_165_383 |       365
+tpch_q3 |    14_426_739 |    15_355
+ycsb_a  |   771_211_972 |   152_774
+ycsb_b  |    89_375_450 |    46_376
+ycsb_c  |    14_396_089 |    33_142
+ycsb_e  |   358_227_785 |   550_622
+tpcc    |    89_237_359 |   116_897
