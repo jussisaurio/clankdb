@@ -79,8 +79,13 @@ unverified; this file lists what to do about it.
   work on typed column batches taken from the PAX leaves, with selection
   vectors, instead of a `Value` per row: today each expression tree is
   interpreted per row and `to_value` copies text. Kernels are plain loops
-  that the compiler vectorizes, each proven equal to the per-row `eval`
-  or the group spec, which become the reference. A small group domain
+  that the compiler vectorizes. They keep today's contracts (`select`
+  equals `select_spec`, aggregation equals the group spec), so no caller's
+  proof changes. A batch in which any lane fails re-runs on the verified
+  per-row path, so the vector proof covers only the case without errors,
+  and the first error in row order, LIMIT and short-circuit stay exact.
+  AND and OR evaluate their right side only on the lanes the left side
+  leaves open, so guards like `x <> 0 AND y / x > 1` do not fall back. A small group domain
   uses direct indexing instead of hashing. Join output keeps the column
   layout, so `Source::Leaves` and `Source::Rows` become one shape. One
   candidate trusted line: a slice read without a bounds check whose
