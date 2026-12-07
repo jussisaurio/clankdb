@@ -21,9 +21,15 @@
 //!    is created: `Create`, `Sync`, `SyncDir`. Recovery never appends to a
 //!    generation it found.
 //! 6. Every listed file the superblock does not name is removed, then
-//!    `SyncDir`. Given truthful results (`tq`), no log generation above
-//!    the new one and no checkpoint above the superblock's is left,
-//!    as an entry or a durable name (`clean`, `finish`).
+//!    `SyncDir`. Before the first removal, recovery writes the superblock
+//!    with the sequence number one lower (`prev_sb`) into the other slot,
+//!    then `Sync`: both slots then name the same files, so no slot that a
+//!    read took for bad can name a removed file when it reads well again
+//!    (a sequence number of 0 has no lower one, and then the other slot
+//!    holds no valid superblock). Given truthful results (`tq`), no log
+//!    generation above the new one and no checkpoint above the
+//!    superblock's is left, as an entry or a durable name (`clean`,
+//!    `finish`).
 //! 7. `Done(sb, gen, epoch)`; `finish` hands out the log writer (on the new
 //!    generation) and the checkpointer (on the superblock).
 //!
@@ -96,6 +102,10 @@ pub enum RPhase {
     NewSyncDir,
     /// The new generation is ready; garbage collection is next.
     Gc,
+    /// `prev_sb` into the other manifest slot, then its sync: before the
+    /// first removal.
+    SbWrite,
+    SbSync,
     Remove,
     GcSync,
     Done,
@@ -295,6 +305,100 @@ pub open spec fn fresh_image() -> Seq<u8> {
     Seq::new(SB_SLOT as nat, |i: int| 0u8) + slot_bytes(fresh_sb())
 }
 
+/// `sb` with the sequence number one lower: it names the same files, and
+/// goes in the other slot. Recovery writes it there before it removes a
+/// file, so that the other slot cannot name a file it removes.
+pub open spec fn prev_sb(sb: Superblock) -> Superblock {
+    Superblock { seq: (sb.seq - 1) as u64, ..sb }
+}
+
+/// The offset of the slot of `prev_sb(sb)`.
+pub open spec fn prev_off(sb: Superblock) -> u64 {
+    ((prev_sb(sb).seq % 2) as int * SB_SLOT as int) as u64
+}
+
+/// Every superblock valid in a slot of manifest image `m` names the files
+/// `sb` names.
+pub open spec fn slots_name(m: Seq<u8>, sb: Superblock) -> bool {
+    forall|k: int, o: Superblock| #[trigger] slot_sb(m, k, o) ==> o.ckpt_id == sb.ckpt_id && o.log_gen == sb.log_gen
+}
+
+/// No superblock valid in a slot of manifest image `m` names `f`.
+pub open spec fn unnamed(m: Seq<u8>, f: FileId) -> bool {
+    forall|k: int, o: Superblock| #[trigger] slot_sb(m, k, o) ==> !named(o, f)
+}
+
+/// If `m` names `sb` and every superblock valid in the other slot names
+/// the files `sb` names, every slot does.
+proof fn lemma_slots_name(m: Seq<u8>, sb: Superblock)
+    requires
+        names_sb(m, sb),
+        forall|o: Superblock| #[trigger]
+            slot_sb(m, 1 - (sb.seq % 2) as int, o) ==> o.ckpt_id == sb.ckpt_id && o.log_gen == sb.log_gen,
+    ensures
+        slots_name(m, sb),
+{
+    assert forall|k: int, o: Superblock| #[trigger] slot_sb(m, k, o) implies o.ckpt_id == sb.ckpt_id && o.log_gen
+        == sb.log_gen by {
+        if k == (sb.seq % 2) as int {
+            lemma_sb_inj(o, sb);
+        } else {
+            assert(k == 1 - (sb.seq % 2) as int);
+            assert(slot_sb(m, 1 - (sb.seq % 2) as int, o));
+        }
+    }
+}
+
+/// A file that `sb` does not name is named by no slot that names the files
+/// `sb` names.
+proof fn lemma_unnamed(m: Seq<u8>, sb: Superblock, f: FileId)
+    requires
+        slots_name(m, sb),
+        !named(sb, f),
+    ensures
+        unnamed(m, f),
+{
+    assert forall|k: int, o: Superblock| #[trigger] slot_sb(m, k, o) implies !named(o, f) by {
+        assert(o.ckpt_id == sb.ckpt_id && o.log_gen == sb.log_gen);
+    }
+}
+
+/// Writing `prev_sb(sb)` into its slot of a manifest image that names
+/// `sb` leaves one that names `sb`, in which every slot names the files
+/// `sb` names.
+proof fn lemma_prev_write(m: Seq<u8>, sb: Superblock)
+    requires
+        names_sb(m, sb),
+        sb.seq > 0,
+    ensures
+        names_sb(write_into(m, prev_off(sb) as int, slot_bytes(prev_sb(sb))), sb),
+        slots_name(write_into(m, prev_off(sb) as int, slot_bytes(prev_sb(sb))), sb),
+        write_into(m, prev_off(sb) as int, slot_bytes(prev_sb(sb))).len() == m.len(),
+{
+    let p = prev_sb(sb);
+    let k = (sb.seq % 2) as int;
+    let k2 = (p.seq % 2) as int;
+    let b = slot_bytes(p);
+    let off = k2 * SB_SLOT;
+    assert(k2 == 1 - k);
+    assert(prev_off(sb) as int == off);
+    lemma_sb_layout(p);
+    lemma_sb_layout(sb);
+    assert(b.len() == SB_SLOT);
+    lemma_write_inside(m, off, b);
+    lemma_write_within(m, off, b, off, SB_SIZE as int);
+    assert(b.subrange(0, SB_SIZE as int) =~= enc_superblock(p));
+    lemma_write_outside(m, off, b, k * SB_SLOT, SB_SIZE as int);
+    let m2 = write_into(m, off, b);
+    assert(slot_sb(m2, k2, p));
+    assert(slot_sb(m2, k, sb));
+    assert forall|o: Superblock| #[trigger] slot_sb(m2, 1 - k, o) implies o.seq < sb.seq && o.ckpt_id == sb.ckpt_id
+        && o.log_gen == sb.log_gen by {
+        lemma_sb_inj(o, p);
+    }
+    lemma_slots_name(m2, sb);
+}
+
 /// THE RECOVERY SAFETY PROPERTIES (P5). Fact `x` may follow trace `t`, for
 /// recovery started on disk `d0` (`d0` is unconstrained: nothing is assumed
 /// about the directory). `s` below is what the trace has established.
@@ -305,8 +409,11 @@ pub open spec fn fresh_image() -> Seq<u8> {
 ///   name recovery found is durable before it adds one.
 /// * The manifest is created (truncated) only when no superblock was picked,
 ///   no log or checkpoint file is listed, and the manifest is unlisted or
-///   was read and names no superblock; it is written only then, once, with
+///   was read and names no superblock; it is written then only once, with
 ///   the fresh image (both slots, slot 1 holding `fresh_sb`), while empty.
+///   After the pick it is written only with `prev_sb` of the picked
+///   superblock, into the other slot, while it durably names the picked
+///   superblock with nothing pending: it still names it after the write.
 /// * `Picked(sb)`: the manifest's durable contents name `sb` (it is in its
 ///   slot and the other slot holds nothing newer) and equal what was read.
 /// * A completion is of the command issued just before it.
@@ -327,8 +434,10 @@ pub open spec fn fresh_image() -> Seq<u8> {
 ///   generation that existed).
 /// * A file is removed only when the manifest durably names the picked
 ///   superblock with no write pending, the superblock does not name the
-///   file (never the manifest, its checkpoint, a log `>= log_gen`), and the
-///   file is listed.
+///   file (never the manifest, its checkpoint, a log `>= log_gen`), no
+///   superblock valid in either slot of the durable manifest names it
+///   (`unnamed`: a slot that a read took for bad cannot name it when it
+///   reads well again), and the file is listed.
 /// * `Recovered(sb, g, e)`: `sb` was picked, its checkpoint and logs
 ///   replayed, `g` is the next generation and none from `g` on is listed,
 ///   `e` is the replayed epoch; the new generation is created, durably
@@ -370,16 +479,23 @@ pub open spec fn rec_ok(d0: DiskM, t: Seq<Fact>, x: Fact) -> bool {
             },
             IoV::WriteAt(f, off, b) => {
                 &&& f == mf
-                &&& s.picked is None
-                &&& off == 0
-                &&& b == fresh_image()
                 &&& d.files.contains_key(mf)
-                &&& d.files[mf].data == Seq::<u8>::empty()
+                &&& if s.picked is None {
+                    &&& off == 0
+                    &&& b == fresh_image()
+                    &&& d.files[mf].data == Seq::<u8>::empty()
+                } else {
+                    &&& sb.seq > 0
+                    &&& off == prev_off(sb)
+                    &&& b == slot_bytes(prev_sb(sb))
+                    &&& mf_ok(d, sb)
+                }
             },
             IoV::Remove(f) => {
                 &&& s.picked is Some
                 &&& mf_names(d, sb)
                 &&& !named(sb, f)
+                &&& unnamed(d.files[mf].durable, f)
                 &&& listed(s, f)
             },
         },
@@ -938,6 +1054,8 @@ impl Recovery {
             RPhase::NewCreate => IoV::Create(lg),
             RPhase::NewSync => IoV::Sync(lg),
             RPhase::NewSyncDir => IoV::SyncDir,
+            RPhase::SbWrite => IoV::WriteAt(mf, prev_off(self.sb), slot_bytes(prev_sb(self.sb))),
+            RPhase::SbSync => IoV::Sync(mf),
             RPhase::Remove => IoV::Remove(self.dead@[self.idx as int]),
             RPhase::GcSync => IoV::SyncDir,
             _ => IoV::List,
@@ -1015,7 +1133,7 @@ impl Recovery {
             &&& s.next == self.gen
             &&& s.ep == self.epoch
             &&& self.gen >= sb.log_gen
-            &&& mf_ok(d, sb)
+            &&& (!(self.phase is SbSync) ==> mf_ok(d, sb))
             &&& (self.ck_pending() ==> sb.ckpt_id != 0 && !s.ckpt)
             &&& (!self.ck_pending() ==> (sb.ckpt_id != 0 ==> s.ckpt))
             &&& (!self.ck_pending() && sb.ckpt_id != 0 ==> {
@@ -1071,9 +1189,28 @@ impl Recovery {
                 &&& d.dnames == d.files.dom()
                 &&& d.grave == Map::<FileId, Seq<u8>>::empty()
             },
+            RPhase::SbWrite => {
+                &&& self.gc_ready()
+                &&& sb.seq > 0
+                &&& 0 == self.idx < self.dead@.len()
+                &&& forall|j: int| 0 <= j < self.dead@.len() ==> !named(sb, #[trigger] self.dead@[j])
+                &&& forall|j: int| 0 <= j < self.dead@.len() ==> self.names@.contains(#[trigger] self.dead@[j])
+                &&& forall|f: FileId| #[trigger] listed(s, f) && !named(sb, f) ==> self.dead@.contains(f)
+            },
+            RPhase::SbSync => {
+                &&& self.gc_ready()
+                &&& 0 == self.idx < self.dead@.len()
+                &&& forall|j: int| 0 <= j < self.dead@.len() ==> !named(sb, #[trigger] self.dead@[j])
+                &&& forall|j: int| 0 <= j < self.dead@.len() ==> self.names@.contains(#[trigger] self.dead@[j])
+                &&& forall|f: FileId| #[trigger] listed(s, f) && !named(sb, f) ==> self.dead@.contains(f)
+                &&& d.files.contains_key(mf)
+                &&& names_sb(d.files[mf].data, sb)
+                &&& slots_name(d.files[mf].data, sb)
+            },
             RPhase::Remove => {
                 &&& self.gc_ready()
                 &&& self.idx < self.dead@.len()
+                &&& slots_name(d.files[mf].durable, sb)
                 &&& forall|j: int| 0 <= j < self.dead@.len() ==> !named(sb, #[trigger] self.dead@[j])
                 &&& forall|j: int| 0 <= j < self.dead@.len() ==> self.names@.contains(#[trigger] self.dead@[j])
                 &&& forall|f: FileId| #[trigger] listed(s, f) && !named(sb, f) ==> self.dead@.contains(f)
@@ -1345,6 +1482,8 @@ impl Recovery {
             RPhase::NewCreate => self.on_new(r),
             RPhase::NewSync => self.on_new(r),
             RPhase::NewSyncDir => self.on_new(r),
+            RPhase::SbWrite => self.on_sb(r),
+            RPhase::SbSync => self.on_sb(r),
             RPhase::Remove => self.on_gc(r),
             RPhase::GcSync => self.on_gc(r),
             _ => self.fail(RFail::Protocol),
@@ -1960,8 +2099,32 @@ impl Recovery {
         if !dead.is_empty() {
             self.dead = dead;
             self.idx = 0;
-            let f = self.dead[0];
-            self.issue(Io::Remove(f), RPhase::Remove)
+            if self.sb.seq > 0 {
+                // Both slots name the superblock's files before a removal.
+                let prev = Superblock {
+                    seq: self.sb.seq - 1,
+                    ckpt_epoch: self.sb.ckpt_epoch,
+                    ckpt_id: self.sb.ckpt_id,
+                    ckpt_blocks: self.sb.ckpt_blocks,
+                    log_gen: self.sb.log_gen,
+                };
+                let off = (prev.seq % 2) * (SB_SLOT as u64);
+                let img = slot_image(&prev);
+                proof {
+                    assert(prev == prev_sb(self.sb));
+                    assert(off as int == (prev.seq % 2) as int * SB_SLOT as int);
+                }
+                self.issue(Io::WriteAt(FileId::Manifest, off, img), RPhase::SbWrite)
+            } else {
+                // Sequence number 0: the other slot holds no valid superblock.
+                proof {
+                    let m = disk_of(self.d0@, self.trace@).files[FileId::Manifest].durable;
+                    lemma_slots_name(m, self.sb);
+                    lemma_unnamed(m, self.sb, self.dead@[0]);
+                }
+                let f = self.dead[0];
+                self.issue(Io::Remove(f), RPhase::Remove)
+            }
         } else {
             proof {
                 let d = disk_of(self.d0@, self.trace@);
@@ -1979,6 +2142,52 @@ impl Recovery {
                 }
             }
             self.finish_ok()
+        }
+    }
+
+    fn on_sb(&mut self, r: Res) -> (c: RCmd)
+        requires
+            old(self).inv(),
+            old(self).phase is SbWrite || old(self).phase is SbSync,
+        ensures
+            final(self).inv(),
+            grows(old(self).trace@, final(self).trace@),
+            final(self).d0 == old(self).d0,
+            r_cmd_ok(final(self).d0@, final(self).trace@, c),
+            dones(final(self).trace@) == dones(old(self).trace@).push(Fact::Done(old(self).pio(), r@)),
+    {
+        let ghost rv = r@;
+        let ghost d0 = disk_of(self.d0@, self.trace@);
+        let ghost lg = FileId::Log(self.gen);
+        let ghost ck = FileId::Ckpt(self.sb.ckpt_id);
+        let ghost mf = FileId::Manifest;
+        match r {
+            Res::Ok => {},
+            Res::Err => return self.fail_done(Ghost(rv), RFail::Io),
+            _ => return self.fail_done(Ghost(rv), RFail::Protocol),
+        }
+        let ghost io = self.pio();
+        self.record(Ghost(rv));
+        proof {
+            lemma_keep(d0, io, rv, lg);
+            lemma_keep(d0, io, rv, ck);
+            lemma_kept_newer(self.d0@, d0, io, rv, self.sb, self.gen);
+        }
+        match self.phase {
+            RPhase::SbWrite => {
+                proof {
+                    lemma_prev_write(d0.files[mf].data, self.sb);
+                }
+                self.issue(Io::Sync(FileId::Manifest), RPhase::SbSync)
+            },
+            _ => {
+                proof {
+                    let d1 = disk_of(self.d0@, self.trace@);
+                    lemma_unnamed(d1.files[mf].durable, self.sb, self.dead@[0]);
+                }
+                let f = self.dead[0];
+                self.issue(Io::Remove(f), RPhase::Remove)
+            },
         }
     }
 
@@ -2024,6 +2233,10 @@ impl Recovery {
                 let i = self.idx + 1;
                 if i < n {
                     self.idx = i;
+                    proof {
+                        let d1 = disk_of(self.d0@, self.trace@);
+                        lemma_unnamed(d1.files[FileId::Manifest].durable, self.sb, self.dead@[i as int]);
+                    }
                     let f = self.dead[i];
                     self.issue(Io::Remove(f), RPhase::Remove)
                 } else {

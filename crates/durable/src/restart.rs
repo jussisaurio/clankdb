@@ -87,9 +87,11 @@ pub open spec fn untouched(c: DiskM, d: DiskM, f: FileId) -> bool {
 }
 
 /// What a recovery trace `t` from plan disk `c` (superblock `sb`) keeps:
-/// the listing is of `c`; every file `sb` names, and before the pick every
-/// file, is untouched; the pick is `sb`; what was handed out is the
-/// checkpoint's records and the generations from `log_gen` to `next`.
+/// the listing is of `c`; before the pick every file, and after it every
+/// file `sb` names other than the manifest, is untouched (recovery writes
+/// the other manifest slot before it removes a file); the pick is `sb`;
+/// what was handed out is the checkpoint's records and the generations
+/// from `log_gen` to `next`.
 pub open spec fn rinv(c: DiskM, sb: Superblock, t: Seq<Fact>) -> bool {
     let d = disk_of(c, t);
     let s = rs(t);
@@ -101,7 +103,7 @@ pub open spec fn rinv(c: DiskM, sb: Superblock, t: Seq<Fact>) -> bool {
         #![trigger c.files.contains_key(f)]
         listed(s, f) <==> c.files.contains_key(f))
     &&& forall|f: FileId| #[trigger]
-        c.files.contains_key(f) && (f == FileId::Manifest || s.picked is None || named(sb, f)) ==> untouched(
+        c.files.contains_key(f) && (s.picked is None || (f != FileId::Manifest && named(sb, f))) ==> untouched(
             c,
             d,
             f,
@@ -250,7 +252,7 @@ proof fn lemma_rinv_done(c: DiskM, sb: Superblock, t_gen: int, t1: Seq<Fact>, io
         assert(got(t1) == got(t2));
     }
     assert forall|f: FileId| #[trigger]
-        c.files.contains_key(f) && (f == mf || s.picked is None || named(sb, f)) implies untouched(c, d, f) by {
+        c.files.contains_key(f) && (s.picked is None || (f != mf && named(sb, f))) implies untouched(c, d, f) by {
         assert(untouched(c, d1, f));
         if !(r is Err) {
             if io == IoV::Create(f) {

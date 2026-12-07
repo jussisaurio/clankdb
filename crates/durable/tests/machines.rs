@@ -20,8 +20,10 @@
 //! that did not exist at recovery, whose name is durable, at its end, with
 //! exactly the bytes `frame_record` produces (P2); the manifest is written
 //! only after the checkpoint it names is synced and dir-synced, in slot
-//! `seq % 2`, with `seq` above the durable one (P4); a file is removed only
-//! when the synced manifest does not name it (P4, P5).
+//! `seq % 2`, with `seq` above the durable one (P4), or by recovery with the
+//! durable superblock one lower (P5); a file is removed only when the synced
+//! manifest does not name it (P4), and by recovery only when no slot of it
+//! names the file (P5).
 //!
 //! IO-error injection fails each IO in turn and checks fail-stop (P3) and
 //! recovery from the resulting disk, with and without a crash.
@@ -481,6 +483,8 @@ struct Sess {
     ceil: u64,
     /// Log generations present when recovery started.
     existed: BTreeSet<u64>,
+    /// Recovery is running.
+    recovering: bool,
     /// Per log generation: the bytes `frame_record` makes of its commits.
     expect: BTreeMap<u64, (Vec<u8>, u64)>,
     w: Option<LogWriter>,
@@ -505,6 +509,7 @@ impl Sess {
             floor,
             ceil,
             existed: BTreeSet::new(),
+            recovering: false,
             expect: BTreeMap::new(),
             w: None,
             c: None,
@@ -568,7 +573,13 @@ impl Sess {
                     let Some(s) = decode_superblock(chunk) else { continue };
                     assert_eq!(s.seq % 2, slot, "P4: superblock in the wrong slot");
                     if let Some(c) = cur {
-                        assert!(s.seq > c.seq, "P4: seq not increasing");
+                        if self.recovering {
+                            // The superblock recovery took, one lower, into
+                            // the other slot (P5).
+                            assert_eq!(s, Superblock { seq: c.seq.wrapping_sub(1), ..c }, "P5: manifest write");
+                        } else {
+                            assert!(s.seq > c.seq, "P4: seq not increasing");
+                        }
                     }
                     if s.ckpt_id != 0 {
                         let k = (2, s.ckpt_id);
@@ -588,6 +599,15 @@ impl Sess {
                 );
                 let s = d.durable_sb().expect("P4: remove without a durable superblock");
                 assert!(!is_named(&s, *f), "P4: removing {f:?}, which the manifest names");
+                if self.recovering {
+                    // No valid slot names it, so a read that takes the
+                    // newer slot for bad cannot make it needed (P5).
+                    for chunk in m.durable.chunks(SB_SLOT) {
+                        if let Some(o) = decode_superblock(chunk) {
+                            assert!(!is_named(&o, *f), "P5: removing {f:?}, which a manifest slot names");
+                        }
+                    }
+                }
             },
             _ => {},
         }
@@ -597,6 +617,7 @@ impl Sess {
     fn recover(&mut self) -> Result<u64, String> {
         self.existed = self.d.files.keys().filter(|k| k.0 == 1).map(|k| k.1).collect();
         self.expect.clear();
+        self.recovering = true;
         let mut m = Recovery::start();
         let mut state = State::new();
         // (from a log, epoch) of every replayed record, in order.
@@ -643,10 +664,12 @@ impl Sess {
                 RCmd::Done(sb, gen, epoch) => break (sb, gen, epoch),
                 RCmd::Fail(why) => {
                     assert!(m.finish().is_none(), "P3: a failed recovery handed out machines");
+                    self.recovering = false;
                     return Err(rfail(&why));
                 },
             };
         };
+        self.recovering = false;
         let (w, c) = m.finish().expect("recovery finished");
         assert_eq!(ckpt.unwrap_or(0), sb.ckpt_id, "P5: replayed checkpoint");
         let mut want = sb.ckpt_epoch;

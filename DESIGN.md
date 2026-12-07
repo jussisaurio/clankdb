@@ -431,6 +431,18 @@ can bring back):
   contiguous epochs; anything else is corruption. The new generation is
   past every listed one, so recovery never appends to a generation that
   existed. Nothing is assumed about the directory before recovery.
+  The removal rule, which does not depend on the checkpoint format:
+  recovery removes a file only when no superblock valid in either slot
+  of the durable manifest names it (`unnamed`). So a read that takes a
+  slot for bad cannot make recovery remove state that the slot names,
+  newer than the superblock it took. To meet the rule, before the first
+  removal recovery writes the superblock it took, with the sequence
+  number one lower (`prev_sb`), into the other slot and syncs the
+  manifest. The superblock it took still wins, and both slots name the
+  same files. A copy with the sequence number one higher (in the same
+  slot) would meet the rule too, but then the copy would win, and
+  recovery would have to hand out a superblock other than the one it
+  read, while `theorem_restart` states that it hands out the one it took.
 * **P7, committer** (`committer.rs`; `lemma_seals` gives `co_props`).
   Epochs are numbered contiguously. Each is sent to the writer exactly
   once, in increasing order, with the payload submitted for it, to
@@ -656,11 +668,14 @@ file (`durability::FileKind`):
   superblock. If its checkpoint or a log it needs is gone, the open fails
   with `Corrupt`. If they are still there (a crash came between a
   checkpoint's manifest sync and the removal of the old files), the open
-  gives the full state. But then recovery removes the newer checkpoint,
-  because the superblock it took does not name it. When the slot reads
-  well again, every open fails with `Corrupt` ("checkpoint missing").
-  This is a bug (BACKLOG.md, "Keep a manifest rollback from deleting the
-  newer checkpoint").
+  gives the full state, and recovery removes the newer checkpoint,
+  because the superblock it took does not name it. Before it removes a
+  file, recovery writes the superblock it took, with the sequence number
+  one lower, over the other slot (here the newer one) and syncs the
+  manifest (P5). So when the slot reads well again, no slot names the
+  removed checkpoint, and the open takes the same superblock. Recovery
+  relies on its read of the slot of the superblock it takes: a read that
+  turns both slots at once into valid superblocks is not covered.
 * **Log.** `recover` stops at the first block that is not valid: a bad
   synced block, or the torn tail of a crash. Each block has a mark, the
   number of blocks of its log that were synced when its record was
@@ -682,10 +697,10 @@ file (`durability::FileKind`):
   which costs a write per commit or a seal at shutdown. The trust ledger
   states this loss (environment assumption 1).
 
-The manifest bug does not break a proven theorem, because it needs a
-synced block that reads back wrong. Its fix changes `clank-durable`. The
-log check does not weaken a theorem either: on every crash image it
-passes (`theorem_restart`).
+The manifest write does not weaken a theorem: recovery still hands out
+the superblock it took, on every crash image (`theorem_restart`), and P5
+states the removal rule (`unnamed`). The log check does not weaken a
+theorem either: on every crash image it passes (`theorem_restart`).
 
 In the simulator, the page cache and recovery count each corrupt read
 they detect under its kind of file (`FileKind::corrupt_counter`), and the
@@ -696,9 +711,10 @@ compile until it has a counter and the simulator can corrupt it. The
 simulator corrupts reads of every log, except a read that recovery would
 take for a torn tail (the case above): that read is good, and the
 corrupt read moves to a later read. The default seeds must find a bad
-synced block through a later block of its log (`corrupt.log_cut`). The
-simulator accepts that a database rolled back by a bad manifest slot
-cannot be opened later; the fix of that bug removes this exception.
+synced block through a later block of its log (`corrupt.log_cut`). After
+an open that a bad manifest slot rolled back, the simulator opens the
+database again with good reads, and that open must succeed with the same
+state (`corrupt.rollback_reopened`).
 
 ### Memory limits
 
@@ -937,9 +953,9 @@ evaluating it as a residual on all pairs.
 | `clank-txn`   |  98 | `validate_batch` (its union of committed writes is a `WriteSet`, whose type invariant is the key order `History::push` needs), `coalesce` and `coalesce_checked`, `OpRuns` (`into_ops` = right-biased union of the batches pushed), `theorem_serializable` and its witness (`witness_serializable`) |
 | `clank-wal`   | 181 | codec round-trip, an encoding has one record (`lemma_record_inj`), `encode_parts` = `enc_record` of the parts' operations, `into_parts` makes well-formed parts with the given operations and well-formed parts are the grouping of their operations (`lemma_into_parts_inv`), block framing, `recover` under `crash_ok` and as a function (`scan`, `lemma_scan_crash`), no block past a crash's torn tail has a mark past it (`lemma_tail_crash`, checked by `tail_witness`), superblock codec; the tables a log gives (`apply_log`, `replay`, `tables_of`; `lemma_apply_log_cat`, `lemma_replay_cat`) |
 | `clank-state` | 24 | `Tables` (type invariant: each table version keeps `Keyed::inv`): `Tables::apply_parts` gives `apply_log` of the parts' operations and `Tables::replay` gives `replay` of one record and returns its parts, each fails when the spec is `None`, fails with `ReplayError::Invalid` only then, and otherwise fails only with a storage error; a sorted batch does what its writes do one by one (`lemma_writes`) |
-| `clank-durable` | 352 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model; committer (P7, `lemma_seals`); engine machine (P8, `Engine::lemma_safe`, `cut_ok`; log GC through checkpoint plus recovery, `Engine::lemma_gc`); writer/checkpointer IO disjointness (`lemma_ckpt_keeps_writer`, `lemma_writer_keeps_ckpt`); the lift to one disk over every interleaving of their IO (P6, `Engine::lemma_lift`); recovery leaves no newer log generation or checkpoint (`Recovery::finish`); crash images of the log generations meet wal's `crash_ok` with every acknowledged payload durable (`Engine::lemma_crash`); crash images of the manifest name the start or a requested superblock, whose checkpoint survives with exactly its image (`Engine::lemma_crash_ck`); the frames carry the submitted payloads in epoch order (`Engine::lemma_safe`, `frs`, `co_frs`); recovery on a plan disk (`theorem_restart`) and on every crash image of every engine run, to the records it hands out (Theorem 1, `theorem_durable`) and to the tables they give (`theorem_durable_tables`, `images_hold`); payloads and checkpoint images framed by construction (`Payload`, `CkptImage`, `lemma_imgs_ok`); a run that meets every hypothesis of Theorem 1 (`witness::witness_durable`) |
+| `clank-durable` | 356 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model; committer (P7, `lemma_seals`); engine machine (P8, `Engine::lemma_safe`, `cut_ok`; log GC through checkpoint plus recovery, `Engine::lemma_gc`); writer/checkpointer IO disjointness (`lemma_ckpt_keeps_writer`, `lemma_writer_keeps_ckpt`); the lift to one disk over every interleaving of their IO (P6, `Engine::lemma_lift`); recovery leaves no newer log generation or checkpoint (`Recovery::finish`); crash images of the log generations meet wal's `crash_ok` with every acknowledged payload durable (`Engine::lemma_crash`); crash images of the manifest name the start or a requested superblock, whose checkpoint survives with exactly its image (`Engine::lemma_crash_ck`); the frames carry the submitted payloads in epoch order (`Engine::lemma_safe`, `frs`, `co_frs`); recovery on a plan disk (`theorem_restart`) and on every crash image of every engine run, to the records it hands out (Theorem 1, `theorem_durable`) and to the tables they give (`theorem_durable_tables`, `images_hold`); payloads and checkpoint images framed by construction (`Payload`, `CkptImage`, `lemma_imgs_ok`); a run that meets every hypothesis of Theorem 1 (`witness::witness_durable`) |
 | `clank-exec`  | 472 | `eval`, `select`, `pred_exec`, `split_key_range`, `scan_where` (the restricted scan selects and aggregates as the whole table), aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), morsel-parallel SELECT: `select_morsels` = `select_spec`, `project_morsels` = `sel_rows`, `filter_morsels` = `filter_spec`, `join_morsels` = `join_spec`, errors included (`lemma_chunks`, `concat_rows`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound`, the comparators `val_order`/`row_order`/`sort_order` match `val_lt`/`row_lt`/`sort_lt`, each a strict total order, and `keys_fit` checks `sort_order`'s precondition; the vector path: `vec_eval` = `eval` on every active lane, `vec_keep` = `pred_holds`, and the batch fold with direct-indexed keys = the per-row fold (`lemma_eval_list_lanes`, `lemma_dmap_keys`) |
-| **total**     | **1378** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
+| **total**     | **1382** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
 
 `cargo xtask verify` runs Verus on each crate in the image that
 `crates/bench/Dockerfile` defines (linux/arm64 on every machine; the
@@ -1001,8 +1017,8 @@ arm64 counts the same as the image.
   batches of two or more, 90K size-triggered rotations and 15K corrupt
   reads (9K of them fail an open) in 33 s.
 * **Corrupt files** (`tests/corrupt.rs`): one test for each kind of
-  corrupt file that recovery reports, and one test, left out of the
-  default run, that shows the bug in Corrupt reads.
+  corrupt file that recovery reports, and one for a bad read of the newer
+  manifest slot, after which the database must open again.
 * **Concurrency** (`tests/concurrency.rs`): threads running conflicting
   transactions; checks serializability-visible invariants (e.g. conserved
   totals) and that aborted transactions leave no trace.

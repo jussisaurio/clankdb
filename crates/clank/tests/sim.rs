@@ -113,6 +113,9 @@ const MUST_REACH: &[&str] = &[
     // A damaged synced block in a log, found by a later block of the same
     // log (`RFail::LogCut`; counted by this test).
     "corrupt.log_cut",
+    // An open after one that a corrupt read of the manifest rolled back
+    // (counted by this test).
+    "corrupt.rollback_reopened",
 ];
 
 // ---------------------------------------------------------------- faults
@@ -515,8 +518,6 @@ struct Stats {
     detected: u64,
     /// Opens that a corrupt read of the manifest rolled back.
     rollbacks: u64,
-    /// Scenarios ended because a rollback made the database unopenable.
-    unopenable: u64,
     /// The corrupt-read counter of each kind of file the database opened.
     opened: BTreeSet<&'static str>,
     /// The engine's counters and this test's, over every seed.
@@ -816,20 +817,14 @@ fn recovered(seed: u64, cycle: u64, got: Model, model: &mut Model, cands: &Cands
 
 /// Open the database on `fv`, and the number of records it replayed. An
 /// open that a corrupt read fails must have counted it under its kind of
-/// file; it is tried again, and the next read is good. `None` if the
-/// database cannot be opened because an earlier corrupt read of the
-/// manifest rolled it back (`rolled_back`) and its recovery deleted the
-/// newer checkpoint (the BACKLOG.md item "Keep a manifest rollback from
-/// deleting the newer checkpoint").
-fn open(
-    seed: u64,
-    cycle: u64,
-    fv: &FaultVfs,
-    opts: &Options,
-    rolled_back: &mut bool,
-    st: &mut Stats,
-) -> Option<(Database, u64)> {
+/// file; it is tried again, and the next read is good. An open that a
+/// corrupt read of the manifest rolled back to an older superblock is
+/// also tried again: its recovery removed the newer checkpoint, and with
+/// the manifest read well, the database must open to the same state.
+fn open(seed: u64, cycle: u64, fv: &FaultVfs, opts: &Options, st: &mut Stats) -> (Database, u64) {
     let counts = || KINDS.map(|k| clank::sim::counted(k.corrupt_counter()));
+    // The state of an open that a corrupt read of the manifest rolled back.
+    let mut rolled_to: Option<Model> = None;
     loop {
         let before = counts();
         let r = Database::open_info(Arc::new(fv.clone()), opts.clone());
@@ -846,11 +841,16 @@ fn open(
         match r {
             Ok((db, info)) => {
                 assert!(rose.is_empty(), "seed {seed} cycle {cycle}: opened, and counted a corrupt read in {rose:?}");
-                if rolled {
-                    *rolled_back = true;
-                    st.rollbacks += 1;
+                if let Some(s) = rolled_to.take() {
+                    assert_eq!(read_all(&db), s, "seed {seed} cycle {cycle}: the open after a rollback");
+                    *st.counts.entry("corrupt.rollback_reopened").or_default() += 1;
                 }
-                return Some((db, info.replayed_records));
+                if rolled {
+                    st.rollbacks += 1;
+                    rolled_to = Some(read_all(&db));
+                    continue;
+                }
+                return (db, info.replayed_records);
             },
             Err(Error::Corrupt(m)) if corrupted.is_some() => {
                 let one = counts().into_iter().zip(before).all(|(a, b)| a - b <= 1);
@@ -862,10 +862,6 @@ fn open(
                 if m.contains("blocks were synced") {
                     *st.counts.entry("corrupt.log_cut").or_default() += 1;
                 }
-            },
-            Err(Error::Corrupt(m)) if *rolled_back && m.starts_with("checkpoint missing") => {
-                st.unopenable += 1;
-                return None;
             },
             Err(e) => panic!("seed {seed} cycle {cycle}: recovery failed: {e}"),
         }
@@ -906,9 +902,6 @@ fn cycles(seed: u64, st: &mut Stats, past: &Arc<Mutex<Past>>) -> u64 {
     let mut model: Model = BTreeMap::new();
     let mut cands = Cands::new();
     let mut created = false;
-    // A corrupt read of the manifest has rolled the database back to an
-    // older superblock, and no checkpoint has replaced it since.
-    let mut rolled_back = false;
 
     for cycle in 0..5 {
         let fvfs = FaultVfs::new(vfs.clone(), past);
@@ -917,7 +910,7 @@ fn cycles(seed: u64, st: &mut Stats, past: &Arc<Mutex<Past>>) -> u64 {
             let kind = KINDS[rng.below(KINDS.len() as u64) as usize];
             faults.lock().unwrap().corrupt = Some(Corrupt::draw(&mut rng, kind, 2));
         }
-        let Some((db, replayed)) = open(seed, cycle, &fvfs, &opts, &mut rolled_back, st) else { return tr.0 };
+        let (db, replayed) = open(seed, cycle, &fvfs, &opts, st);
         faults.lock().unwrap().corrupt = None;
         tr.note(replayed);
         if created {
@@ -974,7 +967,6 @@ fn cycles(seed: u64, st: &mut Stats, past: &Arc<Mutex<Past>>) -> u64 {
                     Ok(()) => {
                         assert!(!dead, "seed {seed}: a checkpoint after a failure");
                         st.checkpoints += 1;
-                        rolled_back = false;
                     },
                     Err(e) if cy.io(&e) => {
                         cy.probe();
@@ -1100,7 +1092,7 @@ fn cycles(seed: u64, st: &mut Stats, past: &Arc<Mutex<Past>>) -> u64 {
             vfs = vfs.crash_image(rng.next());
             st.clean += 1;
             let fv = FaultVfs::new(vfs.clone(), past);
-            let Some((db, _)) = open(seed, cycle, &fv, &opts, &mut rolled_back, st) else { return tr.0 };
+            let (db, _) = open(seed, cycle, &fv, &opts, st);
             let got = read_all(&db);
             if !failed {
                 assert_eq!(got, model, "seed {seed} cycle {cycle}: state after a clean shutdown");
@@ -1149,7 +1141,7 @@ fn simulation_matches_model() {
     eprintln!(
         "simulation: {n} seeds, {} crashes, {} clean shutdowns, {} commits ({} multi-statement), {} conflicts, \
          {} checkpoints ({} failed), {} size-triggered rotations, failed commit survived {} / lost {}, \
-         {} opens failed by a corrupt read, {} rolled back ({} then unopenable)\ncounters: {:?}",
+         {} opens failed by a corrupt read, {} rolled back\ncounters: {:?}",
         st.crashes,
         st.clean,
         st.commits,
@@ -1162,7 +1154,6 @@ fn simulation_matches_model() {
         st.pending_lost,
         st.detected,
         st.rollbacks,
-        st.unopenable,
         st.counts,
     );
     assert!(st.crashes > 0 && st.clean > 0 && st.conflicts > 0 && st.auto_rotations > 0);

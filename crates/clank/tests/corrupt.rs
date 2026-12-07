@@ -1,16 +1,14 @@
 //! What recovery does with a corrupt file (DESIGN.md, "Corrupt reads").
 //!
 //! The simulator corrupts reads at random; these tests pin the cases one
-//! by one. One of them shows a bug and is left out of the default run
-//! (`cargo test -- --ignored` runs it): a corrupt read of the newer
-//! manifest slot rolls recovery back to the older superblock, and then
-//! recovery deletes the newer checkpoint, so no later open succeeds.
+//! by one.
 #![expect(clippy::disallowed_methods, reason = "test driver")]
 use clank::durability::{ckpt_name, log_name, MANIFEST};
 use clank::vfs::{SimVfs, VFile, Vfs};
 use clank::{Database, Error, Options, Value};
 use clank_durable::recovery::pick;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 const BLOCK: usize = 4096;
@@ -96,6 +94,65 @@ impl Vfs for NoCheckpoint {
     }
 }
 
+/// A `Vfs` whose first read of the manifest that covers byte `at` gets it
+/// with one bit flipped: a bad read of a good disk.
+struct BadRead {
+    vfs: SimVfs,
+    at: usize,
+    armed: Arc<AtomicBool>,
+}
+
+struct BadFile {
+    f: Arc<dyn VFile>,
+    at: usize,
+    armed: Arc<AtomicBool>,
+}
+
+impl VFile for BadFile {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.f.read_at(off, buf)?;
+        let off = off as usize;
+        if off <= self.at && self.at < off + n && self.armed.swap(false, Ordering::SeqCst) {
+            buf[self.at - off] ^= 1;
+        }
+        Ok(n)
+    }
+    fn write_at(&self, off: u64, data: &[u8]) -> io::Result<()> {
+        self.f.write_at(off, data)
+    }
+    fn sync(&self) -> io::Result<()> {
+        self.f.sync()
+    }
+    fn len(&self) -> io::Result<u64> {
+        self.f.len()
+    }
+}
+
+impl Vfs for BadRead {
+    fn open(&self, name: &str) -> io::Result<Arc<dyn VFile>> {
+        let f = self.vfs.open(name)?;
+        if name != MANIFEST {
+            return Ok(f);
+        }
+        Ok(Arc::new(BadFile { f, at: self.at, armed: self.armed.clone() }))
+    }
+    fn create(&self, name: &str) -> io::Result<Arc<dyn VFile>> {
+        self.vfs.create(name)
+    }
+    fn exists(&self, name: &str) -> bool {
+        self.vfs.exists(name)
+    }
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.vfs.remove(name)
+    }
+    fn list(&self) -> io::Result<Vec<String>> {
+        self.vfs.list()
+    }
+    fn sync_dir(&self) -> io::Result<()> {
+        self.vfs.sync_dir()
+    }
+}
+
 /// A corrupt record in the last batch of a log that a later log with
 /// records follows. No later block of its log shows that it was synced, but
 /// the later log's first epoch does not follow the cut, and recovery
@@ -178,15 +235,14 @@ fn corrupt_synced_log_record_is_not_cut() {
     }
 }
 
-/// A corrupt read of the newer manifest slot, after a crash between a
+/// A bad read of the newer manifest slot, after a crash between a
 /// checkpoint's manifest sync and the removal of the files it replaced.
 /// The open falls back to the older superblock, whose checkpoint and logs
-/// still give the full state. But that recovery deletes the newer
-/// checkpoint as garbage, so when the slot reads well again, every open
-/// fails with "checkpoint missing".
+/// still give the full state. It removes the newer checkpoint as garbage,
+/// but first it writes the older superblock, with the sequence number one
+/// lower, over the newer slot and syncs it. So when the slot reads well
+/// again, no slot names the removed checkpoint, and the open succeeds.
 #[test]
-#[ignore = "bug: a manifest rollback deletes the newer checkpoint \
-            (BACKLOG.md, \"Keep a manifest rollback from deleting the newer checkpoint\")"]
 fn manifest_rollback_keeps_the_newer_checkpoint() {
     let vfs = SimVfs::new();
     let db = create(&vfs);
@@ -212,18 +268,19 @@ fn manifest_rollback_keeps_the_newer_checkpoint() {
             write(&vfs, n, b);
         }
     }
-    let good = read(&vfs, MANIFEST);
-    let newer = pick(&good).unwrap();
+    let newer = pick(&read(&vfs, MANIFEST)).unwrap();
     assert!(vfs.exists(&ckpt_name(newer.ckpt_id)));
-    let mut bad = good.clone();
-    bad[(newer.seq % 2) as usize * BLOCK + 8] ^= 1;
-    write(&vfs, MANIFEST, &bad);
+    let armed = Arc::new(AtomicBool::new(true));
+    let bad = BadRead { vfs: vfs.clone(), at: (newer.seq % 2) as usize * BLOCK + 8, armed: armed.clone() };
     let all: Vec<i64> = (1..=9).collect();
-    let db = open(&vfs).unwrap();
+    let db = Database::open_with(Arc::new(bad), Options::default()).unwrap();
+    assert!(!armed.load(Ordering::SeqCst), "the newer slot was read bad");
     assert_eq!(keys(&db), all, "the older superblock gives the full state");
     drop(db);
     // The slot reads well again.
-    write(&vfs, MANIFEST, &good);
+    let now = pick(&read(&vfs, MANIFEST)).unwrap();
+    assert_eq!(now.seq + 1, newer.seq, "the manifest names the older superblock");
+    assert!(!vfs.exists(&ckpt_name(newer.ckpt_id)), "the newer checkpoint is garbage");
     let db = open(&vfs).unwrap_or_else(|e| panic!("after the rollback: {e}"));
     assert_eq!(keys(&db), all);
 }

@@ -16,33 +16,8 @@ unverified; this file lists what to do about it.
 
 ## Now
 
-- **Detect a corrupt record in the synced log.** Recovery takes a bad
-  block in the synced part of the last log generation with records for
-  the torn tail of a crash. It cuts the log there and opens without an
-  error, so the acknowledged commits after the block are lost (DESIGN.md,
-  Corrupt reads). Recovery needs a durable mark of how far the log was
-  synced that is not in the bad block. A block header field with the
-  synced log length when the block was written catches a bad block before
-  the last synced batch at no cost. The last batch needs a mark written
-  after its sync, or a trust line.
-  Owner: durability agent.
-  Done when: `corrupt_synced_log_record_is_not_cut` runs by default, the
-  simulator corrupts reads of every log, and Corrupt reads in DESIGN.md
-  lists no silent loss that a trust line does not state.
-
 ## Next
 
-- **Keep a manifest rollback from deleting the newer checkpoint.** A bad
-  read of the newer manifest slot makes recovery take the older
-  superblock. If its checkpoint and logs are still there, the open
-  succeeds, but recovery removes the newer checkpoint, and every later
-  open fails with "checkpoint missing". One fix: recovery writes the
-  superblock it took, with the next sequence number, before it removes a
-  file, so that the bad slot is overwritten.
-  Owner: durability agent.
-  Done when: `manifest_rollback_keeps_the_newer_checkpoint` runs by
-  default, and the simulator no longer accepts a database that cannot be
-  opened after a rollback.
 - **A failed sync leaves the file unknown.** The disk model says a failed
   operation has no effect (`model.rs`, and the environment assumptions in
   DESIGN.md). On Linux a failed fsync can drop dirty pages or mark them
