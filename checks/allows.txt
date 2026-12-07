@@ -16,7 +16,6 @@ crates/exec/src/join.rs   | unused_imports | imports used only by ghost code loo
 crates/exec/src/keyrange.rs | unused_imports | imports used only by ghost code look unused to rustc
 crates/durable/src/model.rs | unused_imports | imports used only by ghost code look unused to rustc
 crates/durable/src/compose.rs | unused_imports | imports used only by ghost code look unused to rustc
-crates/durable/src/engine.rs | unused_imports | imports used only by ghost code look unused to rustc
 crates/store/src/tree.rs  | dead_code | ghost fields are erased in rustc builds, so they are never read
 crates/store/src/pages.rs | dead_code | ghost fields are erased in rustc builds, so they are never read
 crates/store/src/pool.rs  | dead_code | ghost fields are erased in rustc builds, so they are never read

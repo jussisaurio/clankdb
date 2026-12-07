@@ -43,8 +43,9 @@
 //! `compose::lemma_lift`).
 use crate::ckpt::*;
 use crate::committer::*;
-// Used only by proofs, which rustc builds erase.
-#[allow(unused_imports)]
+// Used only by proofs, which rustc builds erase: import it only when
+// Verus keeps the ghost code.
+#[cfg(verus_keep_ghost)]
 use crate::compose::*;
 use crate::model::*;
 use crate::writer::*;
