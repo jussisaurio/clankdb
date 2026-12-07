@@ -929,7 +929,10 @@ arm64 counts the same as the image.
 `cargo xtask lint | verify | test | all` (commands in CLAUDE.md), and
 `cargo xtask perf | bench` (Benchmarks). The rules are data in `checks/`.
 A rule fails when the code and its list differ in either direction, so
-each list is exact and every addition is a reviewed line:
+each list is exact and every addition shows as a line in the diff. The
+lint checks the lists' bookkeeping, not their arguments: a cover in
+`hypotheses.txt` passes when the test, function or heading it names
+exists (BACKLOG.md, "Covers that check what they claim"). The rules:
 
 * `trust.txt`: everything Verus trusts in a verified crate (trusted
   verifier attributes, `assume`, `admit`, `unsafe`, functions outside

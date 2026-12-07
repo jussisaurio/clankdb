@@ -56,6 +56,41 @@ unverified; this file lists what to do about it.
 
 ## Next
 
+- **A failed sync leaves the file unknown.** The disk model says a failed
+  operation has no effect (`model.rs`, and the environment assumptions in
+  DESIGN.md). On Linux a failed fsync can drop dirty pages or mark them
+  clean while the page cache still holds them (PostgreSQL's fsyncgate,
+  2018): a reopen in the same boot reads bytes that never reached the
+  device, and recovery's `Sync` of a file it has only read returns
+  success without writing them. Model a failed write or sync as leaving
+  the file's unsynced range unknown, both what later reads return and what
+  a power loss keeps, and make recovery write again, then sync, every
+  block it relies on that it did not write itself since the open.
+  After: the two durability items in Now.
+  Done when: `DiskM` models it, `theorem_durable` holds with the
+  assumption gone from the trust ledger, and the simulator injects a
+  failed sync that keeps the page-cache bytes and then reopens in the same
+  boot.
+- **Recovery's replay rebuilds the committed state.** Theorem 1 stops at
+  the records recovery hands out; `apply_parts`, which replays them into
+  the tables, is glue. Move replay into a verified crate, with an
+  `ensures` that the tables after replay are the state the committed
+  writes give, epoch by epoch, and connect it to `theorem_durable`'s
+  records. The checkpoint side (`checkpoint_image`) goes with
+  Shadow-paging checkpoints, which replaces it.
+  Done when: the glue replays only through the verified function, and the
+  Theorem 1 row in DESIGN.md reaches the table state for the log.
+- **Covers that check what they claim.** The lint accepts a cover in
+  `checks/hypotheses.txt` when its name exists (`hyp::cover_errors`): a
+  `test` cover needs only a test of that name, a `check` cover only a
+  function of that name, a `design` cover only a heading. Run each `test`
+  cover's test under coverage and fail unless it executes the line of the
+  guarded call. Fail a `check` cover unless the check is called in the
+  same function, on every path, before the guarded call (or make it a
+  checked type). Count the `design` covers in a ratchet that only goes
+  down.
+  Done when: the three rules run in `cargo xtask lint` or CI, and every
+  current cover passes them or is replaced.
 - **Shadow-paging checkpoints.** A checkpoint writes the paged tree's
   dirty pages, then a superblock that names the root. Open reads the root
   and does not load or replay the data. A page is reused only after a newer
@@ -63,8 +98,10 @@ unverified; this file lists what to do about it.
   into pages too; the page file stops being only a cache.
   Done when: reopen time does not grow with the data (a test), a scan of
   a table larger than the buffer pool keeps a bounded number of leaves in
-  memory (a test counts them), and the crash tests pass with a buffer pool
-  smaller than the data.
+  memory (a test counts them), the crash tests pass with a buffer pool
+  smaller than the data, and it is proven that the tree an open reads is
+  the committed state at the checkpoint's epoch (no `checkpoint_image`
+  glue left).
 - **Liveness of the engine.** Move the protocol bookkeeping of `commit.rs`
   (pending epoch states and replies, the published head, which checkpoint
   run serves a request) into `engine::Engine` as tickets. Prove that every
