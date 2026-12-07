@@ -39,8 +39,9 @@ the code exactly, so an addition is always a visible, reviewed line.
   `clank` library and its bins) to a verified function with a `requires`,
   with the clause and what covers it: a test, a run-time check, the
   `ensures` that produced the argument, a type invariant (which the lint
-  checks), or a DESIGN.md section. Also the hypotheses of each top-level
-  theorem. Clippy finds the calls by type. Limits: a call in a
+  checks), or a DESIGN.md section. Also each glue `impl` of a verified
+  trait method with an `ensures` (Verus does not check it there), and the
+  hypotheses of each top-level theorem. Clippy finds the calls by type. Limits: a call in a
   `macro_rules!` body is listed at the macro's definition; the tests and
   unverified code in verified crates (listed in `checks/trust.txt`) are
   out of scope; implicit calls cannot reach a `requires`. Remove a

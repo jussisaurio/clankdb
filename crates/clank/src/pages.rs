@@ -9,20 +9,29 @@
 //!
 //! The page file is a cache for one process only. `open` truncates it,
 //! nothing syncs it, and recovery rebuilds every table from the checkpoint
-//! and the log. So a page carries no checksum, and the file has no header.
+//! and the log. But a checkpoint is built from the leaves this cache
+//! returns, so a wrong page would outlive the log that could repair it.
+//! So each page starts with its page number, the extent map keeps a crc32c
+//! of the whole extent as written, and `load` returns a leaf only if the
+//! bytes it reads have that checksum and page number and the leaf has the
+//! row count and first and last keys of the tree's reference. Anything
+//! else is `StorageError::Corrupt`.
 //!
 //! The pool is split into shards by page number, so that threads that read
 //! different leaves seldom wait for the same lock. Each shard is one `Pool`;
 //! the shard lock is held for the file I/O of a miss or an eviction.
 //!
 //! What this driver must do for the pool's proofs to mean something (the
-//! DESIGN.md trust ledger): `load` returns the leaf that `store` was given
+//! DESIGN.md trust ledger, and the `impl` line for `Pages::load` in
+//! `checks/hypotheses.txt`): `load` returns the leaf that `store` was given
 //! for the page; it fills a frame only with a leaf decoded from the bytes it
 //! wrote for that page; it marks a frame clean only after its bytes are in
-//! the file.
+//! the file. The checks above turn a wrong read into `Corrupt`; the rest is
+//! trusted.
 #![expect(clippy::disallowed_methods, reason = "driver: listed in checks/effects.txt")]
 use crate::vfs::{VFile, Vfs};
 use clank_store::{Leaf, LeafRef, Pages, Pool, StorageError};
+use clank_wal::crc32c;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
@@ -40,14 +49,19 @@ const SPINS: u32 = 64;
 /// two, so that a freed extent fits the next page of its size class.
 const MIN_EXTENT: usize = 512;
 
+/// The bytes before a page's leaf encoding: its page number.
+const HEADER: usize = 8;
+
 /// Where one written page is in the file.
 #[derive(Clone, Copy)]
 struct Extent {
     off: u64,
-    /// The encoded length.
+    /// The written length: the header and the leaf encoding.
     len: usize,
     /// The allocated size (a power of two).
     size: u64,
+    /// The crc32c of the written bytes.
+    crc: u32,
 }
 
 struct Shard {
@@ -68,11 +82,11 @@ impl Space {
         let size = len.max(MIN_EXTENT).checked_next_power_of_two().ok_or(StorageError::OutOfMemory)?;
         let size = u64::try_from(size).map_err(|_| StorageError::OutOfMemory)?;
         if let Some(off) = self.free.get_mut(&size).and_then(Vec::pop) {
-            return Ok(Extent { off, len, size });
+            return Ok(Extent { off, len, size, crc: 0 });
         }
         let off = self.end;
         self.end = off.checked_add(size).ok_or(StorageError::OutOfMemory)?;
-        Ok(Extent { off, len, size })
+        Ok(Extent { off, len, size, crc: 0 })
     }
 
     fn free(&mut self, e: Extent) {
@@ -116,11 +130,12 @@ impl Shared {
         i.and_then(|i| self.shards.get(i)).map(lock_shard).ok_or(StorageError::Corrupt)
     }
 
-    /// Write `leaf` as page bytes to a new extent.
-    fn write(&self, leaf: &Leaf) -> Result<Extent, StorageError> {
-        let mut buf = Vec::new();
+    /// Write `leaf` as page `pno` to a new extent.
+    fn write(&self, pno: u64, leaf: &Leaf) -> Result<Extent, StorageError> {
+        let mut buf = pno.to_le_bytes().to_vec();
         leaf.encode(&mut buf);
-        let e = lock(&self.space).alloc(buf.len())?;
+        let mut e = lock(&self.space).alloc(buf.len())?;
+        e.crc = crc32c(&buf);
         if self.file.write_at(e.off, &buf).is_err() {
             lock(&self.space).free(e);
             return Err(StorageError::Io);
@@ -128,7 +143,19 @@ impl Shared {
         Ok(e)
     }
 
-    fn read(&self, e: Extent) -> Result<Vec<u8>, StorageError> {
+    /// Read page `pno` from `e`: the leaf, if the bytes are the ones written.
+    fn read(&self, pno: u64, e: Extent) -> Result<Leaf, StorageError> {
+        let buf = self.read_bytes(e)?;
+        if crc32c(&buf) != e.crc {
+            return Err(StorageError::Corrupt);
+        }
+        match buf.split_first_chunk::<HEADER>() {
+            Some((h, body)) if u64::from_le_bytes(*h) == pno => Leaf::decode(body),
+            _ => Err(StorageError::Corrupt),
+        }
+    }
+
+    fn read_bytes(&self, e: Extent) -> Result<Vec<u8>, StorageError> {
         let mut buf = vec![0u8; e.len];
         let mut done = 0usize;
         while done < e.len {
@@ -159,7 +186,7 @@ impl Shared {
             return Ok(());
         };
         if let Some((pno, leaf)) = s.pool.dirty(i) {
-            let e = self.write(leaf)?;
+            let e = self.write(pno, leaf)?;
             self.record(s, pno, e);
             s.pool.cleaned(i);
         }
@@ -203,7 +230,7 @@ impl Pages for PageCache {
         let mut s = c.shard(pno)?;
         c.make_room(&mut s)?;
         if let Err(leaf) = s.pool.put(pno, leaf) {
-            let e = c.write(&leaf)?;
+            let e = c.write(pno, &leaf)?;
             c.record(&mut s, pno, e);
             s.pool.wrote(pno, &leaf);
         }
@@ -218,7 +245,13 @@ impl Pages for PageCache {
             return Ok(l);
         }
         let e = *s.at.get(&pno).ok_or(StorageError::Corrupt)?;
-        let leaf = Arc::new(Leaf::decode(&c.read(e)?)?);
+        let leaf = c.read(pno, e)?;
+        // The tree's reference names the leaf it stored here.
+        let keys = leaf.keys();
+        if keys.len() != r.len() || keys.first() != Some(&r.first()) || keys.last() != Some(&r.last()) {
+            return Err(StorageError::Corrupt);
+        }
+        let leaf = Arc::new(leaf);
         // A failed write-back leaves the victim dirty in its frame; the
         // leaf is then returned without a frame, so a read never fails
         // for want of room.

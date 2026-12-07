@@ -156,19 +156,32 @@ unverified; this file lists what to do about it.
   long as with `memcmp`. Inlined, the last compare is a branch that
   mispredicts; the result of the opaque `memcmp` call stays data. ORDER BY
   on 1M rows is within noise, because memory traffic bounds that sort.
-- **Query state under the budget.** Rows (`Vec<Value>`), text payloads,
-  the aggregation driver's tables and `par_map`'s result list come from the
-  global allocator (the driver also grows them infallibly), so the budget
-  counts collection spines, not row contents. Give rows, the aggregation
-  driver and `par_map` the statement's allocator, and make `Column::get`
-  and `concat_bytes` fallible. `Arc` control blocks stay global until
-  `Arc::new_in` is stable.
+- **Query state and writes under the budget.** Rows (`Vec<Value>`), text
+  payloads, the aggregation driver's tables and `par_map`'s result list
+  come from the global allocator (the driver also grows them infallibly),
+  so the budget counts collection spines, not row contents. Give rows, the
+  aggregation driver and `par_map` the statement's allocator, and make
+  `Column::get` and `concat_bytes` fallible. Charge the UPDATE change list
+  and the transaction write buffer to the transaction budget. `Arc`
+  control blocks stay global until `Arc::new_in` is stable.
 - **Chunked database charges.** A transaction takes database budget in
   chunks and keeps the rest locally, so a database limit does not make
   concurrent statements contend on one counter (see Memory limits, Cost,
   in DESIGN.md).
-- **Writes under the budget.** Charge the UPDATE change list and the
-  transaction write buffer to the transaction budget.
+- **Contracts that say which errors occur.** Most exec contracts hold
+  only on success (`r matches Ok(..) ==> ..`), so a backend that fails
+  every call meets them. Give `Storage`, `Pages` and the durability
+  machines error contracts: an error names its source (the allocator, a
+  page read, an I/O call), and a call whose sources all succeed succeeds.
+  Done when: every exec method of `Storage` and `Pages` ensures which
+  errors it can return, and `Tree` proves it.
+- **In-doubt commits.** An epoch whose log write is durable but whose
+  acknowledgment fails (a lane dies after the publish) returns an error,
+  although the commit survives a restart. A caller that retries it
+  commits twice. Return a distinct error for this case, so the caller
+  knows the outcome is unknown. Done when: the simulator counts the case
+  and checks that each such epoch is either applied once after recovery
+  or reported as in doubt, never as failed.
 - **Top-k for ORDER BY with LIMIT.** Keep the best `LIMIT + OFFSET` rows in
   a bounded heap instead of sorting all rows. Today such a query sorts every
   row and can exceed a small statement budget.

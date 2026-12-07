@@ -4,8 +4,10 @@
 //! records every key range it reads. At commit it submits
 //! `(snapshot epoch, read ranges, written keys)`; the verified
 //! `validate_batch` commits it iff no transaction committed after its
-//! snapshot wrote into a range it read. That rule is exactly what the
-//! serializability theorem in `clank-txn` is proved for.
+//! snapshot wrote into a range it read. That rule is what the
+//! serializability theorem in `clank-txn` is proved for; its hypothesis,
+//! that writes depend only on the recorded reads, holds with each key an
+//! INSERT allocates taken as an input (DESIGN.md, trust ledger).
 use crate::catalog::Catalog;
 use crate::commit::{CommitJob, Ddl};
 use crate::error::{Error, Result};

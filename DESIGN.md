@@ -46,9 +46,13 @@ backlog item.
    range is proven not to change a successful result
    (`lemma_range_restrict`), and dropping the conjuncts that the range
    already decides is proven not to change anything on the remaining rows
-   (`lemma_split_restrict`). Join keys and predicate pushdown follow one
-   refinement rule (below). An optimized plan may succeed where the reference
-   evaluation fails, never the reverse, and never with a different result.
+   (`lemma_split_restrict`). Both assume `pk_consistent`: each row's
+   primary-key column equals its tree key. Today the glue keeps that true
+   (trust ledger); a type invariant is in progress (BACKLOG). Join keys and
+   predicate pushdown follow one refinement rule (below). An optimized plan
+   may succeed where the reference evaluation fails, never the reverse, and
+   never with a different result. The rule applies to UPDATE and DELETE as
+   well: their scans use the same key range.
 6. **The environment is a stated predicate.** The crash model is the spec
    predicate `crash_ok`; recovery is proven correct for every disk image that
    satisfies it.
@@ -58,6 +62,22 @@ backlog item.
 The end state is four theorems about the whole engine. Each one composes
 kernel theorems that exist today with proofs of the state machines that
 drive them. The status is in brackets; BACKLOG.md has the work.
+
+None of the four is one Verus statement about the running engine yet:
+
+| Theorem | Stated in Verus | Connected to the running code |
+|---|---|---|
+| 1. Durability | no: lemmas over each machine and their composition; recovery on a crash image is open (P6) | the drivers that run the machines and `checkpoint_image`/`apply_parts` are glue |
+| 2. Serializability | yes, for the kernel: `theorem_serializable` over `decisions` | its hypothesis (read-set recording) is an argument in the trust ledger |
+| 3. Query results | per kernel: `select`, aggregation, join, DISTINCT, the comparators | binding, planning and the composition of kernels are glue |
+| 4. Resources | per kernel: the spec result or `OutOfMemory` | partial (Memory limits) |
+
+Most contracts are partial: they say what holds if the call succeeds.
+`Storage` methods may return any error, and recovery may fail on any
+disk, so a backend that fails every call meets them. The exception is the
+exec kernels, which return the spec result or `OutOfMemory` and nothing
+else. Proofs that the engine makes progress (recovery succeeds on a crash
+image, a waiting caller is answered) are open items in BACKLOG.md.
 
 1. **Durability.** After any crash that `crash_ok` allows, recovery yields
    a prefix of the commit history that contains every acknowledged commit.
@@ -222,11 +242,17 @@ In a profile of 8-thread point lookups, the first version blocked in the
 kernel on shard locks. More shards and the brief spin removed that cost,
 and the lookup did not show in the profile after that.
 
-The page file is a cache for one process only. `open` truncates it,
-nothing syncs it, and its pages have no checksum. Durability stays with
-the log and the checkpoint: the checkpoint is built from `Storage::scan`,
-and recovery rebuilds every table through `Storage::apply`. A crash loses
-only the cache.
+The page file is a cache for one process only. `open` truncates it, and
+nothing syncs it. Durability stays with the log and the checkpoint: the
+checkpoint is built from `Storage::scan`, and recovery rebuilds every
+table through `Storage::apply`. A crash loses only the cache. But a wrong
+page that reached a checkpoint would outlive the log that could repair it,
+so every page is checked when it is read: it starts with its page number,
+the extent map keeps the crc32c of the bytes written, and `load` returns
+`StorageError::Corrupt` unless the bytes it reads have that checksum and
+page number and the leaf has the row count and first and last keys of the
+tree's `LeafRef` (`tests/pages.rs`: a flipped bit, a read of another
+page's extent, and a checkpoint over such a read all fail).
 
 **Why there is one backend.** The paged tree replaces the memory backend
 (the same tree with leaves held only by `Arc`). With a pool that holds all
@@ -255,7 +281,8 @@ snapshot wrote into a range it read. `theorem_serializable` proves that
 applying a validated batch gives exactly the state of running the committed
 transactions serially, in batch order, on the latest state. Its hypothesis is
 that each transaction's writes depend only on keys inside its read ranges;
-the engine meets it by recording every scanned range (trust ledger). The
+the engine meets it by recording every scanned range, with the keys an
+INSERT allocates taken as inputs of the transaction (trust ledger). The
 union of the committed writes comes back as a `WriteSet`, whose type
 invariant is its key order, and `History::push` takes it with no
 precondition beyond the history's own invariant; when the latest epoch is
@@ -731,7 +758,10 @@ line:
   under Verification status.
 * `hypotheses.txt`: each call from the glue (the `clank` library and its
   bins) to a verified function with a `requires`, with the clause and what
-  covers it, and the hypotheses of each top-level theorem. Clippy finds
+  covers it; each glue `impl` of a verified trait's method with an
+  `ensures` (verified code relies on it, and Verus does not check it
+  outside a verified crate; the trait is matched by name, so the glue may
+  not rename it); and the hypotheses of each top-level theorem. Clippy finds
   the calls by type: the lint gives it every such function as a disallowed
   method, so rustc's name resolution reports each call, also through a
   function value, a generic or a trait object. Limits: a call in a
@@ -892,7 +922,27 @@ system call, `vfs::barrier_fsync`, the only
   `theorem_serializable` (every key a transaction's writes depend on lies in
   a recorded read range). This includes the catalog key: every writing
   transaction reads it and every DDL writes it, so validation orders DDL
-  against the transactions that ran concurrently with it;
+  against the transactions that ran concurrently with it. An INSERT of a
+  row without a key does not meet the hypothesis as written: the key it
+  takes depends on the snapshot's largest key (`max_key`, not recorded)
+  and on a counter shared by all transactions (`RowIds`). The argument:
+  take each allocated key `k` as an input of the transaction, so that the
+  theorem applies to the program "insert this row at `k`". That program's
+  writes depend only on whether `k` is in use, and the INSERT records the
+  point read `[k, k]`, so it commits only if no transaction since its
+  snapshot wrote `k`. So the committed history equals a serial run in
+  which each automatic key is a key not in use at that point of the run,
+  which is what an automatic key promises (Semantic deviations), and not
+  the key that the serial run would allocate (T1 with snapshot maximum 10
+  takes 11; T2 inserts 100 and commits first; T1 still commits with 11).
+  This is an argument about the glue, not a proof;
+* `pk_consistent` (`keyrange.rs`): each row's primary-key column equals
+  its tree key. `lemma_range_restrict` and `lemma_split_restrict` assume
+  it for every scan that `scan_source` restricts to a key range (SELECT,
+  UPDATE, DELETE and the scans of a join). `Storage::apply` accepts any
+  rows that fit the schema, so only the glue keeps it true: INSERT writes
+  the key into the key column, and UPDATE takes the new key from that
+  column. A type invariant is in progress (BACKLOG);
 * the preconditions of verified functions that the glue calls, which
   Verus does not check at the call site. `checks/hypotheses.txt` lists
   each call with what covers it, and the lint keeps the list equal to the
@@ -942,9 +992,13 @@ system call, `vfs::barrier_fsync`, the only
   contract the tree's proofs use), that it fills a frame only with the
   leaf decoded from the bytes written for that page (`fill`'s
   precondition), and that it marks a frame clean only after the frame's
-  bytes are in the file (`cleaned`). The page file has no checksum: a
-  wrong read that still decodes is not detected, so this relies on `Vfs`
-  reads returning what this process wrote;
+  bytes are in the file (`cleaned`). Each read is checked (Page cache):
+  the crc32c and page number of the bytes, and the row count and first
+  and last keys of the leaf. So a read that returns other bytes fails
+  with `Corrupt` (no CRC32C collision assumed, as in the log). Trusted:
+  the extent map and checksum as kept in memory, that a frame is marked
+  clean only after its write, and that `fill` is given the leaf decoded
+  from those checked bytes;
 * `Vfs` implementations.
 
 **Verified kernels with open obligations:**
@@ -959,11 +1013,16 @@ system call, `vfs::barrier_fsync`, the only
   between join steps (prose, above).
 * `split_key_range` is sound for *successful* results only: a predicate
   that would fail on a row outside the extracted range may succeed when the
-  scan is restricted (the same direction as join pushdown).
+  scan is restricted (the same direction as join pushdown). This reaches
+  writes: an UPDATE or DELETE whose predicate would fail on a row outside
+  the range commits where the reference evaluation fails. It is sound only
+  under `pk_consistent` (above).
 * B+tree shape (fill factor, height bound) is not proven; it affects
   performance, not correctness.
 
 **Semantic deviations from SQLite** (by design): strict typing (no type
 affinity, no mixed-type comparison); integer overflow and division by zero
 are errors; BOOLEAN is a real type; key changes in UPDATE are checked on the
-final state.
+final state. A row inserted without a key gets a key not in use when its
+transaction commits, not necessarily one above every key at that time
+(SQLite without AUTOINCREMENT promises only an unused key too).

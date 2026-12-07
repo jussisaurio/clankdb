@@ -1,0 +1,178 @@
+//! A page read that returns the wrong bytes is detected, never used.
+//!
+//! The page file is a cache, but a checkpoint is built from what it reads,
+//! so a wrong page that still decodes as a leaf would reach the checkpoint
+//! and outlive the log that could repair it. Each test makes the page
+//! file's reads lie and checks that queries and checkpoints fail with
+//! `Error::Corrupt` instead of returning or saving other rows.
+#![expect(clippy::disallowed_methods, reason = "test driver")]
+use clank::vfs::{SimVfs, VFile, Vfs};
+use clank::{Database, Error, Options, Value};
+use std::collections::BTreeMap;
+use std::io;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+
+const HONEST: u8 = 0;
+/// Flip one bit of every read.
+const FLIP: u8 = 1;
+/// Read another page of the same length instead of the one asked for:
+/// bytes that decode as a leaf of the same table.
+const MISDIRECT: u8 = 2;
+
+/// How the page file lies, and what it saw.
+#[derive(Default)]
+struct Lies {
+    mode: AtomicU8,
+    /// The length of the last write at each offset of the page file.
+    writes: Mutex<BTreeMap<u64, usize>>,
+    /// Reads answered with another page's bytes.
+    misdirected: AtomicU64,
+}
+
+#[derive(Clone)]
+struct LyingVfs {
+    inner: SimVfs,
+    lies: Arc<Lies>,
+}
+
+struct LyingFile {
+    inner: Arc<dyn VFile>,
+    lies: Arc<Lies>,
+}
+
+impl LyingVfs {
+    fn wrap(&self, name: &str, f: Arc<dyn VFile>) -> Arc<dyn VFile> {
+        if name == clank::pages::PAGE_FILE {
+            Arc::new(LyingFile { inner: f, lies: self.lies.clone() })
+        } else {
+            f
+        }
+    }
+}
+
+impl Vfs for LyingVfs {
+    fn open(&self, name: &str) -> io::Result<Arc<dyn VFile>> {
+        Ok(self.wrap(name, self.inner.open(name)?))
+    }
+    fn create(&self, name: &str) -> io::Result<Arc<dyn VFile>> {
+        Ok(self.wrap(name, self.inner.create(name)?))
+    }
+    fn exists(&self, name: &str) -> bool {
+        self.inner.exists(name)
+    }
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.inner.remove(name)
+    }
+    fn list(&self) -> io::Result<Vec<String>> {
+        self.inner.list()
+    }
+    fn sync_dir(&self) -> io::Result<()> {
+        self.inner.sync_dir()
+    }
+}
+
+impl VFile for LyingFile {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
+        match self.lies.mode.load(Ordering::SeqCst) {
+            FLIP => {
+                let n = self.inner.read_at(off, buf)?;
+                if let Some(b) = buf[..n].last_mut() {
+                    *b ^= 1;
+                }
+                Ok(n)
+            },
+            MISDIRECT => {
+                let other = self
+                    .lies
+                    .writes
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|&(&o, &l)| o != off && l == buf.len())
+                    .map(|(&o, &l)| (o, l));
+                match other {
+                    Some((o, _)) => {
+                        self.lies.misdirected.fetch_add(1, Ordering::SeqCst);
+                        self.inner.read_at(o, buf)
+                    },
+                    None => self.inner.read_at(off, buf),
+                }
+            },
+            _ => self.inner.read_at(off, buf),
+        }
+    }
+    fn write_at(&self, off: u64, data: &[u8]) -> io::Result<()> {
+        self.lies.writes.lock().unwrap().insert(off, data.len());
+        self.inner.write_at(off, data)
+    }
+    fn sync(&self) -> io::Result<()> {
+        self.inner.sync()
+    }
+    fn len(&self) -> io::Result<u64> {
+        self.inner.len()
+    }
+}
+
+/// A database whose table spans many leaves, nearly all of them in the
+/// page file only. Returns it with the sum that the honest file gives.
+fn setup(lies: &Arc<Lies>) -> (Database, i64) {
+    let vfs = LyingVfs { inner: SimVfs::new(), lies: lies.clone() };
+    let opts = Options { pool_pages: 1, checkpoint_bytes: u64::MAX, ..Options::default() };
+    let db = Database::open_with(Arc::new(vfs) as Arc<dyn Vfs>, opts).unwrap();
+    let mut c = db.connect();
+    c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)").unwrap();
+    c.execute("BEGIN").unwrap();
+    for i in 0..20_000i64 {
+        c.execute_with("INSERT INTO t VALUES (?, ?)", &[i.into(), (i * 7 % 1000).into()]).unwrap();
+    }
+    c.execute("COMMIT").unwrap();
+    let sum = total(&db).unwrap();
+    (db, sum)
+}
+
+fn total(db: &Database) -> clank::Result<i64> {
+    let r = db.connect().query("SELECT sum(a) FROM t", &[])?;
+    match r.rows.as_slice() {
+        [row] => match row.as_slice() {
+            [Value::Int(s)] => Ok(*s),
+            other => panic!("unexpected row {other:?}"),
+        },
+        other => panic!("unexpected rows {other:?}"),
+    }
+}
+
+fn assert_corrupt(r: clank::Result<impl std::fmt::Debug>) {
+    match r {
+        Err(Error::Corrupt(_)) => {},
+        other => panic!("expected Error::Corrupt, got {other:?}"),
+    }
+}
+
+#[test]
+fn flipped_page_bit_is_detected() {
+    let lies = Arc::new(Lies::default());
+    let (db, _) = setup(&lies);
+    lies.mode.store(FLIP, Ordering::SeqCst);
+    assert_corrupt(total(&db));
+}
+
+#[test]
+fn misdirected_page_read_is_detected() {
+    let lies = Arc::new(Lies::default());
+    let (db, sum) = setup(&lies);
+    lies.mode.store(MISDIRECT, Ordering::SeqCst);
+    assert_corrupt(total(&db));
+    assert!(lies.misdirected.load(Ordering::SeqCst) > 0, "no read was misdirected");
+    lies.mode.store(HONEST, Ordering::SeqCst);
+    assert_eq!(total(&db).unwrap(), sum);
+}
+
+#[test]
+fn checkpoint_from_a_wrong_page_fails() {
+    let lies = Arc::new(Lies::default());
+    let (db, _) = setup(&lies);
+    lies.mode.store(MISDIRECT, Ordering::SeqCst);
+    assert_corrupt(db.checkpoint());
+    assert!(lies.misdirected.load(Ordering::SeqCst) > 0, "no read was misdirected");
+}

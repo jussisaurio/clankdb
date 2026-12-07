@@ -134,6 +134,17 @@ pub struct Extent {
     pub last: usize,
 }
 
+/// An `impl Trait for Type` block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraitImpl {
+    /// The last segment of the trait's path.
+    pub trait_name: String,
+    /// The last segment of the self type's path.
+    pub self_ty: String,
+    pub test: bool,
+    pub line: usize,
+}
+
 #[derive(Debug, Default)]
 pub struct FileScan {
     pub markers: Vec<Marker>,
@@ -142,6 +153,10 @@ pub struct FileScan {
     pub requires: Vec<Requires>,
     pub defs: Vec<Def>,
     pub extents: Vec<Extent>,
+    pub impls: Vec<TraitImpl>,
+    /// `A as B` with identifiers on both sides: renaming imports, and
+    /// casts. `(A, line)`.
+    pub renames: Vec<(String, usize)>,
 }
 
 pub fn scan(src: &str, verified: bool, waits: bool, test_file: bool) -> Result<FileScan, String> {
@@ -282,19 +297,26 @@ fn impl_name(toks: &[TokenTree], i: usize) -> String {
     format!("impl {last}")
 }
 
-/// `impl<..> Trait for Type<..>`, from just after `impl`.
-fn trait_impl(toks: &[TokenTree], i: usize) -> bool {
+/// The trait of `impl<..> Trait<..> for Type<..>`, from just after `impl`:
+/// the last segment of its path. `None` for an inherent impl.
+fn impl_trait(toks: &[TokenTree], i: usize) -> Option<String> {
     let mut j = skip_generics(toks, i);
+    let mut last = None;
     while let Some(t) = toks.get(j) {
         match t {
-            TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => return false,
-            TokenTree::Ident(id) if id == "where" => return false,
-            TokenTree::Ident(id) if id == "for" => return true,
+            TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => return None,
+            TokenTree::Ident(id) if id == "where" => return None,
+            TokenTree::Ident(id) if id == "for" => return last,
+            TokenTree::Ident(id) => {
+                last = Some(id.to_string());
+                j = skip_generics(toks, j + 1);
+                continue;
+            },
             _ => {},
         }
         j += 1;
     }
-    false
+    None
 }
 
 /// The parameters of a parameter list that borrow mutably: each one's
@@ -502,8 +524,21 @@ impl Walker<'_> {
                         "impl" => {
                             let name = impl_name(toks, i + 1);
                             self.flush(ctx, test, &mut pending, &name);
-                            let of_trait = trait_impl(toks, i + 1);
-                            scope = name.strip_prefix("impl ").map(|n| Scope::Impl(n.to_string(), of_trait));
+                            let of_trait = impl_trait(toks, i + 1);
+                            if let (Some(trait_name), Some(self_ty)) = (&of_trait, name.strip_prefix("impl ")) {
+                                self.out.impls.push(TraitImpl {
+                                    trait_name: trait_name.clone(),
+                                    self_ty: self_ty.to_string(),
+                                    test,
+                                    line: line(t),
+                                });
+                            }
+                            scope = name.strip_prefix("impl ").map(|n| Scope::Impl(n.to_string(), of_trait.is_some()));
+                        },
+                        "as" => {
+                            if let (Some(a), Some(_)) = (ident(toks.get(i.wrapping_sub(1))), ident(next)) {
+                                self.out.renames.push((a, line(t)));
+                            }
                         },
                         "assume_specification" => {
                             let j = skip_generics(toks, i + 1);

@@ -2,10 +2,15 @@
 
 An in-process SQL database built proof-first in Rust and
 [Verus](https://github.com/verus-lang/verus), with the aim of being the
-fastest in-process database in the world. Storage, transactions, the
-write-ahead log with crash recovery, and expression and scan evaluation are
-verified against specifications. The engine glue on top is kept thin, and
-everything not proven is listed in the trust ledger.
+fastest in-process database in the world. The kernels are verified
+against specifications: the storage interface and B+tree, OCC validation
+and the serializability theorem, the log and checkpoint codecs and the
+durability state machines, and expression, scan, join and aggregation
+evaluation. Most contracts say what holds when a call succeeds, not that
+it succeeds. The end-to-end durability theorem is not finished, and the
+glue that binds SQL, plans queries and drives the machines is unverified.
+DESIGN.md says which top-level theorems are stated in Verus, and its trust
+ledger lists everything not proven.
 
 * Immutable columnar (PAX) copy-on-write B+tree snapshots. Readers never block.
 * Serializable optimistic transactions with deterministic epoch-batched

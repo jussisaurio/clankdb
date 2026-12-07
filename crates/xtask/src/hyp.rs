@@ -31,6 +31,14 @@
 //!
 //! A sentinel path that never resolves proves that clippy's output is
 //! still read correctly.
+//!
+//! The other direction: a verified crate calls a trait method and relies
+//! on its `ensures`, but Verus checks an implementation's `ensures` only
+//! where the implementation is verified. So each glue `impl Trait for
+//! Type` of a trait from a verified crate needs a line for each of the
+//! trait's exec methods with an `ensures` ([`impl_obligations`]). The
+//! scanner matches the trait by the last segment of its path, so the rule
+//! also forbids the glue to rename such a trait (`use .. as`).
 use crate::scan::{Def, FileScan};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -335,6 +343,47 @@ pub fn invariant_errors(sources: &[Source], ty: &str, pred: &str) -> Vec<String>
     errs
 }
 
+/// Glue impls keyed `(file, self type, Trait::method)`, with the impl's line.
+pub type Impls = BTreeMap<(String, String, String), usize>;
+
+/// The trait methods with an `ensures` that the glue implements. Also the
+/// lines where the glue renames such a trait.
+pub fn impl_obligations(sources: &[Source]) -> (Impls, Vec<String>) {
+    // Trait name -> its exec methods with an `ensures`.
+    let mut methods: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for s in sources.iter().filter(|s| s.verified) {
+        let traits: BTreeSet<(&[String], &str)> = s
+            .scan
+            .defs
+            .iter()
+            .filter(|d| d.kind == "trait" && d.public && !d.test)
+            .map(|d| (d.path.as_slice(), d.name.as_str()))
+            .collect();
+        for d in s.scan.defs.iter().filter(|d| d.kind == "fn" && !d.ghost && !d.test && d.ensures) {
+            if let Some(t) = d.owner.as_deref().filter(|t| traits.contains(&(d.path.as_slice(), *t))) {
+                methods.entry(t).or_default().push(&d.name);
+            }
+        }
+    }
+    let glue = sources.iter().filter(|s| !s.verified && !s.rel.contains("/tests/") && !s.rel.ends_with("/tests.rs"));
+    let mut out = BTreeMap::new();
+    let mut renames = Vec::new();
+    for s in glue {
+        for i in s.scan.impls.iter().filter(|i| !i.test) {
+            for m in methods.get(i.trait_name.as_str()).into_iter().flatten() {
+                out.insert((s.rel.clone(), i.self_ty.clone(), format!("{}::{m}", i.trait_name)), i.line);
+            }
+        }
+        for (a, line) in s.scan.renames.iter().filter(|(a, _)| methods.contains_key(a.as_str())) {
+            renames.push(format!(
+                "{}:{line}: renames the verified trait `{a}`; the rule finds its impls by name, so use the name",
+                s.rel
+            ));
+        }
+    }
+    (out, renames)
+}
+
 /// The calls the glue makes, keyed `(file, function, callee)`.
 pub fn calls(
     sources: &[Source],
@@ -378,6 +427,11 @@ pub fn check(sources: &[Source], callees: &[Callee], clippy: &Clippy, list: &str
     let mut listed: BTreeMap<(String, String, String), Vec<usize>> = BTreeMap::new();
     let mut requires: BTreeMap<String, usize> = BTreeMap::new();
     let mut stated: BTreeSet<String> = BTreeSet::new();
+    let (impls, renames) = impl_obligations(sources);
+    for r in renames {
+        fail(r);
+    }
+    let mut impls_listed: BTreeSet<(String, String, String)> = BTreeSet::new();
     for (n, line) in list.lines().enumerate().map(|(n, l)| (n + 1, l.trim())) {
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -416,6 +470,23 @@ pub fn check(sources: &[Source], callees: &[Callee], clippy: &Clippy, list: &str
                 listed.entry((file.clone(), func.clone(), callee.clone())).or_default().push(n);
                 (cover.clone(), f.clone())
             },
+            "impl" => {
+                let f = fields(line, 5);
+                let [_, file, ty, method, cover] = f.as_slice() else {
+                    fail(format!("{LIST}:{n}: expected `impl | file | type | Trait::method | covered by`"));
+                    continue;
+                };
+                let key = (file.clone(), ty.clone(), method.clone());
+                if !impls.contains_key(&key) {
+                    fail(format!(
+                        "{LIST}:{n}: the glue has no `impl` of `{method}` for `{ty}` in {file} with an `ensures` to meet; remove the line"
+                    ));
+                }
+                if !impls_listed.insert(key) {
+                    fail(format!("{LIST}:{n}: listed twice"));
+                }
+                (cover.clone(), f.clone())
+            },
             "theorem" => {
                 let f = fields(line, 4);
                 let [_, name, _, cover] = f.as_slice() else {
@@ -429,7 +500,7 @@ pub fn check(sources: &[Source], callees: &[Callee], clippy: &Clippy, list: &str
                 (cover.clone(), f.clone())
             },
             _ => {
-                fail(format!("{LIST}:{n}: a line starts with `requires`, `call` or `theorem`"));
+                fail(format!("{LIST}:{n}: a line starts with `requires`, `call`, `impl` or `theorem`"));
                 continue;
             },
         };
@@ -466,6 +537,14 @@ pub fn check(sources: &[Source], callees: &[Callee], clippy: &Clippy, list: &str
         if !requires.contains_key(*c) {
             let text = clause.get(c).copied().unwrap_or("?");
             fail(format!("the glue calls `{c}`; add its precondition: `requires | {c} | {text}`"));
+        }
+    }
+    for ((file, ty, method), line) in &impls {
+        if !impls_listed.contains(&(file.clone(), ty.clone(), method.clone())) {
+            fail(format!(
+                "{file}:{line}: `{ty}` implements `{method}`, whose `ensures` verified code relies on and Verus does not \
+                 check here; add `impl | {file} | {ty} | {method} | <what covers it>`"
+            ));
         }
     }
     for t in &theorems {
@@ -628,6 +707,45 @@ call | crates/clank/src/pages.rs | load | clank_store::pool::Pool::get | invaria
 call | crates/clank/src/pages.rs | size | clank_store::pool::Pool::len | invariant Pool::wf; test pool_works
 theorem | Durability | the disk works | design Trust ledger (a comment); check load
 ";
+
+    #[test]
+    fn glue_impls_of_verified_traits_are_listed() {
+        let store = r#"verus! {
+            pub trait Pages {
+                fn store(&self) -> u8;
+                fn load(&self, k: u8) -> (r: u8) ensures r == k;
+                proof fn lemma(&self) ensures true;
+            }
+            pub trait Meter { fn charge(&self) -> bool; }
+            impl Pages for Mem { fn store(&self) -> u8 { 0 } fn load(&self, k: u8) -> (r: u8) { k } proof fn lemma(&self) { } }
+        }"#;
+        let glue = "impl<T> clank_store::Pages for Cache<T> {\n}\nimpl Meter for Budget {}\nimpl Cache<u8> {}\n";
+        let renamed = "use clank_store::Pages as P;\nfn f(x: u8) -> u64 { x as u64 }\n";
+        let test = "impl Pages for Fake {}\n";
+        let mut srcs = vec![
+            source("crates/store/src/pages.rs", "clank_store", true, store),
+            source("crates/clank/src/pages.rs", "clank", false, glue),
+            source("crates/clank/tests/fake.rs", "clank", false, test),
+        ];
+        let (got, renames) = impl_obligations(&srcs);
+        let key = (String::from("crates/clank/src/pages.rs"), String::from("Cache"), String::from("Pages::load"));
+        assert_eq!(got.into_iter().collect::<Vec<_>>(), vec![(key, 1)]);
+        assert!(renames.is_empty());
+        srcs.push(source("crates/clank/src/other.rs", "clank", false, renamed));
+        let (_, renames) = impl_obligations(&srcs);
+        assert_eq!(renames.len(), 1, "{renames:?}");
+        assert!(renames[0].starts_with("crates/clank/src/other.rs:1:"), "{renames:?}");
+
+        let design = "## Top-level theorems\n\n## Trust ledger\n";
+        let srcs = &srcs[..3];
+        let line = "impl | crates/clank/src/pages.rs | Cache | Pages::load | design Trust ledger\n";
+        assert!(check(srcs, &[], &clippy(), line, design).iter().all(|e| !e.contains("Pages")));
+        let missing = check(srcs, &[], &clippy(), "", design);
+        assert!(missing.iter().any(|e| e.contains("add `impl | crates/clank/src/pages.rs | Cache | Pages::load")));
+        let stale = line.replace("Pages::load", "Pages::store");
+        let errs = check(srcs, &[], &clippy(), &stale, design);
+        assert!(errs.iter().any(|e| e.contains("remove the line")), "{errs:?}");
+    }
 
     #[test]
     fn module_paths() {
