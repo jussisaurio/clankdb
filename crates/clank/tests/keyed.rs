@@ -72,9 +72,8 @@ fn a_statement_cannot_write_a_row_that_disagrees_with_its_key() {
         let r = txn.apply_batches(vec![(T, vec![put(4, Value::Int(4)), put(5, bad)])]);
         assert!(matches!(r, Err(Error::Constraint(_))), "{r:?}");
         assert!(txn.is_read_only());
-        let t = txn.tree(T);
-        assert_eq!(t.get(4).unwrap(), None);
-        assert_eq!(t.get(5).unwrap(), None);
+        assert_eq!(txn.get(T, 4).unwrap(), None);
+        assert_eq!(txn.get(T, 5).unwrap(), None);
     }
 }
 
@@ -86,10 +85,9 @@ fn rows_that_hold_their_keys_apply() {
     assert_eq!(s.tree(T).unwrap().get(5).unwrap(), Some(row(Value::Int(5))));
     let mut txn = Txn::begin(Arc::new(s), None, MemLimits::default());
     txn.apply_batches(vec![(T, vec![KeyOp { key: 4, row: None }, put(6, Value::Int(6))])]).unwrap();
-    let t = txn.tree(T);
-    assert_eq!(t.get(4).unwrap(), None);
-    assert_eq!(t.get(5).unwrap(), Some(row(Value::Int(5))));
-    assert_eq!(t.get(6).unwrap(), Some(row(Value::Int(6))));
+    assert_eq!(txn.get(T, 4).unwrap(), None);
+    assert_eq!(txn.get(T, 5).unwrap(), Some(row(Value::Int(5))));
+    assert_eq!(txn.get(T, 6).unwrap(), Some(row(Value::Int(6))));
 }
 
 #[test]
@@ -99,7 +97,6 @@ fn a_table_without_a_key_takes_any_row() {
     apply_parts(&mut s, &[RecordPart::Writes { table: T, ops }]).unwrap();
     let mut txn = Txn::begin(Arc::new(s), None, MemLimits::default());
     txn.apply_batches(vec![(T, vec![put(7, Value::Null)])]).unwrap();
-    let t = txn.tree(T);
-    assert_eq!(t.get(5).unwrap(), Some(row(Value::Int(6))));
-    assert_eq!(t.get(7).unwrap(), Some(row(Value::Null)));
+    assert_eq!(txn.get(T, 5).unwrap(), Some(row(Value::Int(6))));
+    assert_eq!(txn.get(T, 7).unwrap(), Some(row(Value::Null)));
 }

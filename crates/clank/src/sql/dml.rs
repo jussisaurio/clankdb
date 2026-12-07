@@ -10,7 +10,7 @@
 use super::bind::*;
 use super::query::{object_name, run_query, scan_source, scope_of, values_rows, Source};
 use crate::error::{Error, Result};
-use crate::txn::{RowIds, StmtWrites, Txn};
+use crate::txn::{KeySource, StmtWrites, Txn};
 use clank_exec::{eval_list_exec, pred_exec, Expr, LeafRow};
 use clank_spec::{ColDef, ColType, KeyOp, TableDef, Value};
 use sqlparser::ast;
@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, HashSet};
 pub struct Ctx<'a> {
     pub txn: &'a mut Txn,
     pub params: &'a [Value],
-    pub rowids: &'a RowIds,
+    pub rowids: &'a dyn KeySource,
 }
 
 fn type_name(v: &Value) -> &'static str {
@@ -157,15 +157,9 @@ pub fn insert(cx: &mut Ctx, ins: &ast::Insert, values: Option<&ValuesPlan>) -> R
     }
 
     // Allocate keys for rows without one.
-    let tree = cx.txn.tree(def.id);
-    let tree_max = tree.max_key()?;
+    let mut keys = cx.txn.new_keys(def.id)?;
     let nauto = rows.iter().filter(|(k, _)| k.is_none()).count();
-    let mut next = if nauto > 0 {
-        let floor = tree_max.into_iter().chain(max_explicit).max().map_or(1, |m| m as i128 + 1);
-        cx.rowids.alloc(def.id, floor, nauto)?
-    } else {
-        0
-    };
+    let mut next = if nauto > 0 { keys.alloc(cx.rowids, max_explicit, nauto)? } else { 0 };
     // An explicit key is never handed out (`observe` keeps a maximum).
     if let Some(m) = max_explicit {
         cx.rowids.observe(def.id, m);
@@ -185,8 +179,7 @@ pub fn insert(cx: &mut Ctx, ins: &ast::Insert, values: Option<&ValuesPlan>) -> R
         if let Some(c) = def.pk {
             row[c as usize] = Value::Int(k);
         }
-        cx.txn.note_read(def.id, k, k);
-        if tree_max.is_some_and(|m| k <= m) && tree.get(k)?.is_some() {
+        if keys.taken(k)? {
             return Err(unique_err(&def));
         }
         ascending &= batch.last().is_none_or(|p| p.key < k);
@@ -304,7 +297,6 @@ pub fn update(cx: &mut Ctx, u: &ast::Update) -> Result<u64> {
     drop(src);
 
     // Set semantics for key changes: the final state must have unique keys.
-    let tree = cx.txn.tree(def.id);
     let mut w = StmtWrites::default();
     for (old, new, _) in &changes {
         if old != new {
@@ -322,11 +314,12 @@ pub fn update(cx: &mut Ctx, u: &ast::Update) -> Result<u64> {
     let n = changes.len() as u64;
     drop(changes);
     for (new, row) in moved {
-        cx.txn.note_read(def.id, new, new);
+        // Each key in `w` is recorded already: the scan read it, or an
+        // earlier pass of this loop did.
         let clash = match w.get(def.id, new) {
             Some(Some(_)) => true,
             Some(None) => false,
-            None => tree.get(new)?.is_some(),
+            None => cx.txn.get(def.id, new)?.is_some(),
         };
         if clash {
             return Err(unique_err(&def));
@@ -373,7 +366,7 @@ pub fn create_table(cx: &mut Ctx, ct: &ast::CreateTable) -> Result<()> {
         return Err(Error::Unsupported(format!("CREATE TABLE form: {ct}")));
     }
     let name = object_name(&ct.name)?;
-    if cx.txn.catalog.lookup(&name).is_some() {
+    if cx.txn.catalog().lookup(&name).is_some() {
         if ct.if_not_exists {
             return Ok(());
         }
@@ -438,7 +431,7 @@ pub fn drop_tables(cx: &mut Ctx, if_exists: bool, names: &[ast::ObjectName]) -> 
     let mut ids = BTreeMap::new();
     for n in names {
         let n = object_name(n)?;
-        match cx.txn.catalog.lookup(&n) {
+        match cx.txn.catalog().lookup(&n) {
             Some(d) => {
                 ids.insert(d.id, ());
             },

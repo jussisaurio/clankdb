@@ -15,10 +15,22 @@
 //!
 //! Some queries take their constants as `?N` parameters. Each runs a few
 //! times with new values: the later runs use the cached plan.
+//!
+//! `writes_depend_only_on_recorded_reads` runs the same statements, grouped
+//! into transactions, to test the read-set hypothesis of the
+//! serializability theorem on the running code.
 #![expect(clippy::disallowed_methods, reason = "test driver")]
+use clank::commit::{CommitJob, Ddl};
+use clank::pages::PageCache;
+use clank::state::{apply_parts, DbState};
+use clank::txn::{merge_ranges, KeySource, RowIds, Txn};
 use clank::vfs::{SimRng, SimVfs, Vfs};
-use clank::{Database, Options, Value};
+use clank::{ColType, Database, MemLimits, Options, Output, TableDef, Value};
+use clank_spec::{KeyOp, KeyRange};
+use clank_wal::{LogOp, RecordPart};
 use rusqlite::types::ValueRef;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
 /// The columns a generated expression may use, and the FROM clause they
@@ -450,6 +462,34 @@ impl G {
         };
         (sql, tbl)
     }
+
+    /// An INSERT that leaves keys to allocate: rows with a NULL key among
+    /// rows with one, or no key column at all.
+    fn keyless_insert(&mut self) -> String {
+        let on_u = self.n(3) == 0;
+        self.cols = if on_u { U } else { T };
+        let tbl = self.cols.from;
+        let named = self.n(2) == 0;
+        let rows: Vec<String> = (0..1 + self.n(3))
+            .map(|_| {
+                let x = self.int_lit();
+                let y = if on_u { self.n(100).to_string() } else { self.int_lit() };
+                let s = self.text_lit();
+                let id = if self.n(3) == 0 { self.n(100).to_string() } else { "NULL".into() };
+                match (named, on_u) {
+                    (true, _) => format!("({x}, {y}, {s})"),
+                    (false, false) => format!("({id}, {x}, {y}, {s})"),
+                    (false, true) => format!("({id}, {y}, {x}, {s})"),
+                }
+            })
+            .collect();
+        let cols = match (named, on_u) {
+            (false, _) => "",
+            (true, false) => " (a, b, s)",
+            (true, true) => " (c, tid, s)",
+        };
+        format!("INSERT INTO {tbl}{cols} VALUES {}", rows.join(", "))
+    }
 }
 
 fn norm_clank(v: &Value) -> Value {
@@ -596,6 +636,205 @@ fn agrees_with_sqlite() {
     );
     assert!(queries > 0);
     assert!(cached_runs > 0);
+}
+
+/// Gives keys as the database's `RowIds` does, and keeps them.
+struct Recording<'a> {
+    ids: &'a RowIds,
+    given: RefCell<Vec<i64>>,
+}
+
+impl KeySource for Recording<'_> {
+    fn alloc(&self, table: u32, floor: i128, n: usize) -> clank::Result<i64> {
+        let first = self.ids.alloc(table, floor, n)?;
+        self.given.borrow_mut().push(first);
+        Ok(first)
+    }
+
+    fn observe(&self, table: u32, key: i64) {
+        self.ids.observe(table, key);
+    }
+}
+
+/// Gives the keys of an earlier run again, in order.
+struct Replay(RefCell<VecDeque<i64>>);
+
+impl KeySource for Replay {
+    fn alloc(&self, _: u32, _: i128, _: usize) -> clank::Result<i64> {
+        self.0.borrow_mut().pop_front().ok_or_else(|| clank::Error::Constraint("no allocated key to give again".into()))
+    }
+
+    fn observe(&self, _: u32, _: i64) {}
+}
+
+/// One run of a transaction: each statement's result, the key ranges it
+/// recorded as read (merged), and its commit job (none if it wrote nothing).
+struct Run {
+    outs: Vec<clank::Result<Output>>,
+    reads: Vec<KeyRange>,
+    job: Option<CommitJob>,
+}
+
+type Writes = Vec<(u32, Vec<(i64, Option<Vec<Value>>)>)>;
+
+impl Run {
+    fn writes(&self) -> Option<Writes> {
+        let job = self.job.as_ref()?;
+        Some(job.ops.iter().map(|(t, ops)| (*t, ops.iter().map(|o| (o.key, o.row.clone())).collect())).collect())
+    }
+}
+
+/// Run `stmts` as one transaction on `snap`, with keys from `keys`. The
+/// rows of an unordered query are sorted.
+fn run_txn(snap: &Arc<DbState>, stmts: &[(String, bool)], keys: &dyn KeySource) -> Run {
+    let mut txn = Txn::begin(snap.clone(), None, MemLimits::default());
+    let mut built = 0;
+    let outs = stmts
+        .iter()
+        .map(|(sql, ordered)| {
+            let mut p = clank::sql::prepare(sql)?;
+            assert_eq!(p.len(), 1, "{sql}");
+            Ok(match clank::sql::exec_stmt(&mut txn, keys, &mut p[0], &[], &mut built)? {
+                Output::Rows(mut r) if !ordered => {
+                    r.rows = sort(r.rows);
+                    Output::Rows(r)
+                },
+                out => out,
+            })
+        })
+        .collect();
+    let reads = merge_ranges(txn.reads().to_vec());
+    let (reply, _) = std::sync::mpsc::sync_channel(1);
+    Run { outs, reads, job: txn.into_job(reply) }
+}
+
+/// Apply a commit job to `s`, as the committer does.
+fn apply_job(s: &mut DbState, job: CommitJob) {
+    let mut parts = Vec::new();
+    for d in job.ddl {
+        parts.push(RecordPart::Op(match d {
+            Ddl::Create(def) => LogOp::CreateTable(def),
+            Ddl::Drop(table) => LogOp::DropTable { table },
+        }));
+    }
+    for (table, ops) in job.ops {
+        parts.push(RecordPart::Writes { table, ops });
+    }
+    apply_parts(s, &parts).unwrap();
+    s.epoch += 1;
+}
+
+/// A row of `def` with key `key` and random other columns.
+fn random_row(def: &TableDef, key: i64, rng: &mut SimRng) -> Vec<Value> {
+    (0..def.cols.len())
+        .map(|c| {
+            if def.pk == Some(c as u32) {
+                Value::Int(key)
+            } else if rng.below(5) == 0 {
+                Value::Null
+            } else if def.cols[c].ty == ColType::Int {
+                Value::Int(rng.below(101) as i64 - 50)
+            } else {
+                Value::Text(["a", "b", "ab", "zz"][rng.below(4) as usize].as_bytes().to_vec())
+            }
+        })
+        .collect()
+}
+
+/// A copy of `s` that differs from it only outside `reads`: rows deleted,
+/// changed or added next to each range, at the largest key, at random keys
+/// and above every key. Returns the copy and the number of rows changed.
+fn perturb(s: &DbState, reads: &[KeyRange], rng: &mut SimRng) -> (DbState, u64) {
+    let mut out = s.clone();
+    let mut changed = 0;
+    for def in s.catalog.tables() {
+        let tree = s.tree(def.id).unwrap();
+        let ranges: Vec<&KeyRange> = reads.iter().filter(|r| r.table == def.id).collect();
+        let mut keys = BTreeSet::new();
+        for r in &ranges {
+            keys.insert(r.lo.saturating_sub(1));
+            keys.insert(r.hi.saturating_add(1));
+        }
+        keys.extend(tree.max_key().unwrap());
+        for _ in 0..8 {
+            keys.insert(rng.below(120) as i64 - 10);
+        }
+        keys.insert(200 + rng.below(1000) as i64);
+        let mut ops = Vec::new();
+        for k in keys {
+            if ranges.iter().any(|r| r.lo <= k && k <= r.hi) || rng.below(4) == 0 {
+                continue;
+            }
+            let row =
+                if tree.get(k).unwrap().is_some() && rng.below(2) == 0 { None } else { Some(random_row(def, k, rng)) };
+            ops.push(KeyOp { key: k, row });
+        }
+        changed += ops.len() as u64;
+        apply_parts(&mut out, &[RecordPart::Writes { table: def.id, ops }]).unwrap();
+    }
+    (out, changed)
+}
+
+/// The hypothesis of `theorem_serializable`, tested on the running code:
+/// what a transaction writes, and what its statements return, depend only
+/// on the key ranges it recorded as read and on the keys it was allocated.
+/// Each transaction runs on a snapshot, then on two copies that differ
+/// from it only outside the recorded ranges, with the same allocated keys.
+/// The results and the writes must be equal. The statements are those of
+/// `agrees_with_sqlite`, one to three per transaction, with INSERTs that
+/// leave keys to allocate; each transaction's writes then apply.
+#[test]
+fn writes_depend_only_on_recorded_reads() {
+    let seeds: u64 = std::env::var("CLANK_DIFF_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(40);
+    let (mut txns, mut writing, mut allocating, mut changed) = (0u64, 0u64, 0u64, 0u64);
+    for seed in 0..seeds {
+        let mut g = G { rng: SimRng::new(seed * 7919 + 17), cols: T, params: None };
+        let mut rng = SimRng::new(seed * 7919 + 29);
+        let vfs = Arc::new(SimVfs::new()) as Arc<dyn Vfs>;
+        let mut state = Arc::new(DbState::new(Arc::new(PageCache::open(&vfs, (seed % 3) as usize).unwrap())));
+        let ids = RowIds::default();
+        let create = [
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, s TEXT)",
+            "CREATE TABLE u (id INTEGER PRIMARY KEY, tid INTEGER, c INTEGER, s TEXT)",
+        ]
+        .map(|s| (s.to_string(), true));
+        let job = run_txn(&state, &create, &ids).job.unwrap();
+        apply_job(Arc::make_mut(&mut state), job);
+        let mut step = 0;
+        while step < 160 {
+            let mut stmts = Vec::new();
+            for _ in 0..1 + rng.below(3) {
+                stmts.push(if step < 25 || g.n(3) == 0 { (g.dml().0, true) } else { g.query() });
+                step += 1;
+            }
+            if rng.below(3) == 0 {
+                let at = rng.below(stmts.len() as u64 + 1) as usize;
+                stmts.insert(at, (g.keyless_insert(), true));
+            }
+            let rec = Recording { ids: &ids, given: RefCell::default() };
+            let a = run_txn(&state, &stmts, &rec);
+            let given = rec.given.into_inner();
+            for _ in 0..2 {
+                let (other, n) = perturb(&state, &a.reads, &mut rng);
+                changed += n;
+                let b = run_txn(&Arc::new(other), &stmts, &Replay(RefCell::new(given.iter().copied().collect())));
+                let ctx = format!("seed {seed} step {step}: {stmts:?}\nreads {:?}", a.reads);
+                assert_eq!(a.outs, b.outs, "results differ off the read set: {ctx}");
+                assert_eq!(a.writes(), b.writes(), "writes differ off the read set: {ctx}");
+            }
+            txns += 1;
+            allocating += u64::from(!given.is_empty());
+            if let Some(job) = a.job {
+                writing += 1;
+                apply_job(Arc::make_mut(&mut state), job);
+            }
+        }
+    }
+    eprintln!(
+        "read sets: {txns} transactions ({writing} writing, {allocating} allocating keys), \
+         each run again on two snapshots that differ off its read set ({changed} rows changed in all)"
+    );
+    assert!(writing > 0 && allocating > 0 && changed > 0);
 }
 
 /// Joins, filters and DISTINCT over inputs large enough to take the

@@ -37,20 +37,6 @@ unverified; this file lists what to do about it.
   the default seeds reach a detection counter for each kind of file, and
   DESIGN.md says what recovery does with a corrupt record inside the
   synced log, with a test.
-- **Read sets by construction.** A read is recorded by two calls that the
-  author must pair: `Txn::note_read`, then a read of the table that
-  `Txn::tree` returns. Keyless INSERT's `max_key` read was not recorded.
-  Remove `Txn::tree`: every read goes through a `Txn` method that records
-  it, and key allocation is one `Txn` method that takes the allocated key
-  as an input of the transaction. Then test the hypothesis on the running
-  code: the differential fuzzer re-runs each transaction on a snapshot
-  that differs only outside the ranges it recorded, with the same
-  allocated keys, and asserts the same writes.
-  Owner: read-sets agent.
-  Done when: the SQL code cannot reach a table except through a `Txn`
-  method that records the read, the fuzzer check runs on the default
-  seeds, and the read-set line of Serializability in
-  `checks/hypotheses.txt` names that test.
 
 ## Next
 
