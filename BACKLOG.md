@@ -37,20 +37,6 @@ unverified; this file lists what to do about it.
   the default seeds reach a detection counter for each kind of file, and
   DESIGN.md says what recovery does with a corrupt record inside the
   synced log, with a test.
-
-## Next
-
-- **Shadow-paging checkpoints.** A checkpoint writes the paged tree's
-  dirty pages, then a superblock that names the root. Open reads the root
-  and does not load or replay the data. A page is reused only after a newer
-  checkpoint is durable and no open snapshot reads it. Inner nodes move
-  into pages too; the page file stops being only a cache.
-  After: End-to-end durability theorem (P6), which proves the checkpoint
-  and recovery machines that this item changes.
-  Done when: reopen time does not grow with the data (a test), a scan of
-  a table larger than the buffer pool keeps a bounded number of leaves in
-  memory (a test counts them), and the crash tests pass with a buffer pool
-  smaller than the data.
 - **Vectorized execution.** Scans, filters, expressions and aggregation
   work on typed column batches taken from the PAX leaves, with selection
   vectors, instead of a `Value` per row: today each expression tree is
@@ -66,9 +52,24 @@ unverified; this file lists what to do about it.
   layout, so `Source::Leaves` and `Source::Rows` become one shape. One
   candidate trusted line: a slice read without a bounds check whose
   `requires` (index in range) Verus proves at every call.
+  Owner: vectorized-execution agent.
   Done when: at 20M rows on the scoreboard, scan + filter + aggregate and
   GROUP BY over 1000 groups are within 2× of DuckDB (17× and 55× behind
   on 2026-12-07), with every new kernel verified.
+
+## Next
+
+- **Shadow-paging checkpoints.** A checkpoint writes the paged tree's
+  dirty pages, then a superblock that names the root. Open reads the root
+  and does not load or replay the data. A page is reused only after a newer
+  checkpoint is durable and no open snapshot reads it. Inner nodes move
+  into pages too; the page file stops being only a cache.
+  After: End-to-end durability theorem (P6), which proves the checkpoint
+  and recovery machines that this item changes.
+  Done when: reopen time does not grow with the data (a test), a scan of
+  a table larger than the buffer pool keeps a bounded number of leaves in
+  memory (a test counts them), and the crash tests pass with a buffer pool
+  smaller than the data.
 - **Liveness of the engine.** Move the protocol bookkeeping of `commit.rs`
   (pending epoch states and replies, the published head, which checkpoint
   run serves a request) into `engine::Engine` as tickets. Prove that every
