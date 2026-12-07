@@ -432,7 +432,7 @@ impl AggPlan {
 /// against the other makes. The patterns name every field, so a new field
 /// does not compile until it is compared here.
 fn same_def(a: &Arc<TableDef>, b: &Arc<TableDef>) -> bool {
-    let TableDef { id, name, cols, pk } = &**a;
+    let TableDef { id, name, cols, pk, on, unique } = &**a;
     let same_col = |x: &ColDef, y: &ColDef| {
         let ColDef { name, ty, not_null } = x;
         *name == y.name && *ty == y.ty && *not_null == y.not_null
@@ -441,6 +441,8 @@ fn same_def(a: &Arc<TableDef>, b: &Arc<TableDef>) -> bool {
         || (*id == b.id
             && *name == b.name
             && *pk == b.pk
+            && *on == b.on
+            && *unique == b.unique
             && cols.len() == b.cols.len()
             && cols.iter().zip(&b.cols).all(|(x, y)| same_col(x, y)))
 }

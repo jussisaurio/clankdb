@@ -390,6 +390,7 @@ version = "0.1.0"
 dependencies = [
  "clank-spec",
  "clank-store",
+ "clank-txn",
  "clank-wal",
  "vstd",
 ]

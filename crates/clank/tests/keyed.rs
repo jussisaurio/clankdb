@@ -26,6 +26,8 @@ fn def(pk: Vec<u32>) -> TableDef {
             ColDef { name: b"id".to_vec(), ty: ColType::Int, not_null: false },
         ],
         pk,
+        on: 0,
+        unique: false,
     }
 }
 

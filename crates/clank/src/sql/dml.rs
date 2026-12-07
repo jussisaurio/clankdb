@@ -474,7 +474,8 @@ pub fn create_table(cx: &mut Ctx, ct: &ast::CreateTable) -> Result<()> {
     if cols.is_empty() {
         return Err(Error::Bind("a table needs at least one column".into()));
     }
-    let mut def = TableDef { id: 0, name: name.as_bytes().to_vec(), cols, pk: pk.unwrap_or_default() };
+    let mut def =
+        TableDef { id: 0, name: name.as_bytes().to_vec(), cols, pk: pk.unwrap_or_default(), on: 0, unique: false };
     // A key column other than the rowid holds no NULL: the key is the
     // encoding of the columns' values.
     if rowid_col(&def).is_none() {

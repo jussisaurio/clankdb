@@ -8,6 +8,7 @@ license.workspace = true
 vstd = { workspace = true }
 clank-spec = { workspace = true }
 clank-store = { workspace = true }
+clank-txn = { workspace = true }
 clank-wal = { workspace = true }
 
 [package.metadata.verus]

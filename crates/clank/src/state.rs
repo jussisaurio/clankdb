@@ -21,6 +21,7 @@ use crate::pages::PageCache;
 use clank_spec::TableDef;
 use clank_state::{ReplayError, Tables};
 use clank_wal::{EpochRecord, LogOp, RecordPart};
+use std::alloc::Global;
 use std::sync::Arc;
 
 /// The storage backend of every table. This is the one place the engine
@@ -110,7 +111,7 @@ fn catalog_parts(catalog: &mut Arc<Catalog>, parts: &[RecordPart]) -> Result<()>
 /// changed; the callers drop it.
 pub fn apply_parts(state: &mut DbState, parts: &[RecordPart]) -> Result<()> {
     catalog_parts(&mut state.catalog, parts)?;
-    state.tables.apply_parts(&state.pages, parts).map_err(replay_error)
+    state.tables.apply_parts(&state.pages, parts, Global).map_err(replay_error)
 }
 
 /// Replay the records `recs`, one by one, in order: each to the tables
@@ -121,7 +122,7 @@ pub fn apply_parts(state: &mut DbState, parts: &[RecordPart]) -> Result<()> {
 pub fn replay_records(state: &mut DbState, recs: Vec<EpochRecord>) -> Result<()> {
     for rec in recs {
         let epoch = rec.epoch;
-        let parts = state.tables.replay(&state.pages, rec).map_err(replay_error)?;
+        let parts = state.tables.replay(&state.pages, rec, Global).map_err(replay_error)?;
         catalog_parts(&mut state.catalog, &parts)?;
         state.epoch = epoch;
     }

@@ -1,9 +1,13 @@
 //! The tables of the database, changed only by verified replay.
 //!
-//! [`Tables`] maps each table id to a table version (`Keyed`). Its view is
-//! the table state of `clank_wal::tables` (`DbV`): for each table, its
-//! column types, its key definition and its rows. Two functions change it, and
-//! their `ensures` say what they do in terms of that spec:
+//! [`Tables`] maps each table id to a table version with its indexes
+//! ([`Indexed`]). Its view is the table state of `clank_wal::tables`
+//! (`DbV`): for each table, its column types, its key definition, its rows
+//! and the id and key columns of each of its indexes. The type invariant
+//! of `Indexed` is that each index holds exactly the index of the rows
+//! (`index_holds`), so a reader of an index reads what the rows say. Two
+//! functions change the tables, and their `ensures` say what they do in
+//! terms of that spec:
 //!
 //! * [`Tables::apply_parts`] applies the parts of one epoch record. If it
 //!   succeeds, the new state is `apply_log` of the old state and the
@@ -14,17 +18,22 @@
 //!   groups into parts with `into_parts`. If it succeeds, the new state is
 //!   `replay` of the old state and the record, and it returns the parts.
 //!
-//! The type invariant of `Tables` is that its map is well formed and
-//! that each table version keeps its own invariant, so [`Tables::get`]
-//! hands out only versions whose invariant holds.
+//! The type invariant of `Tables` is that its map is well formed.
 //!
 //! A `Writes` part applies as batches: each maximal run of strictly
-//! increasing keys is one batch, through `Keyed::apply_checked`.
-//! `lemma_writes` shows that a sorted batch has the effect of its writes
-//! one by one.
+//! increasing keys is one batch, through `Indexed::apply`, which applies it
+//! to the rows and its index changes to each index. `lemma_writes` shows
+//! that a sorted batch has the effect of its writes one by one. A
+//! `CreateTable` of an index definition builds the index from the rows of
+//! its table (`Indexed::add_index`).
+mod index;
+
+pub use index::*;
+
 use clank_spec::*;
 use clank_store::*;
 use clank_wal::*;
+use std::alloc::Allocator;
 use std::collections::HashMap;
 use std::sync::Arc;
 use vstd::prelude::*;
@@ -44,14 +53,9 @@ pub enum ReplayError {
     Storage(StorageError),
 }
 
-/// The state of one table version.
-pub open spec fn table_view<S: Storage>(t: Keyed<S>) -> TableV {
-    (t.schema(), t.key_view(), t.entries())
-}
-
 /// The state of a map of table versions.
-pub open spec fn map_view<S: Storage>(m: Map<u32, Arc<Keyed<S>>>) -> DbV {
-    m.map_values(|t: Arc<Keyed<S>>| table_view(*t))
+pub open spec fn map_view<S: Storage>(m: Map<u32, Indexed<S>>) -> DbV {
+    m.map_values(|t: Indexed<S>| t.table())
 }
 
 /// The logged operations of the writes `s` to table `t`.
@@ -64,15 +68,14 @@ pub open spec fn writes_ok(tv: TableV, s: Seq<OpV>) -> bool {
     forall|i: int| 0 <= i < s.len() ==> write_ok(tv, #[trigger] s[i])
 }
 
-/// The map is well formed, and each table version keeps its invariant.
-spec fn map_ok<S: Storage>(m: &HashMap<u32, Arc<Keyed<S>>>) -> bool {
-    &&& hash_map_wf(m)
-    &&& forall|k: u32| #[trigger] m@.contains_key(k) ==> (*m@[k]).inv()
+/// The map is well formed.
+spec fn map_ok<S: Storage>(m: &HashMap<u32, Indexed<S>>) -> bool {
+    hash_map_wf(m)
 }
 
 /// The tables: a table version for each table id.
 pub struct Tables<S: Storage> {
-    map: HashMap<u32, Arc<Keyed<S>>>,
+    map: HashMap<u32, Indexed<S>>,
 }
 
 impl<S: Storage> View for Tables<S> {
@@ -84,8 +87,7 @@ impl<S: Storage> View for Tables<S> {
 }
 
 impl<S: Storage> Tables<S> {
-    /// The map is well formed, so its operations do what its view says,
-    /// and each table version keeps its own invariant.
+    /// The map is well formed, so its operations do what its view says.
     #[verifier::type_invariant]
     spec fn wf(&self) -> bool {
         map_ok(&self.map)
@@ -101,12 +103,28 @@ impl<S: Storage> Tables<S> {
         r
     }
 
-    /// The version of table `id`.
+    /// The rows of table `id`.
     pub fn get(&self, id: u32) -> (r: Option<&Arc<Keyed<S>>>)
         ensures
             r is Some <==> self@.contains_key(id),
-            r matches Some(t) ==> table_view(**t) == self@[id],
-            r matches Some(t) ==> (**t).inv(),
+            r matches Some(t) ==> {
+                &&& (**t).schema() == self@[id].0
+                &&& (**t).key_view() == self@[id].1
+                &&& (**t).entries() == self@[id].2
+                &&& (**t).inv()
+            },
+    {
+        match self.indexed(id) {
+            None => None,
+            Some(t) => Some(t.rows()),
+        }
+    }
+
+    /// Table `id` with its indexes.
+    pub fn indexed(&self, id: u32) -> (r: Option<&Indexed<S>>)
+        ensures
+            r is Some <==> self@.contains_key(id),
+            r matches Some(t) ==> t.table() == self@[id],
     {
         proof {
             use_type_invariant(self);
@@ -115,8 +133,12 @@ impl<S: Storage> Tables<S> {
         self.map.get(&id)
     }
 
-    /// Apply the parts of one epoch record, in order.
-    pub fn apply_parts(&mut self, ctx: &S::Ctx, parts: &[RecordPart]) -> (r: Result<(), ReplayError>)
+    /// Apply the parts of one epoch record, in order. `alloc` holds the
+    /// scans that build new indexes.
+    pub fn apply_parts<A: Allocator + Copy>(&mut self, ctx: &S::Ctx, parts: &[RecordPart], alloc: A) -> (r: Result<
+        (),
+        ReplayError,
+    >)
         ensures
             r is Ok ==> apply_log(Some(old(self)@), parts_ops(parts@)) == Some(final(self)@),
             apply_log(Some(old(self)@), parts_ops(parts@)) is None ==> r is Err,
@@ -128,7 +150,7 @@ impl<S: Storage> Tables<S> {
             use_type_invariant(&me);
         }
         let mut map = me.map;
-        let r = apply_parts_map(&mut map, ctx, parts);
+        let r = apply_parts_map(&mut map, ctx, parts, alloc);
         *self = Tables { map };
         r
     }
@@ -136,8 +158,11 @@ impl<S: Storage> Tables<S> {
     /// Apply one epoch record: its operations, which the verified
     /// `into_parts` groups into parts. It returns the parts, so that the
     /// caller can read the record's table definitions without another pass
-    /// over its operations.
-    pub fn replay(&mut self, ctx: &S::Ctx, rec: EpochRecord) -> (r: Result<Vec<RecordPart>, ReplayError>)
+    /// over its operations. `alloc` is as for `apply_parts`.
+    pub fn replay<A: Allocator + Copy>(&mut self, ctx: &S::Ctx, rec: EpochRecord, alloc: A) -> (r: Result<
+        Vec<RecordPart>,
+        ReplayError,
+    >)
         ensures
             r is Ok ==> replay(Some(old(self)@), seq![rec@]) == Some(final(self)@),
             r matches Ok(ps) ==> parts_ops(ps@) == rec@.1,
@@ -152,7 +177,7 @@ impl<S: Storage> Tables<S> {
             assert(replay(Some(self@), s) == apply_log(Some(self@), rec@.1));
         }
         let parts = into_parts(rec.ops);
-        match self.apply_parts(ctx, parts.as_slice()) {
+        match self.apply_parts(ctx, parts.as_slice(), alloc) {
             Ok(()) => Ok(parts),
             Err(e) => Err(e),
         }
@@ -172,7 +197,7 @@ impl<S: Storage> Clone for Tables<S> {
         let map = self.map.clone();
         proof {
             assert forall|k: u32| #[trigger] map@.contains_key(k) implies map@[k] == self.map@[k] by {
-                lemma_arc_clone_eq::<Keyed<S>>(self.map@[k], map@[k]);
+                lemma_indexed_clone_eq::<S>(self.map@[k], map@[k]);
             }
             assert(map_view(map@) =~= map_view(self.map@));
         }
@@ -191,8 +216,8 @@ proof fn lemma_u32_clone_eq()
     }
 }
 
-/// An `Arc` clones to itself.
-proof fn lemma_arc_clone_eq<T>(a: Arc<T>, b: Arc<T>)
+/// A table version clones to itself.
+proof fn lemma_indexed_clone_eq<S: Storage>(a: Indexed<S>, b: Indexed<S>)
     requires
         vstd::pervasive::cloned(a, b),
     ensures
@@ -352,7 +377,7 @@ proof fn lemma_writes(db: DbV, t: u32, s: Seq<WriteV>)
         ops_sorted(writes_bytes(s)),
     ensures
         apply_log(Some(db), writes(t, s)) == (if writes_ok(db[t], writes_bytes(s)) {
-            Some(db.insert(t, (db[t].0, db[t].1, apply_ops(db[t].2, writes_bytes(s)))))
+            Some(db.insert(t, (db[t].0, db[t].1, apply_ops(db[t].2, writes_bytes(s)), db[t].3)))
         } else {
             None::<DbV>
         }),
@@ -363,7 +388,7 @@ proof fn lemma_writes(db: DbV, t: u32, s: Seq<WriteV>)
     if s.len() == 0 {
         assert(writes(t, s) =~= Seq::<LogOpV>::empty());
         assert(b =~= Seq::<OpV>::empty());
-        assert(db.insert(t, (tv.0, tv.1, apply_ops(tv.2, b))) =~= db);
+        assert(db.insert(t, (tv.0, tv.1, apply_ops(tv.2, b), tv.3)) =~= db);
     } else {
         let s1 = s.drop_last();
         let b1 = writes_bytes(s1);
@@ -394,7 +419,7 @@ proof fn lemma_writes(db: DbV, t: u32, s: Seq<WriteV>)
                     }
                 }
             }
-            let db1 = db.insert(t, (tv.0, tv.1, apply_ops(tv.2, b1)));
+            let db1 = db.insert(t, (tv.0, tv.1, apply_ops(tv.2, b1), tv.3));
             assert(o == (o.0, o.1));
             lemma_apply_write_op(db1, t, w);
             assert forall|i: int| 0 <= i < b1.len() implies bytes_lt((#[trigger] b1[i]).0, o.0) by {
@@ -402,9 +427,9 @@ proof fn lemma_writes(db: DbV, t: u32, s: Seq<WriteV>)
             }
             lemma_apply_push(tv.2, b1, o);
             assert(b1.push(o) =~= b);
-            assert(db1.insert(t, (tv.0, tv.1, apply_ops(apply_ops(tv.2, b1), seq![o]))) =~= db.insert(
+            assert(db1.insert(t, (tv.0, tv.1, apply_ops(apply_ops(tv.2, b1), seq![o]), tv.3)) =~= db.insert(
                 t,
-                (tv.0, tv.1, apply_ops(tv.2, b)),
+                (tv.0, tv.1, apply_ops(tv.2, b), tv.3),
             ));
         }
     }
@@ -412,8 +437,12 @@ proof fn lemma_writes(db: DbV, t: u32, s: Seq<WriteV>)
 
 /// Apply the parts `parts`, in order, to the map `m`.
 #[verifier::loop_isolation(false)]
-fn apply_parts_map<S: Storage>(m: &mut HashMap<u32, Arc<Keyed<S>>>, ctx: &S::Ctx, parts: &[RecordPart]) -> (r:
-    Result<(), ReplayError>)
+fn apply_parts_map<S: Storage, A: Allocator + Copy>(
+    m: &mut HashMap<u32, Indexed<S>>,
+    ctx: &S::Ctx,
+    parts: &[RecordPart],
+    alloc: A,
+) -> (r: Result<(), ReplayError>)
     requires
         map_ok(old(m)),
     ensures
@@ -434,7 +463,7 @@ fn apply_parts_map<S: Storage>(m: &mut HashMap<u32, Arc<Keyed<S>>>, ctx: &S::Ctx
             apply_log(Some(db0), parts_ops(parts@.take(i as int))) == Some(map_view(m@)),
         decreases n - i,
     {
-        let r = apply_part(m, ctx, &parts[i]);
+        let r = apply_part(m, ctx, &parts[i], alloc);
         proof {
             let a = parts_ops(parts@.take(i as int));
             let b = part_ops(parts@[i as int]);
@@ -462,7 +491,7 @@ fn apply_parts_map<S: Storage>(m: &mut HashMap<u32, Arc<Keyed<S>>>, ctx: &S::Ctx
 }
 
 /// Apply the part `p` to the map `m`.
-fn apply_part<S: Storage>(m: &mut HashMap<u32, Arc<Keyed<S>>>, ctx: &S::Ctx, p: &RecordPart) -> (r: Result<
+fn apply_part<S: Storage, A: Allocator>(m: &mut HashMap<u32, Indexed<S>>, ctx: &S::Ctx, p: &RecordPart, alloc: A) -> (r: Result<
     (),
     ReplayError,
 >)
@@ -483,7 +512,7 @@ fn apply_part<S: Storage>(m: &mut HashMap<u32, Arc<Keyed<S>>>, ctx: &S::Ctx, p: 
             proof {
                 lemma_one(map_view(m@), op@);
             }
-            apply_op_exec(m, ctx, op)
+            apply_op_exec(m, ctx, op, alloc)
         },
     }
 }
@@ -515,7 +544,7 @@ fn schema_of(def: &TableDef) -> (r: Vec<ColType>)
 }
 
 /// Apply the logged operation `op` to the map `m`.
-fn apply_op_exec<S: Storage>(m: &mut HashMap<u32, Arc<Keyed<S>>>, ctx: &S::Ctx, op: &LogOp) -> (r: Result<
+fn apply_op_exec<S: Storage, A: Allocator>(m: &mut HashMap<u32, Indexed<S>>, ctx: &S::Ctx, op: &LogOp, alloc: A) -> (r: Result<
     (),
     ReplayError,
 >)
@@ -536,12 +565,33 @@ fn apply_op_exec<S: Storage>(m: &mut HashMap<u32, Arc<Keyed<S>>>, ctx: &S::Ctx, 
             if m.contains_key(&def.id) {
                 return Err(ReplayError::Invalid);
             }
-            let t = match Keyed::<S>::new(ctx, schema_of(def), def.key_def()) {
-                Ok(t) => t,
-                Err(e) => return Err(ReplayError::Storage(e)),
+            if def.on == 0 {
+                let t = match Keyed::<S>::new(ctx, schema_of(def), def.key_def()) {
+                    Ok(t) => Indexed::new(t),
+                    Err(e) => return Err(ReplayError::Storage(e)),
+                };
+                m.insert(def.id, t);
+                assert(map_view(m@) =~= db.insert(
+                    def.id,
+                    (def_schema(def@), table_key(def@), Seq::<Entry>::empty(), Seq::<(u32, KeyDefV)>::empty()),
+                ));
+                return Ok(());
+            }
+            let next = match m.get(&def.on) {
+                None => return Err(ReplayError::Invalid),
+                Some(base) => {
+                    if base.has_index(def.id) {
+                        return Err(ReplayError::Invalid);
+                    }
+                    match base.add_index(ctx, def.id, def.index_def(), alloc) {
+                        Ok(n) => n,
+                        Err(e) => return Err(ReplayError::Storage(e)),
+                    }
+                },
             };
-            m.insert(def.id, Arc::new(t));
-            assert(map_view(m@) =~= db.insert(def.id, (def_schema(def@), table_key(def@), Seq::<Entry>::empty())));
+            let ghost tv = db[def.on];
+            m.insert(def.on, next);
+            assert(map_view(m@) =~= db.insert(def.on, (tv.0, tv.1, tv.2, tv.3.push((def.id, index_def(def@))))));
             Ok(())
         },
         LogOp::DropTable { table } => {
@@ -577,7 +627,7 @@ fn apply_op_exec<S: Storage>(m: &mut HashMap<u32, Arc<Keyed<S>>>, ctx: &S::Ctx, 
 /// Apply the writes `ops` to table `t`: each maximal run of strictly
 /// increasing keys is one batch.
 #[verifier::loop_isolation(false)]
-fn apply_writes<S: Storage>(m: &mut HashMap<u32, Arc<Keyed<S>>>, t: u32, ops: &[KeyOp]) -> (r: Result<
+fn apply_writes<S: Storage>(m: &mut HashMap<u32, Indexed<S>>, t: u32, ops: &[KeyOp]) -> (r: Result<
     (),
     ReplayError,
 >)
@@ -652,7 +702,7 @@ fn apply_writes<S: Storage>(m: &mut HashMap<u32, Arc<Keyed<S>>>, t: u32, ops: &[
 }
 
 /// Apply the sorted, nonempty batch `run` to table `t`.
-fn apply_run<S: Storage>(m: &mut HashMap<u32, Arc<Keyed<S>>>, t: u32, run: &[KeyOp]) -> (r: Result<
+fn apply_run<S: Storage>(m: &mut HashMap<u32, Indexed<S>>, t: u32, run: &[KeyOp]) -> (r: Result<
     (),
     ReplayError,
 >)
@@ -685,15 +735,15 @@ fn apply_run<S: Storage>(m: &mut HashMap<u32, Arc<Keyed<S>>>, t: u32, run: &[Key
                 lemma_writes(db, t, k);
                 lemma_writes_ok(db[t], s);
             }
-            match tree.apply_checked(run) {
+            match tree.apply(run) {
                 None => return Err(ReplayError::Invalid),
                 Some(Err(e)) => return Err(ReplayError::Storage(e)),
                 Some(Ok(n)) => n,
             }
         },
     };
-    m.insert(t, Arc::new(next));
-    assert(map_view(m@) =~= db.insert(t, (db[t].0, db[t].1, apply_ops(db[t].2, s))));
+    m.insert(t, next);
+    assert(map_view(m@) =~= db.insert(t, (db[t].0, db[t].1, apply_ops(db[t].2, s), db[t].3)));
     Ok(())
 }
 

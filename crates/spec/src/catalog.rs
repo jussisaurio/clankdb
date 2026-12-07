@@ -12,20 +12,27 @@ pub struct ColDef {
     pub not_null: bool,
 }
 
-/// A table definition. `pk` lists the PRIMARY KEY columns, in key order;
-/// the row key is their encoding (`table_key`). Empty means the table is
-/// keyed by a hidden INTEGER rowid.
+/// A table or index definition. For a table (`on` 0), `pk` lists the
+/// PRIMARY KEY columns, in key order; the row key is their encoding
+/// (`table_key`). Empty means the table is keyed by a hidden INTEGER
+/// rowid. For an index on the table `on`, `cols` are the indexed columns,
+/// in key order, and `pk` their positions in that table's rows; the index
+/// key is their encoding (`index_def`) followed by the row's table key.
+/// `unique` is set on an index whose keys are unique, which the
+/// transactions check.
 #[derive(Debug)]
 pub struct TableDef {
     pub id: u32,
     pub name: Vec<u8>,
     pub cols: Vec<ColDef>,
     pub pk: Vec<u32>,
+    pub on: u32,
+    pub unique: bool,
 }
 
 pub type ColDefV = (Seq<u8>, ColType, bool);
 
-pub type TableDefV = (u32, Seq<u8>, Seq<ColDefV>, Seq<u32>);
+pub type TableDefV = (u32, Seq<u8>, Seq<ColDefV>, Seq<u32>, u32, bool);
 
 impl View for ColDef {
     type V = ColDefV;
@@ -47,7 +54,7 @@ impl View for TableDef {
     type V = TableDefV;
 
     open spec fn view(&self) -> TableDefV {
-        (self.id, self.name@, self.cols.deep_view(), self.pk@)
+        (self.id, self.name@, self.cols.deep_view(), self.pk@, self.on, self.unique)
     }
 }
 
@@ -86,6 +93,16 @@ pub open spec fn pk_col(d: TableDefV, p: u32) -> KeyCol {
         desc: false,
         nullable: false,
     }
+}
+
+/// The key columns of the index `d`: its columns ASC, nullable unless NOT
+/// NULL, at the positions `pk` in the table's rows.
+pub open spec fn index_def(d: TableDefV) -> KeyDefV {
+    KeyDefV { cols: d.2.map_values(|c: ColDefV| index_col(c)), idx: d.3.map_values(|p: u32| p as nat) }
+}
+
+pub open spec fn index_col(c: ColDefV) -> KeyCol {
+    KeyCol { ty: c.1, desc: false, nullable: !c.2 }
 }
 
 pub open spec fn opt_def_view(d: Option<KeyDef>) -> Option<KeyDefV> {
@@ -135,6 +152,46 @@ impl TableDef {
         assert(r@.idx =~= table_key(d)->Some_0.idx);
         Some(r)
     }
+
+    /// `index_def` at run time.
+    pub fn index_def(&self) -> (r: KeyDef)
+        ensures
+            r@ == index_def(self@),
+    {
+        let mut cols: Vec<KeyCol> = Vec::with_capacity(self.cols.len());
+        let ghost d = self@;
+        let mut i: usize = 0;
+        while i < self.cols.len()
+            invariant
+                d == self@,
+                i <= self.cols.len(),
+                cols@.len() == i,
+                forall|j: int| 0 <= j < i ==> #[trigger] cols@[j] == index_col(d.2[j]),
+            decreases self.cols.len() - i,
+        {
+            assert(d.2[i as int] == self.cols@[i as int]@);
+            let c = &self.cols[i];
+            cols.push(KeyCol { ty: c.ty, desc: false, nullable: !c.not_null });
+            i += 1;
+        }
+        let mut idx: Vec<usize> = Vec::with_capacity(self.pk.len());
+        let mut j: usize = 0;
+        while j < self.pk.len()
+            invariant
+                d == self@,
+                j <= self.pk.len(),
+                idx@.len() == j,
+                forall|k: int| 0 <= k < j ==> #[trigger] idx@[k] as nat == d.3[k] as nat,
+            decreases self.pk.len() - j,
+        {
+            idx.push(self.pk[j] as usize);
+            j += 1;
+        }
+        let r = KeyDef { cols, idx };
+        assert(r@.cols =~= index_def(d).cols);
+        assert(r@.idx =~= index_def(d).idx);
+        r
+    }
 }
 
 /// Catalog id 0 is reserved: the catalog itself is modelled as the single
@@ -153,7 +210,14 @@ impl Clone for ColDef {
 
 impl Clone for TableDef {
     fn clone(&self) -> Self {
-        TableDef { id: self.id, name: self.name.clone(), cols: self.cols.clone(), pk: self.pk.clone() }
+        TableDef {
+            id: self.id,
+            name: self.name.clone(),
+            cols: self.cols.clone(),
+            pk: self.pk.clone(),
+            on: self.on,
+            unique: self.unique,
+        }
     }
 }
 

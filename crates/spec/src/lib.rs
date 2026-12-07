@@ -17,6 +17,7 @@
 //!   keyenc   — the order-preserving encoding of a tuple as a byte string,
 //!              and its proofs
 //!   key      — keys at run time (`Key`), their order, and the key of a row
+//!   index    — the content of a secondary index and how a write changes it
 //!   plan     — the meaning of expressions, plans and queries (the new
 //!              query core; not re-exported)
 // Verified code is written in the Rust subset Verus accepts, in the shape its
@@ -42,6 +43,7 @@
 pub mod catalog;
 pub mod column;
 pub mod entries;
+pub mod index;
 pub mod key;
 pub mod keyenc;
 pub mod keys;
@@ -52,6 +54,7 @@ pub mod value;
 pub use catalog::*;
 pub use column::*;
 pub use entries::*;
+pub use index::*;
 pub use key::*;
 pub use keyenc::*;
 pub use keys::*;

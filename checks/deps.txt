@@ -29,6 +29,7 @@ clank-exec | normal | vstd
 clank-spec | normal | vstd
 clank-state | normal | clank-spec
 clank-state | normal | clank-store
+clank-state | normal | clank-txn
 clank-state | normal | clank-wal
 clank-state | normal | vstd
 clank-store | normal | clank-spec
