@@ -143,7 +143,7 @@ pub(crate) fn copy_expr(e: &Expr) -> (r: Expr)
 }
 
 /// `e` reads only columns below `n`.
-fn cols_below(e: &Expr, n: usize) -> (b: bool)
+pub(crate) fn cols_below(e: &Expr, n: usize) -> (b: bool)
     ensures
         b ==> cols_lt(lower(*e), n as nat),
     decreases e,

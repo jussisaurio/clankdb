@@ -1194,3 +1194,54 @@ fn run_query_as_bound_and_planned() {
     let short = vec![ints(&[&[1]]), ints(&[&[1, 10]])];
     assert!(run_query(&bound(), &short, Global, 0, None, 2).is_err());
 }
+
+/// A hash node gives the rows of the mark of its key equality over the
+/// cross product, on either build side: NULL keys, keys of different types
+/// and failing keys (division by zero, a type error) included.
+#[test]
+fn hash_node_matches_mark() {
+    use crate::lplan::{LPlan, Planned};
+    use crate::lrun::run_query;
+    let row = |k: Value, t: i64| vec![k, Value::Int(t)];
+    let mixed = vec![
+        row(Value::Int(1), 0),
+        row(Value::Int(2), 1),
+        row(Value::Null, 2),
+        row(tv("t"), 3),
+        row(Value::Bool(true), 4),
+        row(Value::Int(0), 5),
+        row(Value::Int(1), 6),
+        row(Value::Int(10), 7),
+    ];
+    let ints = vec![row(Value::Int(1), 10), row(Value::Null, 11), row(Value::Int(5), 12), row(Value::Int(1), 13)];
+    let other = vec![row(tv("t"), 20), row(Value::Int(10), 21), row(Value::Bool(true), 22), row(Value::Int(2), 23)];
+    let nulls = vec![row(Value::Null, 30), row(Value::Null, 31)];
+    let ts = vec![mixed, ints, other, nulls, vec![]];
+    let div = |c: usize| bin(BinOp::Div, int(10), col(c));
+    // Each key pair, and the right key as the equality reads it.
+    let keys = [(col(0), col(0), col(2)), (div(0), col(0), col(2)), (col(0), div(0), div(2)), (div(0), div(0), div(2))];
+    let sorted = |pl: LPlan| {
+        let Ok(mut rows) = run_query(&Planned::new(pl, vec![2; 5]), &ts, Global, 0, None, 4) else {
+            panic!("the join fails")
+        };
+        rows.sort_by_key(|r| format!("{r:?}"));
+        rows
+    };
+    let mut found = 0;
+    for l in 0..ts.len() {
+        for r in 0..ts.len() {
+            for (lk, rk, shifted) in &keys {
+                let eq = bin(BinOp::Eq, lk.clone(), shifted.clone());
+                let cross = LPlan::Cross(Box::new(LPlan::Scan(l)), Box::new(LPlan::Scan(r)));
+                let want = sorted(LPlan::Mark(eq, Box::new(cross)));
+                for bl in [false, true] {
+                    let (a, b) = (Box::new(LPlan::Scan(l)), Box::new(LPlan::Scan(r)));
+                    let got = sorted(LPlan::Hash(lk.clone(), rk.clone(), 2, bl, a, b));
+                    assert_eq!(got, want, "tables {l} and {r}, build left {bl}");
+                }
+                found += want.len();
+            }
+        }
+    }
+    assert!(found > 0);
+}

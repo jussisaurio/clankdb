@@ -34,6 +34,11 @@
 //! * `lrun`: the executor over a plan, proven to refine its meaning, and
 //!   Theorem 3 (`theorem_query_results`): each outcome of a query is
 //!   allowed on its snapshot.
+//! * `lhash`: the hash join of a plan's hash node, on the build side the
+//!   node names, proven to give the rows of the mark of the key equality
+//!   over the cross product as a bag. A pair a key fails on, or whose keys
+//!   are of different types, is checked one by one; the build counts them,
+//!   so they cost nothing when there are none.
 //! * `join`: hash equi-join (proven equal to a nested-loop spec, and key
 //!   extraction proven to refine the whole-ON reference join), DISTINCT, and
 //!   the static totality check used for predicate pushdown (proven sound).
@@ -60,6 +65,7 @@ pub mod expr;
 pub mod group;
 pub mod join;
 pub mod keyrange;
+pub mod lhash;
 pub mod lplan;
 pub mod lrun;
 pub mod morsel;

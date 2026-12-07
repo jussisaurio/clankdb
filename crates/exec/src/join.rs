@@ -256,7 +256,7 @@ spec fn fnv_spec(x: u64, t: Seq<u8>) -> u64
     }
 }
 
-spec fn hash_val_spec(v: Val, h: u64) -> u64 {
+pub(crate) closed spec fn hash_val_spec(v: Val, h: u64) -> u64 {
     match v {
         Val::Null => mix_spec(h ^ 0x6e75_6c6cu64),
         Val::Bool(b) => mix_spec(
@@ -307,7 +307,7 @@ fn hash_bytes(t: &[u8], h: u64) -> (r: u64)
     mix(x ^ (t.len() as u64))
 }
 
-fn hash_value(v: &Value, h: u64) -> (r: u64)
+pub(crate) fn hash_value(v: &Value, h: u64) -> (r: u64)
     ensures
         r == hash_val_spec(v@, h),
 {
@@ -326,7 +326,7 @@ fn hash_value(v: &Value, h: u64) -> (r: u64)
 }
 
 /// The hash of a borrowed value.
-fn hash_ref(v: &ValRef<'_>, h: u64) -> (r: u64)
+pub(crate) fn hash_ref(v: &ValRef<'_>, h: u64) -> (r: u64)
     ensures
         r == hash_val_spec(v@, h),
 {
@@ -492,7 +492,7 @@ pub(crate) fn bucket(h: u64, mask: usize) -> (b: usize)
 }
 
 /// Smallest power of two >= n (capped), at least 1.
-fn buckets_for(n: usize) -> (nb: usize)
+pub(crate) fn buckets_for(n: usize) -> (nb: usize)
     ensures
         1 <= nb <= usize::MAX / 2,
 {
@@ -876,7 +876,7 @@ fn pair_pred(res: &Option<Expr>, l: &[Value], r: &[Value]) -> (p: Result<bool, E
 // ===================================================================
 
 /// The first `j >= k` with `bk[j] == b`, or `bk.len()`.
-spec fn fst(bk: Seq<usize>, b: int, k: int) -> int
+pub(crate) open spec fn fst(bk: Seq<usize>, b: int, k: int) -> int
     decreases bk.len() - k,
 {
     if k >= bk.len() {
@@ -888,7 +888,7 @@ spec fn fst(bk: Seq<usize>, b: int, k: int) -> int
     }
 }
 
-proof fn lemma_fst(bk: Seq<usize>, b: int, k: int)
+pub(crate) proof fn lemma_fst(bk: Seq<usize>, b: int, k: int)
     requires
         0 <= k <= bk.len(),
     ensures
@@ -903,7 +903,7 @@ proof fn lemma_fst(bk: Seq<usize>, b: int, k: int)
 }
 
 /// Chains over the buckets `bk` (bucket `nb` is in no chain).
-spec fn chain_wf(bk: Seq<usize>, nb: int, heads: Seq<usize>, next: Seq<usize>) -> bool {
+pub(crate) open spec fn chain_wf(bk: Seq<usize>, nb: int, heads: Seq<usize>, next: Seq<usize>) -> bool {
     &&& heads.len() == nb
     &&& next.len() == bk.len()
     &&& forall|b: int| 0 <= b < nb ==> #[trigger] heads[b] as int == fst(bk, b, 0)

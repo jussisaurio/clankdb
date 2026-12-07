@@ -12,6 +12,7 @@
 //!   come sorted.
 use crate::expr::*;
 use crate::join::*;
+use crate::lhash::*;
 use crate::lplan::*;
 #[cfg(verus_keep_ghost)]
 use crate::refine::*;
@@ -630,7 +631,7 @@ pub fn run_plan(p: &LPlan, ts: &Vec<Vec<Vec<Value>>>, g: Global, Ghost(w): Ghost
             }
             r
         },
-        LPlan::Hash(lk, rk, n, _, l, rp) => {
+        LPlan::Hash(lk, rk, n, bl, l, rp) => {
             let ghost (ml, mr) = (sp::meaning(l@, db), sp::meaning(rp@, db));
             let ghost k = eq_keys(lower(*lk), lower(*rk), *n as nat);
             proof {
@@ -639,31 +640,63 @@ pub fn run_plan(p: &LPlan, ts: &Vec<Vec<Vec<Value>>>, g: Global, Ghost(w): Ghost
             }
             let xs = run_plan(l, ts, g, Ghost(w))?;
             let ys = run_plan(rp, ts, g, Ghost(w))?;
-            let ghost (wx, wy) = (whole(xs.deep_view()), whole(ys.deep_view()));
-            let c = cross_rows(&xs, &ys)?;
-            // The planner makes a hash node only from a key that reads the
-            // right row's columns from `n` on, so the shift fits.
-            let rk2 = match shift_by(rk, *n) {
-                Some(x) => x,
-                None => return Err(EvalError::OutOfMemory),
-            };
-            let eq = Expr::Binary(BinOp::Eq, Box::new(copy_expr(lk)), Box::new(rk2));
-            let ghost wc = whole(c.deep_view());
-            assert(lower(eq) == k);
+            let ghost (xd, yd) = (xs.deep_view(), ys.deep_view());
+            let ghost (wx, wy) = (whole(xd), whole(yd));
+            let ghost wc = whole(xd.flat_map(sp::pairs(yd)));
             let ghost cr = sp::cross(ml, mr);
             proof {
                 lemma_cross_congr(wx, ml, wy, mr);
                 assert(ISet::<sp::Fault>::empty().union(ISet::<sp::Fault>::empty()) =~= ISet::<sp::Fault>::empty());
                 assert(sp::same(wc, cr));
-            }
-            let r = filter_rows(&eq, c, true);
-            proof {
                 lemma_filter_congr(k, wc, cr);
+            }
+            // The planner makes a hash node only over left rows of `n`
+            // columns and a left key that reads them.
+            let r = if rows_len(&xs, *n) && crate::lplan::cols_below(lk, *n) {
+                let r = if *bl {
+                    hash_rows(rk, lk, &ys, &xs, true, g)
+                } else {
+                    hash_rows(lk, rk, &xs, &ys, false, g)
+                };
+                proof {
+                    lemma_hash_rows(lower(*lk), lower(*rk), xd, yd, *n as nat, *bl);
+                    assert(rel_ok(rows_view(r), sp::mark(k, wc)));
+                }
+                r
+            } else {
+                mark_cross(lk, rk, *n, &xs, &ys)
+            };
+            proof {
                 lemma_rel_ok_same(rows_view(r), sp::mark(k, wc), sp::mark(k, cr));
             }
             r
         },
     }
+}
+
+/// The reference hash node: the mark of the key equality over the cross
+/// product.
+fn mark_cross(lk: &Expr, rk: &Expr, n: usize, xs: &Vec<Vec<Value>>, ys: &Vec<Vec<Value>>) -> (r: Result<
+    Vec<Vec<Value>>,
+    EvalError,
+>)
+    ensures
+        rel_ok(
+            rows_view(r),
+            sp::mark(
+                eq_keys(lower(*lk), lower(*rk), n as nat),
+                whole(xs.deep_view().flat_map(sp::pairs(ys.deep_view()))),
+            ),
+        ),
+{
+    let c = cross_rows(xs, ys)?;
+    let rk2 = match shift_by(rk, n) {
+        Some(x) => x,
+        None => return Err(EvalError::OutOfMemory),
+    };
+    let eq = Expr::Binary(BinOp::Eq, Box::new(copy_expr(lk)), Box::new(rk2));
+    assert(lower(eq) == eq_keys(lower(*lk), lower(*rk), n as nat));
+    filter_rows(&eq, c, true)
 }
 
 /// The rows of each table have the table's width.
