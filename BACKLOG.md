@@ -52,7 +52,12 @@ unverified; this file lists what to do about it.
   SQLite only, and nothing stops a change from making a query slower. Move
   `clank-bench` into its own crate and add DuckDB beside SQLite, with
   TPC-H-style queries, a YCSB-style key-value mix and a TPC-C-style
-  transaction mix next to the current workloads. Wall time on shared CI
+  transaction mix next to the current workloads. Add ClickBench as Turso
+  does in its CI: the first 1M rows of `hits.csv` (cached), loaded into
+  each engine, with the queries in SQLite's dialect; each query's result
+  must equal SQLite's. ClankDB runs 28 of the 43 queries today (the date
+  and timestamp columns as TEXT, no primary key); the others report as
+  unsupported. Wall time on shared CI
   machines is too noisy to gate on, so the gate counts instructions:
   CI runs each workload at a small size under Callgrind, whose counts
   repeat exactly and whose per-function costs show where a rise is, and
@@ -210,3 +215,9 @@ unverified; this file lists what to do about it.
   DuckDB does: bit-packing and frame-of-reference for integers,
   dictionaries and FSST for text, ALP for floats. The vector kernels read
   the compressed form, so scans move fewer bytes.
+- **ClickBench SQL.** The 15 ClickBench queries that ClankDB rejects need
+  AVG (Q3, Q4, Q10, Q28, Q31 to Q33), LIKE with a substring kernel (Q21
+  to Q24), `length` (Q28), `strftime` (Q19, Q43), CASE (Q40), GROUP BY
+  on an output alias (Q19, Q29, Q40) and REGEXP_REPLACE (Q29, which Turso
+  also skips). Done when: all queries but Q29 run on the scoreboard, and
+  their results equal SQLite's.
