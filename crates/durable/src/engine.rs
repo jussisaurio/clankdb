@@ -489,6 +489,62 @@ impl Engine {
         crate::compose::lemma_lift(self.w.d0(), self.w.g0(), self.w.e0(), self.ck.sb0(), it);
     }
 
+    /// THE LOG CRASH THEOREM. In any crash image `c` of the real disk after
+    /// `it` (as in `lemma_lift`), each log generation from the writer's
+    /// first and the current superblock's up to the current one survives,
+    /// and wal's crash model admits it with at least its acknowledged
+    /// payloads durable: `recover` returns a prefix of its payloads that
+    /// holds them.
+    pub proof fn lemma_crash(&self, it: Seq<(bool, Fact)>, rw: ResV, rc: ResV, c: DiskM)
+        requires
+            self.inv(),
+            self.fresh_start(),
+            side(it, true).is_prefix_of(with_owed(self.writer().trace(), self.writer().owed(), rw)),
+            side(it, false).is_prefix_of(
+                with_owed(self.checkpointer().trace(), self.checkpointer().owed(), rc),
+            ),
+            crash_disk(disk_of(self.writer().d0(), crate::compose::real(it)), c),
+        ensures
+            ({
+                let wt = side(it, true);
+                let g0 = self.writer().g0();
+                let lg = cur_sb(self.checkpointer().sb0(), side(it, false)).log_gen;
+                forall|h: u64|
+                    g0 <= h && lg <= h && h <= cur_gen(g0, wt) ==> #[trigger] log_survives(
+                        c,
+                        h,
+                        pays(wt, h),
+                        acked_n(wt, h),
+                    )
+            }),
+    {
+        let wq0 = wq(self.w.d0(), self.w.g0(), self.w.e0());
+        let wt = side(it, true);
+        let d0 = self.w.d0();
+        self.lemma_lift(it, rw, rc);
+        self.w.lemma_safe();
+        if self.w.owed() is Some {
+            self.w.lemma_owed(rw);
+        }
+        lemma_every_prefix(wt, with_owed(self.w.trace(), self.w.owed(), rw), wq0);
+        lemma_w_crash(d0, self.w.g0(), self.w.e0(), wt);
+        let rd = disk_of(d0, crate::compose::real(it));
+        let wd = disk_of(d0, wt);
+        let lg = cur_sb(self.checkpointer().sb0(), side(it, false)).log_gen;
+        let g0 = self.writer().g0();
+        assert forall|h: u64| g0 <= h && lg <= h && h <= cur_gen(g0, wt) implies #[trigger] log_survives(
+            c,
+            h,
+            pays(wt, h),
+            acked_n(wt, h),
+        ) by {
+            assert(log_ok(wd, h, pays(wt, h), acked_n(wt, h)));
+            assert(sim_file(rd, wd, FileId::Log(h)));
+            lemma_log_same(wd, rd, h, pays(wt, h), acked_n(wt, h));
+            lemma_log_crash(rd, c, h, pays(wt, h), acked_n(wt, h));
+        }
+    }
+
     /// Start on a fresh writer (nothing done yet) and a checkpointer.
     /// Checkpoint runs start after `ckpt_bytes` of log.
     pub fn new(w: LogWriter, ck: Checkpointer, ckpt_bytes: u64) -> (e: Self)

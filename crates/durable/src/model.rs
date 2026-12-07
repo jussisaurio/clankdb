@@ -821,4 +821,354 @@ pub fn slot_image(s: &Superblock) -> (v: Vec<u8>)
     v
 }
 
+// ------------------------------------------------------------- crash images
+
+/// Page `i` of byte image `s` (`BLOCK_SIZE` bytes, zero past its end).
+pub open spec fn pg(s: Seq<u8>, i: int) -> Seq<u8> {
+    Seq::new(
+        BLOCK_SIZE as nat,
+        |j: int|
+            if 0 <= i * BLOCK_SIZE + j < s.len() {
+                s[i * BLOCK_SIZE + j]
+            } else {
+                0u8
+            },
+    )
+}
+
+/// `d` after the writes of `ws` whose indices are in `keep`, in order.
+pub open spec fn applied(d: Seq<u8>, ws: Seq<(int, Seq<u8>)>, keep: Set<int>) -> Seq<u8>
+    decreases ws.len(),
+{
+    if ws.len() == 0 {
+        d
+    } else {
+        let v = applied(d, ws.drop_last(), keep);
+        if keep.contains(ws.len() - 1) {
+            write_into(v, ws.last().0, ws.last().1)
+        } else {
+            v
+        }
+    }
+}
+
+/// Write `w` overlaps page `i`.
+pub open spec fn touches(w: (int, Seq<u8>), i: int) -> bool {
+    w.0 < (i + 1) * BLOCK_SIZE && i * BLOCK_SIZE < w.0 + w.1.len()
+}
+
+/// The bytes of a page of file `f` that its reader checks: a whole log or
+/// checkpoint block, or the superblock at the start of a manifest slot.
+pub open spec fn key(f: FileId, p: Seq<u8>) -> Seq<u8> {
+    match f {
+        FileId::Manifest => p.subrange(0, SB_SIZE as int),
+        _ => p,
+    }
+}
+
+/// The reader of file `f` rejects `p` as its page `i`.
+pub open spec fn rejects(f: FileId, i: int, p: Seq<u8>) -> bool {
+    match f {
+        FileId::Log(g) => !block_valid(g, i as u64, p),
+        FileId::Ckpt(j) => !block_valid(j, i as u64, p),
+        FileId::Manifest => forall|s: Superblock| p.subrange(0, SB_SIZE as int) != #[trigger] enc_superblock(s),
+    }
+}
+
+/// CRASH MODEL, per page. After a crash, page `i` of file `f` (state `m`)
+/// is what its durable contents and some subset of its pending writes
+/// leave there, as far as its reader looks; or the page is past the
+/// durable contents or under a pending write (torn, stale or garbage) and
+/// its reader rejects it.
+pub open spec fn crash_page(f: FileId, m: FileM, i: int, p: Seq<u8>) -> bool {
+    ||| exists|keep: Set<int>|
+        #![trigger applied(m.durable, m.pending, keep)]
+        key(f, p) == key(f, pg(applied(m.durable, m.pending, keep), i))
+    ||| {
+        &&& ((i + 1) * BLOCK_SIZE > m.durable.len() || exists|k: int|
+            0 <= k < m.pending.len() && #[trigger] touches(m.pending[k], i))
+        &&& rejects(f, i, p)
+    }
+}
+
+/// `c` is a crash image of file `f` in state `m`: no shorter than its
+/// durable contents, and every whole page a crash page.
+pub open spec fn crash_file(f: FileId, m: FileM, c: Seq<u8>) -> bool {
+    &&& c.len() >= m.durable.len()
+    &&& forall|i: int|
+        0 <= i && (i + 1) * BLOCK_SIZE <= c.len() ==> #[trigger] crash_page(
+            f,
+            m,
+            i,
+            c.subrange(i * BLOCK_SIZE, (i + 1) * BLOCK_SIZE),
+        )
+}
+
+/// CRASH MODEL. `c` is the disk after power is lost on `d` and restored
+/// (as `SimVfs::crash_image`): everything on it is durable; a file with a
+/// durable name survives as a crash image of itself; a file without one
+/// may survive so too; a removed file whose name is still durable may come
+/// back with its durable contents.
+pub open spec fn crash_disk(d: DiskM, c: DiskM) -> bool {
+    &&& c.dnames == c.files.dom()
+    &&& c.grave == Map::<FileId, Seq<u8>>::empty()
+    &&& forall|f: FileId| #[trigger]
+        c.files.contains_key(f) ==> c.files[f].durable == c.files[f].data && c.files[f].pending.len() == 0
+    &&& forall|f: FileId| d.files.contains_key(f) && #[trigger] d.dnames.contains(f) ==> c.files.contains_key(f)
+    &&& forall|f: FileId| #[trigger]
+        c.files.contains_key(f) ==> (d.files.contains_key(f) && crash_file(f, d.files[f], c.files[f].data)) || (
+        d.grave.contains_key(f) && !(d.files.contains_key(f) && d.dnames.contains(f)) && c.files[f].data
+            == d.grave[f])
+}
+
+/// Write `w` puts whole blocks of `full`, at or past byte `lo`.
+pub open spec fn placed(full: Seq<u8>, lo: int, w: (int, Seq<u8>)) -> bool {
+    &&& 0 <= lo <= w.0
+    &&& w.0 % (BLOCK_SIZE as int) == 0
+    &&& w.1.len() % (BLOCK_SIZE as nat) == 0
+    &&& w.0 + w.1.len() <= full.len()
+    &&& w.1 == full.subrange(w.0, w.0 + w.1.len())
+}
+
+/// `v` is `d` followed by whole pages, each the page of `full` or zeros.
+pub open spec fn grown(d: Seq<u8>, full: Seq<u8>, v: Seq<u8>) -> bool {
+    &&& d.len() <= v.len() <= full.len()
+    &&& v.len() % (BLOCK_SIZE as nat) == 0
+    &&& forall|j: int| 0 <= j < d.len() ==> #[trigger] v[j] == d[j]
+    &&& forall|q: int|
+        #![trigger pg(v, q)]
+        d.len() <= q * BLOCK_SIZE && (q + 1) * BLOCK_SIZE <= v.len() ==> pg(v, q) == pg(full, q) || pg(v, q)
+            == zeros(BLOCK_SIZE as nat)
+}
+
+/// wal's crash model (`crash_ok`) for the log of opaque payloads `p`, of
+/// which the first `s` are durable.
+pub open spec fn pl_crash_ok(gen: u64, p: Seq<Seq<u8>>, s: nat, disk: Seq<Seq<u8>>) -> bool {
+    let intended = pl_blocks(gen, p);
+    let sb = pl_blocks(gen, p.take(s as int)).len();
+    &&& s <= p.len()
+    &&& sb <= disk.len()
+    &&& forall|i: int| 0 <= i < sb ==> #[trigger] disk[i] == intended[i]
+    &&& forall|i: int|
+        sb <= i < disk.len() ==> (i < intended.len() && #[trigger] disk[i] == intended[i]) || !block_valid(
+            gen,
+            i as u64,
+            disk[i],
+        )
+}
+
+/// With encoded records as payloads, `pl_crash_ok` is wal's `crash_ok`.
+pub proof fn lemma_pl_crash_ok(gen: u64, recs: Seq<RecordV>, s: nat, disk: Seq<Seq<u8>>)
+    requires
+        pl_crash_ok(gen, enc_records(recs), s, disk),
+        forall|i: int| 0 <= i < recs.len() ==> record_encodable(#[trigger] recs[i]),
+        log_blocks(gen, recs).len() <= u64::MAX,
+    ensures
+        crash_ok(gen, recs, s, disk),
+{
+    lemma_log_blocks_pl(gen, recs);
+    lemma_log_blocks_pl(gen, recs.take(s as int));
+    assert(enc_records(recs.take(s as int)) =~= enc_records(recs).take(s as int));
+}
+
+/// A zero page is no valid block: its length field would be the magic.
+pub proof fn lemma_zero_invalid(gen: u64, no: u64)
+    ensures
+        !block_valid(gen, no, zeros(BLOCK_SIZE as nat)),
+{
+    let b = zeros(BLOCK_SIZE as nat);
+    if block_valid(gen, no, b) {
+        let plen = spec_u32_from_le_bytes(b.subrange(20, 24));
+        let chunk = b.subrange(32, 32 + plen);
+        let pre = header_prefix(gen, no, chunk.len() as u32, b[24]);
+        let body = chunk + zeros((PAYLOAD_MAX - chunk.len()) as nat);
+        let bb = block_bytes(gen, no, b[24], chunk);
+        assert(bb == pre + spec_u32_to_le_bytes(spec_crc32c(pre + zeros(4) + body)) + body);
+        assert(pre.subrange(0, 4) =~= spec_u32_to_le_bytes(MAGIC));
+        assert(b.subrange(0, 4) =~= pre.subrange(0, 4));
+        assert(b.subrange(20, 24) =~= b.subrange(0, 4));
+        assert(plen == MAGIC);
+    }
+}
+
+/// Page `i` of the concatenation of blocks `s` is block `i`.
+pub proof fn lemma_flatten_page(s: Seq<Seq<u8>>, i: int)
+    requires
+        all_blocks(s),
+        0 <= i < s.len(),
+    ensures
+        pg(flatten(s), i) == s[i],
+    decreases s.len(),
+{
+    let n = s.len() - 1;
+    let a = flatten(s.drop_last());
+    assert(all_blocks(s.drop_last()));
+    lemma_flatten_len(s.drop_last());
+    assert(flatten(s) == a + s.last());
+    assert(s.last() == s[n]);
+    if i < n {
+        lemma_flatten_page(s.drop_last(), i);
+        assert(s.drop_last()[i] == s[i]);
+        assert(pg(flatten(s), i) =~= pg(a, i));
+    } else {
+        assert(pg(flatten(s), i) =~= s.last());
+    }
+}
+
+/// A placed write keeps an image grown.
+pub proof fn lemma_grow(d: Seq<u8>, full: Seq<u8>, v: Seq<u8>, w: (int, Seq<u8>))
+    requires
+        grown(d, full, v),
+        placed(full, d.len() as int, w),
+    ensures
+        grown(d, full, write_into(v, w.0, w.1)),
+{
+    let v2 = write_into(v, w.0, w.1);
+    let (off, b) = w;
+    assert forall|q: int|
+        #![trigger pg(v2, q)]
+        d.len() <= q * BLOCK_SIZE && (q + 1) * BLOCK_SIZE <= v2.len() implies pg(v2, q) == pg(full, q) || pg(
+            v2,
+            q,
+        ) == zeros(BLOCK_SIZE as nat) by {
+        if off <= q * BLOCK_SIZE && (q + 1) * BLOCK_SIZE <= off + b.len() {
+            assert(pg(v2, q) =~= pg(full, q));
+        } else if (q + 1) * BLOCK_SIZE <= v.len() {
+            assert(pg(v2, q) == pg(v, q)) by {
+                assert(pg(v2, q) =~= pg(v, q));
+            }
+        } else {
+            assert(pg(v2, q) =~= zeros(BLOCK_SIZE as nat));
+        }
+    }
+}
+
+/// Any subset of placed writes leaves a grown image.
+pub proof fn lemma_applied(d: Seq<u8>, full: Seq<u8>, ws: Seq<(int, Seq<u8>)>, keep: Set<int>)
+    requires
+        grown(d, full, d),
+        forall|k: int| 0 <= k < ws.len() ==> placed(full, d.len() as int, #[trigger] ws[k]),
+    ensures
+        grown(d, full, applied(d, ws, keep)),
+    decreases ws.len(),
+{
+    if ws.len() > 0 {
+        assert forall|k: int| 0 <= k < ws.drop_last().len() implies placed(
+            full,
+            d.len() as int,
+            #[trigger] ws.drop_last()[k],
+        ) by {
+            assert(ws.drop_last()[k] == ws[k]);
+        }
+        lemma_applied(d, full, ws.drop_last(), keep);
+        if keep.contains(ws.len() - 1) {
+            assert(placed(full, d.len() as int, ws[ws.len() - 1]));
+            lemma_grow(d, full, applied(d, ws.drop_last(), keep), ws.last());
+        }
+    }
+}
+
+pub proof fn lemma_placed_ext(full: Seq<u8>, more: Seq<u8>, lo: int, w: (int, Seq<u8>))
+    requires
+        placed(full, lo, w),
+    ensures
+        placed(full + more, lo, w),
+{
+    assert((full + more).subrange(w.0, w.0 + w.1.len()) =~= full.subrange(w.0, w.0 + w.1.len()));
+}
+
+/// A proper prefix of the payloads has fewer blocks.
+pub proof fn lemma_pl_mono(gen: u64, ps: Seq<Seq<u8>>, k: int)
+    requires
+        0 <= k < ps.len(),
+    ensures
+        pl_blocks(gen, ps.take(k)).len() < pl_blocks(gen, ps).len(),
+{
+    lemma_pl_prefix(gen, ps.drop_last(), k);
+    assert(ps.drop_last().take(k) =~= ps.take(k));
+    lemma_frame_blocks(gen, pl_blocks(gen, ps.drop_last()).len(), ps.last());
+}
+
+/// THE LOG CRASH LEMMA. A log file whose durable contents are the frames
+/// of the first `s` payloads of `p`, and whose pending writes each put
+/// whole blocks of the frames of `p` past them, crashes only to images
+/// that wal's crash model admits, with those `s` payloads durable.
+pub proof fn lemma_crash_log(h: u64, p: Seq<Seq<u8>>, s: nat, m: FileM, c: Seq<u8>)
+    requires
+        s <= p.len(),
+        m.durable == flatten(pl_blocks(h, p.take(s as int))),
+        forall|k: int|
+            0 <= k < m.pending.len() ==> placed(
+                flatten(pl_blocks(h, p)),
+                m.durable.len() as int,
+                #[trigger] m.pending[k],
+            ),
+        crash_file(FileId::Log(h), m, c),
+    ensures
+        pl_crash_ok(h, p, s, disk_blocks(c)),
+{
+    let f = FileId::Log(h);
+    let ps = pl_blocks(h, p.take(s as int));
+    let pf = pl_blocks(h, p);
+    let full = flatten(pf);
+    let d = m.durable;
+    let sb = ps.len();
+    let disk = disk_blocks(c);
+    lemma_pl_prefix(h, p, s as int);
+    lemma_pl_blocks(h, p.take(s as int));
+    lemma_pl_blocks(h, p);
+    assert(grown(d, full, d)) by {
+        assert(sb * BLOCK_SIZE <= pf.len() * BLOCK_SIZE) by (nonlinear_arith)
+            requires
+                sb <= pf.len(),
+        ;
+    }
+    assert forall|i: int| 0 <= i < sb implies #[trigger] disk[i] == pf[i] by {
+        let page = c.subrange(i * BLOCK_SIZE, (i + 1) * BLOCK_SIZE);
+        assert(disk[i] == page);
+        assert(crash_page(f, m, i, page));
+        assert(pf[i] == ps[i]) by {
+            assert(pf == ps + pf.skip(sb as int));
+        }
+        lemma_flatten_page(ps, i);
+        if exists|keep: Set<int>|
+            #![trigger applied(m.durable, m.pending, keep)]
+            key(f, page) == key(f, pg(applied(m.durable, m.pending, keep), i)) {
+            let keep = choose|keep: Set<int>|
+                #![trigger applied(m.durable, m.pending, keep)]
+                key(f, page) == key(f, pg(applied(m.durable, m.pending, keep), i));
+            let v = applied(d, m.pending, keep);
+            lemma_applied(d, full, m.pending, keep);
+            assert(pg(v, i) =~= pg(d, i));
+        } else {
+            let k = choose|k: int| 0 <= k < m.pending.len() && #[trigger] touches(m.pending[k], i);
+            assert(placed(full, d.len() as int, m.pending[k]));
+        }
+    }
+    assert forall|i: int| sb <= i < disk.len() implies (i < pf.len() && #[trigger] disk[i] == pf[i])
+        || !block_valid(h, i as u64, disk[i]) by {
+        let page = c.subrange(i * BLOCK_SIZE, (i + 1) * BLOCK_SIZE);
+        assert(disk[i] == page);
+        assert(crash_page(f, m, i, page));
+        lemma_zero_invalid(h, i as u64);
+        if exists|keep: Set<int>|
+            #![trigger applied(m.durable, m.pending, keep)]
+            key(f, page) == key(f, pg(applied(m.durable, m.pending, keep), i)) {
+            let keep = choose|keep: Set<int>|
+                #![trigger applied(m.durable, m.pending, keep)]
+                key(f, page) == key(f, pg(applied(m.durable, m.pending, keep), i));
+            let v = applied(d, m.pending, keep);
+            lemma_applied(d, full, m.pending, keep);
+            if (i + 1) * BLOCK_SIZE <= v.len() {
+                assert(pg(v, i) == pg(full, i) || pg(v, i) == zeros(BLOCK_SIZE as nat));
+                if pg(v, i) == pg(full, i) {
+                    lemma_flatten_page(pf, i);
+                }
+            } else {
+                assert(pg(v, i) =~= zeros(BLOCK_SIZE as nat));
+            }
+        }
+    }
+}
+
 } // verus!

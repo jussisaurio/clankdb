@@ -918,6 +918,7 @@ impl Recovery {
                 &&& d.files.contains_key(lg)
                 &&& d.files[lg].data == Seq::<u8>::empty()
                 &&& d.files[lg].durable == Seq::<u8>::empty()
+                &&& d.files[lg].pending.len() == 0
             },
             RPhase::Gc => self.gc_ready(),
             RPhase::Remove => {

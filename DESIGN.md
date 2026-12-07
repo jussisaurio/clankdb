@@ -63,8 +63,12 @@ drive them. The status is in brackets; BACKLOG.md has the work.
    generation and epoch, so the logs it drops hold only epochs it
    contains and replay from it starts at the right epoch
    (`Engine::lemma_gc`, with `Recovery::finish` for the start
-   superblock). Open: crash images of the real disk, and that the frames
-   carry the committed payloads.]
+   superblock). Crash images of the logs are proven: in every crash image
+   of the real disk (`crash_disk`), each log generation from the current
+   superblock's on survives, and wal's crash model admits it with at least
+   its acknowledged payloads durable (`Engine::lemma_crash`). Open: that
+   the frames carry the committed payloads, crash images of the manifest
+   and the checkpoints, and recovery run on a crash image.]
 2. **Serializability.** The committed history equals `decisions` over the
    arrival order, and `theorem_serializable` holds for it. [Proven for the
    kernel. The read-set hypothesis is established by the glue.]
@@ -325,6 +329,24 @@ can bring back):
   the listing names every file present (`lists`, `lq`: the model leaves a
   listing's result free), there is none (`Recovery::finish`), and an
   engine of the machines it hands out has `fresh_start` (`Engine::new`).
+* **P6, crash** (`model.rs`, `writer.rs`, `Engine::lemma_crash`). A crash
+  image of a disk (`crash_disk`, as `SimVfs::crash_image` makes one) keeps
+  every file with a durable name, may keep others or bring back removed
+  ones, and has nothing pending. Each whole page of a kept file is what its
+  durable contents and some subset of its pending writes leave there, as
+  far as its reader looks (`key`: a manifest slot's superblock bytes); or
+  the page is past the durable contents or under a pending write, and its
+  reader rejects it (`rejects`: `block_valid`, superblock decoding). The
+  writer keeps a crash invariant (`w_crash_inv`, from every trace its
+  safety properties allow, `lemma_w_crash`): each of its generations is a
+  log with a durable name whose durable contents are the frames of a
+  prefix of its payloads that holds the acknowledged ones, and whose
+  pending writes are whole frames of later payloads past them. So a crash
+  image of it is what wal's `crash_ok` allows (`lemma_crash_log`,
+  `lemma_pl_crash_ok`; a zero page is no valid block,
+  `lemma_zero_invalid`). With the lift, this holds on the real disk for
+  every log generation from the current superblock's on
+  (`Engine::lemma_crash`).
 
 Writing these proofs found a crash bug in the old driver: a process crash
 during init or rotation, then a power loss after the restart, could leave a
@@ -544,9 +566,9 @@ evaluating it as a residual on all pairs.
 | `clank-store` | 201 | `Storage` interface; PAX leaf and COW B+tree over a page store refine `entries`/`apply_ops`/`entries_in_range`; leaf codec (`decode` accepts exactly the encodings); buffer pool (capacity, no pinned or dirty eviction, refines a map from page to bytes) |
 | `clank-txn`   |  73 | `validate_batch`, `coalesce`, `theorem_serializable`                          |
 | `clank-wal`   | 125 | codec round-trip, block framing, `recover` under `crash_ok`, superblock codec |
-| `clank-durable` | 208 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model; committer (P7, `lemma_seals`); engine machine (P8, `Engine::lemma_safe`, `cut_ok`; log GC through checkpoint plus recovery, `Engine::lemma_gc`); writer/checkpointer IO disjointness (`lemma_ckpt_keeps_writer`, `lemma_writer_keeps_ckpt`); the lift to one disk over every interleaving of their IO (P6, `Engine::lemma_lift`); recovery leaves no newer log generation or checkpoint (`Recovery::finish`) |
+| `clank-durable` | 232 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model; committer (P7, `lemma_seals`); engine machine (P8, `Engine::lemma_safe`, `cut_ok`; log GC through checkpoint plus recovery, `Engine::lemma_gc`); writer/checkpointer IO disjointness (`lemma_ckpt_keeps_writer`, `lemma_writer_keeps_ckpt`); the lift to one disk over every interleaving of their IO (P6, `Engine::lemma_lift`); recovery leaves no newer log generation or checkpoint (`Recovery::finish`); crash images of the log generations meet wal's `crash_ok` with every acknowledged payload durable (`Engine::lemma_crash`) |
 | `clank-exec`  | 387 | `eval`, `select`, `pred_exec`, `split_key_range`, `lemma_split_restrict`, aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), morsel-parallel SELECT: `select_morsels` = `select_spec`, `project_morsels` = `sel_rows`, `filter_morsels` = `filter_spec`, `join_morsels` = `join_spec`, errors included (`lemma_chunks`, `concat_rows`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound`, the comparators `val_order`/`row_order`/`sort_order` match `val_lt`/`row_lt`/`sort_lt`, each a strict total order |
-| **total**     | **1029** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
+| **total**     | **1053** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
 
 Run `cargo verus verify` in a crate directory (Verus at
 `~/.local/verus/verus-arm64-macos`, vstd pinned in the workspace manifest).
@@ -694,11 +716,17 @@ process would not).
 1. blocks written before a completed fsync read back exactly;
 2. un-synced blocks may be lost, torn, stale, zero or garbage;
 3. the device does not invent a block valid for the current generation and
-   position (fresh generations; no CRC32C collision on a torn block);
+   position (fresh generations; no CRC32C collision on a torn block). The
+   same holds for checkpoint blocks and manifest slots: a torn page, or a
+   page past the durable contents that holds bytes no subset of the
+   pending writes leaves there, is rejected by its reader (`rejects`);
 4. records are encodable and the log fits in `u64` block numbers.
 Also: the OS honours `F_FULLFSYNC`/`fdatasync` and directory fsync, and a
 real file system behaves as the `DiskM` model says (including: a failed
-operation has no effect).
+operation has no effect), and after a power loss leaves a disk that
+`crash_disk` allows (as `SimVfs::crash_image` simulates: durable contents
+plus a subset of the pending writes, in order, some torn; a name that is
+not durable may vanish, and a removed file may come back).
 
 **Unverified engine glue** (`crates/clank`):
 * SQL binding and planning, including the join planning rule above (a prose
@@ -729,9 +757,10 @@ operation has no effect).
   of the two lanes' IO (`Engine::lemma_lift`), from the disk recovery
   leaves (`fresh_start`, `Recovery::finish`), given the complete listing
   above (`lq`), and garbage collection of old logs through checkpoint plus
-  recovery (`Engine::lemma_gc`). Open: crash images of the real disk, and
-  that the frames the writer writes carry the payloads the committer
-  sent;
+  recovery (`Engine::lemma_gc`), and crash images of the log generations
+  (`Engine::lemma_crash`). Open: that the frames the writer writes carry
+  the payloads the committer sent, crash images of the manifest and the
+  checkpoints, and recovery run on a crash image;
 * the page cache (`pages.rs`): that `load` returns a leaf with the rows
   and schema of the leaf `store` was given for that page (the `Pages::load`
   contract the tree's proofs use), that it fills a frame only with the
