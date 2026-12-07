@@ -16,8 +16,6 @@ unverified; this file lists what to do about it.
 
 ## Now
 
-## Next
-
 - **Detect a corrupt record in the synced log.** Recovery takes a bad
   block in the synced part of the last log generation with records for
   the torn tail of a crash. It cuts the log there and opens without an
@@ -27,6 +25,7 @@ unverified; this file lists what to do about it.
   synced log length when the block was written catches a bad block before
   the last synced batch at no cost. The last batch needs a mark written
   after its sync, or a trust line.
+  Owner: durability agent (then the manifest rollback).
   Done when: `corrupt_synced_log_record_is_not_cut` runs by default, the
   simulator corrupts reads of every log, and Corrupt reads in DESIGN.md
   lists no silent loss that a trust line does not state.
@@ -37,6 +36,7 @@ unverified; this file lists what to do about it.
   open fails with "checkpoint missing". One fix: recovery writes the
   superblock it took, with the next sequence number, before it removes a
   file, so that the bad slot is overwritten.
+  Owner: durability agent (after the corrupt log record).
   Done when: `manifest_rollback_keeps_the_newer_checkpoint` runs by
   default, and the simulator no longer accepts a database that cannot be
   opened after a rollback.
@@ -45,12 +45,17 @@ unverified; this file lists what to do about it.
   (DuckDB 78.7 ms), but scan + filter + aggregate only from 60.2 ms to
   30.7 ms (DuckDB 12.9 ms; medians of three runs on 2026-12-07). The
   batch fold walks every lane and, for each lane the WHERE mask keeps,
-  finds the group and updates every aggregate (`tbl_lane_exec`). Fold over a selection vector of the kept lanes
-  instead, one aggregate at a time, so a scalar SUM is a plain loop. Each
+  finds the group and updates every aggregate (`tbl_lane_exec`). Fold
+  over a selection vector of the kept lanes instead, one aggregate at a
+  time, so a scalar SUM is a plain loop. Each
   kernel also zero-fills and returns a new 2.5 KB lane array: write into
   lane arrays that the scan reuses from batch to batch.
+  Owner: vector-scan agent.
   Done when: at 20M rows on the scoreboard, scan + filter + aggregate is
   within 2× of DuckDB, with every new kernel verified.
+
+## Next
+
 - **Shadow-paging checkpoints.** A checkpoint writes the paged tree's
   dirty pages, then a superblock that names the root. Open reads the root
   and does not load or replay the data. A page is reused only after a newer
@@ -153,7 +158,13 @@ unverified; this file lists what to do about it.
   machines error contracts: an error names its source (the allocator, a
   page read, an I/O call), and a call whose sources all succeed succeeds.
   `checks/partial.txt` lists these functions with the errors each can
-  return; each one fixed is a line removed.
+  return; each one fixed is a line removed. The lint finds these
+  contracts by their text, so a failure clause that says only that the
+  state is unchanged (`r is None ==> out unchanged`, about eight today,
+  such as `pool.rs` and `committer.rs`) passes it, yet a body that always
+  fails meets it. Check by mutation instead: replace each body that
+  returns a `Result` or `Option` with one that always fails, and list
+  each function whose contract still verifies.
   Done when: every exec method of `Storage` and `Pages` ensures which
   errors it can return, `Tree` proves it, and their lines are gone from
   `checks/partial.txt`.
