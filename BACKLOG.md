@@ -43,6 +43,7 @@ what to do about it.
 
 ### storage
 
+- [Byte keys in a leaf as one buffer](backlog/byte-key-leaves.md)
 - [Point lookups at scale](backlog/point-lookups-at-scale.md)
 - [Word keys at the cost of integer keys](backlog/word-keys-cost.md)
 

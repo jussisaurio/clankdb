@@ -2,8 +2,8 @@
 //! only the measured work; callers create and load the tables first.
 //!
 //! The SQL stays inside what ClankDB implements: INTEGER-family and TEXT
-//! columns, count/sum/min/max, single-column primary keys. Each TPC-style
-//! workload says how it differs from the real benchmark.
+//! columns, count/sum/min/max. Each TPC-style workload says how it differs
+//! from the real benchmark.
 use crate::engine::{Conn, Engine, Fail, Kind, Res, V};
 use clank::Value;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -526,31 +526,47 @@ pub fn ycsb_run(c: &mut dyn Conn, ops: &mut [Op], n: usize, first_key: i64, unti
 // ------------------------------------------------------------ TPC-C-style
 
 /// TPC-C-style: New-Order and Payment, half each, every terminal in its
-/// own home warehouse. Differences from TPC-C: no Order-Status, Delivery
-/// or Stock-Level; no remote warehouses or customers; customers are chosen
-/// by id, never by last name; no rollback of 1% of New-Orders; 10 000
-/// items and 300 customers per district (TPC-C: 100 000 and 3 000); no
-/// think or keying time; composite keys are encoded into one integer.
+/// own home warehouse. Payment chooses its customer by last name 60% of
+/// the time, through the index `customer_last`, as TPC-C does. Differences
+/// from TPC-C: no Order-Status, Delivery or Stock-Level; no remote
+/// warehouses or customers; no rollback of 1% of New-Orders; 10 000 items
+/// and 300 customers per district (TPC-C: 100 000 and 3 000), each
+/// district with 100 last names, 3 customers each (TPC-C: names drawn
+/// with NURand), and of the customers with a name, Payment takes the
+/// middle one by id (TPC-C: by first name); no think or keying time.
 pub const TPCC_DDL: [&str; 9] = [
     "CREATE TABLE warehouse (w_id INTEGER PRIMARY KEY, w_tax INTEGER NOT NULL, w_ytd INTEGER NOT NULL)",
-    "CREATE TABLE district (d_key INTEGER PRIMARY KEY, d_tax INTEGER NOT NULL, d_ytd INTEGER NOT NULL, \
-     d_next_o_id INTEGER NOT NULL)",
-    "CREATE TABLE customer (c_key INTEGER PRIMARY KEY, c_discount INTEGER NOT NULL, c_credit TEXT NOT NULL, \
-     c_last TEXT NOT NULL, c_balance INTEGER NOT NULL, c_ytd_payment INTEGER NOT NULL, \
-     c_payment_cnt INTEGER NOT NULL)",
+    "CREATE TABLE district (d_w_id INTEGER NOT NULL, d_id INTEGER NOT NULL, d_tax INTEGER NOT NULL, \
+     d_ytd INTEGER NOT NULL, d_next_o_id INTEGER NOT NULL, PRIMARY KEY (d_w_id, d_id))",
+    "CREATE TABLE customer (c_w_id INTEGER NOT NULL, c_d_id INTEGER NOT NULL, c_id INTEGER NOT NULL, \
+     c_discount INTEGER NOT NULL, c_credit TEXT NOT NULL, c_last TEXT NOT NULL, c_balance INTEGER NOT NULL, \
+     c_ytd_payment INTEGER NOT NULL, c_payment_cnt INTEGER NOT NULL, PRIMARY KEY (c_w_id, c_d_id, c_id))",
     "CREATE TABLE item (i_id INTEGER PRIMARY KEY, i_price INTEGER NOT NULL, i_name TEXT NOT NULL)",
-    "CREATE TABLE stock (s_key INTEGER PRIMARY KEY, s_quantity INTEGER NOT NULL, s_ytd INTEGER NOT NULL, \
-     s_order_cnt INTEGER NOT NULL)",
-    "CREATE TABLE orders (o_key INTEGER PRIMARY KEY, o_c_key INTEGER NOT NULL, o_entry_d INTEGER NOT NULL, \
-     o_ol_cnt INTEGER NOT NULL)",
-    "CREATE TABLE new_order (no_key INTEGER PRIMARY KEY)",
-    "CREATE TABLE order_line (ol_key INTEGER PRIMARY KEY, ol_i_id INTEGER NOT NULL, ol_quantity INTEGER NOT NULL, \
-     ol_amount INTEGER NOT NULL)",
-    "CREATE TABLE history (h_key INTEGER PRIMARY KEY, h_c_key INTEGER NOT NULL, h_amount INTEGER NOT NULL)",
+    "CREATE TABLE stock (s_w_id INTEGER NOT NULL, s_i_id INTEGER NOT NULL, s_quantity INTEGER NOT NULL, \
+     s_ytd INTEGER NOT NULL, s_order_cnt INTEGER NOT NULL, PRIMARY KEY (s_w_id, s_i_id))",
+    "CREATE TABLE orders (o_w_id INTEGER NOT NULL, o_d_id INTEGER NOT NULL, o_id INTEGER NOT NULL, \
+     o_c_id INTEGER NOT NULL, o_entry_d INTEGER NOT NULL, o_ol_cnt INTEGER NOT NULL, \
+     PRIMARY KEY (o_w_id, o_d_id, o_id))",
+    "CREATE TABLE new_order (no_w_id INTEGER NOT NULL, no_d_id INTEGER NOT NULL, no_o_id INTEGER NOT NULL, \
+     PRIMARY KEY (no_w_id, no_d_id, no_o_id))",
+    "CREATE TABLE order_line (ol_w_id INTEGER NOT NULL, ol_d_id INTEGER NOT NULL, ol_o_id INTEGER NOT NULL, \
+     ol_number INTEGER NOT NULL, ol_i_id INTEGER NOT NULL, ol_quantity INTEGER NOT NULL, \
+     ol_amount INTEGER NOT NULL, PRIMARY KEY (ol_w_id, ol_d_id, ol_o_id, ol_number))",
+    "CREATE TABLE history (h_key INTEGER PRIMARY KEY, h_c_w_id INTEGER NOT NULL, h_c_d_id INTEGER NOT NULL, \
+     h_c_id INTEGER NOT NULL, h_amount INTEGER NOT NULL)",
 ];
+
+/// The index of the customers by last name, built after the load.
+pub const TPCC_INDEX: &str = "CREATE INDEX customer_last ON customer (c_w_id, c_d_id, c_last)";
 
 pub const TPCC_ITEMS: i64 = 10_000;
 pub const TPCC_CUSTOMERS: i64 = 300;
+/// Last names per district.
+pub const TPCC_NAMES: i64 = 100;
+
+fn last_name(n: i64) -> Value {
+    Value::from(format!("last-{n}"))
+}
 
 pub fn tpcc_load(c: &mut dyn Conn, kind: Kind, warehouses: i64) {
     for ddl in TPCC_DDL {
@@ -568,15 +584,22 @@ pub fn tpcc_load(c: &mut dyn Conn, kind: Kind, warehouses: i64) {
     for w in 0..warehouses {
         ws.push(vec![Value::Int(w), Value::Int(rng.range(0, 20)), Value::Int(30_000_000)]);
         for d in 0..10 {
-            let dk = w * 10 + d;
-            ds.push(vec![Value::Int(dk), Value::Int(rng.range(0, 20)), Value::Int(3_000_000), Value::Int(1)]);
+            ds.push(vec![
+                Value::Int(w),
+                Value::Int(d),
+                Value::Int(rng.range(0, 20)),
+                Value::Int(3_000_000),
+                Value::Int(1),
+            ]);
             for k in 0..TPCC_CUSTOMERS {
                 let credit = if rng.below(10) == 0 { "BC" } else { "GC" };
                 cs.push(vec![
-                    Value::Int(dk * TPCC_CUSTOMERS + k),
+                    Value::Int(w),
+                    Value::Int(d),
+                    Value::Int(k),
                     Value::Int(rng.range(0, 50)),
                     Value::from(credit),
-                    Value::from(format!("last-{}", rng.below(1000))),
+                    last_name(k % TPCC_NAMES),
                     Value::Int(-1000),
                     Value::Int(1000),
                     Value::Int(1),
@@ -584,13 +607,14 @@ pub fn tpcc_load(c: &mut dyn Conn, kind: Kind, warehouses: i64) {
             }
         }
         for i in 0..TPCC_ITEMS {
-            ss.push(vec![Value::Int(w * TPCC_ITEMS + i), Value::Int(rng.range(10, 100)), Value::Int(0), Value::Int(0)]);
+            ss.push(vec![Value::Int(w), Value::Int(i), Value::Int(rng.range(10, 100)), Value::Int(0), Value::Int(0)]);
         }
     }
     insert_all(c, "warehouse", 3, 500, usize::MAX, &mut ws.into_iter());
-    insert_all(c, "district", 4, 500, usize::MAX, &mut ds.into_iter());
-    insert_all(c, "customer", 7, 500, usize::MAX, &mut cs.into_iter());
-    insert_all(c, "stock", 4, 500, usize::MAX, &mut ss.into_iter());
+    insert_all(c, "district", 5, 500, usize::MAX, &mut ds.into_iter());
+    insert_all(c, "customer", 9, 500, usize::MAX, &mut cs.into_iter());
+    insert_all(c, "stock", 5, 500, usize::MAX, &mut ss.into_iter());
+    create(c, kind, TPCC_INDEX);
 }
 
 fn one_row(c: &mut dyn Conn, sql: &str, params: &[Value]) -> Res<Vec<V>> {
@@ -599,50 +623,76 @@ fn one_row(c: &mut dyn Conn, sql: &str, params: &[Value]) -> Res<Vec<V>> {
 }
 
 fn new_order(c: &mut dyn Conn, w: i64, rng: &mut Rng, now: i64) -> Res<()> {
-    let dk = w * 10 + rng.range(0, 9);
-    let ck = dk * TPCC_CUSTOMERS + rng.range(0, TPCC_CUSTOMERS - 1);
+    let (wv, dv) = (Value::Int(w), Value::Int(rng.range(0, 9)));
+    let cv = Value::Int(rng.range(0, TPCC_CUSTOMERS - 1));
     let lines: Vec<(i64, i64)> =
         (0..rng.range(5, 15)).map(|_| (rng.range(0, TPCC_ITEMS - 1), rng.range(1, 10))).collect();
-    one_row(c, "SELECT w_tax FROM warehouse WHERE w_id = ?", &[Value::Int(w)])?;
-    let d = one_row(c, "SELECT d_tax, d_next_o_id FROM district WHERE d_key = ?", &[Value::Int(dk)])?;
-    let o_id = int(&d[1]);
-    c.exec("UPDATE district SET d_next_o_id = d_next_o_id + 1 WHERE d_key = ?", &[Value::Int(dk)])?;
-    one_row(c, "SELECT c_discount, c_last, c_credit FROM customer WHERE c_key = ?", &[Value::Int(ck)])?;
-    let ok = dk * 1_000_000 + o_id;
+    one_row(c, "SELECT w_tax FROM warehouse WHERE w_id = ?", std::slice::from_ref(&wv))?;
+    let d =
+        one_row(c, "SELECT d_tax, d_next_o_id FROM district WHERE d_w_id = ? AND d_id = ?", &[wv.clone(), dv.clone()])?;
+    let ov = Value::Int(int(&d[1]));
     c.exec(
-        "INSERT INTO orders VALUES (?, ?, ?, ?)",
-        &[Value::Int(ok), Value::Int(ck), Value::Int(now), Value::Int(lines.len() as i64)],
+        "UPDATE district SET d_next_o_id = d_next_o_id + 1 WHERE d_w_id = ? AND d_id = ?",
+        &[wv.clone(), dv.clone()],
     )?;
-    c.exec("INSERT INTO new_order VALUES (?)", &[Value::Int(ok)])?;
+    one_row(
+        c,
+        "SELECT c_discount, c_last, c_credit FROM customer WHERE c_w_id = ? AND c_d_id = ? AND c_id = ?",
+        &[wv.clone(), dv.clone(), cv.clone()],
+    )?;
+    c.exec(
+        "INSERT INTO orders VALUES (?, ?, ?, ?, ?, ?)",
+        &[wv.clone(), dv.clone(), ov.clone(), cv, Value::Int(now), Value::Int(lines.len() as i64)],
+    )?;
+    c.exec("INSERT INTO new_order VALUES (?, ?, ?)", &[wv.clone(), dv.clone(), ov.clone()])?;
     for (n, (item, qty)) in lines.into_iter().enumerate() {
-        let price = int(&one_row(c, "SELECT i_price, i_name FROM item WHERE i_id = ?", &[Value::Int(item)])?[0]);
-        let sk = w * TPCC_ITEMS + item;
-        let q = int(&one_row(c, "SELECT s_quantity FROM stock WHERE s_key = ?", &[Value::Int(sk)])?[0]);
+        let iv = Value::Int(item);
+        let price = int(&one_row(c, "SELECT i_price, i_name FROM item WHERE i_id = ?", std::slice::from_ref(&iv))?[0]);
+        let q = int(&one_row(
+            c,
+            "SELECT s_quantity FROM stock WHERE s_w_id = ? AND s_i_id = ?",
+            &[wv.clone(), iv.clone()],
+        )?[0]);
         let left = if q - qty >= 10 { q - qty } else { q - qty + 91 };
         c.exec(
-            "UPDATE stock SET s_quantity = ?, s_ytd = s_ytd + ?, s_order_cnt = s_order_cnt + 1 WHERE s_key = ?",
-            &[Value::Int(left), Value::Int(qty), Value::Int(sk)],
+            "UPDATE stock SET s_quantity = ?, s_ytd = s_ytd + ?, s_order_cnt = s_order_cnt + 1 \
+             WHERE s_w_id = ? AND s_i_id = ?",
+            &[Value::Int(left), Value::Int(qty), wv.clone(), iv.clone()],
         )?;
         c.exec(
-            "INSERT INTO order_line VALUES (?, ?, ?, ?)",
-            &[Value::Int(ok * 16 + n as i64), Value::Int(item), Value::Int(qty), Value::Int(qty * price)],
+            "INSERT INTO order_line VALUES (?, ?, ?, ?, ?, ?, ?)",
+            &[wv.clone(), dv.clone(), ov.clone(), Value::Int(n as i64), iv, Value::Int(qty), Value::Int(qty * price)],
         )?;
     }
     Ok(())
 }
 
 fn payment(c: &mut dyn Conn, w: i64, rng: &mut Rng, h_key: i64) -> Res<()> {
-    let dk = w * 10 + rng.range(0, 9);
-    let ck = dk * TPCC_CUSTOMERS + rng.range(0, TPCC_CUSTOMERS - 1);
+    let (wv, dv) = (Value::Int(w), Value::Int(rng.range(0, 9)));
     let amount = Value::Int(rng.range(100, 500_000));
-    c.exec("UPDATE warehouse SET w_ytd = w_ytd + ? WHERE w_id = ?", &[amount.clone(), Value::Int(w)])?;
-    c.exec("UPDATE district SET d_ytd = d_ytd + ? WHERE d_key = ?", &[amount.clone(), Value::Int(dk)])?;
+    c.exec("UPDATE warehouse SET w_ytd = w_ytd + ? WHERE w_id = ?", &[amount.clone(), wv.clone()])?;
+    c.exec(
+        "UPDATE district SET d_ytd = d_ytd + ? WHERE d_w_id = ? AND d_id = ?",
+        &[amount.clone(), wv.clone(), dv.clone()],
+    )?;
+    let cv = if rng.below(100) < 60 {
+        let name = last_name(rng.range(0, TPCC_NAMES - 1));
+        let ids = c.rows(
+            "SELECT c_id FROM customer WHERE c_w_id = ? AND c_d_id = ? AND c_last = ? ORDER BY c_id",
+            &[wv.clone(), dv.clone(), name],
+        )?;
+        let mid =
+            ids.get(ids.len().saturating_sub(1) / 2).ok_or_else(|| Fail::Other("no customer of that name".into()))?;
+        Value::Int(int(&mid[0]))
+    } else {
+        Value::Int(rng.range(0, TPCC_CUSTOMERS - 1))
+    };
     c.exec(
         "UPDATE customer SET c_balance = c_balance - ?, c_ytd_payment = c_ytd_payment + ?, \
-         c_payment_cnt = c_payment_cnt + 1 WHERE c_key = ?",
-        &[amount.clone(), amount.clone(), Value::Int(ck)],
+         c_payment_cnt = c_payment_cnt + 1 WHERE c_w_id = ? AND c_d_id = ? AND c_id = ?",
+        &[amount.clone(), amount.clone(), wv.clone(), dv.clone(), cv.clone()],
     )?;
-    c.exec("INSERT INTO history VALUES (?, ?, ?)", &[Value::Int(h_key), Value::Int(ck), amount])?;
+    c.exec("INSERT INTO history VALUES (?, ?, ?, ?, ?)", &[Value::Int(h_key), wv, dv, cv, amount])?;
     Ok(())
 }
 
