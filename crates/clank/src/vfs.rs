@@ -201,6 +201,9 @@ struct SimFile {
     durable: Vec<u8>,
     /// Writes since the last sync, in order.
     unsynced: Vec<(u64, Vec<u8>)>,
+    /// A truncation since the last sync, so `sync` copies `data` whole
+    /// instead of applying `unsynced` to `durable`.
+    truncated: bool,
 }
 
 #[derive(Default)]
@@ -317,7 +320,10 @@ impl SimVfs {
                 }
             }
             out.durable_names.insert(name.clone());
-            out.files.insert(name.clone(), SimFile { data: data.clone(), durable: data, unsynced: vec![] });
+            out.files.insert(
+                name.clone(),
+                SimFile { data: data.clone(), durable: data, unsynced: vec![], truncated: false },
+            );
         }
         let mut dead: Vec<&String> = st.graveyard.keys().collect();
         dead.sort();
@@ -327,7 +333,7 @@ impl SimVfs {
                 out.durable_names.insert(name.clone());
                 out.files.insert(
                     name.clone(),
-                    SimFile { data: f.durable.clone(), durable: f.durable.clone(), unsynced: vec![] },
+                    SimFile { data: f.durable.clone(), durable: f.durable.clone(), unsynced: vec![], truncated: false },
                 );
             }
         }
@@ -361,8 +367,17 @@ impl VFile for SimHandle {
         let mut st = self.st.lock().unwrap();
         st.tick()?;
         let f = st.files.get_mut(&self.name).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-        f.durable = f.data.clone();
+        // Apply the writes since the last sync, so that a sync costs what
+        // was written, not the size of the file.
+        if f.truncated {
+            f.durable.clone_from(&f.data);
+        } else {
+            for (off, w) in &f.unsynced {
+                write_into(&mut f.durable, *off, w);
+            }
+        }
         f.unsynced.clear();
+        f.truncated = false;
         Ok(())
     }
 
@@ -394,9 +409,8 @@ impl Vfs for SimVfs {
             f.durable.clear();
         }
         f.unsynced.clear();
-        if durable_named {
-            // Old contents remain durable until the next sync of this file.
-        }
+        // Old contents remain durable until the next sync of this file.
+        f.truncated = durable_named;
         Ok(Arc::new(SimHandle { st: self.st.clone(), name: name.to_string() }))
     }
 
