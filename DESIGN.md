@@ -740,10 +740,9 @@ Not under a budget yet (BACKLOG.md, Later):
   (overflow, division by zero, a type error) or when it does not handle the
   operands (`||`, a comparison of booleans, a literal operand of AND or
   OR, an expression deeper than `VEC_DEPTH`). Then that batch and the rest
-  of the scan run on the
-  verified per-row path, so the vector proof covers only batches without
-  an error, and the first error in row order, LIMIT and short-circuit stay
-  exact. AND and OR evaluate their right side only on the lanes that their
+  of the scan run on the verified per-row path, so the vector proof covers
+  only batches without an error, and the first error in row order, LIMIT
+  and short-circuit stay exact. AND and OR evaluate their right side only on the lanes that their
   left side leaves open, so a guard like `x <> 0 AND y / x > 1` stays on
   the vector path. `select` keeps a mask per batch and projects each kept
   row as before. Aggregation folds each kept lane into its group through a
