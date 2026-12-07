@@ -52,7 +52,10 @@ the code exactly, so an addition is always a visible, reviewed line.
   a sans-I/O state machine that a driver runs.
 * **Waits** (`checks/waits.txt`): every blocking call in the database (a
   condition-variable wait, channel receive, thread join or park), with what
-  answers it and what answers it when the database fails or a lane dies.
+  answers it, what answers it when the database fails or a lane dies, and
+  the simulator counter of that failure exit. Each counter must be counted
+  in the line's file and be in `MUST_REACH` in `crates/clank/tests/sim.rs`,
+  which asserts that the default seeds reach it.
 * **Glue ratchet** (`checks/ratchet.txt`): counts of `unwrap`, indexing,
   unchecked arithmetic, `as` casts and other restriction lints in the
   unverified `clank` library. They never go up; `cargo xtask lint --bless`

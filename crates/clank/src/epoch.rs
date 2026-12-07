@@ -16,7 +16,7 @@ use crate::commit::{Ack, CommitJob, Ddl};
 use crate::error::Error;
 use crate::state::{apply_parts, DbState};
 use clank_spec::KeyOp;
-use clank_txn::{coalesce_checked, validate_batch, History};
+use clank_txn::{coalesce_checked, validate_batch, CommitRequest, History};
 use clank_wal::{encode_parts, parts_valid, LogOp, RecordPart};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -73,6 +73,12 @@ impl EpochBuilder {
     /// The epoch of the head state: the newest decided epoch.
     pub fn head_epoch(&self) -> u64 {
         self.head.epoch
+    }
+
+    /// Whether `req` conflicts with the history alone (as a batch of one).
+    pub fn conflicts_alone(&self, req: &CommitRequest) -> bool {
+        let (decided, _) = validate_batch(&self.history, std::slice::from_ref(req));
+        decided.first() != Some(&true)
     }
 
     /// Decide a batch, build its epoch record and advance the head state.

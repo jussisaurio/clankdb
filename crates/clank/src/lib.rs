@@ -25,6 +25,7 @@ pub mod epoch;
 pub mod error;
 pub mod mem;
 pub mod pages;
+pub mod sim;
 pub mod sql;
 pub mod state;
 pub mod txn;
@@ -227,6 +228,19 @@ pub struct Connection {
     cache: HashMap<String, Vec<sql::Prepared>>,
 }
 
+/// A commit sent by [`Connection::commit_pending`].
+pub struct PendingCommit {
+    inner: Arc<Inner>,
+    p: commit::Pending,
+}
+
+impl PendingCommit {
+    /// Wait for the commit's outcome: `Ok` once it is durable.
+    pub fn outcome(self) -> Result<()> {
+        self.inner.pipe.outcome(self.p).map(|_| ())
+    }
+}
+
 /// A connection's state apart from its statement cache.
 struct Session {
     inner: Arc<Inner>,
@@ -276,6 +290,19 @@ impl Connection {
         self.sess.txn.is_some()
     }
 
+    /// Commit the open transaction without waiting for it: the transaction
+    /// is sent to the commit lane, and the connection can begin the next
+    /// one. The handle waits for the outcome, which is what `COMMIT` would
+    /// return. Commits sent this way can be decided in one batch. A
+    /// conflict reported through the handle does not make this connection
+    /// wait for newer snapshots, as one reported by `COMMIT` does.
+    pub fn commit_pending(&mut self) -> Result<PendingCommit> {
+        let t = self.sess.txn.take().ok_or_else(|| Error::Txn("no transaction is active".into()))?;
+        let inner = self.sess.inner.clone();
+        let p = inner.pipe.send(t, &inner.tx);
+        Ok(PendingCommit { inner, p })
+    }
+
     /// The number of SELECT plans this connection has built. A run that
     /// reuses a cached plan does not build one.
     pub fn plans_built(&self) -> u64 {
@@ -314,7 +341,8 @@ impl Session {
     }
 
     fn commit(&mut self, t: Txn) -> Result<u64> {
-        let r = self.inner.pipe.commit(t, &self.inner.tx);
+        let pipe = &self.inner.pipe;
+        let r = pipe.outcome(pipe.send(t, &self.inner.tx));
         if let Err(Error::Conflict) = &r {
             self.min_epoch = self.inner.pipe.validated();
         }

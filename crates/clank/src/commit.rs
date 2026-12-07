@@ -19,13 +19,16 @@
 //! on a condition variable while its lane is idle; or, with
 //! [`crate::Options::sim`], no threads at all: a caller that would block
 //! steps a lane chosen by a seeded random generator until it can go on.
-//! Nothing reads a clock.
+//! Nothing reads a clock. The simulator takes the commit lane's decision
+//! and its submission as two steps, so that other lanes run in between; it
+//! catches a lane's panic as the thread driver's guard does; and it counts
+//! the branches that the simulation test must reach ([`crate::sim`]).
 #![expect(clippy::disallowed_methods, clippy::disallowed_types, reason = "driver: listed in checks/effects.txt")]
 use crate::durability::{checkpoint_image, Files, Recovered};
 use crate::epoch::{Built, EpochBuilder};
 use crate::error::{Error, Result};
 use crate::state::DbState;
-use crate::txn::{self, Txn};
+use crate::txn::Txn;
 use crate::vfs::SimRng;
 use arc_swap::ArcSwap;
 use clank_durable::engine::{Engine, KCmd, KFail, LCmd};
@@ -34,6 +37,7 @@ use clank_durable::{FileId, Io};
 use clank_spec::{KeyOp, TableDef};
 use clank_txn::CommitRequest;
 use std::collections::{BTreeMap, VecDeque};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -59,13 +63,15 @@ pub enum CMsg {
     Shutdown,
 }
 
+/// A commit on its way: its outcome, or the receiver it comes on.
+pub enum Pending {
+    Done(Result<u64>),
+    Sent(Receiver<Result<u64>>),
+}
+
 /// A panic elsewhere does not stop the pipeline from reporting.
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn wait<'a, T>(cv: &Condvar, g: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
-    cv.wait(g).unwrap_or_else(PoisonError::into_inner)
 }
 
 fn reply_all(acks: Vec<Ack>, e: &Error) {
@@ -130,15 +136,6 @@ impl EpochSignal {
         let _g = lock(&self.published);
         self.cv.notify_all();
     }
-
-    /// Block until `epoch` is published or the pipeline is poisoned (a
-    /// poisoned pipeline never publishes again).
-    fn wait(&self, epoch: u64, poison: &Poison) {
-        let mut g = lock(&self.published);
-        while *g < epoch && !poison.is_set() {
-            g = wait(&self.cv, g);
-        }
-    }
 }
 
 pub struct Tunables {
@@ -188,15 +185,30 @@ struct Sim {
     rng: SimRng,
     jobs: VecDeque<CommitJob>,
     builder: EpochBuilder,
+    /// A batch the commit lane has decided and not yet submitted.
+    built: Option<Built>,
     log: LogLane,
     ck: CkLane,
+    /// Lanes that panicked. They never step again.
+    dead: Vec<LaneId>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum LaneId {
     Commit,
     Log,
     Ckpt,
+}
+
+impl LaneId {
+    /// The lane's thread name, and the counter of its panics.
+    fn names(self) -> (&'static str, &'static str) {
+        match self {
+            LaneId::Commit => ("clank-commit", "panic.commit"),
+            LaneId::Log => ("clank-log", "panic.log"),
+            LaneId::Ckpt => ("clank-ckpt", "panic.ckpt"),
+        }
+    }
 }
 
 /// The running pipeline.
@@ -245,7 +257,7 @@ pub fn start(rec: Recovered, tun: Tunables, sim: Option<u64>) -> Result<Started>
         sim: None,
     };
     if let Some(seed) = sim {
-        let s = Sim { rng: SimRng::new(seed), jobs: VecDeque::new(), builder, log, ck };
+        let s = Sim { rng: SimRng::new(seed), jobs: VecDeque::new(), builder, built: None, log, ck, dead: Vec::new() };
         pipe.sim = Some(Mutex::new(s));
         return Ok(Started { pipe: Arc::new(pipe), tx, threads: Vec::new() });
     }
@@ -256,9 +268,9 @@ pub fn start(rec: Recovered, tun: Tunables, sim: Option<u64>) -> Result<Started>
         std::thread::Builder::new().name(name.into()).spawn(move || LaneGuard(&p).run(f)).map_err(Error::from)
     };
     let threads = vec![
-        spawn("clank-commit", Box::new(move |p| p.commit_loop(rx, builder)))?,
-        spawn("clank-log", Box::new(move |p| p.log_loop(log)))?,
-        spawn("clank-ckpt", Box::new(move |p| p.ck_loop(ck)))?,
+        spawn(LaneId::Commit.names().0, Box::new(move |p| p.commit_loop(rx, builder)))?,
+        spawn(LaneId::Log.names().0, Box::new(move |p| p.log_loop(log)))?,
+        spawn(LaneId::Ckpt.names().0, Box::new(move |p| p.ck_loop(ck)))?,
     ];
     Ok(Started { pipe, tx, threads })
 }
@@ -278,12 +290,7 @@ impl Drop for LaneGuard<'_> {
     fn drop(&mut self) {
         if std::thread::panicking() {
             let name = std::thread::current().name().unwrap_or("a lane").to_owned();
-            {
-                let mut g = lock(&self.0.sh);
-                let _ = g.eng.poison();
-                self.0.fail(&mut g, Error::Io(format!("internal: {name} panicked")));
-            }
-            self.0.close();
+            self.0.lane_died(&name);
         }
     }
 }
@@ -309,43 +316,94 @@ impl Pipeline {
         lock(&self.sh).eng.log_bytes()
     }
 
-    /// Commit a transaction; returns once it is durable (or failed).
-    pub fn commit(&self, t: Txn, tx: &Sender<CMsg>) -> Result<u64> {
-        let Some(sim) = &self.sim else { return txn::commit(t, tx) };
+    /// Send a transaction to the commit lane. A read-only transaction
+    /// commits at its snapshot without it.
+    pub fn send(&self, t: Txn, tx: &Sender<CMsg>) -> Pending {
         let epoch = t.snap.epoch;
+        if t.is_read_only() {
+            return Pending::Done(Ok(epoch));
+        }
         let (rtx, rrx) = std::sync::mpsc::sync_channel(1);
-        let Some(job) = t.into_job(rtx) else { return Ok(epoch) };
+        let Some(job) = t.into_job(rtx) else { return Pending::Done(Ok(epoch)) };
+        let sent = match &self.sim {
+            None => tx.send(CMsg::Commit(job)).is_ok(),
+            Some(sim) => {
+                let mut s = lock(sim);
+                let alive = !s.dead.contains(&LaneId::Commit);
+                if alive {
+                    s.jobs.push_back(job);
+                }
+                alive
+            },
+        };
+        if sent {
+            Pending::Sent(rrx)
+        } else {
+            // The commit lane is gone (it panicked).
+            self.count("commit.closed");
+            Pending::Done(Err(Error::Closed))
+        }
+    }
+
+    /// Wait for a sent commit's outcome: its epoch once it is durable, or
+    /// why it failed.
+    pub fn outcome(&self, p: Pending) -> Result<u64> {
+        let rrx = match p {
+            Pending::Done(r) => return r,
+            Pending::Sent(rrx) => rrx,
+        };
+        let Some(sim) = &self.sim else {
+            // A dropped sender: the lane that held the reply is gone.
+            return rrx.recv().unwrap_or_else(|_| Err(self.closed()));
+        };
         let mut s = lock(sim);
-        s.jobs.push_back(job);
-        self.pump(&mut s, |_| match rrx.try_recv() {
+        self.pump(&mut s, |_, _| match rrx.try_recv() {
             Ok(r) => Some(r),
             Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(Err(Error::Closed)),
+            Err(TryRecvError::Disconnected) => Some(Err(self.closed())),
         })?
     }
 
     /// Wait until `epoch` is published or the database is poisoned.
     pub fn wait_published(&self, epoch: u64) {
-        match &self.sim {
-            None => self.signal.wait(epoch, &self.poison),
-            Some(sim) => {
-                let mut s = lock(sim);
-                if let Err(e) =
-                    self.pump(&mut s, |_| (self.state.load().epoch >= epoch || self.poison.is_set()).then_some(()))
-                {
-                    // A stall: the next statement reports it.
-                    let mut g = lock(&self.sh);
-                    let _ = g.eng.poison();
-                    self.fail(&mut g, e);
-                }
-            },
+        let Some(sim) = &self.sim else {
+            let mut g = lock(&self.signal.published);
+            while !self.published_exit(*g, epoch) {
+                g = self.signal.cv.wait(g).unwrap_or_else(PoisonError::into_inner);
+            }
+            return;
+        };
+        let mut s = lock(sim);
+        let r = self.pump(&mut s, |_, _| self.published_exit(*lock(&self.signal.published), epoch).then_some(()));
+        if let Err(e) = r {
+            // A stall: the next statement reports it.
+            let mut g = lock(&self.sh);
+            let _ = g.eng.poison();
+            self.fail(&mut g, e);
         }
+    }
+
+    /// Whether a wait for `epoch` to be published ends, given the published
+    /// epoch: it is published, or the pipeline is poisoned (a poisoned
+    /// pipeline never publishes again).
+    fn published_exit(&self, published: u64, epoch: u64) -> bool {
+        if published >= epoch {
+            return true;
+        }
+        let failed = self.poison.is_set();
+        if failed {
+            self.count("wait.published");
+        }
+        failed
     }
 
     /// Write a checkpoint now (a new run of the checkpoint lane) and
     /// garbage-collect old log generations.
     pub fn checkpoint(&self) -> Result<()> {
-        self.poison.check()?;
+        if let Err(e) = self.poison.check() {
+            self.count("ckpt.poisoned");
+            return Err(e);
+        }
         let n = {
             let mut g = lock(&self.sh);
             let n = g.eng.request();
@@ -354,23 +412,18 @@ impl Pipeline {
             n
         };
         self.ck_cv.notify_one();
-        let take = |g: &mut Shared| g.waiting.get(&n).and_then(|w| w.result.clone());
         let r = match &self.sim {
             Some(sim) => {
                 let mut s = lock(sim);
-                self.pump(&mut s, take).and_then(|r| r)
+                self.pump(&mut s, |g, _| self.checkpoint_exit(g, n)).and_then(|r| r)
             },
             None => {
                 let mut g = lock(&self.sh);
                 loop {
-                    if let Some(r) = take(&mut g) {
+                    if let Some(r) = self.checkpoint_exit(&g, n) {
                         break r;
                     }
-                    // The run may never end if its lane is gone.
-                    if let Err(e) = self.poison.check() {
-                        break Err(e);
-                    }
-                    g = wait(&self.done_cv, g);
+                    g = self.done_cv.wait(g).unwrap_or_else(PoisonError::into_inner);
                 }
             },
         };
@@ -384,22 +437,60 @@ impl Pipeline {
         r
     }
 
+    /// How a wait for checkpoint run `n` ends: with the run's result, or
+    /// with the poison error, as the run may never end if its lane is gone.
+    fn checkpoint_exit(&self, g: &Shared, n: u64) -> Option<Result<()>> {
+        if let Some(r) = g.waiting.get(&n).and_then(|w| w.result.clone()) {
+            return Some(r);
+        }
+        let e = self.poison.check().err()?;
+        self.count("wait.checkpoint");
+        Some(Err(e))
+    }
+
     /// Stop: no new checkpoint runs; the lanes finish what is queued and
     /// end.
     pub fn shutdown(&self, tx: &Sender<CMsg>, threads: Vec<JoinHandle<()>>) {
-        match &self.sim {
-            None => {
-                let _ = tx.send(CMsg::Shutdown);
-                for h in threads {
-                    let _ = h.join();
-                }
-            },
-            Some(sim) => {
-                self.close();
-                let mut s = lock(sim);
-                let _ = self.pump(&mut s, |g| (g.eng.log_idle() && !g.eng.ck_busy()).then_some(()));
-            },
+        let Some(sim) = &self.sim else {
+            let _ = tx.send(CMsg::Shutdown);
+            for h in threads {
+                let _ = h.join();
+            }
+            return;
+        };
+        use LaneId::{Ckpt, Commit, Log};
+        let mut s = lock(sim);
+        // As the commit lane does on `Shutdown`: decide what is queued, then
+        // close. A stall is counted as internal; shutdown goes on.
+        let _ = self
+            .pump(&mut s, |_, s| (s.dead.contains(&Commit) || (s.jobs.is_empty() && s.built.is_none())).then_some(()));
+        self.close();
+        let over = |g: &Shared, s: &Sim| {
+            (s.dead.contains(&Log) || self.log_over(g)) && (s.dead.contains(&Ckpt) || self.ck_over(g))
+        };
+        if self.pump(&mut s, |g, s| over(g, s).then_some(())).is_ok() {
+            if !s.dead.contains(&Log) {
+                self.ended("wait.log_lane");
+            }
+            if !s.dead.contains(&Ckpt) {
+                self.ended("wait.ck_lane");
+            }
         }
+        if !s.dead.is_empty() {
+            // A dead lane is not waited for.
+            self.count("wait.shutdown");
+        }
+    }
+
+    /// The log lane ends: closing, and nothing left to write (a failed
+    /// engine has nothing left).
+    fn log_over(&self, g: &Shared) -> bool {
+        g.closing && g.eng.log_idle()
+    }
+
+    /// The checkpoint lane ends: closing, and no run in progress.
+    fn ck_over(&self, g: &Shared) -> bool {
+        g.closing && !g.eng.ck_busy()
     }
 
     fn close(&self) {
@@ -416,10 +507,49 @@ impl Pipeline {
         self.poison.check().err().unwrap_or_else(|| Error::Io("the database has failed".into()))
     }
 
+    /// Count `what` in the simulator ([`crate::sim`]).
+    fn count(&self, what: &'static str) {
+        if self.sim.is_some() {
+            crate::sim::count(what);
+        }
+    }
+
+    /// A bug: an error the simulation test must never see.
+    fn internal(&self, what: &'static str, msg: String) -> Error {
+        self.count(what);
+        Error::Io(format!("internal: {msg}"))
+    }
+
+    /// A lane ended: count `what` if it ended after a failure.
+    fn ended(&self, what: &'static str) {
+        if self.poison.is_set() {
+            self.count(what);
+        }
+    }
+
+    /// A commit's reply was dropped: the commit lane is gone.
+    fn closed(&self) -> Error {
+        self.count("wait.commit.closed");
+        Error::Closed
+    }
+
+    /// A lane panicked (a bug, or a panicking `Vfs`): poison the pipeline
+    /// and close it, so that no client, checkpoint or shutdown waits for
+    /// the lane.
+    fn lane_died(&self, name: &str) {
+        {
+            let mut g = lock(&self.sh);
+            let _ = g.eng.poison();
+            self.fail(&mut g, Error::Io(format!("internal: {name} panicked")));
+        }
+        self.close();
+    }
+
     /// Poison the pipeline with `e` and fail every unacknowledged epoch.
     fn fail(&self, g: &mut Shared, e: Error) {
         self.poison.set(e.to_string());
         for (_, acks) in g.pending.drain(..) {
+            self.count("wait.commit.drained");
             reply_all(acks, &e);
         }
         self.signal.wake();
@@ -430,16 +560,43 @@ impl Pipeline {
 
     // ---------------------------------------------------------- lane steps
 
-    /// Commit lane: decide a batch and submit its epoch to the engine.
-    fn commit_batch(&self, b: &mut EpochBuilder, jobs: Vec<CommitJob>) {
+    /// Commit lane: decide a batch (validate it and apply its epoch).
+    /// `None`: nothing to submit.
+    fn decide(&self, b: &mut EpochBuilder, jobs: Vec<CommitJob>) -> Option<Built> {
         if jobs.is_empty() {
-            return;
+            return None;
         }
         if let Err(e) = self.poison.check() {
+            // After a failure, the lane answers each commit with the error.
+            self.count("wait.commit_lane");
             reply_all(jobs.into_iter().map(|j| j.reply).collect(), &e);
-            return;
+            return None;
         }
-        let Built { epoch, conflicts, failed, spent } = b.build(jobs);
+        let alone = self.alone_conflicts(b, &jobs);
+        let built = b.build(jobs);
+        if built.epoch.as_ref().is_some_and(|ep| ep.acks.len() >= 2) {
+            self.count("batch.multi");
+        }
+        if alone.is_some_and(|a| built.conflicts.len() > a) {
+            // A transaction conflicted with an earlier one in its batch.
+            self.count("batch.conflict");
+        }
+        Some(built)
+    }
+
+    /// In the simulator, for a batch of two or more: how many of its
+    /// transactions conflict with the history alone.
+    fn alone_conflicts(&self, b: &EpochBuilder, jobs: &[CommitJob]) -> Option<usize> {
+        if self.sim.is_none() || jobs.len() < 2 {
+            return None;
+        }
+        Some(jobs.iter().filter(|j| b.conflicts_alone(&j.req)).count())
+    }
+
+    /// Commit lane: submit a decided batch's epoch to the engine and send
+    /// the replies owed now.
+    fn submit(&self, b: &EpochBuilder, built: Built) {
+        let Built { epoch, conflicts, failed, spent } = built;
         {
             let mut g = lock(&self.sh);
             if let Some(ep) = epoch {
@@ -452,8 +609,11 @@ impl Pipeline {
                     // past an epoch that will never be published, so a
                     // reader waiting for it would hang: poison.
                     let e = match self.poison.check() {
-                        Err(e) => e,
-                        Ok(()) => Error::Io(format!("internal: the engine refused epoch {}", ep.epoch)),
+                        Err(e) => {
+                            self.count("commit.refused");
+                            e
+                        },
+                        Ok(()) => self.internal("internal.refused", format!("the engine refused epoch {}", ep.epoch)),
                     };
                     let _ = g.eng.poison();
                     self.fail(&mut g, e.clone());
@@ -467,8 +627,11 @@ impl Pipeline {
                 // not be able to run a statement before the poison is set.
                 let _ = g.eng.poison();
                 let why = match &e {
-                    Error::Io(_) => e.clone(),
-                    other => Error::Io(format!("internal: commit apply failed: {other}")),
+                    Error::Io(_) => {
+                        self.count("commit.failed");
+                        e.clone()
+                    },
+                    other => self.internal("internal.apply", format!("commit apply failed: {other}")),
                 };
                 self.fail(&mut g, why);
                 reply_all(acks, &e);
@@ -515,7 +678,8 @@ impl Pipeline {
                 },
                 None => {
                     let _ = g.eng.poison();
-                    self.fail(&mut g, Error::Io(format!("internal: published epoch {e} is not pending")));
+                    let err = self.internal("internal.publish", format!("published epoch {e} is not pending"));
+                    self.fail(&mut g, err);
                 },
             },
             LCmd::Ack(e) => {
@@ -538,9 +702,14 @@ impl Pipeline {
             },
             LCmd::Fail(why) => {
                 let e = match why {
-                    WFail::Io => lane.files.take_err(),
-                    WFail::Poisoned => self.stopped(),
-                    WFail::Protocol => Error::Io("internal: log writer protocol violation".into()),
+                    WFail::Io => {
+                        self.count("log.io");
+                        lane.files.take_err()
+                    },
+                    // Only `Engine::poison` returns `Poisoned`, and every
+                    // caller here discards it.
+                    WFail::Poisoned => self.internal("internal.log", "the log lane saw a poisoned engine".into()),
+                    WFail::Protocol => self.internal("internal.log", "log writer protocol violation".into()),
                 };
                 self.fail(&mut g, e);
             },
@@ -566,8 +735,8 @@ impl Pipeline {
             let cut = g.cut.take();
             drop(g);
             let img = match cut {
-                Some(s) if s.epoch == b => checkpoint_image(&s, id),
-                _ => Err(Error::Io("internal: no state at the checkpoint boundary".into())),
+                Some(s) if s.epoch == b => checkpoint_image(&s, id).inspect_err(|_| self.count("ckpt.image")),
+                _ => Err(self.internal("internal.cut", "no state at the checkpoint boundary".into())),
             };
             g = lock(&self.sh);
             c = match img {
@@ -587,9 +756,15 @@ impl Pipeline {
             KCmd::Done(n, _) => self.finish(&mut g, n, Ok(())),
             KCmd::Fail(n, why) => {
                 let e = match why {
-                    KFail::Io => lane.files.take_err(),
-                    KFail::Stopped => self.stopped(),
-                    KFail::Protocol => Error::Io("internal: checkpoint protocol violation".into()),
+                    KFail::Io => {
+                        self.count("ckpt.io");
+                        lane.files.take_err()
+                    },
+                    KFail::Stopped => {
+                        self.count("ckpt.stopped");
+                        self.stopped()
+                    },
+                    KFail::Protocol => self.internal("internal.ckpt", "checkpoint protocol violation".into()),
                 };
                 self.finish(&mut g, n, Err(e));
             },
@@ -608,6 +783,7 @@ impl Pipeline {
                 if let Err(e) = r {
                     // A failed checkpoint loses nothing: the manifest still
                     // names the previous checkpoint and logs.
+                    self.count("ckpt.unwaited");
                     eprintln!("clank: checkpoint failed: {e}");
                 }
             },
@@ -632,7 +808,9 @@ impl Pipeline {
                     next = rx.try_recv().ok();
                 }
             }
-            self.commit_batch(&mut b, jobs);
+            if let Some(built) = self.decide(&mut b, jobs) {
+                self.submit(&b, built);
+            }
         }
         self.close();
     }
@@ -643,10 +821,11 @@ impl Pipeline {
             let (g2, busy) = self.log_step(&mut lane, g);
             g = g2;
             if !busy {
-                if g.closing && g.eng.log_idle() {
+                if self.log_over(&g) {
+                    self.ended("wait.log_lane");
                     break;
                 }
-                g = wait(&self.log_cv, g);
+                g = self.log_cv.wait(g).unwrap_or_else(PoisonError::into_inner);
             }
         }
     }
@@ -657,10 +836,11 @@ impl Pipeline {
             let (g2, busy) = self.ck_step(&mut lane, g);
             g = g2;
             if !busy {
-                if g.closing && !g.eng.ck_busy() {
+                if self.ck_over(&g) {
+                    self.ended("wait.ck_lane");
                     break;
                 }
-                g = wait(&self.ck_cv, g);
+                g = self.ck_cv.wait(g).unwrap_or_else(PoisonError::into_inner);
             }
         }
     }
@@ -669,10 +849,10 @@ impl Pipeline {
 
     /// Step lanes chosen by the seed until `done` holds. A state where no
     /// lane can move and `done` does not hold is a liveness bug.
-    fn pump<T>(&self, s: &mut Sim, mut done: impl FnMut(&mut Shared) -> Option<T>) -> Result<T> {
+    fn pump<T>(&self, s: &mut Sim, mut done: impl FnMut(&Shared, &Sim) -> Option<T>) -> Result<T> {
         use LaneId::{Ckpt, Commit, Log};
         loop {
-            if let Some(t) = done(&mut lock(&self.sh)) {
+            if let Some(t) = done(&lock(&self.sh), s) {
                 return Ok(t);
             }
             let order = match s.rng.below(6) {
@@ -685,19 +865,51 @@ impl Pipeline {
             };
             let moved = order.into_iter().any(|l| self.sim_step(s, l));
             if !moved {
-                return Err(Error::Io("internal: simulation stalled".into()));
+                return Err(self.internal("internal.stall", "simulation stalled".into()));
             }
         }
     }
 
+    /// Step `lane`, unless it is dead. A panic kills the lane, as the
+    /// thread driver's guard does for a lane thread.
     fn sim_step(&self, s: &mut Sim, lane: LaneId) -> bool {
+        if s.dead.contains(&lane) {
+            return false;
+        }
+        let (name, panicked) = lane.names();
+        crate::sim::set_lane(Some(name));
+        let r = catch_unwind(AssertUnwindSafe(|| self.sim_lane(s, lane)));
+        crate::sim::set_lane(None);
+        match r {
+            Ok(moved) => moved,
+            Err(_) => {
+                self.count(panicked);
+                s.dead.push(lane);
+                if lane == LaneId::Commit {
+                    // Their replies are dropped: each caller gets `Closed`.
+                    s.jobs.clear();
+                    s.built = None;
+                }
+                self.lane_died(name);
+                true
+            },
+        }
+    }
+
+    fn sim_lane(&self, s: &mut Sim, lane: LaneId) -> bool {
         match lane {
             LaneId::Commit => {
+                if let Some(built) = s.built.take() {
+                    self.submit(&s.builder, built);
+                    return true;
+                }
                 let n = s.jobs.len().min(self.max_batch);
                 let jobs: Vec<CommitJob> = s.jobs.drain(..n).collect();
-                let moved = !jobs.is_empty();
-                self.commit_batch(&mut s.builder, jobs);
-                moved
+                if jobs.is_empty() {
+                    return false;
+                }
+                s.built = self.decide(&mut s.builder, jobs);
+                true
             },
             LaneId::Log => self.log_step(&mut s.log, lock(&self.sh)).1,
             LaneId::Ckpt => self.ck_step(&mut s.ck, lock(&self.sh)).1,

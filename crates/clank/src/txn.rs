@@ -7,7 +7,7 @@
 //! snapshot wrote into a range it read. That rule is exactly what the
 //! serializability theorem in `clank-txn` is proved for.
 use crate::catalog::Catalog;
-use crate::commit::{CMsg, CommitJob, Ddl};
+use crate::commit::{CommitJob, Ddl};
 use crate::error::{Error, Result};
 use crate::mem::{Budget, MemLimits};
 use crate::state::{DbState, Table};
@@ -16,7 +16,6 @@ use clank_store::{apply_checked, LeafSlice, Storage};
 use clank_txn::{CommitRequest, OpRuns};
 use std::alloc::Allocator;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 pub type Ops = BTreeMap<i64, Option<Vec<Value>>>;
@@ -221,24 +220,6 @@ pub fn merge_ranges(mut v: Vec<KeyRange>) -> Vec<KeyRange> {
         out.push(r);
     }
     out
-}
-
-/// Commit a transaction through the pipeline; blocks until durable.
-#[expect(clippy::disallowed_methods, reason = "driver: listed in checks/effects.txt")]
-pub fn commit(txn: Txn, tx: &Sender<CMsg>) -> Result<u64> {
-    let epoch = txn.snap.epoch;
-    if txn.is_read_only() {
-        // Read-only transactions commit trivially at their snapshot.
-        return Ok(epoch);
-    }
-    let (rtx, rrx) = std::sync::mpsc::sync_channel(1);
-    match txn.into_job(rtx) {
-        None => Ok(epoch),
-        Some(job) => {
-            tx.send(CMsg::Commit(job)).map_err(|_| Error::Closed)?;
-            rrx.recv().map_err(|_| Error::Closed)?
-        },
-    }
 }
 
 /// Row-id allocation for rows without an explicit key. Counters are shared

@@ -74,17 +74,16 @@ call | crates/clank/src/commit.rs | ck_step | clank_durable::engine::Engine::ck_
 call | crates/clank/src/commit.rs | ck_step | clank_durable::engine::Engine::ck_image | invariant Engine::inv
 call | crates/clank/src/commit.rs | ck_step | clank_durable::engine::Engine::ck_next | invariant Engine::inv
 call | crates/clank/src/commit.rs | close | clank_durable::engine::Engine::close | invariant Engine::inv
-call | crates/clank/src/commit.rs | commit_batch | clank_durable::engine::Engine::poison | invariant Engine::inv
-call | crates/clank/src/commit.rs | commit_batch | clank_durable::engine::Engine::poison | invariant Engine::inv
-call | crates/clank/src/commit.rs | commit_batch | clank_durable::engine::Engine::submit | invariant Engine::inv
-call | crates/clank/src/commit.rs | drop | clank_durable::engine::Engine::poison | invariant Engine::inv
-call | crates/clank/src/commit.rs | log_loop | clank_durable::engine::Engine::log_idle | invariant Engine::inv
+call | crates/clank/src/commit.rs | lane_died | clank_durable::engine::Engine::poison | invariant Engine::inv
+call | crates/clank/src/commit.rs | log_over | clank_durable::engine::Engine::log_idle | invariant Engine::inv
 call | crates/clank/src/commit.rs | log_step | clank_durable::engine::Engine::log_done | invariant Engine::inv
 call | crates/clank/src/commit.rs | log_step | clank_durable::engine::Engine::log_next | invariant Engine::inv
 call | crates/clank/src/commit.rs | log_step | clank_durable::engine::Engine::poison | invariant Engine::inv
 call | crates/clank/src/commit.rs | log_step | clank_durable::engine::Engine::recycle | invariant Engine::inv
-call | crates/clank/src/commit.rs | shutdown | clank_durable::engine::Engine::log_idle | invariant Engine::inv
 call | crates/clank/src/commit.rs | start | clank_durable::engine::Engine::new | ensures Recovery::finish (Database::open_info hands the writer and checkpointer that open_and_recover took from it to start, unchanged); test crash_recovery_matches_model
+call | crates/clank/src/commit.rs | submit | clank_durable::engine::Engine::poison | invariant Engine::inv
+call | crates/clank/src/commit.rs | submit | clank_durable::engine::Engine::poison | invariant Engine::inv
+call | crates/clank/src/commit.rs | submit | clank_durable::engine::Engine::submit | invariant Engine::inv
 call | crates/clank/src/commit.rs | wait_published | clank_durable::engine::Engine::poison | invariant Engine::inv
 call | crates/clank/src/durability.rs | checkpoint_image | clank_store::leaf::Leaf::key | ensures Storage::scan (each slice is wf, so its rows start..end lie in its leaf)
 call | crates/clank/src/durability.rs | checkpoint_image | clank_store::leaf::Leaf::row | ensures Storage::scan (each slice is wf, so its rows start..end lie in its leaf)
@@ -94,6 +93,7 @@ call | crates/clank/src/durability.rs | open_and_recover | clank_durable::recove
 call | crates/clank/src/durability.rs | open_and_recover | clank_durable::recovery::Recovery::step | invariant Recovery::inv
 call | crates/clank/src/epoch.rs | build | clank_txn::validate::History::push | invariant History::wf
 call | crates/clank/src/epoch.rs | build | clank_txn::validate::validate_batch | invariant History::wf
+call | crates/clank/src/epoch.rs | conflicts_alone | clank_txn::validate::validate_batch | invariant History::wf
 call | crates/clank/src/epoch.rs | prune | clank_txn::validate::History::prune | invariant History::wf
 call | crates/clank/src/pages.rs | drop | clank_store::pool::Pool::remove | invariant Pool::wf
 call | crates/clank/src/pages.rs | load | clank_store::pool::Pool::fill | invariant Pool::wf; design Trust ledger (the page cache bullet: the leaf is decoded from the bytes last written for the page, so the pool's view holds the page with those bytes)

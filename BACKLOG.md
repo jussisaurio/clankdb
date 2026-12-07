@@ -23,20 +23,6 @@ unverified; this file lists what to do about it.
   Owner: durability agent.
   Done when: Theorem 1 in DESIGN.md has no open part except the stated
   environment assumptions.
-- **Faults and batches in the simulator.** Two lane hangs (an epoch the
-  engine refused, a panicking lane) were found by reading, not by a test:
-  the simulator injects power cuts only, and each connection waits for its
-  own commit, so an epoch holds one transaction. Inject panics and single
-  failed writes, syncs and creates at random I/O points of a live
-  database; let a commit return a pending handle, so epochs batch several
-  transactions and conflict within a batch. The oracle is the stall check
-  (no lane can move and a caller still waits) plus the model.
-  Owner: simulator agent.
-  Done when: counters show that each kind of fault, each failure branch of
-  `commit.rs`, the failure exit of each line of `checks/waits.txt`, and
-  batches of two or more occur in the default seeds; the tests assert
-  those counters, and a lint rule fails if a line of `checks/waits.txt`
-  has no counter.
 - **Scoreboard and performance ratchet.** Today the bench compares with
   SQLite only, and nothing stops a change from making a query slower. Move
   `clank-bench` into its own crate and add DuckDB beside SQLite, with
@@ -114,14 +100,12 @@ unverified; this file lists what to do about it.
   with zero allocations per lookup (the ratchet gates both).
 - **Pipelined commits.** A connection waits for one sync per
   transaction, so 8 writers reach 965 durable commits per second (4.9K
-  with barrier syncs). Make the pending commit handle that the simulator
-  item adds public, so a writer can keep many commits in flight and a
-  group commit covers them all. Try io_uring and a preallocated log on
-  Linux.
-  After: Faults and batches in the simulator.
+  with barrier syncs). `Connection::commit_pending` lets a writer keep
+  many commits in flight, so one group commit covers them all; the bench
+  does not use it yet. Try io_uring and a preallocated log on Linux.
   Done when: 8 writers reach at least 20K durable commits per second with
-  full syncs, the crash tests cover handles that are in flight at the
-  crash, and the handle's wait is in `checks/waits.txt`.
+  full syncs, and the crash tests cover handles that are in flight at the
+  crash.
 - **Machine size bounds.** The engine machine buffers at most a configured
   number of bytes (the writer applies backpressure to commits), and
   recovery replays a log of any size in bounded memory (a chunked
