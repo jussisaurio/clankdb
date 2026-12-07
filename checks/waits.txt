@@ -1,0 +1,18 @@
+# Every blocking call in the database: a condition-variable wait, a
+# channel receive, a thread join, a park. Each line names what answers
+# the wait, and what answers it when the database fails or a lane thread
+# dies. `cargo xtask lint` fails unless this list matches the code
+# exactly, in both directions; `cargo xtask scan` prints what the code
+# has. The scan finds calls by name (`wait`, `recv`, `join()`, `park` and
+# variants), outside tests, `src/bin/` and xtask.
+#
+# file | function | call | answered by | on failure
+crates/clank/src/commit.rs | wait | wait() | the one condition-variable helper; each caller below waits in a loop on its own condition | each caller's loop re-checks its failure exit
+crates/clank/src/commit.rs | wait | wait() | EpochSignal::wait: the log lane's publish(e) | fail() poisons, then wake() notifies under the lock; the loop exits on poison
+crates/clank/src/commit.rs | wait_published | wait() | EpochSignal::wait (in the simulator, pump steps the lanes until e is published) | poison; in the simulator, a stall poisons
+crates/clank/src/commit.rs | checkpoint | wait() | the checkpoint lane's finish(n, ..) for run n | the loop exits on poison; fail() notifies done_cv; a dead lane poisons (LaneGuard)
+crates/clank/src/commit.rs | log_loop | wait() | a lane waiting for work: notified on submit, seal and close | ends when closing and idle; fail() notifies log_cv
+crates/clank/src/commit.rs | ck_loop | wait() | a lane waiting for work: notified on request, rotation, log size and close | ends when closing and not busy; fail() notifies ck_cv
+crates/clank/src/commit.rs | commit_loop | recv() | clients' commits; Shutdown from shutdown() | the channel closes when every sender is dropped
+crates/clank/src/commit.rs | shutdown | join() | lanes end after close(): the commit lane on Shutdown, the others when closing and idle | a panicking lane closes the pipeline (LaneGuard); a dead thread joins at once
+crates/clank/src/txn.rs | commit | recv() | the commit lane (conflict, failure) or the log lane (Ack) | fail() drains every pending reply; a dropped sender (a dead lane) ends the wait with Closed

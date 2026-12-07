@@ -52,8 +52,10 @@ unverified; this file lists what to do about it.
   transactions and conflict within a batch. The oracle is the stall check
   (no lane can move and a caller still waits) plus the model.
   Done when: counters show that each kind of fault, each failure branch of
-  `commit.rs` and batches of two or more occur in the default seeds, and
-  the tests assert those counters.
+  `commit.rs`, the failure exit of each line of `checks/waits.txt`, and
+  batches of two or more occur in the default seeds; the tests assert
+  those counters, and a lint rule fails if a line of `checks/waits.txt`
+  has no counter.
 - **Liveness of the engine.** Move the protocol bookkeeping of `commit.rs`
   (pending epoch states and replies, the published head, which checkpoint
   run serves a request) into `engine::Engine` as tickets. Prove that every
@@ -63,9 +65,10 @@ unverified; this file lists what to do about it.
   each call. With fair lanes, every caller is answered. The glue only
   delivers the answers the engine returns.
   After: End-to-end durability theorem (P6), which changes `engine.rs`.
-  Done when: the two lemmas are proven, and the trust ledger's liveness
-  entry lists only scheduling fairness, I/O calls that return, and the
-  wait loops in `commit.rs`.
+  Done when: the two lemmas are proven, each line of `checks/waits.txt`
+  names the ticket and lemma that answer it, and the trust ledger's
+  liveness entry lists only scheduling fairness, I/O calls that return,
+  and the wait loops in `commit.rs`.
 - **Machine size bounds.** The engine machine buffers at most a configured
   number of bytes (the writer applies backpressure to commits), and
   recovery replays a log of any size in bounded memory (a chunked

@@ -10,10 +10,28 @@
 //!   `assume_new`, `unsafe`, functions outside `verus!`, and public exec
 //!   functions inside `verus!` that return a value (or take `&mut`) but
 //!   state no `ensures`/`returns`;
-//! * every `allow`/`expect` lint attribute ([`Allow`]).
+//! * every `allow`/`expect` lint attribute ([`Allow`]);
+//! * in files scanned for waits, every blocking call ([`Wait`]): a call
+//!   named `wait`, `recv`, `park` or one of their variants, or `join()`
+//!   with no arguments (a thread join; a string join takes a separator).
 //!
-//! Items under `#[cfg(test)]` and files named `tests.rs` produce no markers.
+//! Items under `#[cfg(test)]` and files named `tests.rs` produce no markers
+//! and no waits.
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
+
+/// Calls that block until another thread acts.
+const BLOCKING: &[&str] = &[
+    "wait",
+    "wait_while",
+    "wait_timeout",
+    "wait_timeout_while",
+    "recv",
+    "recv_timeout",
+    "recv_deadline",
+    "join",
+    "park",
+    "park_timeout",
+];
 
 /// Verifier attributes that make Verus trust instead of check.
 const TRUSTED_ATTRS: &[&str] = &[
@@ -43,15 +61,26 @@ pub struct Allow {
     pub line: usize,
 }
 
+/// A blocking call: someone waits here for another thread.
+#[derive(Debug, Clone)]
+pub struct Wait {
+    /// The call, e.g. `recv()`.
+    pub call: String,
+    /// The function it is in.
+    pub item: String,
+    pub line: usize,
+}
+
 #[derive(Debug, Default)]
 pub struct FileScan {
     pub markers: Vec<Marker>,
     pub allows: Vec<Allow>,
+    pub waits: Vec<Wait>,
 }
 
-pub fn scan(src: &str, verified: bool, test_file: bool) -> Result<FileScan, String> {
+pub fn scan(src: &str, verified: bool, waits: bool, test_file: bool) -> Result<FileScan, String> {
     let ts: TokenStream = src.parse().map_err(|e| format!("lex error: {e:?}"))?;
-    let mut w = Walker { verified, out: FileScan::default() };
+    let mut w = Walker { verified, waits, out: FileScan::default() };
     w.level(&ts.into_iter().collect::<Vec<_>>(), &Ctx { in_verus: false, enclosing: None, test: test_file });
     Ok(w.out)
 }
@@ -66,6 +95,7 @@ struct Ctx {
 
 struct Walker {
     verified: bool,
+    waits: bool,
     out: FileScan,
 }
 
@@ -227,6 +257,14 @@ impl Walker {
                         "assume" | "admit" if ctx.in_verus && group(next, Delimiter::Parenthesis).is_some() => {
                             let item = ctx.enclosing.clone().unwrap_or_else(|| String::from("?"));
                             self.mark(ctx, test, &format!("{s}()"), &item, line(t));
+                        },
+                        name if self.waits && !test && BLOCKING.contains(&name) => {
+                            let call = group(next, Delimiter::Parenthesis)
+                                .filter(|g| !matches!(name, "join" | "park") || g.stream().is_empty());
+                            if call.is_some() {
+                                let item = ctx.enclosing.clone().unwrap_or_else(|| String::from("?"));
+                                self.out.waits.push(Wait { call: format!("{name}()"), item, line: line(t) });
+                            }
                         },
                         "assume_new" => {
                             let item = ctx.enclosing.clone().unwrap_or_else(|| String::from("?"));
@@ -404,7 +442,7 @@ mod tests {
     use super::*;
 
     fn kinds(src: &str) -> Vec<(String, String)> {
-        let s = scan(src, true, false).unwrap();
+        let s = scan(src, true, false, false).unwrap();
         s.markers.into_iter().map(|m| (m.kind, m.item)).collect()
     }
 
@@ -446,11 +484,33 @@ mod tests {
 
     #[test]
     fn allows_are_recorded_with_lints_sorted() {
-        let s = scan("#![allow(clippy::b, clippy::a, reason = \"x\")] #[expect(dead_code)] fn f() {}", false, false)
-            .unwrap();
+        let s =
+            scan("#![allow(clippy::b, clippy::a, reason = \"x\")] #[expect(dead_code)] fn f() {}", false, false, false)
+                .unwrap();
         assert_eq!(s.allows.len(), 2);
         assert!(s.allows[0].inner);
         assert_eq!(s.allows[0].lints, vec!["clippy::a", "clippy::b"]);
         assert_eq!(s.allows[1].lints, vec!["dead_code"]);
+    }
+
+    #[test]
+    fn finds_blocking_calls_not_string_joins() {
+        let src = r#"
+            fn a(rx: R, cv: C, g: G, h: H) {
+                let _ = rx.recv();
+                let g = cv.wait(g);
+                let _ = h.join();
+                let _ = v.join(", ");
+                let _ = rx.try_recv();
+                std::thread::park();
+            }
+            fn wait(cv: C) {}
+            #[cfg(test)]
+            mod tests { fn t(rx: R) { rx.recv(); } }
+        "#;
+        let s = scan(src, false, true, false).unwrap();
+        let got: Vec<(String, String)> = s.waits.into_iter().map(|w| (w.item, w.call)).collect();
+        let want = [("a", "recv()"), ("a", "wait()"), ("a", "join()"), ("a", "park()")];
+        assert_eq!(got, want.map(|(i, c)| (i.to_string(), c.to_string())));
     }
 }

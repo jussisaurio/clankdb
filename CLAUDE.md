@@ -12,8 +12,8 @@ top-level theorems, trust ledger) and `BACKLOG.md` (what to work on).
 * `cargo xtask test`: the release test suite. Deep runs:
   `CLANK_CRASH_SEEDS=2000 CLANK_DIFF_SEEDS=2000 cargo xtask test`.
 * `cargo xtask all`: lint, verify, test (the pre-push hook and CI).
-* `cargo xtask scan`: print the trust markers and lint suppressions in the
-  code, in the format of the lists in `checks/`.
+* `cargo xtask scan`: print the trust markers, lint suppressions and
+  blocking calls in the code, in the format of the lists in `checks/`.
 * Enable the hooks once per clone: `git config core.hooksPath .githooks`.
 
 Verus is found through `$VERUS_HOME`, or else `~/.local/verus/verus-*`.
@@ -33,6 +33,9 @@ the code exactly, so an addition is always a visible, reviewed line.
 * **Effects** (`checks/effects.txt`, `clippy.toml`): file system, `Vfs`
   I/O, threads, clocks and blocking channels only in driver files. Logic is
   a sans-I/O state machine that a driver runs.
+* **Waits** (`checks/waits.txt`): every blocking call in the database (a
+  condition-variable wait, channel receive, thread join or park), with what
+  answers it and what answers it when the database fails or a lane dies.
 * **Glue ratchet** (`checks/ratchet.txt`): counts of `unwrap`, indexing,
   unchecked arithmetic, `as` casts and other restriction lints in the
   unverified `clank` library. They never go up; `cargo xtask lint --bless`

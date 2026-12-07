@@ -828,11 +828,14 @@ every acknowledged epoch. This reduction is an argument, not a lemma over
   that the state kept at a rotation is the state at the boundary (checked
   at run time), and the explicit-request bookkeeping (which run serves a
   request);
-* liveness: no theorem says that a waiting caller is answered. The lanes
-  poison the database when the engine refuses an epoch and when a lane
-  thread panics (`LaneGuard`), and a checkpoint caller stops waiting on
-  poison (tests: `*_lane_panic_fails_the_database`); the simulator fails
-  on a stall, where no lane can move and a caller still waits;
+* liveness: no theorem says that a waiting caller is answered.
+  `checks/waits.txt` lists every blocking call with what answers it and
+  what answers it on failure (the lint keeps the list equal to the code).
+  The lanes poison the database when the engine refuses an epoch and when
+  a lane thread panics (`LaneGuard`), and a checkpoint caller stops
+  waiting on poison (tests: `*_lane_panic_fails_the_database`); the
+  simulator fails on a stall, where no lane can move and a caller still
+  waits;
 * the durability drivers: the `FileId` ↔ file name mapping, and that each
   `Io` command is executed as issued, takes effect once and atomically
   between the call that hands it out and the report of its result, one at

@@ -1,15 +1,16 @@
 //! `cargo xtask <command>`: the project's deterministic checks.
 //!
 //! * `lint [--bless]`: formatting; clippy with warnings as errors; the glue
-//!   lint ratchet; the trust allowlist; lint suppressions; effects; direct
-//!   dependencies; verified-item counts in DESIGN.md; BACKLOG.md structure.
+//!   lint ratchet; the trust allowlist; lint suppressions; effects; blocking
+//!   calls; direct dependencies; verified-item counts in DESIGN.md;
+//!   BACKLOG.md structure.
 //!   `--bless` writes lower ratchet counts back to `checks/ratchet.txt`.
 //! * `verify`: `cargo verus verify` in each verified crate; the counts must
 //!   equal `checks/verified.txt`.
 //! * `test`: `cargo test --release --workspace`.
 //! * `all`: lint, then verify, then test; stops at the first failing stage.
-//! * `scan`: print every trust marker and lint suppression the source scan
-//!   finds, in the format of `checks/trust.txt` and `checks/allows.txt`.
+//! * `scan`: print every trust marker, lint suppression and blocking call
+//!   the source scan finds, in the format of the lists in `checks/`.
 //!
 //! Every rule reads its data from `checks/`. A rule fails when the code and
 //! its list differ in either direction, so the lists are always exact.
@@ -68,6 +69,11 @@ fn main() -> ExitCode {
             }
             for ((f, l), lines) in &s.allows {
                 println!("allow: {f} | {l} |  (lines {lines:?})");
+            }
+            for ((f, i, c), lines) in &s.waits {
+                for l in lines {
+                    println!("wait: {f} | {i} | {c} |  |  (line {l})");
+                }
             }
             for (f, inner, l) in &s.effects {
                 println!("effect: {f}:{l}{}", if *inner { " (crate/module-wide)" } else { "" });
@@ -134,6 +140,8 @@ struct Found {
     allows: BTreeMap<(String, String), Vec<usize>>,
     /// (file, inner, line) of each effect permission
     effects: Vec<(String, bool, usize)>,
+    /// (file, function, call) -> lines
+    waits: BTreeMap<(String, String, String), Vec<usize>>,
 }
 
 struct Verified {
@@ -201,13 +209,18 @@ impl Cx {
             let src = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{rel}: {e}"));
             let in_verified = verified.iter().any(|v| rel.starts_with(&format!("{}/", v.dir)));
             let test_file = rel.ends_with("/tests.rs") || rel.contains("/tests/");
-            let scanned = match scan::scan(&src, in_verified, test_file) {
+            // The database's own waits; not the build tool's or a benchmark's.
+            let waits = !rel.starts_with("crates/xtask/") && !rel.contains("/src/bin/");
+            let scanned = match scan::scan(&src, in_verified, waits, test_file) {
                 Ok(s) => s,
                 Err(e) => {
                     self.fail(format!("{rel}: {e}"));
                     continue;
                 },
             };
+            for w in scanned.waits {
+                found.waits.entry((rel.clone(), w.item, w.call)).or_default().push(w.line);
+            }
             for m in scanned.markers {
                 found.markers.entry((rel.clone(), m.kind, m.item)).or_default().push(m.line);
             }
@@ -227,7 +240,7 @@ impl Cx {
 
     /// Trust markers, lint suppressions and effect permissions.
     fn sources(&mut self) {
-        let Found { markers, allows, effects } = self.collect();
+        let Found { markers, allows, effects, waits } = self.collect();
 
         // Trust allowlist: exact multiset match.
         let mut listed: BTreeMap<(String, String, String), usize> = BTreeMap::new();
@@ -252,6 +265,20 @@ impl Cx {
             }
         }
         self.compare_multiset("allow", "checks/allows.txt", &allows, &listed, |(f, l)| format!("{f} | {l}"));
+
+        // Blocking calls: exact multiset match, each with its owner.
+        let mut listed: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+        for (n, f) in read_list(&self.root, "waits.txt") {
+            match f.as_slice() {
+                [file, func, call, answer, failure] if !answer.is_empty() && !failure.is_empty() => {
+                    *listed.entry((file.clone(), func.clone(), call.clone())).or_default() += 1;
+                },
+                _ => self.fail(format!(
+                    "checks/waits.txt:{n}: expected `file | function | call | answered by | on failure`"
+                )),
+            }
+        }
+        self.compare_multiset("wait", "checks/waits.txt", &waits, &listed, |(f, i, c)| format!("{f} | {i} | {c}"));
 
         // Effects: permissions only in listed driver files, never crate-wide
         // in a library root.
