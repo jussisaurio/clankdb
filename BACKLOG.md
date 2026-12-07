@@ -30,6 +30,13 @@ unverified; this file lists what to do about it.
   Owner: durability agent.
   Done when: Theorem 1 in DESIGN.md has no open part except the stated
   environment assumptions.
+- **Bulk load.** Bulk load runs at about half of SQLite's speed. Profile
+  first; the likely fix is a fast path for append-only sorted runs in the
+  transaction buffer that encodes log records directly from the operations
+  and builds leaves in bulk.
+  Owner: bulk agent.
+  Done when: the bench's bulk load (one transaction) row is at least 1.0×,
+  and no other row is more than 5% slower.
 
 ## Next
 
@@ -49,12 +56,6 @@ unverified; this file lists what to do about it.
   After: End-to-end durability theorem (P6).
   Done when: both bounds are proven, and a test recovers a log larger than
   the bound.
-
-- **Bulk load.** A fast path for append-only sorted runs in the transaction
-  buffer: encode log records directly from the operations and build leaves
-  in bulk. Bulk load runs at about half of SQLite's speed. Profile first.
-  Done when: the bench's bulk load (one transaction) row is at least 1.0×,
-  and no other row is more than 5% slower.
 
 ## Later
 
