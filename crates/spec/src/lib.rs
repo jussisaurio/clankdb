@@ -18,6 +18,12 @@
 //!              storage core; not re-exported, its names are qualified)
 //!   plan     — the meaning of expressions, plans and queries (the new
 //!              query core; not re-exported)
+//!   bag      — sequences compared as multisets, and the operations that
+//!              keep them equal
+//!   rewrite  — the rewrites a planner may apply, each proven to keep the
+//!              meaning of a plan (`equiv`)
+//!   congr    — a rewrite below an aggregate or a join keeps the meaning of
+//!              the whole
 // Verified code is written in the Rust subset Verus accepts, in the shape its
 // proofs follow. Clippy's style rewrites (`matches!`, `if let` chains,
 // `RangeInclusive::contains`, `is_multiple_of`, slices for `&Vec` in
@@ -38,13 +44,16 @@
     clippy::needless_range_loop
 )]
 
+pub mod bag;
 pub mod catalog;
 pub mod column;
+pub mod congr;
 pub mod entries;
 pub mod keyenc;
 pub mod keys;
 pub mod mem;
 pub mod plan;
+pub mod rewrite;
 pub mod value;
 
 pub use catalog::*;
