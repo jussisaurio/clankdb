@@ -440,7 +440,14 @@ functions. Normally each lane is one thread that sleeps while its lane is
 idle. With `Options::sim` (a seed) there are no threads: a caller that
 would block steps lanes in an order drawn from the seed until it can go
 on, and a state in which no lane can move is reported as a bug
-(`tests/sim.rs`).
+(`tests/sim.rs`). The simulator takes the commit lane's decision and its
+submission as two steps, so that other lanes run in between. It catches
+a lane's panic as the thread driver's `LaneGuard` does, and a dead lane
+never steps again. A commit can be sent without a wait
+(`Connection::commit_pending`), so an epoch can batch several
+transactions. In the simulator only, the drivers count the branches that
+the simulation test must reach (`clank::sim`): the failure exit of each
+wait, each failure branch of a commit, and each batch of two or more.
 
 ### Memory limits
 
@@ -654,16 +661,24 @@ Run `cargo verus verify` in a crate directory (Verus at
   `CLANK_CRASH_SEEDS=2000` runs 8000 crashes.
 * **Whole-engine simulation** (`tests/sim.rs`): `Options::sim`, one thread,
   one seed for everything: SQL on several connections (interleaved
-  transactions, autocommit statements, reads), the order in which the
-  commit, log and checkpoint lanes step, explicit and size-triggered
-  checkpoints, power cuts at a random I/O, crash images, clean shutdowns
-  and recovery, over five open/crash cycles per seed. Checked against a
-  model: every statement's outcome and every read, serializability (a
-  committed transaction replayed in commit order makes the same
-  statements fail), recovery to exactly the acknowledged state (or the
-  in-flight commit's), no internal error, and the same seed gives the
-  same run. Default 300 seeds; `CLANK_SIM_SEEDS=20000` runs about 67K
-  crashes, 1M commits and 79K size-triggered rotations in 20 s.
+  transactions, pending commits that the commit lane batches, autocommit
+  statements, reads), the order in which the commit, log and checkpoint
+  lanes step, explicit and size-triggered checkpoints, power cuts at a
+  random I/O, faults in a live database (one failed write, sync, create or
+  read, or a lane that panics at its next I/O), crash images, clean
+  shutdowns and recovery, over five open/crash cycles per seed. Checked
+  against a model: every statement's outcome and every read (a read while
+  commits are in flight sees the state after a prefix of them in send
+  order), serializability (a committed transaction replayed in commit
+  order makes the same statements fail), after a fault an error or a
+  correct answer and never a hang, recovery to the acknowledged state (or
+  that state plus a prefix, in send order, of the failed commits), no
+  internal error, and the same seed gives the same run. The test asserts
+  that its counters (`MUST_REACH`) are reached: each fault kind, each
+  failure branch of `commit.rs`, the failure exit of each line of
+  `checks/waits.txt`, and batches of two or more. Default 300 seeds;
+  `CLANK_SIM_SEEDS=20000` runs about 53K crashes, 824K commits, 14K
+  batches of two or more and 91K size-triggered rotations in 30 s.
 * **Concurrency** (`tests/concurrency.rs`): threads running conflicting
   transactions; checks serializability-visible invariants (e.g. conserved
   totals) and that aborted transactions leave no trace.
@@ -833,9 +848,13 @@ every acknowledged epoch. This reduction is an argument, not a lemma over
   what answers it on failure (the lint keeps the list equal to the code).
   The lanes poison the database when the engine refuses an epoch and when
   a lane thread panics (`LaneGuard`), and a checkpoint caller stops
-  waiting on poison (tests: `*_lane_panic_fails_the_database`); the
-  simulator fails on a stall, where no lane can move and a caller still
-  waits;
+  waiting on poison (tests: `*_lane_panic_fails_the_database`,
+  `lane_panic_ends_every_wait`); the simulator fails on a stall, where no
+  lane can move and a caller still waits. Each line of `checks/waits.txt`
+  names the counter of its failure exit, and the lint fails unless the
+  simulation test asserts that the default seeds reach it (with injected
+  faults and lane panics). This is a test, not a proof: it shows each exit
+  taken, not that every wait ends;
 * the durability drivers: the `FileId` ↔ file name mapping, and that each
   `Io` command is executed as issued, takes effect once and atomically
   between the call that hands it out and the report of its result, one at

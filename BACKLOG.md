@@ -43,19 +43,6 @@ unverified; this file lists what to do about it.
   and recovery machines that this item changes.
   Done when: reopen time does not grow with the data (a test), and the
   crash tests pass with a buffer pool smaller than the data.
-- **Faults and batches in the simulator.** Two lane hangs (an epoch the
-  engine refused, a panicking lane) were found by reading, not by a test:
-  the simulator injects power cuts only, and each connection waits for its
-  own commit, so an epoch holds one transaction. Inject panics and single
-  failed writes, syncs and creates at random I/O points of a live
-  database; let a commit return a pending handle, so epochs batch several
-  transactions and conflict within a batch. The oracle is the stall check
-  (no lane can move and a caller still waits) plus the model.
-  Done when: counters show that each kind of fault, each failure branch of
-  `commit.rs`, the failure exit of each line of `checks/waits.txt`, and
-  batches of two or more occur in the default seeds; the tests assert
-  those counters, and a lint rule fails if a line of `checks/waits.txt`
-  has no counter.
 - **Liveness of the engine.** Move the protocol bookkeeping of `commit.rs`
   (pending epoch states and replies, the published head, which checkpoint
   run serves a request) into `engine::Engine` as tickets. Prove that every

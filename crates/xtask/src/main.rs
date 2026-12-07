@@ -2,8 +2,8 @@
 //!
 //! * `lint [--bless]`: formatting; clippy with warnings as errors; the glue
 //!   lint ratchet; the trust allowlist; lint suppressions; effects; blocking
-//!   calls; direct dependencies; verified-item counts in DESIGN.md;
-//!   BACKLOG.md structure.
+//!   calls and the simulator counters of their failure exits; direct
+//!   dependencies; verified-item counts in DESIGN.md; BACKLOG.md structure.
 //!   `--bless` writes lower ratchet counts back to `checks/ratchet.txt`.
 //! * `verify`: `cargo verus verify` in each verified crate; the counts must
 //!   equal `checks/verified.txt`.
@@ -16,6 +16,7 @@
 //! its list differ in either direction, so the lists are always exact.
 #![expect(clippy::disallowed_methods, reason = "build tool: runs commands and reads files")]
 
+mod counters;
 mod scan;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -72,7 +73,7 @@ fn main() -> ExitCode {
             }
             for ((f, i, c), lines) in &s.waits {
                 for l in lines {
-                    println!("wait: {f} | {i} | {c} |  |  (line {l})");
+                    println!("wait: {f} | {i} | {c} |  |  |  (line {l})");
                 }
             }
             for (f, inner, l) in &s.effects {
@@ -266,19 +267,24 @@ impl Cx {
         }
         self.compare_multiset("allow", "checks/allows.txt", &allows, &listed, |(f, l)| format!("{f} | {l}"));
 
-        // Blocking calls: exact multiset match, each with its owner.
+        // Blocking calls: exact multiset match, each with its owner and the
+        // counters of its failure exit.
         let mut listed: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+        let mut lines = Vec::new();
         for (n, f) in read_list(&self.root, "waits.txt") {
             match f.as_slice() {
-                [file, func, call, answer, failure] if !answer.is_empty() && !failure.is_empty() => {
+                [file, func, call, answer, failure, counters] if !answer.is_empty() && !failure.is_empty() => {
                     *listed.entry((file.clone(), func.clone(), call.clone())).or_default() += 1;
+                    let counters = counters.split(',').map(str::trim).filter(|c| !c.is_empty()).map(String::from);
+                    lines.push(counters::Line { n, file: file.clone(), counters: counters.collect() });
                 },
                 _ => self.fail(format!(
-                    "checks/waits.txt:{n}: expected `file | function | call | answered by | on failure`"
+                    "checks/waits.txt:{n}: expected `file | function | call | answered by | on failure | counters`"
                 )),
             }
         }
         self.compare_multiset("wait", "checks/waits.txt", &waits, &listed, |(f, i, c)| format!("{f} | {i} | {c}"));
+        self.wait_counters(&lines);
 
         // Effects: permissions only in listed driver files, never crate-wide
         // in a library root.
@@ -305,6 +311,29 @@ impl Cx {
             if !used.contains(d.as_str()) {
                 self.fail(format!("effects: checks/effects.txt lists {d}, which has no effect permission (remove it)"));
             }
+        }
+    }
+
+    /// Each wait's failure exit has a counter that the simulation test
+    /// asserts (see `counters`).
+    fn wait_counters(&mut self, lines: &[counters::Line]) {
+        let read = |f: &str| std::fs::read_to_string(self.root.join(f));
+        let must = match read(counters::TEST).map_err(|e| format!("{}: {e}", counters::TEST)) {
+            Ok(src) => counters::must_reach(&src),
+            Err(e) => Err(e),
+        };
+        let must = match must {
+            Ok(m) => m,
+            Err(e) => return self.fail(format!("wait counters: {e}")),
+        };
+        let mut sources = BTreeMap::new();
+        for l in lines {
+            if let Ok(src) = read(&l.file) {
+                sources.insert(l.file.clone(), src);
+            }
+        }
+        for e in counters::check(lines, &sources, &must) {
+            self.fail(format!("wait counters: {e}"));
         }
     }
 
