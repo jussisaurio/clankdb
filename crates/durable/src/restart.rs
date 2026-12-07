@@ -778,6 +778,26 @@ proof fn lemma_tinv(a: DiskM, t: Seq<Fact>)
     lemma_every_pop(t1, x, rq(a));
     lemma_every_pop(t1, x, tq(a));
     lemma_tinv(a, t1);
+    match x {
+        Fact::Done(io, r) => lemma_tinv_done(a, t1, io, r),
+        Fact::Replay(f, recs) => lemma_tinv_replay(a, t1, f, recs),
+        _ => lemma_tinv_other(a, t1, x),
+    }
+}
+
+/// `tinv` across a completion: a file recovery read stays as it was.
+proof fn lemma_tinv_done(a: DiskM, t1: Seq<Fact>, io: IoV, r: ResV)
+    requires
+        every(t1, rq(a)),
+        rec_ok(a, t1, Fact::Done(io, r)),
+        truthful(disk_of(a, t1), Fact::Done(io, r)),
+        tinv(a, t1),
+    ensures
+        tinv(a, t1.push(Fact::Done(io, r))),
+{
+    let x = Fact::Done(io, r);
+    let t = t1.push(x);
+    assert(t.drop_last() =~= t1);
     let d1 = disk_of(a, t1);
     let s1 = rs(t1);
     let d = disk_of(a, t);
@@ -786,89 +806,116 @@ proof fn lemma_tinv(a: DiskM, t: Seq<Fact>)
     let lo = sb.log_gen;
     let ck = FileId::Ckpt(sb.ckpt_id);
     assert(s == rs_step(s1, x));
-    match x {
-        Fact::Done(io, r) => {
-            assert(d == io_effect(d1, io, r));
-            assert(got(t) == got(t1));
-            let t2 = t1.drop_last();
-            assert(t2.push(Fact::Issue(io)) =~= t1);
-            lemma_every_pop(t2, Fact::Issue(io), rq(a));
-            assert(rec_ok(a, t2, Fact::Issue(io)));
-            assert(disk_of(a, t2) == d1);
-            assert(rs(t2) == s1);
-            if io is List && r is Names {
-                assert(t2.len() == 0);
-                assert(d1 == a);
-                assert(truthful(d1, x));
-            }
-            if s.picked is Some {
-                assert(s1.picked == s.picked);
-                assert forall|f: FileId|
-                    #[trigger] settled(d1, f) && (f == ck && s.ckpt || (f matches FileId::Log(h) && lo <= h < s.next)) implies untouched(
-                    d1,
-                    d,
-                    f,
-                ) by {
-                    assert(named(sb, f));
-                    lemma_untouched_done(d1, d1, io, r, f);
-                }
-                assert forall|h: u64| lo <= h < s.next implies #[trigger] log_recs(d, h) == log_recs(d1, h) by {
-                    assert(settled(d1, FileId::Log(h)));
-                    assert(untouched(d1, d, FileId::Log(h)));
-                }
-                lemma_cat_eq(d, d1, lo, s.next as int);
-                if s.ckpt {
-                    assert(untouched(d1, d, ck));
-                }
-                assert forall|h: u64| lo <= h < s.next implies #[trigger] settled(d, FileId::Log(h)) by {
-                    assert(settled(d1, FileId::Log(h)));
-                    assert(untouched(d1, d, FileId::Log(h)));
-                }
-                assert forall|h: u64, j: int|
-                    lo <= h < s.next && 0 <= j < log_recs(d, h).len() implies (#[trigger] log_recs(d, h)[j]).0
-                    == start_ep(sb) + cat(d, lo, h as int).len() + 1 + j by {
-                    lemma_cat_eq(d, d1, lo, h as int);
-                    assert(log_recs(d1, h)[j].0 == start_ep(sb) + cat(d1, lo, h as int).len() + 1 + j);
-                }
-            }
-        },
-        Fact::Picked(p) => {
-            assert(d == d1);
-            assert(got(t) == got(t1));
+    assert(d == io_effect(d1, io, r));
+    assert(got(t) == got(t1));
+    let t2 = t1.drop_last();
+    assert(t2.push(Fact::Issue(io)) =~= t1);
+    lemma_every_pop(t2, Fact::Issue(io), rq(a));
+    assert(rec_ok(a, t2, Fact::Issue(io)));
+    assert(disk_of(a, t2) == d1);
+    assert(rs(t2) == s1);
+    if io is List && r is Names {
+        assert(t2.len() == 0);
+        assert(d1 == a);
+    }
+    if s.picked is Some {
+        assert(s1.picked == s.picked);
+        assert forall|f: FileId|
+            #[trigger] settled(d1, f) && (f == ck && s.ckpt || (f matches FileId::Log(h) && lo <= h < s.next)) implies untouched(
+            d1,
+            d,
+            f,
+        ) by {
+            assert(named(sb, f));
+            lemma_untouched_done(d1, d1, io, r, f);
+        }
+        assert forall|h: u64| lo <= h < s.next implies #[trigger] log_recs(d, h) == log_recs(d1, h) by {
+            assert(settled(d1, FileId::Log(h)));
+            assert(untouched(d1, d, FileId::Log(h)));
+        }
+        lemma_cat_eq(d, d1, lo, s.next as int);
+        if s.ckpt {
+            assert(untouched(d1, d, ck));
+        }
+        assert forall|h: u64| lo <= h < s.next implies #[trigger] settled(d, FileId::Log(h)) by {
+            assert(settled(d1, FileId::Log(h)));
+            assert(untouched(d1, d, FileId::Log(h)));
+        }
+        assert forall|h: u64, j: int|
+            lo <= h < s.next && 0 <= j < log_recs(d, h).len() implies (#[trigger] log_recs(d, h)[j]).0 == start_ep(sb)
+            + cat(d, lo, h as int).len() + 1 + j by {
+            lemma_cat_eq(d, d1, lo, h as int);
+            assert(log_recs(d1, h)[j].0 == start_ep(sb) + cat(d1, lo, h as int).len() + 1 + j);
+        }
+    }
+}
+
+/// `tinv` across a replay: what recovery hands out is the file's records.
+proof fn lemma_tinv_replay(a: DiskM, t1: Seq<Fact>, f: FileId, recs: Seq<RecordV>)
+    requires
+        rec_ok(a, t1, Fact::Replay(f, recs)),
+        tinv(a, t1),
+    ensures
+        tinv(a, t1.push(Fact::Replay(f, recs))),
+{
+    let x = Fact::Replay(f, recs);
+    let t = t1.push(x);
+    assert(t.drop_last() =~= t1);
+    let d1 = disk_of(a, t1);
+    let s1 = rs(t1);
+    let d = disk_of(a, t);
+    let s = rs(t);
+    let sb = s.picked->Some_0;
+    let lo = sb.log_gen;
+    assert(s == rs_step(s1, x));
+    assert(d == d1);
+    assert(got(t) == got(t1) + recs);
+    match f {
+        FileId::Ckpt(i) => {
+            assert(recs == ck_recs(d, sb));
             assert(cat(d, lo, lo as int) == Seq::<RecordV>::empty());
-            assert(got(t) =~= Seq::<RecordV>::empty() + cat(d, lo, lo as int));
+            assert(got(t) =~= ck_recs(d, sb) + cat(d, lo, s.next as int));
         },
-        Fact::Replay(f, recs) => {
-            assert(d == d1);
-            assert(got(t) == got(t1) + recs);
-            match f {
-                FileId::Ckpt(i) => {
-                    assert(recs == ck_recs(d, sb));
-                    assert(cat(d, lo, lo as int) == Seq::<RecordV>::empty());
-                    assert(got(t) =~= ck_recs(d, sb) + cat(d, lo, s.next as int));
-                },
-                FileId::Log(g) => {
-                    let lg = FileId::Log(g);
-                    let n = choose|n: u64| #[trigger] recovered_from(g, d1.files[lg].durable, recs, n);
-                    assert(recs == log_recs(d, g));
-                    assert(cat(d, lo, g + 1) == cat(d, lo, g as int) + log_recs(d, g));
-                    let pre = if s1.ckpt {
-                        ck_recs(d, sb)
-                    } else {
-                        Seq::empty()
-                    };
-                    assert(got(t) =~= pre + cat(d, lo, s.next as int));
-                    if recs.len() > 0 {
-                        assert(recs[recs.len() - 1].0 == s1.ep + 1 + (recs.len() - 1));
-                    }
-                },
-                FileId::Manifest => {},
+        FileId::Log(g) => {
+            let lg = FileId::Log(g);
+            let n = choose|n: u64| #[trigger] recovered_from(g, d1.files[lg].durable, recs, n);
+            assert(recs == log_recs(d, g));
+            assert(cat(d, lo, g + 1) == cat(d, lo, g as int) + log_recs(d, g));
+            let pre = if s1.ckpt {
+                ck_recs(d, sb)
+            } else {
+                Seq::empty()
+            };
+            assert(got(t) =~= pre + cat(d, lo, s.next as int));
+            if recs.len() > 0 {
+                assert(recs[recs.len() - 1].0 == s1.ep + 1 + (recs.len() - 1));
             }
         },
-        _ => {
-            assert(d == d1);
-            assert(got(t) == got(t1));
-        },
+        FileId::Manifest => {},
+    }
+}
+
+/// `tinv` across any other step: the disk and the records handed out stay.
+proof fn lemma_tinv_other(a: DiskM, t1: Seq<Fact>, x: Fact)
+    requires
+        !(x is Done),
+        !(x is Replay),
+        rec_ok(a, t1, x),
+        tinv(a, t1),
+    ensures
+        tinv(a, t1.push(x)),
+{
+    let t = t1.push(x);
+    assert(t.drop_last() =~= t1);
+    let d = disk_of(a, t);
+    let s = rs(t);
+    let lo = s.picked->Some_0.log_gen;
+    assert(s == rs_step(rs(t1), x));
+    assert(d == disk_of(a, t1));
+    assert(got(t) == got(t1));
+    if x is Picked {
+        assert(cat(d, lo, lo as int) == Seq::<RecordV>::empty());
+        assert(got(t) =~= Seq::<RecordV>::empty() + cat(d, lo, lo as int));
     }
 }
 
