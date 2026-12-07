@@ -800,6 +800,16 @@ operation has no effect), and after a power loss leaves a disk that
 plus a subset of the pending writes, in order, some torn; a name that is
 not durable may vanish, and a removed file may come back).
 
+Under `SyncMode::Barrier` (macOS F_BARRIERFSYNC), a sync only orders
+writes: what it covers reaches the device before anything written after
+it, but may still be in the device's cache when it returns. A power loss
+then leaves a disk that a crash during some earlier sync could leave
+under `Full`, so Theorem 1 holds with a weaker last clause: recovery
+returns a prefix that holds every epoch acknowledged before that sync, not
+every acknowledged epoch. This reduction is an argument, not a lemma over
+`DiskM`. The barrier is one system call, `vfs::barrier_fsync`, the only
+`unsafe` in the glue (`checks/allows.txt`).
+
 **Unverified engine glue** (`crates/clank`):
 * SQL binding and planning, including the join planning rule above (a prose
   proof, tested differentially) and `pred_total`'s use for pushdown;

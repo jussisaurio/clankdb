@@ -16,7 +16,8 @@
 //! (proved serializable), and the verified engine machine
 //! (`clank-durable`) makes each epoch durable with one fsync, publishes the
 //! new snapshot only then, and decides when to checkpoint.
-#![forbid(unsafe_code)]
+// One `unsafe` call, listed in checks/allows.txt: `vfs::barrier_fsync`.
+#![deny(unsafe_code)]
 pub mod catalog;
 pub mod commit;
 pub mod durability;

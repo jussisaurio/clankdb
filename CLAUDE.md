@@ -43,5 +43,6 @@ the code exactly, so an addition is always a visible, reviewed line.
 * **Backlog** (`BACKLOG.md`): Now (at most 3, with `Owner:` and
   `Done when:`), Next (at most 7, ranked, with `Done when:`), Later (at most
   20).
-* No `dbg!`, `todo!` or `unimplemented!` anywhere, and no `unsafe` in the
-  glue.
+* No `dbg!`, `todo!` or `unimplemented!` anywhere. The glue denies
+  `unsafe`; the one exception (a system call in `vfs.rs`) is an
+  `expect(unsafe_code)` listed in `checks/allows.txt`.

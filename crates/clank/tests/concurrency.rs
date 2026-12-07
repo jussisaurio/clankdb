@@ -1,6 +1,6 @@
 //! Concurrency: invariants that hold only under serializable isolation.
 #![expect(clippy::disallowed_methods, reason = "test driver")]
-use clank::vfs::{SimVfs, StdVfs, Vfs};
+use clank::vfs::{SimVfs, StdVfs, SyncMode, Vfs};
 use clank::{Database, Error, Options, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
@@ -24,15 +24,28 @@ fn one(c: &mut clank::Connection, sql: &str, p: &[Value]) -> i64 {
 /// check the total in every snapshot. Runs on real files (fsync included).
 #[test]
 fn bank_transfers_preserve_total() {
+    bank_transfers(SyncMode::Full);
+}
+
+/// The same with ordering-only syncs (F_BARRIERFSYNC on macOS).
+#[test]
+fn bank_transfers_preserve_total_barrier() {
+    bank_transfers(SyncMode::Barrier);
+}
+
+fn bank_transfers(mode: SyncMode) {
     const ACCOUNTS: i64 = 32;
     const THREADS: usize = 8;
     const TRANSFERS: usize = 150;
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::open_with(
-        Arc::new(StdVfs::new(dir.path()).unwrap()) as Arc<dyn Vfs>,
-        Options { checkpoint_bytes: 64 << 10, ..Options::default() },
-    )
-    .unwrap();
+    let open = || {
+        Database::open_with(
+            Arc::new(StdVfs::with_sync(dir.path(), mode).unwrap()) as Arc<dyn Vfs>,
+            Options { checkpoint_bytes: 64 << 10, ..Options::default() },
+        )
+        .unwrap()
+    };
+    let db = open();
     let mut c = db.connect();
     c.execute("CREATE TABLE acct (id INTEGER PRIMARY KEY, bal INTEGER NOT NULL)").unwrap();
     for i in 0..ACCOUNTS {
@@ -90,14 +103,14 @@ fn bank_transfers_preserve_total() {
     }
     assert_eq!(one(&mut c, "SELECT sum(bal) FROM acct", &[]), total);
     eprintln!(
-        "bank: {} transfers, {} conflicts retried, {reads} consistent snapshot reads",
+        "bank ({mode:?}): {} transfers, {} conflicts retried, {reads} consistent snapshot reads",
         THREADS * TRANSFERS,
         conflicts.load(Ordering::Relaxed)
     );
     drop(c);
     drop(db);
     // And after reopening from disk.
-    let db = Database::open(dir.path()).unwrap();
+    let db = open();
     assert_eq!(one(&mut db.connect(), "SELECT sum(bal) FROM acct", &[]), total);
 }
 

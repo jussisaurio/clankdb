@@ -7,6 +7,12 @@
 //! * `Vfs::sync_dir` makes previous creations and removals durable.
 //! * Anything not yet synced may, at a crash, be lost, applied, or torn at
 //!   sector (512 B) granularity, independently per write.
+//!
+//! [`SyncMode::Barrier`] weakens the first two to ordering: what a sync
+//! covers reaches the device before anything written after it, but may still
+//! be in the device's cache when the sync returns. A power loss then leaves
+//! the files as a crash at some earlier sync would have, so recovery returns
+//! an older prefix of the commit history (see DESIGN.md, Trust ledger).
 #![expect(clippy::disallowed_methods, clippy::disallowed_types, reason = "driver: listed in checks/effects.txt")]
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -16,7 +22,7 @@ use std::sync::{Arc, Mutex};
 pub trait VFile: Send + Sync {
     fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize>;
     fn write_at(&self, off: u64, data: &[u8]) -> io::Result<()>;
-    /// Make every completed write durable (F_FULLFSYNC on macOS, fdatasync on Linux).
+    /// Make every completed write durable (for real files, see [`SyncMode`]).
     fn sync(&self) -> io::Result<()>;
     fn len(&self) -> io::Result<u64>;
 
@@ -50,20 +56,82 @@ pub trait Vfs: Send + Sync {
 
 // ---------------------------------------------------------------- StdVfs
 
+/// What a sync waits for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SyncMode {
+    /// The device has stored every earlier write (F_FULLFSYNC on macOS,
+    /// fdatasync on Linux). A commit survives power loss once it returns.
+    #[default]
+    Full,
+    /// On macOS, F_BARRIERFSYNC: earlier writes reach the device before
+    /// later ones, but may still be in its cache. About ten times faster
+    /// than `Full`. After a power loss, recovery can miss the last commits
+    /// that returned, never an earlier one without them; a crash of the
+    /// process alone loses nothing. Other systems sync as with `Full`.
+    Barrier,
+}
+
 /// Real files in one directory.
 pub struct StdVfs {
     dir: std::path::PathBuf,
+    mode: SyncMode,
 }
 
 impl StdVfs {
     pub fn new(dir: impl Into<std::path::PathBuf>) -> io::Result<StdVfs> {
+        StdVfs::with_sync(dir, SyncMode::Full)
+    }
+
+    pub fn with_sync(dir: impl Into<std::path::PathBuf>, mode: SyncMode) -> io::Result<StdVfs> {
         let dir = dir.into();
         std::fs::create_dir_all(&dir)?;
-        Ok(StdVfs { dir })
+        Ok(StdVfs { dir, mode })
     }
 }
 
-struct StdFile(std::fs::File);
+/// Sync `f` as `mode` says; `full` is the `Full` sync for its kind of file.
+fn sync_file(f: &std::fs::File, mode: SyncMode, full: fn(&std::fs::File) -> io::Result<()>) -> io::Result<()> {
+    match mode {
+        #[cfg(target_os = "macos")]
+        SyncMode::Barrier => match barrier_fsync(f) {
+            // A file system without barriers (some network shares): the
+            // stronger sync keeps the contract.
+            Err(e) if matches!(e.raw_os_error(), Some(EINVAL | ENOTSUP)) => full(f),
+            r => r,
+        },
+        _ => full(f),
+    }
+}
+
+// From the macOS SDK's <sys/fcntl.h> and <sys/errno.h>.
+#[cfg(target_os = "macos")]
+const F_BARRIERFSYNC: i32 = 85;
+#[cfg(target_os = "macos")]
+const EINVAL: i32 = 22;
+#[cfg(target_os = "macos")]
+const ENOTSUP: i32 = 45;
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+}
+
+/// `fcntl(fd, F_BARRIERFSYNC)`. std has no wrapper, and a crate that has
+/// one would bring far more unsafe code than this call.
+#[cfg(target_os = "macos")]
+#[expect(unsafe_code, reason = "listed in checks/allows.txt")]
+fn barrier_fsync(f: &std::fs::File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the descriptor is open for the whole call, because `f`
+    // borrows it, and this command reads and writes no memory of this
+    // process.
+    match unsafe { fcntl(f.as_raw_fd(), F_BARRIERFSYNC) } {
+        -1 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
+    }
+}
+
+struct StdFile(std::fs::File, SyncMode);
 
 #[cfg(unix)]
 impl VFile for StdFile {
@@ -77,7 +145,7 @@ impl VFile for StdFile {
 
     fn sync(&self) -> io::Result<()> {
         // std uses F_FULLFSYNC on Apple platforms and fdatasync on Linux.
-        self.0.sync_data()
+        sync_file(&self.0, self.1, std::fs::File::sync_data)
     }
 
     fn len(&self) -> io::Result<u64> {
@@ -89,13 +157,13 @@ impl VFile for StdFile {
 impl Vfs for StdVfs {
     fn open(&self, name: &str) -> io::Result<Arc<dyn VFile>> {
         let f = std::fs::OpenOptions::new().read(true).write(true).open(self.dir.join(name))?;
-        Ok(Arc::new(StdFile(f)))
+        Ok(Arc::new(StdFile(f, self.mode)))
     }
 
     fn create(&self, name: &str) -> io::Result<Arc<dyn VFile>> {
         let f =
             std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(self.dir.join(name))?;
-        Ok(Arc::new(StdFile(f)))
+        Ok(Arc::new(StdFile(f, self.mode)))
     }
 
     fn exists(&self, name: &str) -> bool {
@@ -117,7 +185,7 @@ impl Vfs for StdVfs {
     }
 
     fn sync_dir(&self) -> io::Result<()> {
-        std::fs::File::open(&self.dir)?.sync_all()
+        sync_file(&std::fs::File::open(&self.dir)?, self.mode, std::fs::File::sync_all)
     }
 }
 

@@ -1,9 +1,14 @@
-//! `clank-bench [--rows N] [--threads T] [--commits C] [--lookups L] [--ranges R] [--no-sqlite]`
+//! `clank-bench [--rows N] [--threads T] [--commits C] [--lookups L] [--ranges R] [--sync full|barrier] [--no-sqlite]`
 //!
-//! Runs the same workloads on ClankDB and on SQLite. Both are configured for
-//! full durability: ClankDB syncs every group commit with F_FULLFSYNC on
-//! macOS (fdatasync elsewhere); SQLite runs in WAL mode with
+//! Runs the same workloads on ClankDB and on SQLite. By default both are
+//! configured for full durability: ClankDB syncs every group commit with
+//! F_FULLFSYNC on macOS (fdatasync elsewhere); SQLite runs in WAL mode with
 //! `synchronous=FULL` and `fullfsync=ON`.
+//!
+//! `--sync barrier` is the fast setting on macOS: ClankDB syncs with
+//! F_BARRIERFSYNC (`SyncMode::Barrier`), and SQLite with plain fsync
+//! (`fullfsync=OFF`), which SQLite offers instead and which is weaker: it
+//! does not keep writes in order across a power loss.
 //!
 //! Both hold all data in memory: ClankDB always does, and SQLite gets a 1 GB
 //! page cache. ClankDB writes table data only in checkpoints, which run in
@@ -14,7 +19,8 @@
 //! In the `ratio` column, more than 1 means ClankDB is better.
 #![forbid(unsafe_code)]
 #![expect(clippy::disallowed_methods, reason = "benchmark driver")]
-use clank::{Database, Value};
+use clank::vfs::{StdVfs, SyncMode};
+use clank::{Database, Options, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
@@ -38,6 +44,7 @@ struct Args {
     commits: usize,
     lookups: usize,
     ranges: usize,
+    sync: SyncMode,
     sqlite: bool,
 }
 
@@ -48,6 +55,7 @@ fn args() -> Args {
         commits: 2000,
         lookups: 200_000,
         ranges: 20_000,
+        sync: SyncMode::Full,
         sqlite: cfg!(feature = "sqlite-bench"),
     };
     let v: Vec<String> = std::env::args().skip(1).collect();
@@ -60,6 +68,13 @@ fn args() -> Args {
             "--commits" => a.commits = num(i) as usize,
             "--lookups" => a.lookups = num(i) as usize,
             "--ranges" => a.ranges = num(i) as usize,
+            "--sync" => {
+                a.sync = match v.get(i + 1).map(String::as_str) {
+                    Some("full") => SyncMode::Full,
+                    Some("barrier") => SyncMode::Barrier,
+                    other => panic!("--sync takes full or barrier, not {other:?}"),
+                }
+            },
             "--no-sqlite" => {
                 a.sqlite = false;
                 i -= 1;
@@ -146,8 +161,12 @@ fn insert_sql(n: i64) -> String {
 
 // ------------------------------------------------------------------ ClankDB
 
+fn open_clank(a: &Args, dir: &Path) -> Database {
+    Database::open_with(Arc::new(StdVfs::with_sync(dir, a.sync).unwrap()), Options::default()).unwrap()
+}
+
 fn bench_clank(a: &Args, dir: &Path) -> Res {
-    let db = Database::open(dir).unwrap();
+    let db = open_clank(a, dir);
     let mut c = db.connect();
     c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, grp INTEGER NOT NULL, val INTEGER NOT NULL, name TEXT)")
         .unwrap();
@@ -268,7 +287,7 @@ fn bench_clank(a: &Args, dir: &Path) -> Res {
     let t0 = Instant::now();
     drop(c);
     drop(db);
-    let db = Database::open(dir).unwrap();
+    let db = open_clank(a, dir);
     let r = db.connect().query("SELECT val FROM t WHERE id = ?", &[Value::Int(a.rows / 2)]).unwrap();
     let reopen = t0.elapsed();
     assert_eq!(r.rows.len(), 1);
@@ -283,9 +302,11 @@ fn bench_sqlite(a: &Args, dir: &Path) -> Res {
     let path = dir.join("bench.sqlite");
     let open = || {
         let c = Connection::open(&path).unwrap();
-        c.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA cache_size=-1000000;",
-        )
+        let fullfsync = if a.sync == SyncMode::Full { "ON" } else { "OFF" };
+        c.execute_batch(&format!(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA fullfsync={fullfsync}; \
+             PRAGMA cache_size=-1000000;"
+        ))
         .unwrap();
         c.busy_timeout(Duration::from_secs(60)).unwrap();
         c
@@ -419,11 +440,12 @@ fn bench_sqlite(a: &Args, dir: &Path) -> Res {
 fn main() {
     let a = args();
     println!(
-        "rows={} threads={} commits={} lookups={} (cores: {})",
+        "rows={} threads={} commits={} lookups={} sync={:?} (cores: {})",
         a.rows,
         a.threads,
         a.commits,
         a.lookups,
+        a.sync,
         std::thread::available_parallelism().map_or(0, |n| n.get())
     );
     let cd = fresh_dir("clank");
