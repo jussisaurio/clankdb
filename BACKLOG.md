@@ -39,18 +39,6 @@ unverified; this file lists what to do about it.
   Owner: replay agent.
   Done when: the glue replays only through the verified function, and the
   Theorem 1 row in DESIGN.md reaches the table state for the log.
-- **Covers that check what they claim.** The lint accepts a cover in
-  `checks/hypotheses.txt` when its name exists (`hyp::cover_errors`): a
-  `test` cover needs only a test of that name, a `check` cover only a
-  function of that name, a `design` cover only a heading. Run each `test`
-  cover's test under coverage and fail unless it executes the line of the
-  guarded call. Fail a `check` cover unless the check is called in the
-  same function, on every path, before the guarded call (or make it a
-  checked type). Count the `design` covers in a ratchet that only goes
-  down.
-  Owner: covers agent.
-  Done when: the three rules run in `cargo xtask lint` or CI, and every
-  current cover passes them or is replaced.
 
 ## Next
 

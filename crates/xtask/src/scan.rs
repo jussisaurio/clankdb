@@ -110,6 +110,10 @@ pub struct Def {
     pub public: bool,
     /// Under `#[cfg(test)]` or in a test file.
     pub test: bool,
+    /// A function with a `#[test]` attribute.
+    pub is_test: bool,
+    /// A function with an `#[ignore]` attribute: the test harness skips it.
+    pub ignored: bool,
     /// A `spec` or `proof` function.
     pub ghost: bool,
     /// A function with an `ensures` or `returns` clause.
@@ -147,6 +151,8 @@ pub struct TraitImpl {
     pub self_ty: String,
     pub test: bool,
     pub line: usize,
+    /// The line of the closing brace of its body.
+    pub last: usize,
 }
 
 #[derive(Debug, Default)]
@@ -423,6 +429,10 @@ fn unrestricted(header: &[String]) -> bool {
 const RESTRICTED: &str = "pub(..)";
 /// Pushed onto the header, before the trait's name, for each derived trait.
 const DERIVE: &str = "derive ";
+/// Pushed onto the header for `#[test]`.
+const TEST_ATTR: &str = "#[test]";
+/// Pushed onto the header for `#[ignore]` and `#[ignore = ".."]`.
+const IGNORE_ATTR: &str = "#[ignore]";
 
 impl Walker<'_> {
     fn def(&mut self, kind: &'static str, name: &str, header: &[String], ctx: &Ctx, test: bool, line: usize) {
@@ -433,6 +443,8 @@ impl Walker<'_> {
             name: name.to_string(),
             public: unrestricted(header),
             test: ctx.test || test,
+            is_test: false,
+            ignored: false,
             ghost: false,
             ensures: false,
             post: Vec::new(),
@@ -505,6 +517,11 @@ impl Walker<'_> {
                         let mut ids = Vec::new();
                         idents_deep(d.stream(), &mut ids);
                         header.extend(ids.into_iter().map(|id| format!("{DERIVE}{id}")));
+                    }
+                    match (ident(a.first()).as_deref(), a.len()) {
+                        (Some("test"), 1) => header.push(String::from(TEST_ATTR)),
+                        (Some("ignore"), _) => header.push(String::from(IGNORE_ATTR)),
+                        _ => {},
                     }
                     self.attr(g.stream(), inner, line(t), &mut pending, &mut test_item);
                     i = j + 1;
@@ -581,6 +598,7 @@ impl Walker<'_> {
                                     self_ty: self_ty.to_string(),
                                     test,
                                     line: line(t),
+                                    last: line(t),
                                 });
                             }
                             scope = name.strip_prefix("impl ").map(|n| Scope::Impl(n.to_string(), of_trait.is_some()));
@@ -634,6 +652,9 @@ impl Walker<'_> {
                                 inner.implied_pub = false;
                             },
                             Some(Scope::Impl(name, of_trait)) => {
+                                if let (true, Some(i)) = (of_trait, self.out.impls.last_mut()) {
+                                    i.last = g.span().end().line;
+                                }
                                 inner.owner = Some(name);
                                 inner.implied_pub = of_trait;
                             },
@@ -815,6 +836,8 @@ impl Walker<'_> {
             name: name.to_string(),
             public: reachable,
             test,
+            is_test: header.iter().any(|h| h == TEST_ATTR),
+            ignored: header.iter().any(|h| h == IGNORE_ATTR),
             ghost,
             ensures: has_ensures,
             post,
@@ -1103,5 +1126,15 @@ mod tests {
         let s = scan(src, false, false, false).unwrap();
         let ext = |n: &str, f: usize, l: usize| Extent { name: n.to_string(), first: f, last: l };
         assert_eq!(s.extents, vec![ext("a", 1, 3), ext("m!", 4, 6), ext("c", 7, 7)]);
+    }
+
+    #[test]
+    fn records_test_attributes_and_impl_ends() {
+        let src = "#[test]\nfn a() {}\n#[test]\n#[ignore = \"slow\"]\nfn b() {}\n#[test_case(1)]\nfn c() {}\n\
+                   impl Pages for Cache {\n    fn load(&self) {}\n}\n";
+        let s = scan(src, false, false, true).unwrap();
+        let got: Vec<(&str, bool, bool)> = s.defs.iter().map(|d| (d.name.as_str(), d.is_test, d.ignored)).collect();
+        assert_eq!(got, vec![("a", true, false), ("b", true, true), ("c", false, false), ("load", false, false)]);
+        assert_eq!((s.impls[0].line, s.impls[0].last), (8, 10));
     }
 }

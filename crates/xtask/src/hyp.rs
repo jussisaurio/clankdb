@@ -39,13 +39,31 @@
 //! trait's exec methods with an `ensures` ([`impl_obligations`]). The
 //! scanner matches the trait by the last segment of its path, so the rule
 //! also forbids the glue to rename such a trait (`use .. as`).
+//!
+//! Each cover is checked against the code ([`cover_errors`]):
+//!
+//! * `test NAME`: one `#[test]` function of that name, not `#[ignore]`d.
+//!   On a `call` or `impl` line it must also be the only test of that name
+//!   in a target cargo can build alone, and [`obligations`] gives the
+//!   coverage step (`cover.rs`, in `cargo xtask test`) the lines it must
+//!   run: each guarded call, or the glue's method.
+//! * `check NAME`: on a `call` line, every path through the function to
+//!   each guarded call first passes the check (`flow.rs`). A `theorem` or
+//!   `lemma` line names the call: `check NAME before CALLEE in FILE
+//!   FUNCTION`. An `impl` line has no call, so it cannot have one.
+//! * `ensures NAME`: a verified function with an `ensures`.
+//! * `invariant Type::pred`: a type invariant the type declares.
+//! * `design SECTION`: a DESIGN.md section. No rule checks the argument, so
+//!   `checks/covers.txt` counts these ([`unchecked`]), with the `test`
+//!   covers of `theorem` and `lemma` lines, and the counts only go down.
+use crate::flow;
 use crate::scan::{Def, FileScan};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A configured path that must be reported as unresolvable.
 pub const SENTINEL: &str = "clank_spec::xtask_sentinel_not_a_function";
 /// The list.
-const LIST: &str = "checks/hypotheses.txt";
+pub const LIST_PATH: &str = "checks/hypotheses.txt";
 
 /// A scanned source file.
 pub struct Source {
@@ -57,6 +75,8 @@ pub struct Source {
     /// The file's module path in its crate, e.g. `["leaf", "codec"]`.
     pub module: Vec<String>,
     pub scan: FileScan,
+    /// The file's text.
+    pub text: String,
 }
 
 /// The module path of a file, from its path below `src/`.
@@ -233,62 +253,343 @@ fn enclosing(sources: &[Source], file: &str, line: usize) -> String {
         .map_or_else(|| String::from("?"), |e| e.name.clone())
 }
 
-/// What a cover names; each must exist.
+/// The items of a cover, each without its comment: the item, its kind and
+/// what it names.
+fn items(cover: &str) -> impl Iterator<Item = (&str, &str, &str)> {
+    cover.split(';').map(|item| {
+        let item = item.trim();
+        let item = item.split_once(" (").map_or(item, |(a, _)| a).trim();
+        let (kind, target) = item.split_once(' ').unwrap_or((item, ""));
+        (item, kind, target.trim())
+    })
+}
+
+/// `Type::name` as `(Some("Type"), "name")`, `name` as `(None, "name")`.
+fn owner_name(target: &str) -> (Option<&str>, &str) {
+    match target.rsplit_once("::") {
+        Some((o, n)) => (Some(o), n),
+        None => (None, target),
+    }
+}
+
+fn last_segment(path: &str) -> &str {
+    path.rsplit("::").next().unwrap_or(path)
+}
+
+/// What the covers of a line of the list guard.
+#[derive(Debug, Clone)]
+enum Guard {
+    /// A `call` line: the glue's calls to `callee` in `func` of `file`, at
+    /// `lines` (empty when the code has none; another error says so).
+    Call { file: String, func: String, callee: String, lines: Vec<usize> },
+    /// An `impl` line: whether the `impl` defines the method.
+    Impl { body: bool },
+    /// A `theorem` or `lemma` line: no call of its own.
+    Claim,
+}
+
+/// The `#[test]` functions named `target` (`name` or `Type::name`).
+fn tests_named<'a>(sources: &'a [Source], target: &str) -> Vec<(&'a Source, &'a Def)> {
+    let (owner, name) = owner_name(target);
+    sources
+        .iter()
+        .flat_map(|s| s.scan.defs.iter().map(move |d| (s, d)))
+        .filter(|(_, d)| d.kind == "fn" && d.is_test && d.name == name)
+        .filter(|(_, d)| owner.is_none_or(|o| d.owner.as_deref() == Some(o)))
+        .collect()
+}
+
+/// The test target that runs the tests of the file `rel`: the crate's
+/// directory, and the name of the integration test
+/// (`crates/clank/tests/crash.rs` is `crash`) or `None` for the library.
+pub fn test_target(sources: &[Source], rel: &str) -> Option<(String, Option<String>)> {
+    let (dir, in_crate) = rel.strip_prefix("crates/")?.split_once('/')?;
+    let krate = format!("crates/{dir}");
+    if let Some(name) = in_crate.strip_prefix("tests/").and_then(|f| f.strip_suffix(".rs")) {
+        return (!name.contains('/')).then(|| (krate, Some(name.to_string())));
+    }
+    let lib = format!("{krate}/src/lib.rs");
+    let in_lib = in_crate.starts_with("src/") && !in_crate.starts_with("src/bin/") && in_crate != "src/main.rs";
+    (in_lib && sources.iter().any(|s| s.rel == lib)).then_some((krate, None))
+}
+
+/// The one test that `cargo xtask test` runs under the name `target`, in a
+/// target the coverage step can build.
+fn the_test<'a>(sources: &'a [Source], target: &str) -> Result<(&'a Source, &'a Def), String> {
+    let all = tests_named(sources, target);
+    let run: Vec<(&Source, &Def)> = all.iter().copied().filter(|(_, d)| !d.ignored).collect();
+    match run.as_slice() {
+        [] if all.is_empty() => Err(format!("`{target}` is not a `#[test]` function")),
+        [] => Err(format!("`{target}` is `#[ignore]`d, so `cargo xtask test` does not run it")),
+        [(s, d)] if test_target(sources, &s.rel).is_some() => Ok((s, d)),
+        [(s, _)] => Err(format!(
+            "the coverage step cannot run a test in {}; move it to `crates/<crate>/tests/<name>.rs` or into the crate's library",
+            s.rel
+        )),
+        more => Err(format!("{} tests are named `{target}`, and the coverage step runs one; rename the others", more.len())),
+    }
+}
+
+/// Why a `test` item does not hold: the test must exist and run. On a
+/// `call` or `impl` line, it must also be the only test of that name, in a
+/// target the coverage step can build; the coverage step (cover.rs) then
+/// runs it alone and fails unless it runs the guarded call or the method.
+fn test_errors(sources: &[Source], target: &str, guard: &Guard) -> Vec<String> {
+    let all = tests_named(sources, target);
+    match (the_test(sources, target), guard) {
+        (Ok(_), Guard::Impl { body: false }) => {
+            vec![String::from("the `impl` does not define the method, so no test can run it there")]
+        },
+        (Ok(_), _) => Vec::new(),
+        (Err(_), Guard::Claim) if all.iter().any(|(_, d)| !d.ignored) => Vec::new(),
+        (Err(e), _) => vec![e],
+    }
+}
+
+/// How the function `check` (`name` or `Type::name`) says that it passed,
+/// from its return type: `bool`, or a `Result` or an `Option` of anything
+/// but a `bool` (whose `Ok(false)` would pass a `?`).
+fn pass_of(sources: &[Source], check: &str) -> Result<flow::Pass, String> {
+    let (owner, n) = owner_name(check);
+    let passes: BTreeSet<Option<flow::Pass>> = sources
+        .iter()
+        .flat_map(|s| &s.scan.defs)
+        .filter(|d| d.kind == "fn" && !d.test && d.name == n && owner.is_none_or(|o| d.owner.as_deref() == Some(o)))
+        .map(|d| {
+            let ids: BTreeSet<&str> =
+                d.ret.iter().map(String::as_str).filter(|i| Some(*i) != d.ret_name.as_deref()).collect();
+            let wraps = usize::from(ids.contains("Result")) + usize::from(ids.contains("Option"));
+            if ids.len() == 1 && ids.contains("bool") {
+                Some(flow::Pass::True)
+            } else if wraps == 1 && !ids.contains("bool") {
+                Some(flow::Pass::Ok)
+            } else {
+                None
+            }
+        })
+        .collect();
+    match passes.into_iter().collect::<Vec<_>>().as_slice() {
+        [] => Err(format!("`{check}` is not a function")),
+        [Some(p)] => Ok(*p),
+        [None] => Err(format!(
+            "`{check}` returns neither a `bool` nor a `Result` or an `Option` (of anything but a `bool`), \
+             so the rule cannot tell when it passes"
+        )),
+        _ => Err(format!("the functions named `{check}` return different types; name one by `Type::name`")),
+    }
+}
+
+/// Why a `check` item does not guard the call its line names: the check
+/// must run, and pass, before the call on every path (flow.rs). On a
+/// `call` line it guards the line's call. A `theorem` or `lemma` line has
+/// no call of its own, so the item names one: `check NAME before CALLEE in
+/// FILE FUNCTION`. An `impl` line has no call to guard.
+fn check_errors(sources: &[Source], target: &str, guard: &Guard) -> Vec<String> {
+    let gate = |file: &str, func: &str, check: &str, callee: &str, lines: Option<&[usize]>| -> Vec<String> {
+        let pass = match pass_of(sources, check) {
+            Ok(p) => p,
+            Err(e) => return vec![e],
+        };
+        match sources.iter().find(|s| s.rel == file) {
+            None => vec![format!("{file} is not a source file")],
+            Some(s) => flow::gate_errors(&s.text, func, (last_segment(check), pass), last_segment(callee), lines)
+                .into_iter()
+                .map(|e| format!("{file}: {e}"))
+                .collect(),
+        }
+    };
+    let name = target.split(' ').next().unwrap_or_default();
+    match guard {
+        Guard::Impl { .. } => vec![String::from(
+            "an `impl` line has no call for a check to run before; cover it with a test that runs the method, \
+             or with the DESIGN.md section that argues it",
+        )],
+        Guard::Call { .. } if target.contains(' ') => {
+            vec![String::from("on a `call` line, write `check NAME`: the line names the call")]
+        },
+        Guard::Call { .. } if pass_of(sources, name).is_err() => pass_of(sources, name).err().into_iter().collect(),
+        Guard::Call { func, .. } if func.ends_with('!') => {
+            vec![format!("the call is in the macro `{func}`, so no check in a function can run before it")]
+        },
+        Guard::Call { lines, .. } if lines.is_empty() => Vec::new(),
+        Guard::Call { file, func, callee, lines } => gate(file, func, target, callee, Some(lines)),
+        Guard::Claim => {
+            let named = target.split_once(" before ").and_then(|(check, rest)| {
+                let (callee, place) = rest.split_once(" in ")?;
+                let (file, func) = place.trim().split_once(' ')?;
+                Some((check.trim(), callee.trim(), file.trim(), func.trim()))
+            });
+            match named {
+                Some((check, callee, file, func)) => gate(file, func, check, callee, None),
+                None => vec![String::from(
+                    "on a `theorem` or `lemma` line, write `check NAME before CALLEE in FILE FUNCTION`: \
+                     the call that runs only after the check passes",
+                )],
+            }
+        },
+    }
+}
+
+/// Why the cover of a line does not hold. Items are separated by `;`, and
+/// each may end with a comment in parentheses:
 ///
-/// * `test NAME`: a test function;
-/// * `check NAME`: a function that checks the precondition at run time;
+/// * `test NAME`: see [`test_errors`];
+/// * `check NAME`: see [`check_errors`];
 /// * `ensures NAME`: a verified function whose `ensures` gives the
 ///   argument the property;
 /// * `invariant TYPE::PRED`: `PRED` holds of every `TYPE` the glue holds
 ///   ([`invariant_errors`]);
 /// * `design HEADING`: a DESIGN.md section that argues it (a heading that
-///   ends in a parenthetical may be named without it).
-///
-/// Items are separated by `;`, and each may end with a comment in
-/// parentheses.
-fn cover_errors(sources: &[Source], design: &str, cover: &str) -> Vec<String> {
+///   ends in a parenthetical may be named without it). Nothing checks the
+///   argument, so `checks/covers.txt` counts these items ([`unchecked`]).
+fn cover_errors(sources: &[Source], design: &str, cover: &str, guard: &Guard) -> Vec<String> {
     let mut errs = Vec::new();
-    let fns = || sources.iter().flat_map(|s| s.scan.defs.iter().map(move |d| (s, d))).filter(|(_, d)| d.kind == "fn");
-    for item in cover.split(';').map(str::trim) {
-        let item = item.split_once(" (").map_or(item, |(a, _)| a).trim();
-        let (kind, target) = item.split_once(' ').unwrap_or((item, ""));
-        let target = target.trim();
-        let (owner, name) = match target.rsplit_once("::") {
-            Some((o, n)) => (Some(o), n),
-            None => (None, target),
-        };
-        let owned = |d: &Def| d.name == name && owner.is_none_or(|o| d.owner.as_deref() == Some(o));
-        let ok = match kind {
-            "test" => fns().any(|(s, d)| owned(d) && (d.test || s.rel.contains("/tests/"))),
-            "check" => fns().any(|(_, d)| owned(d) && !d.test),
-            "ensures" => fns().any(|(s, d)| owned(d) && s.verified && !d.ghost && d.ensures),
-            "invariant" => {
-                let bad = owner.map(|o| invariant_errors(sources, o, name));
-                errs.extend(bad.iter().flatten().map(|e| format!("`{item}`: {e}")));
-                bad.is_some_and(|b| b.is_empty())
+    for (item, kind, target) in items(cover) {
+        let (owner, name) = owner_name(target);
+        let found = match kind {
+            "test" => test_errors(sources, target, guard),
+            "check" => check_errors(sources, target, guard),
+            "ensures" => {
+                let ok = sources.iter().filter(|s| s.verified).flat_map(|s| &s.scan.defs).any(|d| {
+                    d.kind == "fn"
+                        && d.name == name
+                        && owner.is_none_or(|o| d.owner.as_deref() == Some(o))
+                        && !d.ghost
+                        && d.ensures
+                });
+                if ok {
+                    Vec::new()
+                } else {
+                    vec![format!("`{target}` is not a verified exec function with an `ensures`")]
+                }
             },
-            "design" => design.lines().filter(|l| l.starts_with('#')).any(|l| {
-                let h = l.trim_start_matches('#').trim();
-                h == target || h.split_once(" (").is_some_and(|(h, _)| h == target)
-            }),
-            _ => {
-                errs.push(format!(
-                    "`{item}`: a cover is `test`, `check`, `ensures`, `invariant` or `design`, then a name"
-                ));
-                continue;
+            "invariant" => match owner {
+                Some(o) => invariant_errors(sources, o, name),
+                None => vec![format!("`{target}` is not `TYPE::PRED`")],
             },
+            "design" => {
+                let ok = design.lines().filter(|l| l.starts_with('#')).any(|l| {
+                    let h = l.trim_start_matches('#').trim();
+                    h == target || h.split_once(" (").is_some_and(|(h, _)| h == target)
+                });
+                if ok {
+                    Vec::new()
+                } else {
+                    vec![format!("`{target}` is not a DESIGN.md heading")]
+                }
+            },
+            _ => vec![String::from("a cover is `test`, `check`, `ensures`, `invariant` or `design`, then a name")],
         };
-        if !ok && kind != "invariant" {
-            let what = match kind {
-                "test" => "a test function",
-                "check" => "a function",
-                "ensures" => "a verified exec function with an `ensures`",
-                _ => "a DESIGN.md heading",
-            };
-            errs.push(format!("`{item}`: `{target}` is not {what}"));
-        }
+        errs.extend(found.into_iter().map(|e| format!("`{item}`: {e}")));
     }
     errs
+}
+
+/// A test that must run a guarded call, or a glue method that verified
+/// code relies on. The coverage step (cover.rs) runs it alone, under
+/// coverage, and fails unless it runs a line in each of `sites`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Obligation {
+    /// The line of `checks/hypotheses.txt`.
+    pub at: usize,
+    pub test: String,
+    /// The crate's directory, e.g. `crates/clank`.
+    pub krate: String,
+    /// The integration test that holds it, or `None` for the library.
+    pub target: Option<String>,
+    /// The file of the call or the method.
+    pub file: String,
+    /// Line ranges: each call's line, or the method's lines.
+    pub sites: Vec<(usize, usize)>,
+}
+
+/// The lines of the method `Trait::method` in the glue's `impl Trait for
+/// ty` in `file`.
+fn impl_site(sources: &[Source], file: &str, ty: &str, method: &str) -> Option<(usize, usize)> {
+    let (tr, m) = method.rsplit_once("::")?;
+    let s = sources.iter().find(|s| s.rel == file)?;
+    let mut impls = s.scan.impls.iter().filter(|i| !i.test && i.self_ty == ty && i.trait_name == tr);
+    impls
+        .find_map(|i| s.scan.extents.iter().find(|e| e.name == m && i.line <= e.first && e.last <= i.last))
+        .map(|e| (e.first, e.last))
+}
+
+/// The `test` items of the `call` and `impl` lines, for the coverage step.
+/// An item that names no single runnable test, or a line whose call the
+/// code no longer makes, is an error; `cargo xtask lint` says more.
+pub fn obligations(
+    sources: &[Source],
+    callees: &[Callee],
+    clippy: &Clippy,
+    list: &str,
+) -> Result<Vec<Obligation>, Vec<String>> {
+    let found = calls(sources, callees, clippy);
+    let (mut out, mut errs) = (Vec::new(), Vec::new());
+    for (n, line) in list.lines().enumerate().map(|(n, l)| (n + 1, l.trim())) {
+        let f = fields(line, 5);
+        let (file, sites, cover) = match f.as_slice() {
+            [k, file, func, callee, cover] if k == "call" => {
+                let lines = found.get(&(file.clone(), func.clone(), callee.clone())).cloned().unwrap_or_default();
+                (file, lines.into_iter().map(|l| (l, l)).collect::<Vec<_>>(), cover)
+            },
+            [k, file, ty, method, cover] if k == "impl" => {
+                (file, impl_site(sources, file, ty, method).into_iter().collect(), cover)
+            },
+            _ => continue,
+        };
+        for (item, _, target) in items(cover).filter(|(_, k, _)| *k == "test") {
+            let run = the_test(sources, target).ok().and_then(|(s, d)| Some((test_target(sources, &s.rel)?, d)));
+            match run {
+                Some(((krate, t), d)) if !sites.is_empty() => out.push(Obligation {
+                    at: n,
+                    test: d.name.clone(),
+                    krate,
+                    target: t,
+                    file: file.clone(),
+                    sites: sites.clone(),
+                }),
+                _ => errs.push(format!(
+                    "{LIST_PATH}:{n}: `{item}`: no single test, or nothing for it to run; `cargo xtask lint` says why"
+                )),
+            }
+        }
+    }
+    if errs.is_empty() {
+        Ok(out)
+    } else {
+        Err(errs)
+    }
+}
+
+/// The kinds of cover item that no rule checks against the code.
+pub const UNCHECKED: [&str; 2] = ["design", "test without a guarded call"];
+
+/// The cover items that no rule checks against the code, by kind
+/// (`checks/covers.txt`): each `design` item, and each `test` item on a
+/// `theorem` or `lemma` line, which names no call for the coverage step
+/// to find.
+pub fn unchecked(list: &str) -> BTreeMap<String, u64> {
+    let mut out: BTreeMap<String, u64> = UNCHECKED.iter().map(|k| (k.to_string(), 0)).collect();
+    for line in list.lines().map(str::trim) {
+        let kind = fields(line, 2).first().cloned().unwrap_or_default();
+        let n = match kind.as_str() {
+            "call" | "impl" => 5,
+            "theorem" => 4,
+            "lemma" => 3,
+            _ => continue,
+        };
+        let f = fields(line, n);
+        let Some(cover) = f.get(n - 1).filter(|_| f.len() == n) else { continue };
+        for (_, k, _) in items(cover) {
+            let key = match (k, kind.as_str()) {
+                ("design", _) => UNCHECKED[0],
+                ("test", "theorem" | "lemma") => UNCHECKED[1],
+                _ => continue,
+            };
+            *out.entry(key.to_string()).or_default() += 1;
+        }
+    }
+    out
 }
 
 /// Why `pred` may fail to hold of a `ty` the glue holds. It holds when:
@@ -630,7 +931,7 @@ pub fn readme_errors(list: &str, design: &str, readme: &str) -> Vec<String> {
     match have {
         Some(b) if format!("{README_BEGIN}{b}{README_END}") == want => Vec::new(),
         _ => vec![format!(
-            "README.md: the status of the top-level theorems must be the block generated from {LIST}:\n{want}"
+            "README.md: the status of the top-level theorems must be the block generated from {LIST_PATH}:\n{want}"
         )],
     }
 }
@@ -698,27 +999,27 @@ pub fn check(sources: &[Source], callees: &[Callee], clippy: &Clippy, list: &str
             continue;
         }
         let kind = fields(line, 2).first().cloned().unwrap_or_default();
-        let (cover, f) = match kind.as_str() {
+        let (cover, f, guard) = match kind.as_str() {
             "requires" => {
                 let f = fields(line, 3);
                 let [_, callee, text] = f.as_slice() else {
-                    fail(format!("{LIST}:{n}: expected `requires | callee | clause`"));
+                    fail(format!("{LIST_PATH}:{n}: expected `requires | callee | clause`"));
                     continue;
                 };
                 if requires.insert(callee.clone(), n).is_some() {
-                    fail(format!("{LIST}:{n}: `{callee}` is listed twice"));
+                    fail(format!("{LIST_PATH}:{n}: `{callee}` is listed twice"));
                 }
                 let lemma = lemmas.get(callee.as_str()).map(|l| l.clause.as_str());
                 match clause.get(callee.as_str()).copied().or(lemma) {
                     Some(_) if lemma.is_none() && !called.contains(callee.as_str()) => {
-                        fail(format!("{LIST}:{n}: the glue no longer calls `{callee}`; remove the line"));
+                        fail(format!("{LIST_PATH}:{n}: the glue no longer calls `{callee}`; remove the line"));
                     },
                     Some(code) if squash(code) != squash(text) => fail(format!(
-                        "{LIST}:{n}: the `requires` of `{callee}` is now `{code}`; check each of its `call` or `lemma` lines, then update the line"
+                        "{LIST_PATH}:{n}: the `requires` of `{callee}` is now `{code}`; check each of its `call` or `lemma` lines, then update the line"
                     )),
                     Some(_) => {},
                     None => fail(format!(
-                        "{LIST}:{n}: `{callee}` is neither a public exec function with a `requires` in a verified crate \
+                        "{LIST_PATH}:{n}: `{callee}` is neither a public exec function with a `requires` in a verified crate \
                          nor a proof function with a `requires` that no verified code reaches; remove the line"
                     )),
                 }
@@ -727,122 +1028,126 @@ pub fn check(sources: &[Source], callees: &[Callee], clippy: &Clippy, list: &str
             "lemma" => {
                 let f = fields(line, 3);
                 let [_, id, cover] = f.as_slice() else {
-                    fail(format!("{LIST}:{n}: expected `lemma | function | covered by`"));
+                    fail(format!("{LIST_PATH}:{n}: expected `lemma | function | covered by`"));
                     continue;
                 };
                 if !lemmas.contains_key(id.as_str()) {
                     fail(format!(
-                        "{LIST}:{n}: `{id}` is not a proof function with a `requires` that no verified code reaches; remove the line"
+                        "{LIST_PATH}:{n}: `{id}` is not a proof function with a `requires` that no verified code reaches; remove the line"
                     ));
                 }
                 if !lemmas_listed.insert(id.clone()) {
-                    fail(format!("{LIST}:{n}: listed twice"));
+                    fail(format!("{LIST_PATH}:{n}: listed twice"));
                 }
-                (cover.clone(), f.clone())
+                (cover.clone(), f.clone(), Guard::Claim)
             },
             "statement" => {
                 let Some(st) = stmts.iter().find(|s| s.line == n) else {
                     fail(format!(
-                        "{LIST}:{n}: expected `statement | theorem | function | its requires (or none)` or `statement | theorem | open | what is missing`"
+                        "{LIST_PATH}:{n}: expected `statement | theorem | function | its requires (or none)` or `statement | theorem | open | what is missing`"
                     ));
                     continue;
                 };
                 if !theorems.contains(&st.theorem) {
                     fail(format!(
-                        "{LIST}:{n}: `{}` is not a top-level theorem in DESIGN.md ({theorems:?})",
+                        "{LIST_PATH}:{n}: `{}` is not a top-level theorem in DESIGN.md ({theorems:?})",
                         st.theorem
                     ));
                 }
                 if let Some(t) = &st.target {
                     match proof_fns(sources).get(t) {
-                        None => fail(format!("{LIST}:{n}: `{t}` is not a public proof function in a verified crate")),
+                        None => fail(format!("{LIST_PATH}:{n}: `{t}` is not a public proof function in a verified crate")),
                         Some((pre, at)) if squash(pre) != squash(&st.text) => fail(format!(
-                            "{LIST}:{n}: the `requires` of `{t}` ({at}) is now `{pre}`; check the theorem's `theorem` lines, then update the line"
+                            "{LIST_PATH}:{n}: the `requires` of `{t}` ({at}) is now `{pre}`; check the theorem's `theorem` lines, then update the line"
                         )),
                         Some(_) => {},
                     }
                 }
                 if st.text.is_empty() {
-                    fail(format!("{LIST}:{n}: a field is empty"));
+                    fail(format!("{LIST_PATH}:{n}: a field is empty"));
                 }
                 continue;
             },
             "witness" => {
                 let f = fields(line, 4);
                 let [_, name, func, text] = f.as_slice() else {
-                    fail(format!("{LIST}:{n}: expected `witness | theorem | function | the run it builds`"));
+                    fail(format!("{LIST_PATH}:{n}: expected `witness | theorem | function | the run it builds`"));
                     continue;
                 };
                 if f.iter().any(String::is_empty) {
-                    fail(format!("{LIST}:{n}: a field is empty"));
+                    fail(format!("{LIST_PATH}:{n}: a field is empty"));
                 }
                 let _ = text;
                 match stmts.iter().find(|s| &s.theorem == name).map(|s| s.target.as_ref()) {
-                    None => fail(format!("{LIST}:{n}: `{name}` has no `statement` line")),
+                    None => fail(format!("{LIST_PATH}:{n}: `{name}` has no `statement` line")),
                     Some(None) => fail(format!(
-                        "{LIST}:{n}: `{name}` is open; its witness comes with the function that states it"
+                        "{LIST_PATH}:{n}: `{name}` is open; its witness comes with the function that states it"
                     )),
                     Some(Some(t)) => {
                         for e in witness_errors(sources, func, t) {
-                            fail(format!("{LIST}:{n}: {e}"));
+                            fail(format!("{LIST_PATH}:{n}: {e}"));
                         }
                     },
                 }
                 if !witnesses.insert(name.clone()) {
-                    fail(format!("{LIST}:{n}: `{name}` has more than one `witness` line"));
+                    fail(format!("{LIST_PATH}:{n}: `{name}` has more than one `witness` line"));
                 }
                 continue;
             },
             "call" => {
                 let f = fields(line, 5);
                 let [_, file, func, callee, cover] = f.as_slice() else {
-                    fail(format!("{LIST}:{n}: expected `call | file | function | callee | covered by`"));
+                    fail(format!("{LIST_PATH}:{n}: expected `call | file | function | callee | covered by`"));
                     continue;
                 };
-                listed.entry((file.clone(), func.clone(), callee.clone())).or_default().push(n);
-                (cover.clone(), f.clone())
+                let key = (file.clone(), func.clone(), callee.clone());
+                let lines = found.get(&key).cloned().unwrap_or_default();
+                listed.entry(key).or_default().push(n);
+                let guard = Guard::Call { file: file.clone(), func: func.clone(), callee: callee.clone(), lines };
+                (cover.clone(), f.clone(), guard)
             },
             "impl" => {
                 let f = fields(line, 5);
                 let [_, file, ty, method, cover] = f.as_slice() else {
-                    fail(format!("{LIST}:{n}: expected `impl | file | type | Trait::method | covered by`"));
+                    fail(format!("{LIST_PATH}:{n}: expected `impl | file | type | Trait::method | covered by`"));
                     continue;
                 };
                 let key = (file.clone(), ty.clone(), method.clone());
                 if !impls.contains_key(&key) {
                     fail(format!(
-                        "{LIST}:{n}: the glue has no `impl` of `{method}` for `{ty}` in {file} with an `ensures` to meet; remove the line"
+                        "{LIST_PATH}:{n}: the glue has no `impl` of `{method}` for `{ty}` in {file} with an `ensures` to meet; remove the line"
                     ));
                 }
                 if !impls_listed.insert(key) {
-                    fail(format!("{LIST}:{n}: listed twice"));
+                    fail(format!("{LIST_PATH}:{n}: listed twice"));
                 }
-                (cover.clone(), f.clone())
+                let guard = Guard::Impl { body: impl_site(sources, file, ty, method).is_some() };
+                (cover.clone(), f.clone(), guard)
             },
             "theorem" => {
                 let f = fields(line, 4);
                 let [_, name, _, cover] = f.as_slice() else {
-                    fail(format!("{LIST}:{n}: expected `theorem | name | hypothesis | covered by`"));
+                    fail(format!("{LIST_PATH}:{n}: expected `theorem | name | hypothesis | covered by`"));
                     continue;
                 };
                 if !theorems.contains(name) {
-                    fail(format!("{LIST}:{n}: `{name}` is not a top-level theorem in DESIGN.md ({theorems:?})"));
+                    fail(format!("{LIST_PATH}:{n}: `{name}` is not a top-level theorem in DESIGN.md ({theorems:?})"));
                 }
                 stated.insert(name.clone());
-                (cover.clone(), f.clone())
+                (cover.clone(), f.clone(), Guard::Claim)
             },
             _ => {
                 fail(format!(
-                    "{LIST}:{n}: a line starts with `requires`, `call`, `impl`, `lemma`, `statement`, `witness` or `theorem`"
+                    "{LIST_PATH}:{n}: a line starts with `requires`, `call`, `impl`, `lemma`, `statement`, `witness` or `theorem`"
                 ));
                 continue;
             },
         };
         if cover.is_empty() || f.iter().any(String::is_empty) {
-            fail(format!("{LIST}:{n}: a field is empty"));
+            fail(format!("{LIST_PATH}:{n}: a field is empty"));
         }
-        for e in cover_errors(sources, design, &cover) {
-            fail(format!("{LIST}:{n}: {e}"));
+        for e in cover_errors(sources, design, &cover, &guard) {
+            fail(format!("{LIST_PATH}:{n}: {e}"));
         }
     }
     for ((file, func, callee), lines) in &found {
@@ -850,7 +1155,7 @@ pub fn check(sources: &[Source], callees: &[Callee], clippy: &Clippy, list: &str
         if lines.len() > have {
             let at: Vec<String> = lines.iter().map(usize::to_string).collect();
             fail(format!(
-                "{file}:{}: `{func}` calls `{callee}` {} time(s), {LIST} lists {have}; Verus does not check its `requires` here, \
+                "{file}:{}: `{func}` calls `{callee}` {} time(s), {LIST_PATH} lists {have}; Verus does not check its `requires` here, \
                  so add `call | {file} | {func} | {callee} | <what covers it>`",
                 at.join(","),
                 lines.len()
@@ -861,7 +1166,7 @@ pub fn check(sources: &[Source], callees: &[Callee], clippy: &Clippy, list: &str
         let have = found.get(&(file.clone(), func.clone(), callee.clone())).map_or(0, Vec::len);
         if ns.len() > have {
             fail(format!(
-                "{LIST}:{}: lists `{file} | {func} | {callee}` {} time(s), the code has {have}; update the list",
+                "{LIST_PATH}:{}: lists `{file} | {func} | {callee}` {} time(s), the code has {have}; update the list",
                 ns.first().copied().unwrap_or(0),
                 ns.len()
             ));
@@ -909,25 +1214,25 @@ pub fn check(sources: &[Source], callees: &[Callee], clippy: &Clippy, list: &str
                 match (rows.get(t), &short) {
                     (None, _) => fail(format!("DESIGN.md: the status table under Top-level theorems has no row for `{t}`")),
                     (Some(cell), Some(f)) if !cell.starts_with("yes") || !cell.contains(&format!("`{f}`")) => fail(format!(
-                        "DESIGN.md: the status of `{t}` is `{cell}`; {LIST}:{} states it as `{f}`, so the cell starts with `yes` and cites `{f}`",
+                        "DESIGN.md: the status of `{t}` is `{cell}`; {LIST_PATH}:{} states it as `{f}`, so the cell starts with `yes` and cites `{f}`",
                         st.line
                     )),
                     (Some(cell), None) if !cell.starts_with("no") => fail(format!(
-                        "DESIGN.md: the status of `{t}` is `{cell}`; {LIST}:{} says it is open, so the cell starts with `no`",
+                        "DESIGN.md: the status of `{t}` is `{cell}`; {LIST_PATH}:{} says it is open, so the cell starts with `no`",
                         st.line
                     )),
                     _ => {},
                 }
                 if let (Some(f), false) = (&short, witnesses.contains(t)) {
                     fail(format!(
-                        "{LIST}:{}: `{t}` is stated as `{f}`, and no `witness` line names verified code that calls it. Verus proves \
+                        "{LIST_PATH}:{}: `{t}` is stated as `{f}`, and no `witness` line names verified code that calls it. Verus proves \
                          a `requires` only where it is called, so hypotheses that contradict each other would prove anything; \
                          add `witness | {t} | <a function with no requires that calls {f}> | <the run it builds>`",
                         st.line
                     ));
                 }
             },
-            _ => fail(format!("{LIST}: `{t}` has more than one `statement` line")),
+            _ => fail(format!("{LIST_PATH}: `{t}` has more than one `statement` line")),
         }
         if !stated.contains(t) {
             fail(format!(
@@ -1032,6 +1337,7 @@ mod tests {
             verified,
             module: module_of(in_src),
             scan: scan(src, verified, false, test).unwrap(),
+            text: src.to_string(),
         }
     }
 
@@ -1052,7 +1358,9 @@ mod tests {
             }
         }"#;
         let glue =
-            "fn load(p: &mut Pool) {\n    p.get();\n    p.get();\n}\nfn size(p: &Pool) -> usize {\n    p.len()\n}\n";
+            "fn load(p: &mut Pool) {\n    p.get();\n    p.get();\n}\nfn size(p: &Pool) -> usize {\n    p.len()\n}\n\
+                    fn fits(p: &Pool) -> bool {\n    true\n}\n\
+                    fn take(p: &Pool) -> usize {\n    if !fits(p) {\n        return 0;\n    }\n    p.len()\n}\n";
         let test = "#[test]\nfn pool_works() {}\n";
         vec![
             source("crates/store/src/lib.rs", "clank_store", true, lib),
@@ -1074,6 +1382,7 @@ mod tests {
             hit("clank_store::pool::Pool::get", 2),
             hit("clank_store::pool::Pool::get", 3),
             hit("clank_store::pool::Pool::len", 6),
+            hit("clank_store::pool::Pool::len", 15),
         ];
         Clippy { hits, unresolved }
     }
@@ -1087,9 +1396,14 @@ requires | clank_store::pool::Pool::len | self.wf()
 call | crates/clank/src/pages.rs | load | clank_store::pool::Pool::get | invariant Pool::wf
 call | crates/clank/src/pages.rs | load | clank_store::pool::Pool::get | invariant Pool::wf (twice)
 call | crates/clank/src/pages.rs | size | clank_store::pool::Pool::len | invariant Pool::wf; test pool_works
+call | crates/clank/src/pages.rs | take | clank_store::pool::Pool::len | check fits (take returns 0 first)
 statement | Durability | open | the composition
-theorem | Durability | the disk works | design Trust ledger (a comment); check load
+theorem | Durability | the disk works | design Trust ledger (a comment); check fits before Pool::len in crates/clank/src/pages.rs take
 ";
+
+    /// The theorem line of [`LIST`].
+    const THEOREM: &str = "theorem | Durability | the disk works | design Trust ledger (a comment); \
+        check fits before Pool::len in crates/clank/src/pages.rs take\n";
 
     #[test]
     fn glue_impls_of_verified_traits_are_listed() {
@@ -1197,9 +1511,9 @@ theorem | Durability | the disk works | design Trust ledger (a comment); check l
         assert!(e[0].contains("pages.rs:2,3: `load` calls `clank_store::pool::Pool::get` 2 time(s)"), "{e:?}");
         // A call the code does not make, a stale clause, a missing theorem.
         let long =
-            format!("{LIST}call | crates/clank/src/pages.rs | size | clank_store::pool::Pool::get | check load\n")
+            format!("{LIST}call | crates/clank/src/pages.rs | size | clank_store::pool::Pool::get | check fits\n")
                 .replace("| self.wf()", "| self.wf() && true")
-                .replace("theorem | Durability | the disk works | design Trust ledger (a comment); check load\n", "")
+                .replace(THEOREM, "")
                 .replace("statement | Durability | open | the composition\n", "");
         let e = errs(&long);
         assert_eq!(e.len(), 4, "{e:?}");
@@ -1218,12 +1532,134 @@ theorem | Durability | the disk works | design Trust ledger (a comment); check l
     #[test]
     fn covers_must_name_what_exists() {
         let s = sources();
-        let errs = |cover: &str| cover_errors(&s, DESIGN, cover);
-        let ok = "test pool_works; check load; ensures Pool::get (comment); ensures decode; invariant Pool::wf; design Trust ledger";
+        let errs = |cover: &str| cover_errors(&s, DESIGN, cover, &Guard::Claim);
+        let ok = "test pool_works; check fits before len in crates/clank/src/pages.rs take; \
+                  ensures Pool::get (comment); ensures decode; invariant Pool::wf; design Trust ledger";
         assert_eq!(errs(ok), Vec::<String>::new());
-        for bad in ["test load", "check nothing", "ensures Pool::lemma_len", "design Nowhere", "trust me"] {
+        for bad in [
+            "test load",
+            "check nothing before len in crates/clank/src/pages.rs take",
+            "ensures Pool::lemma_len",
+            "invariant wf",
+            "design Nowhere",
+            "trust me",
+        ] {
             assert_eq!(errs(bad).len(), 1, "{bad}");
         }
+    }
+
+    /// A `call` guard for the calls to `Pool::len` in `func` of the glue.
+    fn len_in(func: &str, lines: Vec<usize>) -> Guard {
+        let (file, callee) = (String::from("crates/clank/src/pages.rs"), String::from("clank_store::pool::Pool::len"));
+        Guard::Call { file, func: func.to_string(), callee, lines }
+    }
+
+    #[test]
+    fn a_check_must_run_before_the_call() {
+        let s = sources();
+        let errs = |cover: &str, g: &Guard| cover_errors(&s, DESIGN, cover, g);
+        assert_eq!(errs("check fits", &len_in("take", vec![15])), Vec::<String>::new());
+        // `size` calls `len` with no check before it.
+        let e = errs("check fits", &len_in("size", vec![6]));
+        assert!(e.len() == 1 && e[0].contains("pages.rs: `len` at line 6 can run before `fits` passes"), "{e:?}");
+        // A line with no call of its own names one.
+        let claim = |c: &str| errs(c, &Guard::Claim);
+        assert!(claim("check fits before Pool::len in crates/clank/src/pages.rs take").is_empty());
+        assert!(claim("check fits before len in crates/clank/src/pages.rs size")[0].contains("line 6 can run before"));
+        assert!(claim("check fits")[0].contains("write `check NAME before CALLEE in FILE FUNCTION`"));
+        assert!(claim("check fits before len in crates/clank/src/gone.rs take")[0].contains("is not a source file"));
+        let named = errs("check fits before len in crates/clank/src/pages.rs take", &len_in("take", vec![15]));
+        assert!(named[0].contains("on a `call` line, write `check NAME`"), "{named:?}");
+        // An `impl` line has no call; a call in a macro has no place for one.
+        assert!(errs("check fits", &Guard::Impl { body: true })[0].contains("no call for a check"));
+        assert!(errs("check fits", &len_in("m!", vec![15]))[0].contains("in the macro `m!`"));
+        // Through the list.
+        let c = callees(&s);
+        let bad = LIST.replace(
+            "| size | clank_store::pool::Pool::len | invariant Pool::wf; test pool_works",
+            "| size | clank_store::pool::Pool::len | check fits",
+        );
+        let e = check(&s, &c, &clippy(), &bad, DESIGN);
+        assert!(
+            e.len() == 1 && e[0].contains("hypotheses.txt:6: `check fits`: crates/clank/src/pages.rs: `len` at line 6"),
+            "{e:?}"
+        );
+        // The check's return type says how it passes: `true`, or `Ok` or
+        // `Some` of anything but a `bool`.
+        assert!(errs("check load", &len_in("take", vec![15]))[0].contains("returns neither a `bool`"));
+        let mut s = sources();
+        s.push(source("crates/clank/src/more.rs", "clank", false, "fn fits() -> Result<(), E> {\n    Ok(())\n}\n"));
+        let e = cover_errors(&s, DESIGN, "check fits", &len_in("take", vec![15]));
+        assert!(e[0].contains("the functions named `fits` return different types"), "{e:?}");
+        s.push(source("crates/clank/src/most.rs", "clank", false, "fn ok() -> Option<bool> {\n    None\n}\n"));
+        assert!(cover_errors(&s, DESIGN, "check ok", &len_in("take", vec![15]))[0].contains("returns neither"));
+    }
+
+    #[test]
+    fn a_test_must_run_and_be_one() {
+        let mut s = sources();
+        let more = "#[test]\n#[ignore]\nfn slow() {}\n#[test]\nfn twice() {}\nfn helper() {}\n";
+        s.push(source("crates/clank/tests/more.rs", "clank", false, more));
+        s.push(source("crates/clank/tests/other.rs", "clank", false, "#[test]\nfn twice() {}\n"));
+        s.push(source("crates/clank/tests/common/mod.rs", "clank", false, "#[test]\nfn nested() {}\n"));
+        let lib = "#[cfg(test)]\nmod tests {\n    #[test]\n    fn in_lib() {}\n}\n";
+        s.push(source("crates/clank/src/lib.rs", "clank", false, lib));
+        let errs = |cover: &str, g: &Guard| cover_errors(&s, DESIGN, cover, g);
+        let call = len_in("size", vec![6]);
+        for g in [&call, &Guard::Impl { body: true }, &Guard::Claim] {
+            assert_eq!(errs("test pool_works; test in_lib", g), Vec::<String>::new());
+            assert!(errs("test slow", g)[0].contains("`slow` is `#[ignore]`d"));
+            assert!(errs("test helper", g)[0].contains("`helper` is not a `#[test]` function"));
+        }
+        // The coverage step runs the test of a `call` or `impl` line, so it
+        // must name one test, in a target cargo can build.
+        assert!(errs("test twice; test nested", &Guard::Claim).is_empty());
+        let e = errs("test twice; test nested", &call);
+        assert!(e.len() == 2 && e[0].contains("2 tests are named `twice`"), "{e:?}");
+        assert!(e[1].contains("cannot run a test in crates/clank/tests/common/mod.rs"), "{e:?}");
+        assert!(errs("test pool_works", &Guard::Impl { body: false })[0].contains("does not define the method"));
+        assert_eq!(test_target(&s, "crates/clank/src/sql/query.rs"), Some((String::from("crates/clank"), None)));
+        assert_eq!(test_target(&s, "crates/tool/src/util.rs"), None);
+        assert_eq!(test_target(&s, "crates/clank/src/bin/x.rs"), None);
+    }
+
+    #[test]
+    fn obligations_name_the_test_and_the_lines() {
+        let s = sources();
+        let c = callees(&s);
+        let o = obligations(&s, &c, &clippy(), LIST).unwrap();
+        let want = Obligation {
+            at: 6,
+            test: String::from("pool_works"),
+            krate: String::from("crates/clank"),
+            target: Some(String::from("pool")),
+            file: String::from("crates/clank/src/pages.rs"),
+            sites: vec![(6, 6)],
+        };
+        assert_eq!(o, vec![want]);
+        let gone = LIST.replace("test pool_works", "test gone");
+        assert!(obligations(&s, &c, &clippy(), &gone).unwrap_err()[0].contains("hypotheses.txt:6: `test gone`"));
+        // The method of a glue `impl`: its lines.
+        let store = "verus! { pub trait Pages { fn load(&self, k: u8) -> (r: u8) ensures r == k; } }";
+        let glue = "struct Cache;\nimpl Pages for Cache {\n    fn load(&self, k: u8) -> u8 {\n        k\n    }\n}\n";
+        let s = vec![
+            source("crates/store/src/pages.rs", "clank_store", true, store),
+            source("crates/clank/src/pages.rs", "clank", false, glue),
+            source("crates/clank/tests/pool.rs", "clank", false, "#[test]\nfn pool_works() {}\n"),
+        ];
+        let line = "impl | crates/clank/src/pages.rs | Cache | Pages::load | test pool_works; design Trust ledger\n";
+        let o = obligations(&s, &[], &Clippy::default(), line).unwrap();
+        assert_eq!(o.iter().map(|o| (o.at, o.sites.clone())).collect::<Vec<_>>(), vec![(1, vec![(3, 5)])]);
+    }
+
+    #[test]
+    fn counts_the_covers_no_rule_checks() {
+        let count = |list: &str| unchecked(list).into_iter().collect::<Vec<_>>();
+        let pair = |d: u64, t: u64| vec![(String::from(UNCHECKED[0]), d), (String::from(UNCHECKED[1]), t)];
+        assert_eq!(count(LIST), pair(1, 0));
+        let more = "lemma | x | design A; test t\ntheorem | T | h | test t; test u (why); ensures f\n\
+                    call | f | g | h | test t; design B\nimpl | f | T | M::m | test t\n# design C\n";
+        assert_eq!(count(more), pair(2, 3));
     }
 
     #[test]

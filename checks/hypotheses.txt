@@ -24,17 +24,24 @@
 # theorem | name | hypothesis | covered by
 #
 # A cover is one or more items separated by `;`. Each item may end with a
-# comment in parentheses, and the lint checks that the name it gives
-# exists:
-# * `test NAME`: a test that exercises it;
-# * `check NAME`: a function that checks it at run time;
+# comment in parentheses. The lint checks each item against the code:
+# * `test NAME`: a `#[test]` function, not ignored. On a `call` or `impl`
+#   line, `cargo xtask test` also runs it alone under coverage, and it must
+#   run the line of each guarded call (or a line of the glue's method);
+# * `check NAME`: a function that checks it at run time. On a `call` line,
+#   the function of the call must call NAME on every path before each
+#   guarded call, and go on only when NAME passes: it returns `true` (a
+#   `bool`), or `Ok` or `Some` (a `Result` or an `Option`). A `theorem` or
+#   `lemma` line names the call: `check NAME before CALLEE in FILE FUNCTION`;
 # * `ensures NAME`: a verified function whose `ensures` gives the argument
 #   the property;
 # * `invariant TYPE::PRED`: PRED holds of every TYPE the glue holds. The
 #   lint checks that TYPE is a verified struct with no public field and no
 #   derived `Default`, and that every public verified function that returns
 #   a TYPE or borrows one mutably ensures PRED of it;
-# * `design HEADING`: the DESIGN.md section that argues it.
+# * `design HEADING`: the DESIGN.md section that argues it. No rule checks
+#   the argument, so `checks/covers.txt` counts these items, and the `test`
+#   items of `theorem` and `lemma` lines; the counts only go down.
 
 # Preconditions of the verified functions that the glue calls.
 requires | clank_durable::engine::Engine::new | w.inv(), w.trace() == Seq::<Fact>::empty(), ck.inv(), ck.trace() == Seq::<Fact>::empty()
@@ -124,7 +131,7 @@ call | crates/clank/src/sql/query.rs | execute | clank_exec::order::sort_order |
 call | crates/clank/src/sql/query.rs | project | clank_exec::morsel::select_morsels | ensures scan_where (the slices of a Source::Leaves come from Txn::scan_where, through scan_source, unchanged)
 
 # The trait methods the glue implements for verified code.
-impl | crates/clank/src/pages.rs | PageCache | Pages::load | check PageCache::load (the checksum and page number of the bytes, and the row count and first and last keys of the `LeafRef`); test flipped_page_bit_is_detected; test misdirected_page_read_is_detected; test checkpoint_from_a_wrong_page_fails; design Trust ledger (the page cache bullet)
+impl | crates/clank/src/pages.rs | PageCache | Pages::load | test flipped_page_bit_is_detected; test misdirected_page_read_is_detected; test checkpoint_from_a_wrong_page_fails; design Trust ledger (the page cache bullet: each read checks the checksum and page number of the bytes and the row count and first and last keys of the `LeafRef`, and a cache hit returns the leaf that filled the frame)
 
 # Proof functions with a `requires` that no verified code reaches. Verus
 # proves a `requires` only where the function is called, so a claim that
@@ -162,7 +169,7 @@ lemma | clank_txn::coalesce::lemma_apply_coalesce | design Transactions (the epo
 requires | clank_txn::runs::lemma_apply_runs | keys_sorted(base), batches_sorted(rs), ops_sorted(c), ops_map(c) == runs_map(rs)
 lemma | clank_txn::runs::lemma_apply_runs | design Transactions (a transaction's statements commit as one batch per table); test bank_transfers_preserve_total
 requires | clank_wal::codec::lemma_into_parts_inv | parts_wf(p)
-lemma | clank_wal::codec::lemma_into_parts_inv | check parts_valid (the committer checks `parts_wf` of the parts it logs); design Durability (one apply function); test crash_recovery_matches_model
+lemma | clank_wal::codec::lemma_into_parts_inv | check parts_valid before Payload::encode in crates/clank/src/epoch.rs build (the committer checks `parts_wf` of the parts it logs); design Durability (one apply function); test crash_recovery_matches_model
 
 # DESIGN.md's top-level theorems: the Verus function that states each one
 # (or what is missing; the lint checks DESIGN.md's status table and
@@ -183,12 +190,12 @@ theorem | Durability | under `SyncMode::Barrier`: one device, and a barrier orde
 theorem | Serializability | every key a transaction's writes depend on lies in a range it recorded as read (the well-formedness hypothesis of `theorem_serializable`), including the catalog key, with each key that an INSERT allocates taken as an input of the transaction | design Trust ledger (read-set recording in `Txn`); test writes_depend_only_on_recorded_reads; test no_write_skew; test bank_transfers_preserve_total
 theorem | Serializability | the committer validates the transactions in arrival order and applies exactly the committed ones' writes, in that order | design Trust ledger (the commit drivers bullet); test bank_transfers_preserve_total; test concurrent_inserts
 theorem | Serializability | the history the committer validates against is well-formed | invariant History::wf
-theorem | Serializability | each write batch is sorted and fits its table (the preconditions of `coalesce` and `Storage::apply`) | ensures OpRuns::into_ops; check coalesce_checked; check Keyed::apply_checked (through apply_checked)
+theorem | Serializability | each write batch is sorted and fits its table (the preconditions of `coalesce` and `Storage::apply`) | ensures OpRuns::into_ops; ensures coalesce_checked (`Some` only for sorted batches, and the glue goes on only with `Some`); ensures Keyed::apply_checked (through apply_checked, which calls `Storage::apply` only after `ops_valid` passes)
 theorem | Query results | binding and planning produce the plan that the SQL means: join planning, pushdown, LIMIT/OFFSET, DISTINCT, HAVING and the plan cache | design Trust ledger (Unverified engine glue); test agrees_with_sqlite; test large_joins_agree_with_sqlite
 theorem | Query results | a scan restricted to the key range of its predicate, filtered by the residual, gives the whole table's result (it needs `pk_consistent`: each row's primary-key column equals its tree key), for SELECT, aggregation, UPDATE, DELETE and the scans of a join | ensures scan_where; invariant Keyed::inv (`pk_consistent`, kept by the check ops_pk_ok); test replay_refuses_a_row_that_disagrees_with_its_key; test a_statement_cannot_write_a_row_that_disagrees_with_its_key; test agrees_with_sqlite
 theorem | Query results | the rows a query reads are its snapshot's: the slices come from the store's scan unchanged | ensures scan_where (through Keyed::scan and Storage::scan); test snapshot_stability
 theorem | Query results | std's and rayon's sorts sort by the comparator they are given, and `sort_by` and `par_sort_by` are stable | design Trust ledger (Tools and libraries); test agrees_with_sqlite
-theorem | Query results | each ORDER BY key names a column of the sorted rows | check keys_fit
+theorem | Query results | each ORDER BY key names a column of the sorted rows | check keys_fit before sort_order in crates/clank/src/sql/query.rs execute
 theorem | Query results | the sort elision: a scan of one table is in primary-key order, and filtering and projection keep it | design Trust ledger (the sort elision bullet); test agrees_with_sqlite
 theorem | Query results | `par_map` returns one result per input, in input order | design Trust ledger (Trusted code inside verified crates); test group_agg_morsels_agree
 theorem | Resources | the glue charges each kernel's allocations to the statement, transaction and database budgets | design Memory limits; test query_limit; test transaction_limit; test database_limit

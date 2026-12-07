@@ -5,13 +5,17 @@
 //!   calls and the simulator counters of their failure exits; direct
 //!   dependencies; verified-item counts in DESIGN.md; BACKLOG.md
 //!   structure; the glue's calls to verified functions with a
-//!   `requires` (`checks/hypotheses.txt`); the code DESIGN.md cites; the
-//!   workloads in `checks/perf.txt`; the DESIGN.md benchmark table.
-//!   `--bless` writes lower ratchet counts back to `checks/ratchet.txt`.
+//!   `requires` and what covers each (`checks/hypotheses.txt`, with the
+//!   `check` covers' order, `flow.rs`); the covers no rule checks
+//!   (`checks/covers.txt`); the code DESIGN.md cites; the workloads in
+//!   `checks/perf.txt`; the DESIGN.md benchmark table. `--bless` writes
+//!   lower counts back to `checks/ratchet.txt` and `checks/covers.txt`.
 //! * `verify`: `cargo verus verify` in each verified crate, in the pinned
 //!   linux/arm64 image (`verify.rs`, `gate.rs`); the counts must equal
 //!   `checks/verified.txt`.
-//! * `test`: `cargo test --release --workspace`.
+//! * `test`: `cargo test --release --workspace`, then `covers`.
+//! * `covers`: run each `test` cover of a `call` or `impl` line under
+//!   coverage; it must run the guarded call (`cover.rs`).
 //! * `all`: lint, then verify, then test; stops at the first failing stage.
 //! * `scan`: print every trust marker, lint suppression, blocking call and
 //!   glue call to a verified function with a `requires`, in the format of
@@ -26,6 +30,8 @@
 
 mod bench;
 mod counters;
+mod cover;
+mod flow;
 mod gate;
 mod hyp;
 mod perf;
@@ -74,6 +80,7 @@ fn main() -> ExitCode {
         Some("lint") => cx.lint(bless),
         Some("verify") => verify::run(&mut cx),
         Some("test") => cx.test(),
+        Some("covers") => cx.covers(),
         Some("perf") => perf::run(&mut cx, bless),
         Some("bench") => bench::run(&mut cx, &args[1..]),
         Some("scan") => {
@@ -112,7 +119,7 @@ fn main() -> ExitCode {
         },
         _ => {
             eprintln!(
-                "usage: cargo xtask <lint [--bless] | verify | test | all | scan | perf [--bless] | bench [options]>"
+                "usage: cargo xtask <lint [--bless] | verify | test | covers | all | scan | perf [--bless] | bench [options]>"
             );
             return ExitCode::from(2);
         },
@@ -227,7 +234,7 @@ impl Cx {
         clippy.args(["clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"]);
         self.run("cargo clippy (warnings are errors)", clippy);
         self.ratchet(bless);
-        self.hypotheses();
+        self.hypotheses(bless);
     }
 
     fn collect(&mut self) -> Found {
@@ -601,6 +608,7 @@ impl Cx {
                     module: in_crate.strip_prefix("src/").map(hyp::module_of).unwrap_or_default(),
                     rel,
                     scan,
+                    text: src,
                 }),
                 Err(e) => self.fail(format!("{rel}: {e}")),
             }
@@ -633,8 +641,9 @@ impl Cx {
         }
     }
 
-    /// `checks/hypotheses.txt` and the code DESIGN.md cites (see hyp.rs).
-    fn hypotheses(&mut self) {
+    /// `checks/hypotheses.txt`, `checks/covers.txt` and the code DESIGN.md
+    /// cites (see hyp.rs).
+    fn hypotheses(&mut self, bless: bool) {
         eprintln!("xtask: hypotheses and citations");
         let sources = self.scan_all();
         let design = std::fs::read_to_string(self.root.join("DESIGN.md")).expect("DESIGN.md");
@@ -646,6 +655,7 @@ impl Cx {
         for e in hyp::readme_errors(&list, &design, &readme) {
             self.fail(e);
         }
+        self.covers_ratchet(&list, bless);
         let Some((callees, clippy)) = self.glue_calls(&sources) else { return };
         for e in hyp::check(&sources, &callees, &clippy, &list, &design) {
             self.fail(e);
@@ -703,45 +713,90 @@ impl Cx {
                 *n += 1;
             }
         }
-        let want: BTreeMap<String, u64> = read_list(&self.root, "ratchet.txt")
+        let header = "# Restriction-lint counts in the unverified glue (`clank` library).\n\
+                      # Each may only go down. `cargo xtask lint --bless` writes lower counts.\n";
+        self.ratchet_list("ratchet.txt", header, &have, bless, |lint, w, n| {
+            format!("{lint} went up in {GLUE} from {w} to {n}; see `cargo clippy -p {GLUE} --lib -- -W {lint}`")
+        });
+    }
+
+    /// Compare counts with a list of `name | count` in `checks/<file>`. A
+    /// count above the list fails; one below fails too, unless `bless`
+    /// writes the lower counts (after `header`) to the list.
+    fn ratchet_list(
+        &mut self,
+        file: &str,
+        header: &str,
+        have: &BTreeMap<String, u64>,
+        bless: bool,
+        rise: impl Fn(&str, u64, u64) -> String,
+    ) {
+        let want: BTreeMap<String, u64> = read_list(&self.root, file)
             .into_iter()
             .map(|(n, f)| match f.as_slice() {
-                [lint, count] => {
-                    (lint.clone(), count.parse().unwrap_or_else(|_| panic!("checks/ratchet.txt:{n}: bad count")))
+                [name, count] => {
+                    (name.clone(), count.parse().unwrap_or_else(|_| panic!("checks/{file}:{n}: bad count")))
                 },
-                _ => panic!("checks/ratchet.txt:{n}: expected `lint | count`"),
+                _ => panic!("checks/{file}:{n}: expected `name | count`"),
             })
             .collect();
         let mut up = false;
         let mut down = false;
-        for (lint, n) in &have {
-            let w = want.get(lint).copied().unwrap_or(0);
+        for (name, n) in have {
+            let w = want.get(name).copied().unwrap_or(0);
             if *n > w {
                 up = true;
-                self.fail(format!(
-                    "ratchet: {lint} went up in {GLUE} from {w} to {n}; see `cargo clippy -p {GLUE} --lib -- -W {lint}`"
-                ));
+                self.fail(format!("checks/{file}: {}", rise(name, w, *n)));
             } else if *n < w {
                 down = true;
             }
         }
         if want.keys().any(|k| !have.contains_key(k)) {
-            self.fail("ratchet: checks/ratchet.txt lists a lint the xtask does not count".into());
+            self.fail(format!("checks/{file}: lists a name the xtask does not count"));
         }
         if down && !up {
             if bless {
-                let mut text = String::from(
-                    "# Restriction-lint counts in the unverified glue (`clank` library).\n\
-                     # Each may only go down. `cargo xtask lint --bless` writes lower counts.\n",
-                );
-                for (lint, n) in &have {
-                    text.push_str(&format!("{lint} | {n}\n"));
+                let mut text = String::from(header);
+                for (name, n) in have {
+                    text.push_str(&format!("{name} | {n}\n"));
                 }
-                std::fs::write(self.root.join("checks/ratchet.txt"), text).expect("write ratchet.txt");
-                eprintln!("xtask: ratchet lowered");
+                std::fs::write(self.root.join("checks").join(file), text).expect("write a ratchet list");
+                eprintln!("xtask: checks/{file} lowered");
             } else {
-                self.fail("ratchet: counts went down; run `cargo xtask lint --bless` to lock that in".into());
+                self.fail(format!("checks/{file}: counts went down; run `cargo xtask lint --bless` to lock that in"));
             }
+        }
+    }
+
+    /// `checks/covers.txt`: the cover items of `checks/hypotheses.txt` that
+    /// no rule checks against the code (`hyp::unchecked`).
+    fn covers_ratchet(&mut self, list: &str, bless: bool) {
+        let header = "# Cover items in checks/hypotheses.txt that no rule checks against the code: each\n\
+                      # `design` item, and each `test` item on a `theorem` or `lemma` line (no call for the\n\
+                      # coverage step to find). Each may only go down. `cargo xtask lint --bless` writes\n\
+                      # lower counts.\n";
+        self.ratchet_list("covers.txt", header, &hyp::unchecked(list), bless, |kind, w, n| {
+            format!(
+                "{kind} covers went up from {w} to {n}; cover the new hypothesis with a check, a test of its call, \
+                 `ensures` or `invariant`"
+            )
+        });
+    }
+
+    /// The coverage step: each `test` of a `call` or `impl` line in
+    /// `checks/hypotheses.txt` must run the call or the method (cover.rs).
+    fn covers(&mut self) {
+        eprintln!("xtask: covers (each test cover runs its call)");
+        let sources = self.scan_all();
+        let list = std::fs::read_to_string(self.root.join("checks/hypotheses.txt")).expect("checks/hypotheses.txt");
+        let Some((callees, clippy)) = self.glue_calls(&sources) else { return };
+        match hyp::obligations(&sources, &callees, &clippy, &list) {
+            Ok(o) => cover::run(self, &o),
+            Err(errs) => {
+                for e in errs {
+                    self.fail(format!("covers: {e}"));
+                }
+            },
         }
     }
 
@@ -749,6 +804,7 @@ impl Cx {
         let mut cmd = self.cargo();
         cmd.args(["test", "--release", "--workspace", "--locked"]);
         self.run("cargo test --release --workspace", cmd);
+        self.covers();
     }
 }
 

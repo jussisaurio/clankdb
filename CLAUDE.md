@@ -16,8 +16,12 @@ to win it back.
   rule in `checks/`. Run it before each commit (the pre-commit hook does).
 * `cargo xtask verify`: Verus on each verified crate, in Docker. The counts
   must equal `checks/verified.txt`.
-* `cargo xtask test`: the release test suite. Deep runs:
-  `CLANK_CRASH_SEEDS=2000 CLANK_DIFF_SEEDS=2000 cargo xtask test`.
+* `cargo xtask test`: the release test suite, then `cargo xtask covers`.
+  Deep runs: `CLANK_CRASH_SEEDS=2000 CLANK_DIFF_SEEDS=2000 cargo xtask test`.
+* `cargo xtask covers`: run each `test` cover of a `call` or `impl` line
+  in `checks/hypotheses.txt` alone, under LLVM coverage. It fails unless
+  the test passes and runs the guarded call. It needs the `llvm-tools`
+  rustup component, and adds it if it is missing.
 * `cargo xtask all`: lint, verify, test (CI). The pre-push hook runs it,
   then `cargo xtask perf`.
 * `cargo xtask scan`: print what the code has (trust markers,
@@ -67,6 +71,21 @@ the code exactly, so an addition is always a visible, reviewed line.
   unverified code in verified crates (listed in `checks/trust.txt`) are
   out of scope; implicit calls cannot reach a `requires`. Remove a
   precondition (a checked variant, a type invariant) before you list it.
+  What each cover proves:
+  * `test NAME`: a `#[test]` function that is not ignored. On a `call` or
+    `impl` line, `cargo xtask test` runs it alone under coverage, and it
+    must run the line of the guarded call (or the glue's method).
+  * `check NAME`: on a `call` line, the same function calls NAME before
+    the guarded call, on every path, and goes on only when NAME passes:
+    it returns `true` (a `bool`), or `Ok` or `Some` (a `Result` or an
+    `Option`). A `theorem` or `lemma` line names the call: `check NAME
+    before CALLEE in FILE FUNCTION`. An `impl` line cannot have a `check`.
+  * `ensures NAME`: a verified function with an `ensures`.
+  * `invariant TYPE::PRED`: a type invariant, which the lint checks.
+  * `design HEADING`: a DESIGN.md section. No rule checks it, so
+    `checks/covers.txt` counts these, and the `test` items of `theorem`
+    and `lemma` lines. The counts only go down; `cargo xtask lint
+    --bless` records decreases.
 * **Partial contracts** (`checks/partial.txt`): every public exec function
   in a verified crate that returns a `Result` or an `Option` and whose
   `ensures` names the result only under `r matches Ok(..) ==>` (or

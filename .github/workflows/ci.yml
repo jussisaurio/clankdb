@@ -6,15 +6,19 @@ on:
   pull_request:
 
 jobs:
-  # Lint (fmt, clippy, checks/*), then the release tests, on x86-64 (the
-  # arm64 jobs below and the Mac cover the other architecture's code).
+  # Lint (fmt, clippy, checks/*), then the release tests and the test
+  # covers of checks/hypotheses.txt under coverage (crates/xtask/src/cover.rs),
+  # on x86-64 (the arm64 jobs below and the Mac cover the other
+  # architecture's code).
   check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Rust toolchain (rust-toolchain.toml)
-        run: rustup toolchain install
+      - name: Rust toolchain (rust-toolchain.toml), with llvm-tools for the coverage step
+        run: |
+          rustup toolchain install
+          rustup component add llvm-tools
 
       - uses: actions/cache@v4
         with:

@@ -936,9 +936,10 @@ arm64 counts the same as the image.
 `cargo xtask perf | bench` (Benchmarks). The rules are data in `checks/`.
 A rule fails when the code and its list differ in either direction, so
 each list is exact and every addition shows as a line in the diff. The
-lint checks the lists' bookkeeping, not their arguments: a cover in
-`hypotheses.txt` passes when the test, function or heading it names
-exists (BACKLOG.md, "Covers that check what they claim"). The rules:
+lint checks the lists' bookkeeping. For the covers in `hypotheses.txt`
+it also checks part of the argument: a `test` must run the call and a
+`check` must run before it. A `design` cover is only reviewed, and
+`covers.txt` counts those. The rules:
 
 * `trust.txt`: everything Verus trusts in a verified crate (trusted
   verifier attributes, `assume`, `admit`, `unsafe`, functions outside
@@ -952,6 +953,11 @@ exists (BACKLOG.md, "Covers that check what they claim"). The rules:
 * `ratchet.txt`: counts of restriction lints (`unwrap`, indexing,
   unchecked arithmetic, `as` casts, ...) in the unverified glue. They only
   go down.
+* `covers.txt`: counts of the covers in `hypotheses.txt` that no rule
+  checks against the code: the `design` items, and the `test` items of
+  `theorem` and `lemma` lines (these lines have no call for the coverage
+  step to find). They only go down; `cargo xtask lint --bless` writes
+  lower counts.
 * `deps.txt`: the direct dependencies of every crate. A verified crate
   depends (outside dev-dependencies) only on verified crates.
 * `verified.txt`: the Verus item counts, which must also equal the table
@@ -970,11 +976,41 @@ exists (BACKLOG.md, "Covers that check what they claim"). The rules:
   out of scope (they are not part of the database), and so is unverified
   code in verified crates (`trust.txt` lists it); implicit calls
   (operators, `Drop`, `Deref`) cannot reach a `requires`, because Verus
-  allows none on a trait implementation's method. Each cover must name a
-  test, function, DESIGN.md section or type invariant that exists. For an
-  invariant the lint also checks that the type has no public field and no
-  derived `Default`, and that each public verified function that returns
-  it or borrows it mutably ensures the invariant.
+  allows none on a trait implementation's method.
+
+  Each cover item says what covers the hypothesis. The lint checks each
+  kind against the code:
+
+  * `test NAME`: a `#[test]` function of that name exists and is not
+    `#[ignore]`d. On a `call` or `impl` line, `cargo xtask test` then
+    builds the tests with LLVM source coverage (`-C instrument-coverage`,
+    in `target/covers`), runs the test alone, and fails unless the test
+    passes and runs the line of each guarded call (for an `impl` line, a
+    line of the glue's method). So the name must be unique in a target
+    that cargo can build. This step is not in the lint because it needs a
+    second, instrumented build: about 45 s from cold, a few seconds when
+    warm. Limit: a line counts as run when any code on it ran.
+  * `check NAME`: on a `call` line, the function that holds the call must
+    call NAME before each guarded call, on every path, and go on only when
+    NAME passes. The return type of NAME says what passes: `true` for a
+    `bool`, `Ok` or `Some` for a `Result` or an `Option` (of anything but
+    a `bool`). The lint reads the tokens of the function (`flow.rs`) and
+    accepts these shapes. For a `bool`: an `if !NAME(..)` whose block
+    returns, breaks, continues or panics; `assert!(NAME(..))`; and a call
+    inside the block of `if NAME(..)`. For a `Result` or an `Option`:
+    `NAME(..)?` and `let Some(..) = NAME(..) else`. Any other shape fails,
+    also a check in a helper function or a macro.
+    The lint does not compare the arguments of the check and the call;
+    review does. A `theorem` or `lemma` line has no call of its own, so it
+    names one: `check NAME before CALLEE in FILE FUNCTION`. An `impl` line
+    has no call, so it cannot have a `check`.
+  * `ensures NAME`: a verified function with an `ensures`. Verus proves
+    the `ensures`; review checks that it gives the property.
+  * `invariant TYPE::PRED`: the type declares the invariant, has no
+    public field and no derived `Default`, and each public verified
+    function that returns a TYPE or borrows one mutably ensures PRED.
+  * `design HEADING`: the DESIGN.md section exists. Review checks its
+    argument, and `covers.txt` counts these items.
 
   Three more kinds of line. A `lemma` line lists a proof function with a
   `requires` that no verified code reaches: Verus checks a lemma's

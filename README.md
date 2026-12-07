@@ -76,7 +76,8 @@ assert_eq!(r.rows[0][0], "one".into());
 git config core.hooksPath .githooks   # once per clone: lint before commit; all, then perf, before push
 cargo xtask lint      # formatting, clippy, and the rules in checks/
 cargo xtask verify    # Verus on each verified crate (Docker)
-cargo xtask test      # release tests: unit, crash, concurrency, differential
+cargo xtask test      # release tests: unit, crash, concurrency, differential;
+                      # then each test cover in checks/hypotheses.txt under coverage
 CLANK_CRASH_SEEDS=2000 CLANK_DIFF_SEEDS=2000 cargo xtask test
 cargo xtask all       # lint, verify, test
 cargo xtask bench     # ClankDB, SQLite and DuckDB; writes crates/bench/results.json
