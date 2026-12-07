@@ -30,6 +30,13 @@ unverified; this file lists what to do about it.
   Done when: Theorem 1 in DESIGN.md has no open part except the stated
   environment assumptions.
 
+- **Parallel SELECT proof.** Prove `project`'s morsel split and the join's
+  morsel-parallel probe with `par_map`, as `group` does (`concat_ordered`
+  is prose today; `lemma_join_split` is the spec side for joins).
+  Owner: parallel agent.
+  Done when: the trust ledger does not list morsel-parallel equivalence
+  for parallel SELECT.
+
 ## Next
 
 - **Shadow-paging checkpoints.** A checkpoint writes the paged tree's
@@ -49,11 +56,14 @@ unverified; this file lists what to do about it.
   Done when: both bounds are proven, and a test recovers a log larger than
   the bound.
 
+- **Bulk load.** A fast path for append-only sorted runs in the transaction
+  buffer: encode log records directly from the operations and build leaves
+  in bulk. Bulk load runs at about half of SQLite's speed. Profile first.
+  Done when: the bench's bulk load (one transaction) row is at least 1.0×,
+  and no other row is more than 5% slower.
+
 ## Later
 
-- **Parallel SELECT proof.** Prove `project`'s morsel split and the join's
-  morsel-parallel probe with `par_map`, as `group` does (`concat_ordered`
-  is prose today; `lemma_join_split` is the spec side for joins).
 - **Join planner obligations.** Prove that the planner's conjunct split, key
   selection and column types meet `theorem_planner_join_refines`'
   hypotheses, and that pushdown of total conjuncts into scans and between
@@ -75,9 +85,6 @@ unverified; this file lists what to do about it.
   ordered morsels in parallel and stop early.
 - **Tune the morsel constants** (`MORSEL_SLICES`, `MORSEL_ROWS`,
   `PAR_MIN_ROWS`) on more than one machine.
-- **Bulk load.** A fast path for append-only sorted runs in the transaction
-  buffer: encode log records directly from the operations and build leaves
-  in bulk. Bulk load runs at about half of SQLite's speed.
 - **Spill to storage.** When a query exceeds its memory budget, spill hash
   tables and sorts to the paged backend instead of failing.
 - **Two conventions as checks.** `checks/` rules that (a) the engine names
