@@ -14,8 +14,8 @@ proven to keep the order of the tuples. An index is another keyed tree,
 written in the same epoch as its table, and proven to hold exactly the
 rows of the table. A read set is a set of ranges over any index.
 
+Builds: DESIGN.md, The storage and query cores, S1 (keys) and S6 (secondary indexes).
 Area: storage
-After: core-design
 Done when: CREATE INDEX on any list of columns works; composite and text
 primary keys work; the TPC-C bench uses composite keys and the customer
 lookup by last name; a test shows that two writers of different rows

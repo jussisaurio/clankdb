@@ -7,7 +7,8 @@ does not have this property. Decide the semantics before the analytics
 work needs them: a fixed reduction order, or exact accumulation in a
 wide accumulator. Then add the types.
 
+Builds: DESIGN.md, The storage and query cores, Q4 (floating point).
 Area: query
-After: core-design
+After: column-batches
 Done when: REAL columns and AVG work; a float aggregate gives the same
 result for any split into morsels, proven; ClickBench's AVG queries run.

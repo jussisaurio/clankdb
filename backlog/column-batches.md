@@ -12,8 +12,9 @@ function from a batch to its rows, so the spec can stay over rows. Join
 output keeps the column layout, so the vector kernels run WHERE and
 aggregation over join output too.
 
+Builds: DESIGN.md, The storage and query cores, Q3 (column batches) and the batches of S4.
 Area: query
-After: core-design
+After: logical-plan
 Done when: no operator takes or returns `Vec<Vec<Value>>`, an
 aggregation over a join runs the vector kernels (a test), and the
 contracts of the exec kernels are over batches.

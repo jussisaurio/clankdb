@@ -18,8 +18,9 @@ delta). A transaction keeps its writes in an overlay (the `Ops` map in
 `txn.rs`) and does not build a private tree for each statement. A leaf
 gets a limit in bytes.
 
+Builds: DESIGN.md, The storage and query cores, S3 (leaves and deltas) and S7 (the transaction overlay).
 Area: storage
-After: core-design
+After: pages-are-the-truth
 Done when: the perf gate's YCSB update costs at most four times its read
 in instructions; a perf workload shows that the cost of a 1-row UPDATE
 does not grow with the width of the other rows of its leaf; the store

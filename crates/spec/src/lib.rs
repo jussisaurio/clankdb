@@ -14,6 +14,10 @@
 //!   catalog  — table definitions
 //!   keys     — global keys and key ranges (the vocabulary of isolation)
 //!   mem      — fallible growth and the metered allocator (memory budgets)
+//!   keyenc   — byte-string keys of any type and their order (the new
+//!              storage core; not re-exported, its names are qualified)
+//!   plan     — the meaning of expressions, plans and queries (the new
+//!              query core; not re-exported)
 // Verified code is written in the Rust subset Verus accepts, in the shape its
 // proofs follow. Clippy's style rewrites (`matches!`, `if let` chains,
 // `RangeInclusive::contains`, `is_multiple_of`, slices for `&Vec` in
@@ -37,8 +41,10 @@
 pub mod catalog;
 pub mod column;
 pub mod entries;
+pub mod keyenc;
 pub mod keys;
 pub mod mem;
+pub mod plan;
 pub mod value;
 
 pub use catalog::*;

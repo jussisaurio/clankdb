@@ -180,6 +180,265 @@ proven (liveness, in the trust ledger).
    and aggregation state under the budget, the write path, and the bound
    itself (see Memory limits).]
 
+## The storage and query cores
+
+An outside review found six choices that fix the types the proofs are
+written against: storage that works only
+while the database fits in memory, a write that copies its whole leaf,
+an `i64` as the only key, a query spec that fixes the physical plan, no
+plan, and rows of boxed values between operators. This section is the
+design that replaces them. It is the target: the code has the old
+shapes, and the sections after this one describe the code as it is.
+Principles 1, 4 and 5 change with the query core (Q1, Q2).
+
+The spec types are in `clank_spec::keyenc` (keys) and `clank_spec::plan`
+(the meaning of queries). They are definitions; the proofs are the work
+of the items each part names.
+
+### S1. Keys
+
+Every tree, a table or an index, maps a byte-string key to a row, and
+compares keys only as bytes (`bytes_lt`). The key of a tuple is the
+concatenation of the encodings of its values (`enc_key`):
+
+* INTEGER: the 8 big-endian bytes of x + 2^63.
+* TEXT: each 0x00 byte as 0x00 0xFF, then 0x00 0x00. No encoding of a
+  text is a proper prefix of another, so the next component cannot change
+  the order that a text decides.
+* REAL (Q4): the bits of the double, with the sign bit flipped for a
+  positive value and all bits flipped for a negative one.
+* A column that can hold NULL: the tag 0x00 for NULL, or 0x01 before the
+  value. A NOT NULL column has no tag.
+* DESC: every byte complemented, so NULL is first in ASC and last in DESC.
+
+The obligations are `enc_keeps_order` (byte order is the order of the
+tuples, `key_lt`) and `enc_injective`. The tree proofs know only bytes.
+
+A table is keyed by the encoding of its primary key; a table without one
+gets a hidden INTEGER row id. An index on the columns c is a tree keyed
+by the encoding of c followed by the primary key, with an empty row: the
+key finds the table row, and equal values of c need no special case. A
+UNIQUE index checks the prefix of c in the commit lane (S6).
+
+In the spec, an entry becomes (bytes, row), a global key becomes (tree,
+bytes), and a key range becomes a range of bytes. The `i64` key goes from
+every layer. Builds: `backlog/keys-and-indexes.md`.
+
+### S2. Pages
+
+The database file is pages, and the pages are the truth. A tree is
+copy-on-write: inner nodes and leaves are pages, and a change writes new
+pages up to a new root. No page that a durable superblock or an open
+snapshot reaches is written. Space is allocated in 4 KiB units, in
+extents of a power-of-two size, so a 64 KiB columnar leaf needs no second
+page size. Each page has a checksum, its page number and its epoch, so a
+torn or misplaced page fails to decode (`Corrupt`).
+
+The meaning of a tree is a function of the pages, interp(pages, root),
+the sorted sequence of entries it reaches. No ghost copy of the rows
+exists beside the pages (VeriBetrKV does the same). The codec proves
+decode(encode(p)) = p. The buffer pool is a cache of pages, and a scan
+reads through it, so no operation needs a whole table in memory. Builds:
+`backlog/pages-are-the-truth.md`.
+
+### S3. Leaves and deltas
+
+A main leaf is columnar (PAX, as today), with at most 2048 rows and
+64 KiB. Each leaf has a delta page: for each key changed since the last
+merge, the latest operation (put a row or delete) and the epoch of the
+change. A write in epoch e:
+
+1. The commit lane finds the leaf of the key, in one descent.
+2. The first write to a delta in an epoch copies the delta page and its
+   path to the root. Later writes in the same epoch change that copy in
+   place, because no snapshot reaches it before the epoch publishes.
+3. At the end of the epoch, the lane publishes the new root.
+
+So a write costs one delta entry, plus a copy of the delta page and its
+path once in each epoch. A 1-row UPDATE does not copy the main leaf, and
+its cost does not depend on the width of the other rows.
+
+A background merge, at an epoch e0 that the lane has published, builds
+main' = apply(main, the delta entries of epoch at most e0), and the delta
+keeps the entries after e0. The obligation: main' with the trimmed delta
+has the meaning of main with the whole delta. Leaves split and join only
+in a merge. A merge's result enters through the commit lane, as a write
+does, so it is serial with commits. If the copy of the delta page costs
+too much, buffers in inner nodes (a Bε-tree) are the next step, with the
+same interface. Builds: `backlog/writes-cost-the-change.md`.
+
+### S4. Cursors
+
+A scan is a cursor over a key range. Each call gives one leaf: the main
+leaf's columns as a batch (Q3), with a selection that masks the rows
+that the delta deletes or replaces, then the delta's rows as a second
+batch. An unordered scan (the default, Q2) takes the batches as they
+come; an ordered scan (ORDER BY on a key prefix, a merge join) merges
+main and delta by key. Morsels for a parallel scan are key ranges from
+the separators of inner nodes. A cursor holds one leaf, so a scan of any
+size holds a bounded number of pages. The obligation: the rows of the
+batches are the entries of the range, as a bag (unordered) or in key
+order (ordered). Builds: `backlog/pages-are-the-truth.md` (the cursor)
+and `backlog/column-batches.md` (the batches).
+
+### S5. Checkpoint and restart
+
+A checkpoint writes the pages made since the last checkpoint, syncs,
+then writes a superblock (the root, the free list and the log position)
+into the older manifest slot, and syncs. A page freed at epoch f is used
+again only when no superblock in a manifest slot reaches it and no open
+snapshot is older than f (the `unnamed` rule of recovery today). Open
+reads the newer valid superblock and replays the log from its position,
+so restart time does not grow with the data. The catalog is a tree too.
+
+Theorem 1 becomes: after a crash, the tables are apply_log(the log
+epochs c+1 to e, interp(pages_c, root_c)), where c is the epoch of the
+superblock recovery picks. `images_hold`, `CkptImage` and
+`checkpoint_image` go. The disk model, the log writer, the committer, the
+engine's lanes and their composition, recovery's manifest pick, log
+replay and `Tables::replay` carry over. Builds:
+`backlog/pages-are-the-truth.md`.
+
+### S6. Secondary indexes
+
+The commit lane writes a table and its indexes in the same epoch. For
+each write it finds the old row in the same descent, and derives the
+index changes: delete the old index key, put the new one. The type
+invariant of a database version is that each index holds exactly the
+index keys of its table's rows. The lane decides and applies the
+transactions of an epoch one at a time, in arrival order, so a UNIQUE
+check sees the earlier transactions of the same epoch. The derived index
+keys join the transaction's write set.
+
+A read set is a set of ranges over any tree. A lookup through an index
+records the index range it read and the table keys it fetched, so two
+writers of different rows found through one index do not conflict.
+Builds: `backlog/keys-and-indexes.md`.
+
+### S7. Transaction overlay
+
+A transaction keeps its writes in an overlay (`OpRuns`, by byte key) and
+reads the snapshot with the overlay on top. It does not build a private
+tree for each statement. Every key that a transaction writes is in its
+read set (a blind write reads its key), so validation finds a
+write-write conflict with the read check. Builds:
+`backlog/writes-cost-the-change.md`.
+
+### Q1. Values and errors
+
+An expression gives a value, or fails with a set of errors (`ev`). A
+strict operator (arithmetic, comparison, concatenation, NOT, negation)
+fails with the errors of all its operands that fail, so the order in
+which an executor evaluates them does not change the result. AND is
+FALSE if an operand is FALSE, even if the other fails; OR is TRUE if an
+operand is TRUE. NULL AND (an error) fails. CASE and COALESCE evaluate
+only the branch they take.
+
+A predicate (WHERE, ON, HAVING) keeps a row, drops it, or fails
+(`holds`); FALSE and NULL both drop. AND, OR and NOT are taken apart
+(`test`), so a conjunct that drops the row hides the errors of the
+others at any depth. An executor may evaluate the conjuncts in any order
+and stop at the first that drops. This replaces short-circuit evaluation
+in a fixed order (principle 1). Builds: `backlog/logical-plan.md`.
+
+### Q2. Plans and rewrites
+
+A relation (`Rel`) is a bag of good rows and a set of errors. A row is
+good if it is in the result whatever the failing evaluations would give.
+The meaning of each operator (`meaning`):
+
+* Scan: the rows of the table in the snapshot.
+* Filter: the rows `holds` keeps, and the errors of the rows where it
+  fails.
+* Mark: the rows `holds` does not drop, with no errors. A rewrite pushes
+  a predicate that can fail below a join with it: for c over L,
+  Filter(p AND c, L × R) = Filter(p AND c, Mark(c, L) × R), exactly,
+  because a row that c drops is dropped above too, with its errors.
+* Project: the rows where every expression succeeds, and the errors of
+  the others.
+* Cross: every pair, and the errors of both sides. An inner join is a
+  filter over a cross product.
+* LEFT, semi and anti join: a padded row or an anti row is good only if
+  no ON evaluation for the left row fails and the right side has no
+  errors.
+* Aggregate: it reads every row, so an error makes it fail, with no good
+  rows. With no GROUP BY there is one group, also over no rows. SUM is
+  exact; only its result must fit.
+* Distinct: one of each row.
+
+A rewrite of plan p into q has the obligation equiv(p, q): the same bag
+of good rows and the same errors on every snapshot. The executor runs a
+planned query, a plan with the ghost original and the invariant that
+the two are equivalent, which only the verified rewrites make. So the
+optimizer (which rewrites, the join order, the build side) is untrusted,
+and binding (SQL to the original plan) is glue. Choices the meaning
+leaves open:
+
+* A hash join builds on either side. A probe row whose key fails goes
+  to a nested loop, so the join is exact.
+* An executor stops early (LIMIT without ORDER BY) only where the query
+  allows it (below).
+* Each operator's meaning is additive over a split of its input bag (an
+  obligation per operator), so morsel results merge in any order.
+
+A `Query` is a body plan with ORDER BY keys, OFFSET, LIMIT and the
+number of output columns. `allowed` gives the outcomes: an error of the
+meaning, or a resource error; with ORDER BY and no error, the sorted good
+rows, from OFFSET, at most LIMIT (ties in any order); without ORDER BY,
+any of the good rows, as many as OFFSET and LIMIT give, and with an
+error only when LIMIT is reached anyway. Theorem 3 becomes: each
+outcome of a query is allowed on its snapshot. Determinism is of bags
+(principle 4): the order of rows without ORDER BY, and which error a
+query reports, can change with the schedule. Builds:
+`backlog/logical-plan.md`.
+
+### Q3. Column batches
+
+Column batches are the one format between operators. A batch has a
+length, a selection and a vector for each column: integers, doubles,
+booleans, text (16-byte views of length, prefix and offset into a leaf
+buffer, or the text inline up to 12 bytes, as Umbra does), a constant,
+or dictionary codes. Each vector has a null mask, and a kernel writes
+the errors of a row into an error mask, so one failing row does not stop
+the loop. The spec function from a batch to its rows keeps the spec over
+rows; a kernel's contract is over those rows. Batches hold 1024 to 2048
+rows. Pipelines are push-based over morsels (S4). Aggregation is hash
+based, and the groups are sorted only for ORDER BY. Builds:
+`backlog/column-batches.md`.
+
+### Q4. Floating point
+
+REAL is a finite IEEE double. An operation whose result is not finite
+fails (overflow; x/0 is division by zero), and -0 is stored as +0. The
+spec value of a double is an integer times 2^-1074, and an operation
+gives the exact result rounded to nearest, ties to even; that the
+hardware rounds so is a trust line. A comparison of an INTEGER with a
+REAL is exact.
+
+SUM and AVG over REAL accumulate exactly, in an i128 while the values
+fit and then in a fixed-point accumulator wide enough for any double,
+and round once at the end. So, as for INTEGER, the result does not depend
+on the order of the rows or the split into morsels. Builds:
+`backlog/real-and-avg.md`.
+
+### Q5. The order of the work
+
+Two tracks run in parallel. Storage: keys and indexes (S1, S6) first,
+because every layer's types change with the key; then pages, cursors and
+the checkpoint (S2, S4, S5); then deltas and the overlay (S3, S7). The
+index invariant is over the entries a tree means, so it carries over to
+pages. Query: the plan and its rewrites (Q1, Q2), then batches (Q3),
+then floating point (Q4). The tracks meet at the cursor, which gives
+batches.
+
+What goes: the `i64` key in entries, ranges and the storage interface;
+`checkpoint_image` and its image; results as ordered lists; the join
+spec's first error in (l, r) order; pushdown only of predicates that
+cannot fail. What carries over: the checked arithmetic, the comparators
+and the vector loops of `clank-exec` (their contracts move to batches);
+`validate_batch` and `theorem_serializable` (with byte keys); the record
+codec, the framing and the durability machines.
+
 ## Architecture
 
 ```text
@@ -344,8 +603,8 @@ more than 10% slower than the memory backend (3 interleaved A/B pairs). Two
 backends would need two sets of proofs and tests. The `Storage` interface
 is the same, so the engine changed only the `state::Table` alias.
 
-**Next: pages as the source of truth** (`backlog/pages-are-the-truth.md`,
-after `backlog/core-design.md`). A checkpoint writes the
+**Next: pages as the source of truth** (`backlog/pages-are-the-truth.md`;
+the design is S2, S4 and S5 above). A checkpoint writes the
 changed pages bottom-up, then switches the root in the manifest. Open
 reads the root and replays the log tail through `Tables::replay`; it does
 not load the data. A page is used again only after the next checkpoint is
@@ -950,14 +1209,14 @@ evaluating it as a residual on all pairs.
 
 | crate         | verified items | what is proven                                                     |
 |---------------|---------------:|--------------------------------------------------------------------|
-| `clank-spec`  |  39 | value model, `apply_ops`, catalog and key lemmas, `apply_ops` keeps `pk_consistent` (`lemma_apply_pk`) and its check `ops_pk_ok`, fallible growth (`try_push`, `try_filled`) |
+| `clank-spec`  |  54 | value model, the meaning of byte keys and of plans (`clank_spec::keyenc`, `clank_spec::plan`), `apply_ops`, catalog and key lemmas, `apply_ops` keeps `pk_consistent` (`lemma_apply_pk`) and its check `ops_pk_ok`, fallible growth (`try_push`, `try_filled`) |
 | `clank-store` | 212 | `Storage` interface; `Keyed` (type invariant `pk_consistent`, kept by `Keyed::apply_checked`); PAX leaf and COW B+tree over a page store refine `entries`/`apply_ops`/`entries_in_range`; leaf codec (`decode` accepts exactly the encodings); buffer pool (capacity, no pinned or dirty eviction, refines a map from page to bytes) |
 | `clank-txn`   |  98 | `validate_batch` (its union of committed writes is a `WriteSet`, whose type invariant is the key order `History::push` needs), `coalesce` and `coalesce_checked`, `OpRuns` (`into_ops` = right-biased union of the batches pushed), `theorem_serializable` and its witness (`witness_serializable`) |
 | `clank-wal`   | 181 | codec round-trip, an encoding has one record (`lemma_record_inj`), `encode_parts` = `enc_record` of the parts' operations, `into_parts` makes well-formed parts with the given operations and well-formed parts are the grouping of their operations (`lemma_into_parts_inv`), block framing, `recover` under `crash_ok` and as a function (`scan`, `lemma_scan_crash`), no block past a crash's torn tail has a mark past it (`lemma_tail_crash`, checked by `tail_witness`), superblock codec; the tables a log gives (`apply_log`, `replay`, `tables_of`; `lemma_apply_log_cat`, `lemma_replay_cat`) |
 | `clank-state` | 24 | `Tables` (type invariant: each table version keeps `Keyed::inv`): `Tables::apply_parts` gives `apply_log` of the parts' operations and `Tables::replay` gives `replay` of one record and returns its parts, each fails when the spec is `None`, fails with `ReplayError::Invalid` only then, and otherwise fails only with a storage error; a sorted batch does what its writes do one by one (`lemma_writes`) |
 | `clank-durable` | 356 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model; committer (P7, `lemma_seals`); engine machine (P8, `Engine::lemma_safe`, `cut_ok`; log GC through checkpoint plus recovery, `Engine::lemma_gc`); writer/checkpointer IO disjointness (`lemma_ckpt_keeps_writer`, `lemma_writer_keeps_ckpt`); the lift to one disk over every interleaving of their IO (P6, `Engine::lemma_lift`); recovery leaves no newer log generation or checkpoint (`Recovery::finish`); crash images of the log generations meet wal's `crash_ok` with every acknowledged payload durable (`Engine::lemma_crash`); crash images of the manifest name the start or a requested superblock, whose checkpoint survives with exactly its image (`Engine::lemma_crash_ck`); the frames carry the submitted payloads in epoch order (`Engine::lemma_safe`, `frs`, `co_frs`); recovery on a plan disk (`theorem_restart`) and on every crash image of every engine run, to the records it hands out (Theorem 1, `theorem_durable`) and to the tables they give (`theorem_durable_tables`, `images_hold`); payloads and checkpoint images framed by construction (`Payload`, `CkptImage`, `lemma_imgs_ok`); a run that meets every hypothesis of Theorem 1 (`witness::witness_durable`) |
 | `clank-exec`  | 472 | `eval`, `select`, `pred_exec`, `split_key_range`, `scan_where` (the restricted scan selects and aggregates as the whole table), aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), morsel-parallel SELECT: `select_morsels` = `select_spec`, `project_morsels` = `sel_rows`, `filter_morsels` = `filter_spec`, `join_morsels` = `join_spec`, errors included (`lemma_chunks`, `concat_rows`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound`, the comparators `val_order`/`row_order`/`sort_order` match `val_lt`/`row_lt`/`sort_lt`, each a strict total order, and `keys_fit` checks `sort_order`'s precondition; the vector path: `vec_eval` = `eval` on every active lane, `vec_keep` = `pred_holds`, and the batch fold with direct-indexed keys = the per-row fold (`lemma_eval_list_lanes`, `lemma_dmap_keys`) |
-| **total**     | **1382** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
+| **total**     | **1397** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
 
 `cargo xtask verify` runs Verus on each crate in the image that
 `crates/bench/Dockerfile` defines (linux/arm64 on every machine; the

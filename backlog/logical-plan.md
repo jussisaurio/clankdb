@@ -17,8 +17,8 @@ pruning), each proven to keep the meaning; and a proof that the executor
 refines it. This takes in the planner obligations of
 `theorem_planner_join_refines`.
 
+Builds: DESIGN.md, The storage and query cores, Q1 (values and errors) and Q2 (plans and rewrites).
 Area: query
-After: core-design
 Done when: the planner chooses the join order and build side and pushes
 any predicate down; each rewrite is proven; Theorem 3 is stated in Verus
 from the plan to the result; the lines in `checks/hypotheses.txt` for
