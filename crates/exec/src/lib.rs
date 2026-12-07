@@ -23,6 +23,10 @@
 //!   proven to match its order.
 //! * `par`: `par_map`, the one trusted scheduling primitive (functional
 //!   contract: result `i` is `f(items[i])`).
+//! * `lplan`: the plan the executor runs, whose view is a spec plan, and
+//!   `Planned`, a plan that only the proven rewrites of
+//!   `clank_spec::rewrite` change, so it keeps the meaning of the plan as
+//!   bound.
 //! * `join`: hash equi-join (proven equal to a nested-loop spec, and key
 //!   extraction proven to refine the whole-ON reference join), DISTINCT, and
 //!   the static totality check used for predicate pushdown (proven sound).
@@ -49,6 +53,7 @@ pub mod expr;
 pub mod group;
 pub mod join;
 pub mod keyrange;
+pub mod lplan;
 pub mod morsel;
 pub mod order;
 pub mod par;
