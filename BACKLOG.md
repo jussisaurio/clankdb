@@ -69,11 +69,17 @@ unverified; this file lists what to do about it.
   malloc and free, because each execution binds and plans the statement
   again (`bind::lower`, catalog lookups by name, SipHash maps). Keep a
   statement's plan in the connection; then no allocation per lookup,
-  wider inner nodes, a faster search in a leaf, and prefetching for
-  batched lookups.
+  a cheaper page lookup in the verified `Pool` (each `Pages::load` hashes
+  with SipHash and takes a shard mutex), wider inner nodes, a faster
+  search in a leaf, and prefetching for batched lookups. The perf gate
+  cannot see the 20M-row case: its workloads fit in the cache. Add a
+  workload larger than the last-level cache and count its misses
+  (Callgrind's cache simulation), so a change to the memory layout that
+  costs misses fails the gate.
   Done when: in the scoreboard, ClankDB is ahead of the faster engine
   (`vs best` above 1) on both 1-thread point-lookup rows, at 1M rows and
-  at 20M, and the perf gate's `lookup` makes no allocation per lookup.
+  at 20M, the perf gate's `lookup` makes no allocation per lookup, and
+  the gate counts cache misses.
 - **Pipelined commits.** A connection waits for one sync per
   transaction, so 8 writers reach 965 durable commits per second (4.9K
   with barrier syncs). `Connection::commit_pending` lets a writer keep
@@ -187,7 +193,13 @@ unverified; this file lists what to do about it.
   (`Options::pool_pages`), not bytes, and its frames and decoded leaves
   come from the global allocator. Size the pool in bytes and charge its
   frames to the database budget.
-- **Compressed leaves.** Lightweight compression of PAX columns, as
+- **Scans at DuckDB's speed.** Scan + filter + aggregate is not reliably
+  within 2× of DuckDB. Callgrind on its workers: the hardware divide in
+  `arith_ls` for `% 7` takes 31% (divide by a constant with a multiply,
+  with a proof that the quotient is the same), memmove and memset 30%
+  (kernels zero-fill and return 2.5 KB lane arrays by value: write into
+  arrays the scan reuses), and the fold 20% (fold one aggregate at a time
+  when there is no GROUP BY key). Then compress the PAX columns, as
   DuckDB does: bit-packing and frame-of-reference for integers,
   dictionaries and FSST for text, ALP for floats. The vector kernels read
   the compressed form, so scans move fewer bytes.
