@@ -4,7 +4,7 @@
 # dir | crate | verified items
 crates/spec  | clank-spec  | 39
 crates/store | clank-store | 212
-crates/txn   | clank-txn   | 96
+crates/txn   | clank-txn   | 98
 crates/wal   | clank-wal   | 172
 crates/exec  | clank-exec  | 393
 crates/durable | clank-durable | 287

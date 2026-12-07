@@ -342,4 +342,95 @@ pub proof fn theorem_serializable(
     }
 }
 
+/// A program that reads key `k` (through range `r`) and writes it: it
+/// deletes `k` if it is present and inserts an empty row if it is not.
+pub open spec fn toggle(k: GKey, r: KeyRange) -> Program {
+    Program {
+        reads: seq![r],
+        writes: seq![k],
+        body: |db: Db|
+            Map::<GKey, Option<Seq<Val>>>::empty().insert(
+                k,
+                if db.contains_key(k) {
+                    None
+                } else {
+                    Some(Seq::empty())
+                },
+            ),
+    }
+}
+
+/// A program that reads only `k` and writes only `k` is well formed.
+pub proof fn lemma_toggle_wf(k: GKey, r: KeyRange)
+    requires
+        r.table == k.table && r.lo == k.key && r.hi == k.key,
+    ensures
+        program_wf(toggle(k, r)),
+{
+    let p = toggle(k, r);
+    assert(range_contains(p.reads[0], k));
+    assert(covered(p.reads, k));
+    assert forall|a: Db, b: Db| agree_on(a, b, p.reads) implies (p.body)(a) == (p.body)(b) by {
+        assert(a.contains_key(k) == b.contains_key(k));
+    }
+    assert forall|db: Db, x: GKey| #[trigger] (p.body)(db).contains_key(x) implies p.writes.contains(x) by {
+        assert(p.writes[0] == x);
+    }
+}
+
+/// THE WITNESS of `theorem_serializable`: a history and a batch that meet
+/// its `requires`, so its hypotheses do not contradict each other. Epoch 1
+/// wrote key 1. Of the batch, request 0 reads and writes key 1 at the
+/// latest snapshot and commits; request 1 reads key 1 at snapshot 0 and
+/// aborts on epoch 1; request 2 reads key 1 at the latest snapshot and
+/// aborts on request 0; request 3 reads and writes key 2 and commits.
+pub proof fn witness_serializable() {
+    let k = GKey { table: 1, key: 1 };
+    let k2 = GKey { table: 1, key: 2 };
+    let r = KeyRange { table: 1, lo: 1, hi: 1 };
+    let r2 = KeyRange { table: 1, lo: 2, hi: 2 };
+    let h = HistV { base: 0, sets: seq![seq![k]] };
+    let db0 = Map::<GKey, Seq<Val>>::empty();
+    let w0 = Map::<GKey, Option<Seq<Val>>>::empty().insert(k, Some(Seq::empty()));
+    let states = seq![db0, apply_ws(db0, w0)];
+    let ws = seq![w0];
+    let p = toggle(k, r);
+    let p2 = toggle(k2, r2);
+    let progs = seq![p, p, p, p2];
+    let q: ReqV = (1, seq![r], seq![k]);
+    let reqs = seq![q, (0u64, seq![r], seq![k]), q, (1u64, seq![r2], seq![k2])];
+    lemma_toggle_wf(k, r);
+    lemma_toggle_wf(k2, r2);
+    assert(h.sets[0][0] == k);
+    assert(history_explains(h, states, ws));
+    assert forall|i: int| 0 <= i < reqs.len() implies program_wf(#[trigger] progs[i]) && reqs[i].1 == progs[i].reads
+        && reqs[i].2 == progs[i].writes by {}
+    theorem_serializable(h, states, ws, progs, reqs);
+    // The batch reaches every outcome of `decisions`.
+    assert(range_contains(seq![r][0], seq![k][0]));
+    assert(ranges_hit(seq![r], seq![k]));
+    assert(!ranges_hit(seq![r2], seq![k]));
+    assert(h.writes_of(1) == seq![k]);
+    assert(ranges_hit(reqs[1].1, h.writes_of(1)));
+    assert(req_ok(h, reqs[0]));
+    assert(!req_ok(h, reqs[1]));
+    assert(req_ok(h, reqs[2]));
+    assert(req_ok(h, reqs[3]));
+    assert(reqs.drop_last() =~= reqs.take(3));
+    assert(reqs.take(3).drop_last() =~= reqs.take(2));
+    assert(reqs.take(2).drop_last() =~= reqs.take(1));
+    assert(reqs.take(1).drop_last() =~= Seq::<ReqV>::empty());
+    assert(decisions(h, Seq::<ReqV>::empty()) =~= Seq::<bool>::empty());
+    assert(reqs.take(1).last() == reqs[0] && reqs.take(2).last() == reqs[1] && reqs.take(3).last() == reqs[2]);
+    assert(decisions(h, reqs.take(1)) =~= seq![true]);
+    assert(decisions(h, reqs.take(2)) =~= seq![true, false]);
+    let d3 = decisions(h, reqs.take(3));
+    assert(d3[0] && ranges_hit(reqs.take(3)[2].1, reqs.take(3)[0].2));
+    assert(d3 =~= seq![true, false, false]);
+    assert forall|j: int| 0 <= j < d3.len() && #[trigger] d3[j] implies !ranges_hit(reqs.last().1, reqs[j].2) by {
+        assert(j == 0);
+    }
+    assert(decisions(h, reqs) =~= seq![true, false, false, true]);
+}
+
 } // verus!
