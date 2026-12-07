@@ -80,7 +80,7 @@ None of the four is one Verus statement about the running engine yet:
 |---|---|---|
 | 1. Durability | yes, to the tables that the records recovery hands out give: `theorem_durable_tables`, over `DiskM`, every run of the engine machine and every crash image; they are the first recovery's tables with the submitted records applied, given that each checkpoint image gives the tables at its epoch (`images_hold`); one run meets all its hypotheses (`witness::witness_durable`) | the drivers that run the machines are glue; so are the loops that call the verified replay (recovery hands every record to `Tables::replay`, in order; the commit lane applies each epoch with `Tables::apply_parts`, in order), `checkpoint_image`, and the catalog |
 | 2. Serializability | yes, for the kernel: `theorem_serializable` over `decisions` | its hypothesis (read-set recording) is an argument in the trust ledger |
-| 3. Query results | yes, from the plan to the result: `theorem_query_results`; a run of a plan that means the same as the query's body (`Planned::plan`), whose result refines the plan's meaning (`run_plan`), gives through OFFSET, LIMIT and the width an outcome `allowed` on the snapshot, given rows sorted by the ORDER BY keys; `run_query` meets the hypotheses without ORDER BY, and one run meets them all (`witness_query_results`) | the glue does not run plans yet: binding, planning and the composition of kernels are glue, and so is the ORDER BY sort |
+| 3. Query results | yes, from the plan to the result: `theorem_query_results`; a run of a plan that means the same as the query's body (`Planned::plan`), whose result refines the plan's meaning (`run_plan`), gives through OFFSET, LIMIT and the width an outcome `allowed` on the snapshot, for each permutation of the rows sorted by the ORDER BY keys; `run_query` meets the hypotheses, sorting with `sort_rows`, and one run meets them all (`witness_query_results`) | the glue does not run plans yet: binding, planning and the composition of kernels are glue, and so is its ORDER BY sort (std's, with verified comparators) |
 | 4. Resources | no: per kernel: the spec result or `OutOfMemory` | partial (Memory limits) |
 
 Most contracts are partial: they say what holds if the call succeeds.
@@ -169,14 +169,16 @@ proven (liveness, in the trust ledger).
 3. **Query results.** A result equals the spec evaluation of its plan over
    the snapshot that the query reads. [Proven for scans, filters,
    projection and aggregation, GROUP BY and DISTINCT aggregates included.
-   ORDER BY and the sort of groups into key order use verified
-   comparators, each proven to match a total order; the sort algorithm is
-   std's (trusted). Stated from the plan to the result as
-   `theorem_query_results`: a run of a plan that means the same as the
-   query's body, whose result refines the plan's meaning (`run_plan`, over
-   scans, filters, marks, projection, cross products, hash nodes and
-   DISTINCT), gives an outcome `allowed` on the snapshot. The glue does
-   not run plans yet; binding and planning are glue.]
+   Stated from the plan to the result as `theorem_query_results`: a run
+   of a plan that means the same as the query's body, whose result
+   refines the plan's meaning (`run_plan`, over scans, filters, marks,
+   projection, cross products, hash nodes and DISTINCT), sorted by the
+   ORDER BY keys as a permutation of its rows, gives an outcome `allowed`
+   on the snapshot. `run_query` sorts with `sort_rows`, a verified merge
+   sort. The glue does not run plans yet: binding and planning are glue,
+   and its ORDER BY and the sort of groups into key order use std's sorts
+   (trusted) with verified comparators, each proven to match a total
+   order.]
 4. **Resources.** The engine stays within its memory limit and never aborts
    on allocation failure: an over-budget query fails with an error.
    [Partial. The verified scan, filter, projection, join and DISTINCT
@@ -1209,6 +1211,10 @@ Not under a budget yet (`backlog/query-state-budget.md`):
   this: since Rust 1.81 a sort may panic when its comparator is not a total
   order. Text compares eight bytes at a time as big-endian words
   (`bytes_cmp_exec`, proven equal to the bytewise `bytes_cmp`).
+  `run_query` does not trust a sort: `sort_rows` (`clank_exec::lsort`) is
+  a stable merge sort by `sort_order`, proven to keep its rows as a bag and
+  to leave them sorted as the spec's `sorted` (`lemma_sorted_spec`). It
+  runs on one thread.
 * **Joins**: left-deep chains of inner, LEFT and comma/CROSS joins. Each step
   is a hash join (key columns from `l.x = r.y` conjuncts; build side = the new
   table) with a residual predicate, and LEFT JOIN padding. `join_morsels`
@@ -1244,8 +1250,8 @@ evaluating it as a residual on all pairs.
 | `clank-wal`   | 181 | codec round-trip, an encoding has one record (`lemma_record_inj`), `encode_parts` = `enc_record` of the parts' operations, `into_parts` makes well-formed parts with the given operations and well-formed parts are the grouping of their operations (`lemma_into_parts_inv`), block framing, `recover` under `crash_ok` and as a function (`scan`, `lemma_scan_crash`), no block past a crash's torn tail has a mark past it (`lemma_tail_crash`, checked by `tail_witness`), superblock codec; the tables a log gives (`apply_log`, `replay`, `tables_of`; `lemma_apply_log_cat`, `lemma_replay_cat`) |
 | `clank-state` | 24 | `Tables` (type invariant: each table version keeps `Keyed::inv`): `Tables::apply_parts` gives `apply_log` of the parts' operations and `Tables::replay` gives `replay` of one record and returns its parts, each fails when the spec is `None`, fails with `ReplayError::Invalid` only then, and otherwise fails only with a storage error; a sorted batch does what its writes do one by one (`lemma_writes`) |
 | `clank-durable` | 356 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model; committer (P7, `lemma_seals`); engine machine (P8, `Engine::lemma_safe`, `cut_ok`; log GC through checkpoint plus recovery, `Engine::lemma_gc`); writer/checkpointer IO disjointness (`lemma_ckpt_keeps_writer`, `lemma_writer_keeps_ckpt`); the lift to one disk over every interleaving of their IO (P6, `Engine::lemma_lift`); recovery leaves no newer log generation or checkpoint (`Recovery::finish`); crash images of the log generations meet wal's `crash_ok` with every acknowledged payload durable (`Engine::lemma_crash`); crash images of the manifest name the start or a requested superblock, whose checkpoint survives with exactly its image (`Engine::lemma_crash_ck`); the frames carry the submitted payloads in epoch order (`Engine::lemma_safe`, `frs`, `co_frs`); recovery on a plan disk (`theorem_restart`) and on every crash image of every engine run, to the records it hands out (Theorem 1, `theorem_durable`) and to the tables they give (`theorem_durable_tables`, `images_hold`); payloads and checkpoint images framed by construction (`Payload`, `CkptImage`, `lemma_imgs_ok`); a run that meets every hypothesis of Theorem 1 (`witness::witness_durable`) |
-| `clank-exec`  | 558 | `eval`, `select`, `pred_exec`, `eval` and `pred_exec` refine the spec's `ev` and `holds` (`lemma_eval_refines`, `lemma_pred_refines`), `split_key_range`, `scan_where` (the restricted scan selects and aggregates as the whole table), aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), morsel-parallel SELECT: `select_morsels` = `select_spec`, `project_morsels` = `sel_rows`, `filter_morsels` = `filter_spec`, `join_morsels` = `join_spec`, errors included (`lemma_chunks`, `concat_rows`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound`, the comparators `val_order`/`row_order`/`sort_order` match `val_lt`/`row_lt`/`sort_lt`, each a strict total order, and `keys_fit` checks `sort_order`'s precondition; the vector path: `vec_eval` = `eval` on every active lane, `vec_keep` = `pred_holds`, and the batch fold with direct-indexed keys = the per-row fold (`lemma_eval_list_lanes`, `lemma_dmap_keys`); the plan the executor runs (`LPlan`, a view to the spec plan) and `Planned`, which only the proven rewrites change (`Planned::apply`), so it keeps the meaning of the plan as bound; `run_plan` refines the meaning of the plan it runs (`rel_ok`), its hash node by a hash join on the side the node builds (`hash_rows`, `lemma_hash_rows`), and `theorem_query_results` (Theorem 3) |
-| **total**     | **1592** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
+| `clank-exec`  | 572 | `eval`, `select`, `pred_exec`, `eval` and `pred_exec` refine the spec's `ev` and `holds` (`lemma_eval_refines`, `lemma_pred_refines`), `split_key_range`, `scan_where` (the restricted scan selects and aggregates as the whole table), aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), morsel-parallel SELECT: `select_morsels` = `select_spec`, `project_morsels` = `sel_rows`, `filter_morsels` = `filter_spec`, `join_morsels` = `join_spec`, errors included (`lemma_chunks`, `concat_rows`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound`, the comparators `val_order`/`row_order`/`sort_order` match `val_lt`/`row_lt`/`sort_lt`, each a strict total order, and `keys_fit` checks `sort_order`'s precondition; the vector path: `vec_eval` = `eval` on every active lane, `vec_keep` = `pred_holds`, and the batch fold with direct-indexed keys = the per-row fold (`lemma_eval_list_lanes`, `lemma_dmap_keys`); the plan the executor runs (`LPlan`, a view to the spec plan) and `Planned`, which only the proven rewrites change (`Planned::apply`), so it keeps the meaning of the plan as bound; `run_plan` refines the meaning of the plan it runs (`rel_ok`), its hash node by a hash join on the side the node builds (`hash_rows`, `lemma_hash_rows`), `sort_rows` (ORDER BY: a merge sort by `sort_order` that keeps the rows as a bag and leaves them sorted as the spec's `sorted`, `lemma_sorted_spec`), and `theorem_query_results` (Theorem 3) |
+| **total**     | **1606** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
 
 `cargo xtask verify` runs Verus on each crate in the image that
 `crates/bench/Dockerfile` defines (linux/arm64 on every machine; the

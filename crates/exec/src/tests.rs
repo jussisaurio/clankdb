@@ -1164,7 +1164,7 @@ fn run_query_as_bound_and_planned() {
         Planned::new(LPlan::Distinct(Box::new(body)), vec![2, 2])
     };
     let run = |pl: &Planned, offset: usize, limit: Option<usize>| {
-        let Ok(mut rows) = run_query(pl, &ts, Global, offset, limit, 2) else { panic!("the query fails") };
+        let Ok(mut rows) = run_query(pl, &ts, Global, &[], offset, limit, 2) else { panic!("the query fails") };
         rows.sort_by_key(|r| format!("{r:?}"));
         rows
     };
@@ -1189,10 +1189,10 @@ fn run_query_as_bound_and_planned() {
     assert_eq!(run(&pl, 5, None).len(), 0);
     // A failing predicate is an error of the query.
     let bad = Planned::new(LPlan::Filter(bin(BinOp::Div, int(1), col(0)), Box::new(LPlan::Scan(0))), vec![2]);
-    assert!(run_query(&bad, &vec![ints(&[&[0, 0]])], Global, 0, None, 2).is_err());
+    assert!(run_query(&bad, &vec![ints(&[&[0, 0]])], Global, &[], 0, None, 2).is_err());
     // Rows that do not have their table's width are corrupt.
     let short = vec![ints(&[&[1]]), ints(&[&[1, 10]])];
-    assert!(run_query(&bound(), &short, Global, 0, None, 2).is_err());
+    assert!(run_query(&bound(), &short, Global, &[], 0, None, 2).is_err());
 }
 
 /// A hash node gives the rows of the mark of its key equality over the
@@ -1221,7 +1221,7 @@ fn hash_node_matches_mark() {
     // Each key pair, and the right key as the equality reads it.
     let keys = [(col(0), col(0), col(2)), (div(0), col(0), col(2)), (col(0), div(0), div(2)), (div(0), div(0), div(2))];
     let sorted = |pl: LPlan| {
-        let Ok(mut rows) = run_query(&Planned::new(pl, vec![2; 5]), &ts, Global, 0, None, 4) else {
+        let Ok(mut rows) = run_query(&Planned::new(pl, vec![2; 5]), &ts, Global, &[], 0, None, 4) else {
             panic!("the join fails")
         };
         rows.sort_by_key(|r| format!("{r:?}"));
@@ -1244,4 +1244,52 @@ fn hash_node_matches_mark() {
         }
     }
     assert!(found > 0);
+}
+
+/// ORDER BY in `run_query` gives the rows that a stable sort by
+/// `sort_order` gives, through OFFSET and LIMIT and cut to the width: NULLs
+/// first and last, DESC, ties, values of every type, and a key beyond the
+/// rows an error.
+#[test]
+fn run_query_orders_rows() {
+    use crate::lplan::{LPlan, Planned};
+    use crate::lrun::run_query;
+    use crate::order::{sort_order, SortKey};
+    let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let val = |r: u64| match r % 6 {
+        0 => Value::Null,
+        1 => Value::Bool(r % 12 < 6),
+        2 => tv(["a", "b", "ab", ""][(r / 6 % 4) as usize]),
+        _ => Value::Int((r / 6 % 7) as i64 - 3),
+    };
+    let mut rows = Vec::new();
+    for i in 0..1000 {
+        let (x, y) = (next(), next());
+        rows.push(vec![val(x), val(y), Value::Int(i)]);
+    }
+    let ts = vec![rows.clone()];
+    let pl = Planned::new(LPlan::Scan(0), vec![3]);
+    let key = |col: usize, desc: bool, nulls_first: bool| SortKey { col, desc, nulls_first };
+    let orders = [
+        vec![key(0, false, true)],
+        vec![key(0, true, false), key(1, false, false)],
+        vec![key(1, true, true), key(0, false, true), key(2, true, false)],
+    ];
+    for keys in &orders {
+        for (offset, limit) in [(0, None), (10, Some(25)), (990, Some(50)), (2000, None)] {
+            let mut want = rows.clone();
+            want.sort_by(|a, b| sort_order(keys, a, b));
+            let want: Vec<Vec<Value>> = want.into_iter().skip(offset).take(limit.unwrap_or(usize::MAX)).collect();
+            let Ok(got) = run_query(&pl, &ts, Global, keys, offset, limit, 3) else { panic!("the query fails") };
+            assert_eq!(got, want, "keys {keys:?}, offset {offset}, limit {limit:?}");
+        }
+    }
+    // A key beyond the rows is corrupt.
+    assert!(run_query(&pl, &ts, Global, &[key(3, false, false)], 0, None, 3).is_err());
 }

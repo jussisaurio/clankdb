@@ -39,6 +39,8 @@
 //!   over the cross product as a bag. A pair a key fails on, or whose keys
 //!   are of different types, is checked one by one; the build counts them,
 //!   so they cost nothing when there are none.
+//! * `lsort`: the sort of ORDER BY, a merge sort by `sort_order` proven to
+//!   give a permutation of its rows sorted as the spec says.
 //! * `join`: hash equi-join (proven equal to a nested-loop spec, and key
 //!   extraction proven to refine the whole-ON reference join), DISTINCT, and
 //!   the static totality check used for predicate pushdown (proven sound).
@@ -68,6 +70,7 @@ pub mod keyrange;
 pub mod lhash;
 pub mod lplan;
 pub mod lrun;
+pub mod lsort;
 pub mod morsel;
 pub mod order;
 pub mod par;

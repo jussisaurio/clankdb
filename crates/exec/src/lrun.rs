@@ -3,17 +3,19 @@
 //! * `run_plan` runs an `LPlan` over the tables of a snapshot. Its result
 //!   refines the plan's meaning (`rel_ok`): the good rows as a bag when no
 //!   evaluation fails, else an error of the meaning (or `OutOfMemory`).
-//! * `run_query` runs the plan of a `Planned`, then OFFSET, LIMIT and the
-//!   output width, and its outcome is `allowed` on the snapshot for the
-//!   query of the plan as bound.
+//! * `run_query` runs the plan of a `Planned`, then ORDER BY (`sort_rows`),
+//!   OFFSET, LIMIT and the output width, and its outcome is `allowed` on
+//!   the snapshot for the query of the plan as bound.
 //! * `theorem_query_results` (Theorem 3): a run of a plan that means the
-//!   same as the query's body gives, through OFFSET, LIMIT and the width,
-//!   an outcome `allowed` for the query; with ORDER BY, when the run's rows
-//!   come sorted.
+//!   same as the query's body gives, sorted by the query's keys (ties in any
+//!   order), then through OFFSET, LIMIT and the width, an outcome `allowed`
+//!   for the query.
 use crate::expr::*;
 use crate::join::*;
 use crate::lhash::*;
 use crate::lplan::*;
+use crate::lsort::*;
+use crate::order::*;
 #[cfg(verus_keep_ghost)]
 use crate::refine::*;
 use crate::select::*;
@@ -96,16 +98,53 @@ proof fn lemma_rel_ok_same(r: Result<Seq<sp::Row>, EvalError>, a: sp::Rel, b: sp
 {
 }
 
+/// `s` is the run result `r` in the order of `keys`: its rows sorted (ties
+/// in any order), or its error.
+pub open spec fn ordered(
+    keys: Seq<sp::SortKey>,
+    r: Result<Seq<sp::Row>, EvalError>,
+    s: Result<Seq<sp::Row>, EvalError>,
+) -> bool {
+    match (r, s) {
+        (Ok(a), Ok(b)) => b.to_multiset() == a.to_multiset() && sp::sorted(keys, b),
+        (Err(e), Err(f)) => e == f,
+        _ => false,
+    }
+}
+
 /// Theorem 3: each outcome of a query is allowed on its snapshot. `run` is
 /// the plan the executor ran (`Planned::plan` gives it with `equiv`), `r`
-/// its result (`run_plan` gives it with `rel_ok`); with ORDER BY its rows
-/// come sorted by the query's keys.
+/// its result (`run_plan` gives it with `rel_ok`); the executor sorts it by
+/// the query's keys (`sort_rows` gives `ordered`) and finishes it.
 pub proof fn theorem_query_results(
     q: sp::Query,
     run: sp::Plan,
     db: sp::Db,
     r: Result<Seq<sp::Row>, EvalError>,
 )
+    requires
+        sp::db_wf(db),
+        sp::equiv(run, q.body, db.widths),
+        rel_ok(r, sp::meaning(run, db)),
+    ensures
+        forall|s: Result<Seq<sp::Row>, EvalError>|
+            #[trigger] ordered(q.order, r, s) ==> sp::allowed(q, db, finish(q, s)),
+{
+    broadcast use vstd::seq_lib::group_to_multiset_ensures;
+
+    assert forall|s: Result<Seq<sp::Row>, EvalError>| #[trigger]
+        ordered(q.order, r, s) implies sp::allowed(q, db, finish(q, s)) by {
+        let m = sp::meaning(run, db);
+        if let (Ok(a), Ok(b)) = (r, s) {
+            assert(sp::same(whole(b), whole(a)));
+        }
+        assert(rel_ok(s, m));
+        lemma_query_sorted(q, run, db, s);
+    }
+}
+
+/// Theorem 3 for a run whose rows come sorted.
+proof fn lemma_query_sorted(q: sp::Query, run: sp::Plan, db: sp::Db, r: Result<Seq<sp::Row>, EvalError>)
     requires
         sp::db_wf(db),
         sp::equiv(run, q.body, db.widths),
@@ -760,33 +799,41 @@ fn to_query_err(e: EvalError) -> (r: sp::QueryError)
     }
 }
 
-/// The query of `pl`'s original plan with OFFSET, LIMIT and the width.
-pub open spec fn query_of(pl: &Planned, offset: usize, limit: Option<usize>, width: usize) -> sp::Query {
+/// The query of `pl`'s original plan with ORDER BY `keys`, OFFSET, LIMIT
+/// and the width.
+pub open spec fn query_of(
+    pl: &Planned,
+    keys: Seq<SortKey>,
+    offset: usize,
+    limit: Option<usize>,
+    width: usize,
+) -> sp::Query {
     sp::Query {
         body: pl.orig(),
-        order: Seq::empty(),
+        order: sp_keys(keys),
         offset: offset as nat,
         limit: opt_nat(limit),
         width: width as nat,
     }
 }
 
-/// Run the plan of `pl` over the tables `ts`, then OFFSET, LIMIT and the
-/// first `width` columns: an outcome `allowed` for the query of the plan
-/// as bound. Tables whose rows do not have their width give `Corrupt`, as
-/// does a `width` beyond a row's.
+/// Run the plan of `pl` over the tables `ts`, then ORDER BY `keys`,
+/// OFFSET, LIMIT and the first `width` columns: an outcome `allowed` for
+/// the query of the plan as bound. Tables whose rows do not have their
+/// width give `Corrupt`, as do a sort key and a `width` beyond a row's.
 pub fn run_query(
     pl: &Planned,
     ts: &Vec<Vec<Vec<Value>>>,
     g: Global,
+    keys: &[SortKey],
     offset: usize,
     limit: Option<usize>,
     width: usize,
 ) -> (r: Result<Vec<Vec<Value>>, sp::QueryError>)
     ensures
-        sp::allowed(query_of(pl, offset, limit, width), snap(ts@, pl.w()), query_view(r)),
+        sp::allowed(query_of(pl, keys@, offset, limit, width), snap(ts@, pl.w()), query_view(r)),
 {
-    let ghost q = query_of(pl, offset, limit, width);
+    let ghost q = query_of(pl, keys@, offset, limit, width);
     let ghost db = snap(ts@, pl.w());
     if !shape_ok(ts, pl.widths()) {
         return Err(sp::QueryError::Corrupt);
@@ -794,20 +841,38 @@ pub fn run_query(
     let plan = pl.plan();
     let res = run_plan(plan, ts, g, Ghost(pl.w()));
     proof {
-        if let Ok(rows) = rows_view(res) {
-            assert forall|i: int, j: int| 0 <= i < j < rows.len() implies !sp::sort_lt(
-                q.order,
-                #[trigger] rows[j],
-                #[trigger] rows[i],
-            ) by {}
-        }
         theorem_query_results(q, plan@, db, rows_view(res));
     }
     let mut rows = match res {
         Ok(rows) => rows,
-        Err(x) => return Err(to_query_err(x)),
+        Err(x) => {
+            proof {
+                assert(ordered(q.order, rows_view(res), rows_view(res)));
+            }
+            return Err(to_query_err(x));
+        },
     };
+    let ghost r0 = rows.deep_view();
+    let nkeys = keys.len();
+    if nkeys > 0 {
+        if !keys_fit(keys, &rows) {
+            return Err(sp::QueryError::Corrupt);
+        }
+        if sort_rows(keys, &mut rows).is_err() {
+            return Err(sp::QueryError::OutOfMemory);
+        }
+        proof {
+            lemma_sorted_spec(keys@, rows.deep_view());
+        }
+    } else {
+        proof {
+            assert(sp_keys(keys@) =~= Seq::<sp::SortKey>::empty());
+        }
+    }
     let ghost rd = rows.deep_view();
+    proof {
+        assert(ordered(q.order, Ok(r0), Ok(rd)));
+    }
     let n = rows.len();
     let start = if offset < n {
         offset
