@@ -445,10 +445,14 @@ on, and a state in which no lane can move is reported as a bug
 ### Memory limits
 
 `Options::memory` (`MemLimits`) sets three byte limits: per statement, per
-transaction and per database (default: none). A statement over a limit
-fails with `Error::OutOfMemory`, changes nothing, and gives back every byte
-it charged; the connection, its transaction and the database stay usable
-(`crates/clank/tests/memory.rs`). Spilling to storage comes later.
+transaction and per database (default: none). The limits count the
+vectors that the query kernels grow, not all the memory a statement uses:
+rows, the buffer pool, the write buffer and the other items under "Not
+under a budget yet" below are not counted. A statement whose counted
+allocations exceed a limit fails with `Error::OutOfMemory`, changes
+nothing, and gives back every byte it charged; the connection, its
+transaction and the database stay usable (`crates/clank/tests/memory.rs`).
+Spilling to storage comes later.
 
 * **Allocator parameter.** The verified kernels that fill a query's
   collections are generic over the allocator `A` of those vectors:
@@ -807,7 +811,11 @@ then leaves a disk that a crash during some earlier sync could leave
 under `Full`, so Theorem 1 holds with a weaker last clause: recovery
 returns a prefix that holds every epoch acknowledged before that sync, not
 every acknowledged epoch. This reduction is an argument, not a lemma over
-`DiskM`. The barrier is one system call, `vfs::barrier_fsync`, the only
+`DiskM`. It assumes that all of the database's files are on one device,
+that a barrier also orders the directory operations (create, rename,
+remove) before it, and that a write from the other lane that runs during
+a sync is ordered wholly before or wholly after it. The barrier is one
+system call, `vfs::barrier_fsync`, the only
 `unsafe` in the glue (`checks/allows.txt`).
 
 **Unverified engine glue** (`crates/clank`):
@@ -820,9 +828,23 @@ every acknowledged epoch. This reduction is an argument, not a lemma over
   aggregation output;
 * that each ORDER BY key names a column of the sorted rows
   (`sort_order`'s precondition; it holds by construction);
+* the sort elision: `ORDER BY` the primary key, ascending, over one
+  table's scan skips the sort. The store's `scan` is proven to return the
+  entries in the key range of a key-sorted tree, so the scan is in key
+  order. Not proven: that `filter_rows` and `project` keep the row order,
+  and that the order of the key column's values is the `i64` key order
+  (tested differentially);
 * read-set recording in `Txn` — the well-formedness hypothesis of
   `theorem_serializable` (every key a transaction's writes depend on lies in
-  a recorded read range);
+  a recorded read range). This includes the catalog key: every writing
+  transaction reads it and every DDL writes it, so validation orders DDL
+  against the transactions that ran concurrently with it;
+* the preconditions of verified functions that the glue calls, which
+  Verus does not check at the call site: `Pool::fill` (below),
+  `History::push` (the write set comes unchanged from `validate_batch`,
+  which ensures it is sorted, and the epoch counter stays below
+  `u64::MAX`). The complete list is BACKLOG.md "Trusted preconditions
+  listed";
 * the commit drivers (`commit.rs`, `epoch.rs`): that each published or
   acknowledged epoch's state and replies are the ones submitted with it,
   that the state kept at a rotation is the state at the boundary (checked

@@ -18,16 +18,8 @@ unverified; this file lists what to do about it.
 
 - **End-to-end durability theorem (P6).** Over `DiskM`: in every crash
   image of every trace of `engine::Engine`, recovery returns a prefix of
-  the commit history that holds every acknowledged epoch. The lift is
-  proven (`Engine::lemma_lift`: over every interleaving of the two lanes'
-  IO, the real disk simulates each machine's ghost disk, given
-  `fresh_start`), and recovery leaves `fresh_start`, given a listing of
-  the whole directory (`Recovery::finish`, `lq`). Log GC through
-  checkpoint plus recovery is proven (`Engine::lemma_gc`), crash images
-  of the log generations (`Engine::lemma_crash`), crash images of the
-  manifest and the checkpoints (`Engine::lemma_crash_ck`), and that frames
-  carry the committer's payloads (`Engine::lemma_safe`). Open: recovery
-  run on a crash image.
+  the commit history that holds every acknowledged epoch. Open: recovery
+  run on a crash image (the proven parts are in the trust ledger).
   Owner: durability agent.
   Done when: Theorem 1 in DESIGN.md has no open part except the stated
   environment assumptions.
@@ -41,8 +33,10 @@ unverified; this file lists what to do about it.
   into pages too; the page file stops being only a cache.
   After: End-to-end durability theorem (P6), which proves the checkpoint
   and recovery machines that this item changes.
-  Done when: reopen time does not grow with the data (a test), and the
-  crash tests pass with a buffer pool smaller than the data.
+  Done when: reopen time does not grow with the data (a test), a scan of
+  a table larger than the buffer pool keeps a bounded number of leaves in
+  memory (a test counts them), and the crash tests pass with a buffer pool
+  smaller than the data.
 - **Faults and batches in the simulator.** Two lane hangs (an epoch the
   engine refused, a panicking lane) were found by reading, not by a test:
   the simulator injects power cuts only, and each connection waits for its

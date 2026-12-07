@@ -49,25 +49,35 @@ use vfs::{StdVfs, Vfs};
 /// Engine tunables.
 #[derive(Clone, Debug)]
 pub struct Options {
-    /// Write a checkpoint (and truncate the log) once this many log bytes
-    /// have accumulated. `u64::MAX` disables automatic checkpoints.
+    /// Start a checkpoint once the log has grown by this many bytes since
+    /// the last rotation. A checkpoint starts a new log generation and,
+    /// once it is durable, removes the generations it covers. `u64::MAX`
+    /// disables automatic checkpoints.
     pub checkpoint_bytes: u64,
     /// Maximum transactions validated per epoch.
     pub max_batch: usize,
-    /// Commit history kept for validation (older snapshots abort).
+    /// Commit history kept for validation: the write sets of at most this
+    /// many epochs... A transaction whose snapshot is older than the
+    /// history fails with a conflict.
     pub history_epochs: usize,
+    /// ...and at most this many keys in total.
     pub history_keys: usize,
     /// Retries of an autocommit statement after a serialization conflict.
     pub autocommit_retries: u32,
-    /// Memory limits for statements (see `mem`). A statement that would
-    /// exceed one fails with `Error::OutOfMemory`.
+    /// Memory limits per statement, transaction and database (see `mem`).
+    /// A statement whose query collections would exceed one fails with
+    /// `Error::OutOfMemory`. The limits count the vectors the query
+    /// kernels grow; row contents, the buffer pool and the transaction's
+    /// write buffer are not counted yet.
     pub memory: MemLimits,
     /// Deterministic simulation: no background threads; a connection that
     /// would wait steps the engine itself, in an order drawn from this
     /// seed. Use one thread per database.
     pub sim: Option<u64>,
-    /// Leaves the buffer pool keeps in memory. Others live in the page
-    /// file (a cache of this process only) until they are read again.
+    /// Leaves the buffer pool keeps in memory between statements. The pool
+    /// writes the leaves it evicts to the page file (a cache for this
+    /// process only). A scan holds every leaf of the table it reads until
+    /// it ends, so a statement can keep more leaves than this in memory.
     pub pool_pages: usize,
 }
 
@@ -119,7 +129,9 @@ pub struct OpenInfo {
 }
 
 impl Database {
-    /// Open (or create) a database stored in directory `path`.
+    /// Open (or create) a database stored in directory `path`. Opening
+    /// reads the latest checkpoint and replays the log after it, so it
+    /// takes time and memory in proportion to the data.
     pub fn open(path: impl AsRef<Path>) -> Result<Database> {
         Self::open_with(Arc::new(StdVfs::new(path.as_ref())?), Options::default())
     }
