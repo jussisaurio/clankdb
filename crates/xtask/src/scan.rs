@@ -166,11 +166,12 @@ pub struct FileScan {
     pub top_uses: BTreeSet<String>,
 }
 
-/// A public exec function of a verified crate that returns a `Result`, has
-/// an `ensures`, and whose `ensures` says nothing about its errors: no item
-/// names the result `r` except under `r matches Ok(..) ==>` (or
-/// `r matches Some(Ok(..)) ==>`, `r is Ok ==>`, `r.is_ok() ==>`), so a body
-/// that always fails meets the contract. Names are compared as words;
+/// A public exec function of a verified crate that returns a `Result` or an
+/// `Option`, has an `ensures`, and whose `ensures` says nothing about its
+/// failures: no item names the result `r` except under `r matches Ok(..) ==>`
+/// (or `r matches Some(Ok(..)) ==>`, `r is Ok ==>`, `r.is_ok() ==>`, and the
+/// same with `Some`), so a body that always fails, or always returns `None`,
+/// meets the contract. Names are compared as words;
 /// `r == spec(..)` or `or_oom(view(r), ..)` says which errors occur. A
 /// function with no `ensures` is in `checks/trust.txt` or implements a
 /// trait whose contract is listed here.
@@ -185,6 +186,9 @@ pub fn partial(d: &Def) -> bool {
                 format!("{r} matches Some(Ok"),
                 format!("{r} is Ok ==>"),
                 format!("{r}.is_ok() ==>"),
+                format!("{r} matches Some"),
+                format!("{r} is Some ==>"),
+                format!("{r}.is_some() ==>"),
             ]
             .iter()
             .any(|g| p.starts_with(g.as_str()) && p.contains("==>"));
@@ -196,7 +200,7 @@ pub fn partial(d: &Def) -> bool {
         && !d.ghost
         && !d.test
         && d.ensures
-        && d.ret.contains("Result")
+        && (d.ret.contains("Result") || d.ret.contains("Option"))
         && !d.ret_name.as_deref().is_some_and(says_errors)
 }
 
@@ -1084,11 +1088,13 @@ mod tests {
                 pub fn i(x: u8) -> (r: Result<u8, E>) { }
                 fn j(x: u8) -> (r: Result<u8, E>) ensures r matches Ok(v) ==> v > x { }
                 pub proof fn k(x: u8) -> (r: Result<u8, E>) ensures r matches Ok(v) ==> v > x { }
+                pub fn l(x: u8) -> (r: Option<u8>) ensures r is Some ==> r->0 > x { }
+                pub fn m(x: u8) -> (r: Option<u8>) ensures r is Some <==> x > 0 { }
             }
         "#;
         let s = scan(src, true, false, false).unwrap();
         let got: Vec<&str> = s.defs.iter().filter(|d| partial(d)).map(|d| d.name.as_str()).collect();
-        assert_eq!(got, vec!["a", "b", "f", "g"]);
+        assert_eq!(got, vec!["a", "b", "f", "g", "h", "l"]);
     }
 
     #[test]

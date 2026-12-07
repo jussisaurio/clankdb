@@ -68,9 +68,10 @@ the code exactly, so an addition is always a visible, reviewed line.
   out of scope; implicit calls cannot reach a `requires`. Remove a
   precondition (a checked variant, a type invariant) before you list it.
 * **Partial contracts** (`checks/partial.txt`): every public exec function
-  in a verified crate that returns a `Result` and whose `ensures` names the
-  result only under `r matches Ok(..) ==>`, with the errors it can return.
-  A body that always fails meets such a contract. Shrink this list.
+  in a verified crate that returns a `Result` or an `Option` and whose
+  `ensures` names the result only under `r matches Ok(..) ==>` (or
+  `Some(..)`), with the errors it can return. A body that always fails
+  meets such a contract. Shrink this list.
 * **Suppressions** (`checks/allows.txt`): every `allow`/`expect` attribute.
   Fix the code instead of adding one.
 * **Effects** (`checks/effects.txt`, `clippy.toml`): file system, `Vfs`

@@ -1070,8 +1070,8 @@ pub fn frame_record(gen: u64, first_block: u64, payload: &[u8], out: &mut Vec<u8
 }
 
 /// `frame_record` behind a check that the block numbers fit in a `u64`:
-/// `None`, with `out` unchanged, when they do not. The glue calls this, so
-/// it has no precondition to meet.
+/// `None`, with `out` unchanged, exactly when they do not. The glue calls
+/// this, so it has no precondition to meet.
 pub fn frame_record_checked(gen: u64, first_block: u64, payload: &[u8], out: &mut Vec<u8>) -> (r: Option<u64>)
     ensures
         r matches Some(n) ==> {
@@ -1079,7 +1079,7 @@ pub fn frame_record_checked(gen: u64, first_block: u64, payload: &[u8], out: &mu
             &&& first_block + n <= u64::MAX
             &&& final(out)@ == old(out)@ + flatten(frame(gen, first_block as nat, payload@))
         },
-        r is None ==> final(out)@ == old(out)@,
+        r is None ==> final(out)@ == old(out)@ && first_block + nblocks(payload@.len()) > u64::MAX,
 {
     let len = payload.len();
     proof {

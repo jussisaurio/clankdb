@@ -1,7 +1,7 @@
 # Public exec functions of the verified crates whose contract holds only on
-# success. Each returns a `Result` (or `Option<Result>`), and its `ensures`
-# names the result only under `r matches Ok(..) ==>`: a body that always
-# fails meets it. Such a contract proves what a successful call returns,
+# success. Each returns a `Result` or an `Option`, and its `ensures` names
+# the result only under `r matches Ok(..) ==>` or `r is Some ==>`: a body
+# that always fails, or always returns `None`, meets it. Such a contract proves what a successful call returns,
 # not that a call succeeds, nor which errors it can return. The BACKLOG
 # item "Contracts that say which errors occur" shrinks this list; do not
 # grow it without a reason.
@@ -9,7 +9,11 @@
 # `cargo xtask scan` prints the current set (`partial:` lines).
 #
 # file | function | the errors it can return (by reading the code)
+crates/durable/src/witness.rs | witness_durable | `None` when a step of the run fails (`recover` before or after the crash, `Recovery::finish`, `Engine::submit`, the log IO in `run_log`); the test `theorem_witness_runs` asserts it returns `Some((1, 1))`, so the run reaches the theorem's call
 crates/exec/src/keyrange.rs | scan_where | those of `Keyed::scan`
+crates/exec/src/scalar.rs | count_rows | `None` when the row count exceeds `i64::MAX`
+crates/exec/src/vector.rs | vec_eval | `None`, and the batch runs per row, at depth 0, for a column the leaf does not have, an operator and operand types without a kernel (a literal operand of AND or OR), or an active lane that fails (overflow, division by zero)
+crates/exec/src/vector.rs | vec_keep | `None`, and the batch runs per row, when `vec_eval` returns `None` or the predicate is not boolean
 crates/spec/src/mem.rs | try_filled | `OutOfMemory`, when the allocator refuses `n` elements
 crates/store/src/keyed.rs | Keyed::apply_checked | `None` when an operation fails `ops_pk_ok` or `ops_valid`, then those of `Storage::apply`
 crates/store/src/keyed.rs | Keyed::get | those of `Storage::get`
@@ -18,6 +22,9 @@ crates/store/src/keyed.rs | Keyed::new | those of `Storage::new` (`Tree::new` en
 crates/store/src/keyed.rs | Keyed::scan | those of `Storage::scan`
 crates/store/src/leaf.rs | Leaf::row | `OutOfMemory`, when the row's vector cannot be reserved
 crates/store/src/pages.rs | Pages::load | `Io` (a page read) and `Corrupt` (checksum, page number, `Leaf::decode` or the leaf's keys), in the glue's `PageCache`
+crates/store/src/pool.rs | Pool::dirty | `None` when frame `i` does not exist or is clean
+crates/store/src/pool.rs | Pool::remove | the result is unconstrained (its one caller drops it); the code returns the leaf of the removed frame, or `None` when `p` was not cached
+crates/store/src/pool.rs | Pool::victim | `None` when the pool has no frames, or when two turns of the clock find only pinned frames
 crates/store/src/storage.rs | Storage::apply | `OutOfMemory`, and those of `Pages::store` and `Pages::load` on the paths it rewrites
 crates/store/src/storage.rs | Storage::get | those of `Pages::load` on the search path
 crates/store/src/storage.rs | Storage::max_key | those of `Pages::load` on the rightmost path

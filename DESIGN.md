@@ -987,11 +987,11 @@ each list is exact and every addition is a reviewed line:
   block, which counts each theorem's hypotheses by cover (proven, checked
   at run time, argued or tested, open).
 * `partial.txt`: each public exec function of a verified crate whose
-  contract holds only on success. It returns a `Result` (or
-  `Option<Result>`), and its `ensures` names the result only under
-  `r matches Ok(..) ==>` or `r is Ok ==>`, so a body that always fails
-  meets it. Each line says which errors the function can return, read
-  from the code. The BACKLOG item Contracts that say which errors occur
+  contract holds only on success. It returns a `Result` or an `Option`,
+  and its `ensures` names the result only under `r matches Ok(..) ==>`,
+  `r is Ok ==>` or the same with `Some`, so a body that always fails, or
+  always returns `None`, meets it. Each line says which errors (or when
+  `None`) the function can return, read from the code. The BACKLOG item Contracts that say which errors occur
   shrinks the list.
 * `waits.txt`: every blocking call in the database, with what answers it,
   what answers it when the database fails or a lane dies, and the

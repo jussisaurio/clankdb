@@ -1233,8 +1233,8 @@ impl CkptImage {
         CkptImage { bytes: Vec::new(), id, epoch, blocks: 0, scratch: Vec::new(), recs: Ghost(Seq::empty()) }
     }
 
-    /// Append the record of `ops`. `None` when its block numbers would not
-    /// fit in a `u64`.
+    /// Append the record of `ops`. `None` exactly when its block numbers
+    /// would not fit in a `u64`.
     pub fn push(self, ops: Vec<LogOp>) -> (r: Option<CkptImage>)
         ensures
             r matches Some(n) ==> {
@@ -1242,6 +1242,7 @@ impl CkptImage {
                 &&& n.epoch() == self.epoch()
                 &&& n.recs() == self.recs().push((self.epoch(), ops.deep_view()))
             },
+            r is None <==> self.blocks() + nblocks(enc_record((self.epoch(), ops.deep_view())).len()) > u64::MAX,
     {
         proof {
             use_type_invariant(&self);
