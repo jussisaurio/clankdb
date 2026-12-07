@@ -24,7 +24,6 @@ what to do about it.
 
 ## Now
 
-- [Capabilities a database must have](backlog/capabilities.md). Owner: capabilities agent.
 - [Keys of any type, and secondary indexes](backlog/keys-and-indexes.md). Owner: storage agent.
 - [A verified logical plan](backlog/logical-plan.md). Owner: query agent.
 

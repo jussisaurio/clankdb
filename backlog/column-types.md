@@ -8,11 +8,11 @@ A user of SQLite or DuckDB expects exact decimals, dates and timestamps
 with their arithmetic and comparison, and binary values.
 
 Add the types to `Val`, with their order and their comparison with the
-other types (see `backlog/one-value-order.md`), and add them to the
-storage format.
+other types (see `backlog/one-value-order.md`), to the key encoding
+(DESIGN.md, The storage and query cores, S1) and to the storage format.
 
 Area: query
-After: core-design
+After: keys-and-indexes, logical-plan
 Done when: DECIMAL(p, s), DATE, TIMESTAMP and BLOB columns work in
 CREATE TABLE, INSERT, WHERE, ORDER BY and GROUP BY; DECIMAL arithmetic
 is exact and its overflow is an error; the differential test generates
