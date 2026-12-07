@@ -46,6 +46,17 @@ unverified; this file lists what to do about it.
   benchmark table in DESIGN.md is generated from a committed results file
   that the lint checks it against.
 
+- **pk_consistent as a type invariant.** The key-range restriction of a
+  scan (`lemma_split_restrict`) assumes every row's primary-key column
+  equals its tree key, and nothing verified keeps that. Make it a type
+  invariant of the table tree, checked once per written row where write
+  batches are applied, and give the glue a verified restricted scan.
+  Owner: pk agent.
+  Done when: no proof the glue relies on has an undischarged
+  `pk_consistent` hypothesis; `checks/hypotheses.txt` covers the scan by
+  an `ensures` or an `invariant`; a test shows a batch whose row disagrees
+  with its key is refused at both apply sites.
+
 ## Next
 
 - **Shadow-paging checkpoints.** A checkpoint writes the paged tree's
