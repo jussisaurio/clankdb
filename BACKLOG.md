@@ -74,8 +74,18 @@ unverified; this file lists what to do about it.
   ordered morsels in parallel and stop early.
 - **Tune the morsel constants** (`MORSEL_SLICES`, `MORSEL_ROWS`,
   `PAR_MIN_ROWS`) on more than one machine.
-- **Spill to storage.** When a query exceeds its memory budget, spill hash
-  tables and sorts to the paged backend instead of failing.
+- **Spill to storage.** When a query's hash tables or sorts exceed its
+  budget, spill them instead of failing, as DuckDB does (Kuiper et al.,
+  "Robust External Hash Aggregation in the Solid State Age", ICDE 2024;
+  "Saving Private Hash Join", VLDB 2025). One pool, sized in bytes, holds
+  table pages and query pages. Query intermediates live in fixed-size
+  pages that go to a temporary file as they are: they address their
+  variable-size data by offset, not by pointer, so a spill needs no
+  serialization. The pool evicts clean table pages first, then the query
+  pages of the partitions needed last. Joins and aggregations partition by
+  hash radix and keep as many partitions in memory as fit, so only the
+  excess goes to storage and the cost grows with it, with no cliff. Needs
+  Pool budget in bytes and Query state under the budget first.
 - **Two conventions as checks.** `checks/` rules that (a) the engine names
   `clank_store::Tree` only in the alias `state::Table` (the type system
   already keeps every table operation on the `Storage` trait), and (b)
