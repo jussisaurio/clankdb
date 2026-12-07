@@ -29,20 +29,19 @@ projection, cross products, hash nodes, DISTINCT) and refines its
 meaning (`rel_ok`); `run_query` adds OFFSET, LIMIT and the output width
 and is `allowed` on its snapshot; Theorem 3 is stated in Verus from the
 plan to the result (`theorem_query_results`, with
-`witness_query_results`). No glue calls the plan yet, and `run` does not
-go through one.
+`witness_query_results`). `run_plan` runs a hash node by a hash join on
+the side it builds (`hash_rows` in `crates/exec/src/lhash.rs`, proven
+equal to the mark over the cross product: equal keys of one type hash,
+and a pair whose key fails or whose keys differ in type is checked one
+by one). `run_query` sorts by the ORDER BY keys with `sort_rows`
+(`crates/exec/src/lsort.rs`), a verified merge sort, so the theorem no
+longer takes sorted rows as a hypothesis. No glue calls the plan yet,
+and `execute` does not go through one.
 
-Open: the executor runs a hash node as a cross product and a mark, so
-it is a reference, not the fast path. The glue needs a hash join for it
-that refines the mark: equal keys of one type hash, and a pair whose key
-fails or whose keys have different types is checked one by one (the
-existing `hash_join` drops such pairs, so it refines only a join whose
-keys are proven total and of one type). Also open: aggregate and the
-ORDER BY sort under `LPlan` (the theorem takes sorted rows as a
-hypothesis), and the glue: bind SQL to `Planned::new`, choose the join
-order, build side and pushdown with `Planned::apply`, and run `plan()`,
-so that the planner lines of `theorem_planner_join_refines` and
-`lemma_sty_prefix` can go.
+Open, each in its own item: aggregation under `LPlan`
+(`backlog/plan-aggregate.md`), and the glue running the plan at the
+speed of the fixed pipeline (`backlog/plan-in-glue.md`), which finishes
+this item.
 
 Builds: DESIGN.md, The storage and query cores, Q1 (values and errors) and Q2 (plans and rewrites).
 Area: query

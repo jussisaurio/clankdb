@@ -59,6 +59,7 @@ what to do about it.
 
 ### query
 
+- [Aggregation under the logical plan](backlog/plan-aggregate.md)
 - [Byte compare as fast as memcmp](backlog/byte-compare.md)
 - [ClickBench SQL](backlog/clickbench-sql.md)
 - [DECIMAL, DATE, TIMESTAMP and BLOB](backlog/column-types.md)
@@ -70,6 +71,7 @@ what to do about it.
 - [Scalar functions and CAST](backlog/scalar-functions.md)
 - [Scans at DuckDB's speed](backlog/scans-at-duckdb-speed.md)
 - [Subqueries, WITH, set operations and views](backlog/subqueries.md)
+- [The glue runs the logical plan](backlog/plan-in-glue.md)
 - [Top-k for ORDER BY with LIMIT](backlog/top-k.md)
 - [Window functions](backlog/window-functions.md)
 
