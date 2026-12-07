@@ -201,7 +201,11 @@ impl Database {
 
 /// `CREATE TABLE` text for a definition.
 pub fn table_sql(def: &TableDef) -> String {
-    let cols: Vec<String> = def
+    let one = match def.pk.as_slice() {
+        [p] => usize::try_from(*p).ok(),
+        _ => None,
+    };
+    let mut cols: Vec<String> = def
         .cols
         .iter()
         .enumerate()
@@ -211,7 +215,7 @@ pub fn table_sql(def: &TableDef) -> String {
                 String::from_utf8_lossy(&c.name),
                 if c.ty == ColType::Int { "INTEGER" } else { "TEXT" }
             );
-            if def.pk == Some(i as u32) {
+            if one == Some(i) {
                 s.push_str(" PRIMARY KEY");
             } else if c.not_null {
                 s.push_str(" NOT NULL");
@@ -219,6 +223,15 @@ pub fn table_sql(def: &TableDef) -> String {
             s
         })
         .collect();
+    if def.pk.len() > 1 {
+        let names: Vec<String> = def
+            .pk
+            .iter()
+            .filter_map(|&p| def.cols.get(usize::try_from(p).ok()?))
+            .map(|c| String::from_utf8_lossy(&c.name).into_owned())
+            .collect();
+        cols.push(format!("PRIMARY KEY ({})", names.join(", ")));
+    }
     format!("CREATE TABLE {} ({})", def.name_str(), cols.join(", "))
 }
 
@@ -379,7 +392,10 @@ impl Session {
         let mut attempt = 0;
         loop {
             self.inner.pipe.check()?;
-            let mut t = Txn::begin(self.snapshot(), self.inner.mem.as_ref(), self.inner.opts.memory);
+            let snap = self.snapshot();
+            let (mem, limits) = (self.inner.mem.as_ref(), self.inner.opts.memory);
+            // A query's reads are not recorded: it commits at its snapshot.
+            let mut t = if p.is_query() { Txn::begin_query(snap, mem, limits) } else { Txn::begin(snap, mem, limits) };
             let out = sql::exec_stmt(&mut t, &self.inner.rowids, p, params, &mut self.plans_built)?;
             match self.commit(t) {
                 Ok(_) => return Ok(out),

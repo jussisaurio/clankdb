@@ -23,7 +23,7 @@ use clank_durable::model::Res;
 use clank_durable::recovery::{RCmd, RFail, Recovery};
 use clank_durable::writer::LogWriter;
 use clank_durable::{FileId, Io};
-use clank_spec::{TableDef, Value};
+use clank_spec::{Key, TableDef, Value};
 use clank_wal::LogOp;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -306,7 +306,7 @@ pub fn checkpoint_image(state: &DbState, id: u64) -> Result<CkptImage> {
     for def in &defs {
         let tree = state.tables.get(def.id).ok_or_else(|| Error::Corrupt(format!("no table {}", def.id)))?;
         let mut ops = Vec::with_capacity(CKPT_CHUNK);
-        for s in tree.scan(i64::MIN, i64::MAX, std::alloc::Global)? {
+        for s in tree.scan(&Key::empty(), &None, std::alloc::Global)? {
             for i in s.start..s.end {
                 let row: Vec<Value> = s.leaf.row(i)?;
                 ops.push(LogOp::Put { table: def.id, key: s.leaf.key(i), row });

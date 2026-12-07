@@ -9,8 +9,9 @@
 //! * `Storage::entries()` — the table, strictly key-sorted;
 //!   `Storage::apply(ops)` has meaning `apply_ops` (see
 //!   `clank_spec::entries`); `Storage::scan(lo, hi, alloc)` returns leaf slices
-//!   whose concatenation is exactly `entries_in_range`. The engine reaches
-//!   tables only through this trait.
+//!   whose concatenation is exactly `entries_in_range`, the rows with keys
+//!   in the half-open byte range `[lo, hi)`. The engine reaches tables only
+//!   through this trait.
 //! * `Tree<P>` implements `Storage` over a page store `P: Pages`. It trusts
 //!   only that `Pages::load` returns the leaf that `Pages::store` was given.
 // Verified code is written in the Rust subset Verus accepts, in the shape its

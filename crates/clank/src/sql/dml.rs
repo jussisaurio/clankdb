@@ -9,10 +9,11 @@
 //! cannot both commit.
 use super::bind::*;
 use super::query::{object_name, run_query, scan_source, scope_of, values_rows, Source};
+use crate::catalog::rowid_col;
 use crate::error::{Error, Result};
 use crate::txn::{KeySource, StmtWrites, Txn};
 use clank_exec::{eval_list_exec, pred_exec, Expr, LeafRow};
-use clank_spec::{ColDef, ColType, KeyOp, TableDef, Value};
+use clank_spec::{key_less, ColDef, ColType, Key, KeyDef, KeyOp, TableDef, Value};
 use sqlparser::ast;
 use std::collections::{BTreeMap, HashSet};
 
@@ -31,18 +32,18 @@ fn type_name(v: &Value) -> &'static str {
     }
 }
 
+fn not_null_err(def: &TableDef, col: &ColDef) -> Error {
+    Error::Constraint(format!("NOT NULL constraint failed: {}.{}", def.name_str(), String::from_utf8_lossy(&col.name)))
+}
+
 /// Fit a value to a column: strict typing, except that booleans are stored
 /// in INTEGER columns as 0/1.
 fn coerce(v: Value, def: &TableDef, c: usize) -> Result<Value> {
     let col = &def.cols[c];
     match (v, col.ty) {
         (Value::Null, _) => {
-            if col.not_null && def.pk != Some(c as u32) {
-                return Err(Error::Constraint(format!(
-                    "NOT NULL constraint failed: {}.{}",
-                    def.name_str(),
-                    String::from_utf8_lossy(&col.name)
-                )));
+            if col.not_null && rowid_col(def) != Some(c) {
+                return Err(not_null_err(def, col));
             }
             Ok(Value::Null)
         },
@@ -67,8 +68,83 @@ fn col_index(def: &TableDef, name: &str) -> Result<usize> {
 }
 
 fn unique_err(def: &TableDef) -> Error {
-    let col = def.pk.map_or("rowid".to_string(), |c| String::from_utf8_lossy(&def.cols[c as usize].name).into_owned());
-    Error::Constraint(format!("UNIQUE constraint failed: {}.{col}", def.name_str()))
+    let t = def.name_str();
+    let cols: Vec<String> = def
+        .pk
+        .iter()
+        .filter_map(|&p| def.cols.get(usize::try_from(p).ok()?))
+        .map(|c| format!("{t}.{}", String::from_utf8_lossy(&c.name)))
+        .collect();
+    let cols = if cols.is_empty() { format!("{t}.rowid") } else { cols.join(", ") };
+    Error::Constraint(format!("UNIQUE constraint failed: {cols}"))
+}
+
+/// The columns an index or a PRIMARY KEY lists, by position in `cols`:
+/// each a plain column name, ascending, named once.
+fn key_cols(cols: &[ColDef], list: &[ast::IndexColumn], what: &str) -> Result<Vec<u32>> {
+    let mut out = Vec::with_capacity(list.len());
+    for ic in list {
+        let ast::Expr::Identifier(id) = &ic.column.expr else {
+            return Err(Error::Unsupported(format!("{what} ({})", ic.column.expr)));
+        };
+        if !matches!(ic.column.options.sort, None | Some(ast::OrderBySort::Asc)) || ic.operator_class.is_some() {
+            return Err(Error::Unsupported(format!("{what} column {}", ic.column)));
+        }
+        let i = cols
+            .iter()
+            .position(|c: &ColDef| String::from_utf8_lossy(&c.name).eq_ignore_ascii_case(&id.value))
+            .ok_or_else(|| Error::Bind(format!("no such column: {}", id.value)))?;
+        let i = u32::try_from(i).map_err(|_| Error::Unsupported("too many columns".into()))?;
+        if out.contains(&i) {
+            return Err(Error::Bind(format!("column {} named twice in {what}", id.value)));
+        }
+        out.push(i);
+    }
+    Ok(out)
+}
+
+/// How a table's rows are keyed.
+enum RowKey {
+    /// By a rowid: the value of the INTEGER PRIMARY KEY column, or a
+    /// hidden one (`None`).
+    Id(Option<usize>),
+    /// By the encoding of the PRIMARY KEY columns.
+    Cols(KeyDef),
+}
+
+impl RowKey {
+    fn of(def: &TableDef) -> RowKey {
+        match rowid_col(def) {
+            Some(c) => RowKey::Id(Some(c)),
+            None => match def.key_def() {
+                Some(d) => RowKey::Cols(d),
+                None => RowKey::Id(None),
+            },
+        }
+    }
+
+    /// The column of the rowid, if the row holds it.
+    fn rowid(&self) -> Option<usize> {
+        match self {
+            RowKey::Id(c) => *c,
+            RowKey::Cols(_) => None,
+        }
+    }
+
+    /// The key of `row`. `None`: a rowid the row does not hold.
+    fn key(&self, def: &TableDef, row: &[Value]) -> Result<Option<Key>> {
+        match self {
+            RowKey::Id(Some(c)) => Ok(match row.get(*c) {
+                Some(Value::Int(k)) => Some(Key::int(*k)),
+                _ => None,
+            }),
+            RowKey::Id(None) => Ok(None),
+            RowKey::Cols(d) => match d.key_of(row) {
+                Some(k) => Ok(Some(k)),
+                None => Err(Error::Constraint(format!("NOT NULL constraint failed: {} primary key", def.name_str()))),
+            },
+        }
+    }
 }
 
 /// Run an INSERT. `values` is the plan of its VALUES list, if it has one.
@@ -110,7 +186,9 @@ pub fn insert(cx: &mut Ctx, ins: &ast::Insert, values: Option<&ValuesPlan>) -> R
     // Build full rows; collect explicit keys. When the values name every
     // column in order, each input row becomes the stored row in place.
     let in_order = targets.len() == ncols && targets.iter().enumerate().all(|(i, &c)| i == c);
-    let mut rows: Vec<(Option<i64>, Vec<Value>)> = Vec::with_capacity(input.len());
+    let kind = RowKey::of(&def);
+    let rowid = kind.rowid();
+    let mut rows: Vec<(Option<Key>, Vec<Value>)> = Vec::with_capacity(input.len());
     let mut max_explicit: Option<i64> = None;
     for vals in input {
         if vals.len() != targets.len() {
@@ -135,23 +213,15 @@ pub fn insert(cx: &mut Ctx, ins: &ast::Insert, values: Option<&ValuesPlan>) -> R
             row
         };
         for (c, col) in def.cols.iter().enumerate() {
-            if col.not_null && def.pk != Some(c as u32) && matches!(row[c], Value::Null) {
-                return Err(Error::Constraint(format!(
-                    "NOT NULL constraint failed: {}.{}",
-                    def.name_str(),
-                    String::from_utf8_lossy(&col.name)
-                )));
+            if col.not_null && rowid != Some(c) && matches!(row[c], Value::Null) {
+                return Err(not_null_err(&def, col));
             }
         }
-        let key = match def.pk {
-            Some(c) => match row[c as usize] {
-                Value::Int(k) => Some(k),
-                _ => None,
-            },
-            None => None,
-        };
-        if let Some(k) = key {
-            max_explicit = Some(max_explicit.map_or(k, |m| m.max(k)));
+        let key = kind.key(&def, &row)?;
+        if let (Some(k), Some(_)) = (&key, rowid) {
+            if let Some(k) = k.as_int() {
+                max_explicit = Some(max_explicit.map_or(k, |m| m.max(k)));
+            }
         }
         rows.push((key, row));
     }
@@ -173,16 +243,16 @@ pub fn insert(cx: &mut Ctx, ins: &ast::Insert, values: Option<&ValuesPlan>) -> R
             None => {
                 let k = next;
                 next = next.wrapping_add(1);
-                k
+                if let Some(v) = rowid.and_then(|c| row.get_mut(c)) {
+                    *v = Value::Int(k);
+                }
+                Key::int(k)
             },
         };
-        if let Some(c) = def.pk {
-            row[c as usize] = Value::Int(k);
-        }
-        if keys.taken(k)? {
+        if keys.taken(&k)? {
             return Err(unique_err(&def));
         }
-        ascending &= batch.last().is_none_or(|p| p.key < k);
+        ascending &= batch.last().is_none_or(|p: &KeyOp| key_less(&p.key, &k));
         batch.push(KeyOp { key: k, row: Some(row) });
     }
     if ascending {
@@ -191,7 +261,7 @@ pub fn insert(cx: &mut Ctx, ins: &ast::Insert, values: Option<&ValuesPlan>) -> R
     } else {
         let mut w = StmtWrites::default();
         for op in batch {
-            if w.get(def.id, op.key).is_some() {
+            if w.get(def.id, &op.key).is_some() {
                 return Err(unique_err(&def));
             }
             w.put(def.id, op.key, op.row);
@@ -270,7 +340,8 @@ pub fn update(cx: &mut Ctx, u: &ast::Update) -> Result<u64> {
     let src = scan_source(cx.txn, &def, pred, budget.alloc())?;
 
     // Evaluate every new row against the pre-statement state.
-    let mut changes: Vec<(i64, i64, Vec<Value>)> = Vec::new();
+    let kind = RowKey::of(&def);
+    let mut changes: Vec<(Key, Key, Vec<Value>)> = Vec::new();
     for_each_match(&src, |r| {
         let vals = eval_list_exec(&exprs, r)?;
         let mut row = r.leaf.row(r.i)?;
@@ -278,18 +349,10 @@ pub fn update(cx: &mut Ctx, u: &ast::Update) -> Result<u64> {
             row[c] = coerce(v, &def, c)?;
         }
         let old = r.leaf.key(r.i);
-        let new = match def.pk {
-            Some(c) => match row[c as usize] {
-                Value::Int(k) => k,
-                _ => {
-                    return Err(Error::Constraint(format!(
-                        "NOT NULL constraint failed: {}.{}",
-                        def.name_str(),
-                        String::from_utf8_lossy(&def.cols[c as usize].name)
-                    )))
-                },
-            },
-            None => old,
+        let new = match (kind.key(&def, &row)?, kind.rowid().and_then(|c| def.cols.get(c))) {
+            (Some(k), _) => k,
+            (None, None) => old.clone_key(),
+            (None, Some(col)) => return Err(not_null_err(&def, col)),
         };
         changes.push((old, new, row));
         Ok(())
@@ -300,31 +363,32 @@ pub fn update(cx: &mut Ctx, u: &ast::Update) -> Result<u64> {
     let mut w = StmtWrites::default();
     for (old, new, _) in &changes {
         if old != new {
-            w.put(def.id, *old, None);
+            w.put(def.id, old.clone_key(), None);
         }
     }
     let mut moved = Vec::new();
-    for (old, new, row) in changes.iter() {
+    let n = changes.len() as u64;
+    for (old, new, row) in changes {
         if old == new {
-            w.put(def.id, *old, Some(row.clone()));
+            w.put(def.id, old, Some(row));
         } else {
-            moved.push((*new, row.clone()));
+            moved.push((new, row));
         }
     }
-    let n = changes.len() as u64;
-    drop(changes);
     for (new, row) in moved {
         // Each key in `w` is recorded already: the scan read it, or an
         // earlier pass of this loop did.
-        let clash = match w.get(def.id, new) {
+        let clash = match w.get(def.id, &new) {
             Some(Some(_)) => true,
             Some(None) => false,
-            None => cx.txn.get(def.id, new)?.is_some(),
+            None => cx.txn.get(def.id, &new)?.is_some(),
         };
         if clash {
             return Err(unique_err(&def));
         }
-        cx.rowids.observe(def.id, new);
+        if let (Some(_), Some(k)) = (kind.rowid(), new.as_int()) {
+            cx.rowids.observe(def.id, k);
+        }
         w.put(def.id, new, Some(row));
     }
     cx.txn.apply_stmt(w)?;
@@ -373,13 +437,13 @@ pub fn create_table(cx: &mut Ctx, ct: &ast::CreateTable) -> Result<()> {
         return Err(Error::Bind(format!("table {name} already exists")));
     }
     let mut cols = Vec::with_capacity(ct.columns.len());
-    let mut pk: Option<u32> = None;
+    let mut pk: Option<Vec<u32>> = None;
     let mut names = HashSet::new();
-    let set_pk = |pk: &mut Option<u32>, i: usize| -> Result<()> {
+    let set_pk = |pk: &mut Option<Vec<u32>>, p: Vec<u32>| -> Result<()> {
         if pk.is_some() {
             return Err(Error::Bind(format!("table {name} has more than one primary key")));
         }
-        *pk = Some(i as u32);
+        *pk = Some(p);
         Ok(())
     };
     for (i, c) in ct.columns.iter().enumerate() {
@@ -392,7 +456,10 @@ pub fn create_table(cx: &mut Ctx, ct: &ast::CreateTable) -> Result<()> {
             match &o.option {
                 ast::ColumnOption::Null => {},
                 ast::ColumnOption::NotNull => not_null = true,
-                ast::ColumnOption::PrimaryKey(_) => set_pk(&mut pk, i)?,
+                ast::ColumnOption::PrimaryKey(_) => {
+                    let i = u32::try_from(i).map_err(|_| Error::Unsupported("too many columns".into()))?;
+                    set_pk(&mut pk, vec![i])?
+                },
                 other => return Err(Error::Unsupported(format!("column constraint {other}"))),
             }
         }
@@ -400,31 +467,24 @@ pub fn create_table(cx: &mut Ctx, ct: &ast::CreateTable) -> Result<()> {
     }
     for tc in &ct.constraints {
         match tc {
-            ast::TableConstraint::PrimaryKey(p) => {
-                let [ic] = p.columns.as_slice() else {
-                    return Err(Error::Unsupported("composite PRIMARY KEY".into()));
-                };
-                let ast::Expr::Identifier(id) = &ic.column.expr else {
-                    return Err(Error::Unsupported(format!("PRIMARY KEY ({})", ic.column.expr)));
-                };
-                let i = cols
-                    .iter()
-                    .position(|c: &ColDef| String::from_utf8_lossy(&c.name).eq_ignore_ascii_case(&id.value))
-                    .ok_or_else(|| Error::Bind(format!("no such column: {}", id.value)))?;
-                set_pk(&mut pk, i)?;
-            },
+            ast::TableConstraint::PrimaryKey(p) => set_pk(&mut pk, key_cols(&cols, &p.columns, "PRIMARY KEY")?)?,
             other => return Err(Error::Unsupported(format!("table constraint {other}"))),
-        }
-    }
-    if let Some(p) = pk {
-        if cols[p as usize].ty != ColType::Int {
-            return Err(Error::Unsupported("only INTEGER PRIMARY KEY is supported".into()));
         }
     }
     if cols.is_empty() {
         return Err(Error::Bind("a table needs at least one column".into()));
     }
-    cx.txn.create_table(TableDef { id: 0, name: name.as_bytes().to_vec(), cols, pk })
+    let mut def = TableDef { id: 0, name: name.as_bytes().to_vec(), cols, pk: pk.unwrap_or_default() };
+    // A key column other than the rowid holds no NULL: the key is the
+    // encoding of the columns' values.
+    if rowid_col(&def).is_none() {
+        for &p in &def.pk {
+            if let Some(c) = usize::try_from(p).ok().and_then(|p| def.cols.get_mut(p)) {
+                c.not_null = true;
+            }
+        }
+    }
+    cx.txn.create_table(def)
 }
 
 pub fn drop_tables(cx: &mut Ctx, if_exists: bool, names: &[ast::ObjectName]) -> Result<()> {

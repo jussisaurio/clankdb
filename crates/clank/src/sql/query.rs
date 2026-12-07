@@ -615,10 +615,10 @@ fn plan_select(txn: &Txn, s: &ast::Select, q: &ast::Query) -> Result<QueryPlan> 
         && match (keys.as_slice(), from.as_slice()) {
             ([k], [t]) => {
                 !k.desc
-                    && t.def
-                        .pk
-                        .and_then(|pk| usize::try_from(pk).ok())
-                        .is_some_and(|pk| proj.get(k.col) == Some(&PExpr::Col(pk)))
+                    && match t.def.pk.as_slice() {
+                        [pk] => usize::try_from(*pk).is_ok_and(|pk| proj.get(k.col) == Some(&PExpr::Col(pk))),
+                        _ => false,
+                    }
             },
             _ => false,
         };

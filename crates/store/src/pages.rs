@@ -34,13 +34,37 @@ pub trait Pages {
     ;
 }
 
+/// The first and last keys of a leaf: two words in place when both are
+/// words (every leaf of an integer-keyed tree), shared otherwise, so that
+/// [`LeafRef::share`] copies them without allocating and dropping a word
+/// leaf's reference frees nothing.
+enum Ends {
+    W(u64, u64),
+    B(Arc<(Key, Key)>),
+}
+
+impl Ends {
+    spec fn first(&self) -> Seq<u8> {
+        match self {
+            Ends::W(a, _) => Key::W(*a)@,
+            Ends::B(p) => p.0@,
+        }
+    }
+
+    spec fn last(&self) -> Seq<u8> {
+        match self {
+            Ends::W(_, b) => Key::W(*b)@,
+            Ends::B(p) => p.1@,
+        }
+    }
+}
+
 /// A tree's reference to one stored leaf.
 // The ghost fields are erased (never read) in plain rustc builds.
 #[allow(dead_code)]
 pub struct LeafRef<R> {
     page: Arc<R>,
-    first: i64,
-    last: i64,
+    ends: Ends,
     len: usize,
     ents: Ghost<Seq<Entry>>,
     sch: Ghost<Seq<ColType>>,
@@ -66,15 +90,15 @@ impl<R> LeafRef<R> {
     spec fn inv(&self) -> bool {
         &&& self.len == self.ents@.len()
         &&& self.len > 0
-        &&& self.first == self.ents@[0].0
-        &&& self.last == self.ents@.last().0
+        &&& self.ends.first() == self.ents@[0].0
+        &&& self.ends.last() == self.ents@.last().0
     }
 
     /// A reference to `page`, which holds a leaf with rows `ents`.
     pub(crate) fn new(
         page: Arc<R>,
-        first: i64,
-        last: i64,
+        first: Key,
+        last: Key,
         len: usize,
         Ghost(ents): Ghost<Seq<Entry>>,
         Ghost(sch): Ghost<Seq<ColType>>,
@@ -82,13 +106,17 @@ impl<R> LeafRef<R> {
         requires
             len == ents.len(),
             len > 0,
-            first == ents[0].0,
-            last == ents.last().0,
+            first@ == ents[0].0,
+            last@ == ents.last().0,
         ensures
             r.entries() == ents,
             r.schema() == sch,
     {
-        LeafRef { page, first, last, len, ents: Ghost(ents), sch: Ghost(sch) }
+        let ends = match (&first, &last) {
+            (Key::W(a), Key::W(b)) => Ends::W(*a, *b),
+            _ => Ends::B(Arc::new((first, last))),
+        };
+        LeafRef { page, ends, len, ents: Ghost(ents), sch: Ghost(sch) }
     }
 
     /// The store's handle.
@@ -100,27 +128,71 @@ impl<R> LeafRef<R> {
     }
 
     /// The smallest key.
-    pub fn first(&self) -> (k: i64)
+    pub fn first(&self) -> (k: Key)
         ensures
             self.entries().len() > 0,
-            k == self.entries()[0].0,
+            k@ == self.entries()[0].0,
     {
         proof {
             use_type_invariant(self);
         }
-        self.first
+        match &self.ends {
+            Ends::W(a, _) => Key::W(*a),
+            Ends::B(p) => p.0.clone_key(),
+        }
     }
 
     /// The largest key.
-    pub fn last(&self) -> (k: i64)
+    pub fn last(&self) -> (k: Key)
         ensures
             self.entries().len() > 0,
-            k == self.entries().last().0,
+            k@ == self.entries().last().0,
     {
         proof {
             use_type_invariant(self);
         }
-        self.last
+        match &self.ends {
+            Ends::W(_, b) => Key::W(*b),
+            Ends::B(p) => p.1.clone_key(),
+        }
+    }
+
+    /// The smallest key is before `k`.
+    #[inline]
+    pub fn first_less(&self, k: &Key) -> (r: bool)
+        ensures
+            self.entries().len() > 0,
+            r == bytes_lt(self.entries()[0].0, k@),
+    {
+        proof {
+            use_type_invariant(self);
+        }
+        match &self.ends {
+            Ends::W(a, _) => key_less(&Key::W(*a), k),
+            Ends::B(p) => key_less(&p.0, k),
+        }
+    }
+
+    /// The largest key is below `hi` (`None`: no bound).
+    #[inline]
+    pub fn last_below(&self, hi: Option<&Key>) -> (r: bool)
+        ensures
+            self.entries().len() > 0,
+            r == below(
+                self.entries().last().0,
+                match hi {
+                    Some(h) => Some(h@),
+                    None => None,
+                },
+            ),
+    {
+        proof {
+            use_type_invariant(self);
+        }
+        match &self.ends {
+            Ends::W(_, b) => key_below(&Key::W(*b), hi),
+            Ends::B(p) => key_below(&p.1, hi),
+        }
     }
 
     /// The number of rows.
@@ -143,10 +215,13 @@ impl<R> LeafRef<R> {
         proof {
             use_type_invariant(self);
         }
+        let ends = match &self.ends {
+            Ends::W(a, b) => Ends::W(*a, *b),
+            Ends::B(p) => Ends::B(p.clone()),
+        };
         LeafRef {
             page: self.page.clone(),
-            first: self.first,
-            last: self.last,
+            ends,
             len: self.len,
             ents: self.ents,
             sch: self.sch,

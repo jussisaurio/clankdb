@@ -2,7 +2,7 @@
 //!
 //! [`Tables`] maps each table id to a table version (`Keyed`). Its view is
 //! the table state of `clank_wal::tables` (`DbV`): for each table, its
-//! column types, its key column and its rows. Two functions change it, and
+//! column types, its key definition and its rows. Two functions change it, and
 //! their `ensures` say what they do in terms of that spec:
 //!
 //! * [`Tables::apply_parts`] applies the parts of one epoch record. If it
@@ -33,7 +33,7 @@ use vstd::std_specs::hash::{hash_map_inv, hash_map_wf};
 
 verus! {
 
-broadcast use {vstd::std_specs::hash::group_hash_axioms, vstd::laws_eq::group_laws_eq};
+broadcast use {vstd::std_specs::hash::group_hash_axioms, vstd::laws_eq::group_laws_eq, group_bytes_lt};
 
 /// Why replay stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,7 +46,7 @@ pub enum ReplayError {
 
 /// The state of one table version.
 pub open spec fn table_view<S: Storage>(t: Keyed<S>) -> TableV {
-    (t.schema(), t.pk_view(), t.entries())
+    (t.schema(), t.key_view(), t.entries())
 }
 
 /// The state of a map of table versions.
@@ -55,8 +55,8 @@ pub open spec fn map_view<S: Storage>(m: Map<u32, Arc<Keyed<S>>>) -> DbV {
 }
 
 /// The logged operations of the writes `s` to table `t`.
-pub open spec fn writes(t: u32, s: Seq<OpV>) -> Seq<LogOpV> {
-    s.map_values(|o: OpV| write_op(t, o))
+pub open spec fn writes(t: u32, s: Seq<WriteV>) -> Seq<LogOpV> {
+    s.map_values(|o: WriteV| write_op(t, o))
 }
 
 /// Every write of `s` may apply to the table `tv`.
@@ -243,7 +243,7 @@ proof fn lemma_parts_ops_cat(a: Seq<RecordPart>, b: Seq<RecordPart>)
 }
 
 /// Writes to a table that does not exist do not apply.
-proof fn lemma_missing(db: DbV, t: u32, s: Seq<OpV>)
+proof fn lemma_missing(db: DbV, t: u32, s: Seq<WriteV>)
     requires
         !db.contains_key(t),
         s.len() > 0,
@@ -255,13 +255,14 @@ proof fn lemma_missing(db: DbV, t: u32, s: Seq<OpV>)
     assert(w.take(1) + w.skip(1) =~= w);
     assert(w.take(1) =~= seq![write_op(t, s[0])]);
     lemma_one(db, write_op(t, s[0]));
+    lemma_apply_write_op(db, t, s[0]);
     lemma_apply_log_none(w.skip(1));
 }
 
 /// `writes_ok` is what `Keyed::apply_checked` checks besides sortedness.
 proof fn lemma_writes_ok(tv: TableV, s: Seq<OpV>)
     ensures
-        writes_ok(tv, s) == (ops_fit(s, tv.0) && (tv.1 matches Some(k) ==> ops_pk_consistent(s, k as nat))),
+        writes_ok(tv, s) == (ops_fit(s, tv.0) && (tv.1 matches Some(d) ==> ops_pk_consistent(s, d))),
 {
     if writes_ok(tv, s) {
         assert forall|i: int| 0 <= i < s.len() implies match (#[trigger] s[i]).1 {
@@ -270,19 +271,19 @@ proof fn lemma_writes_ok(tv: TableV, s: Seq<OpV>)
         } by {
             assert(write_ok(tv, s[i]));
         }
-        if let Some(k) = tv.1 {
+        if let Some(d) = tv.1 {
             assert forall|i: int| 0 <= i < s.len() implies match (#[trigger] s[i]).1 {
-                Some(r) => (k as nat) < r.len() && r[(k as nat) as int] == Val::Int(s[i].0),
+                Some(r) => row_key(d, r) == Some(s[i].0),
                 None => true,
             } by {
                 assert(write_ok(tv, s[i]));
             }
         }
     }
-    if ops_fit(s, tv.0) && (tv.1 matches Some(k) ==> ops_pk_consistent(s, k as nat)) {
+    if ops_fit(s, tv.0) && (tv.1 matches Some(d) ==> ops_pk_consistent(s, d)) {
         assert forall|i: int| 0 <= i < s.len() implies write_ok(tv, #[trigger] s[i]) by {
-            if let Some(k) = tv.1 {
-                assert(ops_pk_consistent(s, k as nat));
+            if let Some(d) = tv.1 {
+                assert(ops_pk_consistent(s, d));
             }
         }
     }
@@ -292,7 +293,7 @@ proof fn lemma_writes_ok(tv: TableV, s: Seq<OpV>)
 proof fn lemma_apply_front(x: Seq<Entry>, y: Seq<Entry>, o: OpV)
     requires
         x.len() <= 1,
-        x.len() == 1 ==> x[0].0 < o.0,
+        x.len() == 1 ==> bytes_lt(x[0].0, o.0),
     ensures
         apply_ops(x + y, seq![o]) == x + apply_ops(y, seq![o]),
 {
@@ -311,7 +312,7 @@ proof fn lemma_apply_front(x: Seq<Entry>, y: Seq<Entry>, o: OpV)
 /// of the batch.
 proof fn lemma_apply_push(base: Seq<Entry>, s: Seq<OpV>, o: OpV)
     requires
-        forall|i: int| 0 <= i < s.len() ==> (#[trigger] s[i]).0 < o.0,
+        forall|i: int| 0 <= i < s.len() ==> bytes_lt((#[trigger] s[i]).0, o.0),
     ensures
         apply_ops(apply_ops(base, s), seq![o]) == apply_ops(base, s.push(o)),
     decreases base.len() + s.len(),
@@ -323,17 +324,17 @@ proof fn lemma_apply_push(base: Seq<Entry>, s: Seq<OpV>, o: OpV)
         let s2 = s.drop_first();
         assert(so[0] == s[0]);
         assert(so.drop_first() =~= s2.push(o));
-        assert forall|i: int| 0 <= i < s2.len() implies (#[trigger] s2[i]).0 < o.0 by {
+        assert forall|i: int| 0 <= i < s2.len() implies bytes_lt((#[trigger] s2[i]).0, o.0) by {
             assert(s2[i] == s[i + 1]);
         }
-        assert(s[0].0 < o.0);
+        assert(bytes_lt(s[0].0, o.0));
         if base.len() == 0 {
             lemma_apply_push(base, s2, o);
             lemma_apply_front(op_entries(s[0]), apply_ops(base, s2), o);
-        } else if base[0].0 < s[0].0 {
+        } else if bytes_lt(base[0].0, s[0].0) {
             lemma_apply_push(base.drop_first(), s, o);
             lemma_apply_front(seq![base[0]], apply_ops(base.drop_first(), s), o);
-        } else if s[0].0 < base[0].0 {
+        } else if bytes_lt(s[0].0, base[0].0) {
             lemma_apply_push(base, s2, o);
             lemma_apply_front(op_entries(s[0]), apply_ops(base, s2), o);
         } else {
@@ -345,56 +346,65 @@ proof fn lemma_apply_push(base: Seq<Entry>, s: Seq<OpV>, o: OpV)
 
 /// A sorted batch of writes to an existing table applies as `apply_ops`
 /// if every write may apply, and otherwise does not apply.
-proof fn lemma_writes(db: DbV, t: u32, s: Seq<OpV>)
+proof fn lemma_writes(db: DbV, t: u32, s: Seq<WriteV>)
     requires
         db.contains_key(t),
-        ops_sorted(s),
+        ops_sorted(writes_bytes(s)),
     ensures
-        apply_log(Some(db), writes(t, s)) == (if writes_ok(db[t], s) {
-            Some(db.insert(t, (db[t].0, db[t].1, apply_ops(db[t].2, s))))
+        apply_log(Some(db), writes(t, s)) == (if writes_ok(db[t], writes_bytes(s)) {
+            Some(db.insert(t, (db[t].0, db[t].1, apply_ops(db[t].2, writes_bytes(s)))))
         } else {
             None::<DbV>
         }),
     decreases s.len(),
 {
     let tv = db[t];
+    let b = writes_bytes(s);
     if s.len() == 0 {
         assert(writes(t, s) =~= Seq::<LogOpV>::empty());
-        assert(db.insert(t, (tv.0, tv.1, apply_ops(tv.2, s))) =~= db);
+        assert(b =~= Seq::<OpV>::empty());
+        assert(db.insert(t, (tv.0, tv.1, apply_ops(tv.2, b))) =~= db);
     } else {
         let s1 = s.drop_last();
-        let o = s.last();
-        assert forall|i: int, j: int| 0 <= i < j < s1.len() implies (#[trigger] s1[i]).0 < (#[trigger] s1[j]).0 by {
-            assert(s1[i] == s[i] && s1[j] == s[j]);
+        let b1 = writes_bytes(s1);
+        let w = s.last();
+        let o = write_bytes(w);
+        assert(b.drop_last() =~= b1);
+        assert(b.last() == o);
+        assert forall|i: int, j: int| 0 <= i < j < b1.len() implies bytes_lt(
+            (#[trigger] b1[i]).0,
+            (#[trigger] b1[j]).0,
+        ) by {
+            assert(b1[i] == b[i] && b1[j] == b[j]);
         }
         lemma_writes(db, t, s1);
         assert(writes(t, s).drop_last() =~= writes(t, s1));
-        assert(writes(t, s).last() == write_op(t, o));
-        if writes_ok(tv, s) {
-            assert forall|i: int| 0 <= i < s1.len() implies write_ok(tv, #[trigger] s1[i]) by {
-                assert(s1[i] == s[i]);
+        assert(writes(t, s).last() == write_op(t, w));
+        if writes_ok(tv, b) {
+            assert forall|i: int| 0 <= i < b1.len() implies write_ok(tv, #[trigger] b1[i]) by {
+                assert(b1[i] == b[i]);
             }
-            assert(write_ok(tv, s[s.len() - 1]));
+            assert(write_ok(tv, b[b.len() - 1]));
         }
-        if writes_ok(tv, s1) {
+        if writes_ok(tv, b1) {
             if write_ok(tv, o) {
-                assert forall|i: int| 0 <= i < s.len() implies write_ok(tv, #[trigger] s[i]) by {
-                    if i < s1.len() {
-                        assert(s1[i] == s[i]);
+                assert forall|i: int| 0 <= i < b.len() implies write_ok(tv, #[trigger] b[i]) by {
+                    if i < b1.len() {
+                        assert(b1[i] == b[i]);
                     }
                 }
             }
-            let db1 = db.insert(t, (tv.0, tv.1, apply_ops(tv.2, s1)));
+            let db1 = db.insert(t, (tv.0, tv.1, apply_ops(tv.2, b1)));
             assert(o == (o.0, o.1));
-            assert(apply_op(db1, write_op(t, o)) == apply_write(db1, t, o));
-            assert forall|i: int| 0 <= i < s1.len() implies (#[trigger] s1[i]).0 < o.0 by {
-                assert(s1[i] == s[i]);
+            lemma_apply_write_op(db1, t, w);
+            assert forall|i: int| 0 <= i < b1.len() implies bytes_lt((#[trigger] b1[i]).0, o.0) by {
+                assert(b1[i] == b[i]);
             }
-            lemma_apply_push(tv.2, s1, o);
-            assert(s1.push(o) =~= s);
-            assert(db1.insert(t, (tv.0, tv.1, apply_ops(apply_ops(tv.2, s1), seq![o]))) =~= db.insert(
+            lemma_apply_push(tv.2, b1, o);
+            assert(b1.push(o) =~= b);
+            assert(db1.insert(t, (tv.0, tv.1, apply_ops(apply_ops(tv.2, b1), seq![o]))) =~= db.insert(
                 t,
-                (tv.0, tv.1, apply_ops(tv.2, s)),
+                (tv.0, tv.1, apply_ops(tv.2, b)),
             ));
         }
     }
@@ -466,7 +476,7 @@ fn apply_part<S: Storage>(m: &mut HashMap<u32, Arc<Keyed<S>>>, ctx: &S::Ctx, p: 
 {
     match p {
         RecordPart::Writes { table, ops } => {
-            assert(part_ops(*p) =~= writes(*table, ops_view(ops@)));
+            assert(part_ops(*p) =~= writes(*table, kops_view(ops@)));
             apply_writes(m, *table, ops.as_slice())
         },
         RecordPart::Op(op) => {
@@ -526,12 +536,12 @@ fn apply_op_exec<S: Storage>(m: &mut HashMap<u32, Arc<Keyed<S>>>, ctx: &S::Ctx, 
             if m.contains_key(&def.id) {
                 return Err(ReplayError::Invalid);
             }
-            let t = match Keyed::<S>::new(ctx, schema_of(def), def.pk) {
+            let t = match Keyed::<S>::new(ctx, schema_of(def), def.key_def()) {
                 Ok(t) => t,
                 Err(e) => return Err(ReplayError::Storage(e)),
             };
             m.insert(def.id, Arc::new(t));
-            assert(map_view(m@) =~= db.insert(def.id, (def_schema(def@), def_pk(def@), Seq::<Entry>::empty())));
+            assert(map_view(m@) =~= db.insert(def.id, (def_schema(def@), table_key(def@), Seq::<Entry>::empty())));
             Ok(())
         },
         LogOp::DropTable { table } => {
@@ -543,9 +553,9 @@ fn apply_op_exec<S: Storage>(m: &mut HashMap<u32, Arc<Keyed<S>>>, ctx: &S::Ctx, 
         },
         LogOp::Put { table, key, row } => {
             let mut run: Vec<KeyOp> = Vec::with_capacity(1);
-            let w = KeyOp { key: *key, row: Some(clone_row(row)) };
+            let w = KeyOp { key: key.clone_key(), row: Some(clone_row(row)) };
             run.push(w);
-            assert(writes(*table, ops_view(run@)) =~= seq![op@]);
+            assert(writes(*table, kops_view(run@)) =~= seq![op@]);
             proof {
                 lemma_one(db, op@);
             }
@@ -553,9 +563,9 @@ fn apply_op_exec<S: Storage>(m: &mut HashMap<u32, Arc<Keyed<S>>>, ctx: &S::Ctx, 
         },
         LogOp::Del { table, key } => {
             let mut run: Vec<KeyOp> = Vec::with_capacity(1);
-            let w = KeyOp { key: *key, row: None };
+            let w = KeyOp { key: key.clone_key(), row: None };
             run.push(w);
-            assert(writes(*table, ops_view(run@)) =~= seq![op@]);
+            assert(writes(*table, kops_view(run@)) =~= seq![op@]);
             proof {
                 lemma_one(db, op@);
             }
@@ -575,12 +585,12 @@ fn apply_writes<S: Storage>(m: &mut HashMap<u32, Arc<Keyed<S>>>, t: u32, ops: &[
         map_ok(old(m)),
     ensures
         map_ok(final(m)),
-        r is Ok ==> apply_log(Some(map_view(old(m)@)), writes(t, ops_view(ops@))) == Some(map_view(final(m)@)),
-        apply_log(Some(map_view(old(m)@)), writes(t, ops_view(ops@))) is None ==> r is Err,
-        r matches Err(ReplayError::Invalid) ==> apply_log(Some(map_view(old(m)@)), writes(t, ops_view(ops@))) is None,
+        r is Ok ==> apply_log(Some(map_view(old(m)@)), writes(t, kops_view(ops@))) == Some(map_view(final(m)@)),
+        apply_log(Some(map_view(old(m)@)), writes(t, kops_view(ops@))) is None ==> r is Err,
+        r matches Err(ReplayError::Invalid) ==> apply_log(Some(map_view(old(m)@)), writes(t, kops_view(ops@))) is None,
 {
     let ghost db0 = map_view(m@);
-    let ghost w = writes(t, ops_view(ops@));
+    let ghost w = writes(t, kops_view(ops@));
     let n = ops.len();
     let mut i: usize = 0;
     assert(w.take(0) =~= Seq::<LogOpV>::empty());
@@ -588,23 +598,25 @@ fn apply_writes<S: Storage>(m: &mut HashMap<u32, Arc<Keyed<S>>>, t: u32, ops: &[
         invariant
             map_ok(m),
             n == ops@.len(),
-            w == writes(t, ops_view(ops@)),
+            w == writes(t, kops_view(ops@)),
             i <= n,
             apply_log(Some(db0), w.take(i as int)) == Some(map_view(m@)),
         decreases n - i,
     {
         let mut j = i + 1;
-        while j < n && ops[j - 1].key < ops[j].key
+        while j < n && key_less(&ops[j - 1].key, &ops[j].key)
             invariant
                 i < j <= n,
                 n == ops@.len(),
-                forall|a: int, b: int| i <= a < b < j ==> (#[trigger] ops@[a]).key < (#[trigger] ops@[b]).key,
+                forall|a: int, b: int| i <= a < b < j ==> bytes_lt((#[trigger] ops@[a]).key@, (#[trigger] ops@[b]).key@),
             decreases n - j,
         {
-            assert forall|a: int, b: int| i <= a < b < j + 1 implies (#[trigger] ops@[a]).key < (
-            #[trigger] ops@[b]).key by {
+            assert forall|a: int, b: int| i <= a < b < j + 1 implies bytes_lt(
+                (#[trigger] ops@[a]).key@,
+                (#[trigger] ops@[b]).key@,
+            ) by {
                 if b == j && a < j - 1 {
-                    assert(ops@[a].key < ops@[j - 1].key);
+                    assert(bytes_lt(ops@[a].key@, ops@[j - 1].key@));
                 }
             }
             j += 1;
@@ -612,11 +624,14 @@ fn apply_writes<S: Storage>(m: &mut HashMap<u32, Arc<Keyed<S>>>, t: u32, ops: &[
         let run = vstd::slice::slice_subrange(ops, i, j);
         let ghost sv = ops_view(run@);
         proof {
-            assert forall|a: int, b: int| 0 <= a < b < sv.len() implies (#[trigger] sv[a]).0 < (#[trigger] sv[b]).0 by {
+            assert forall|a: int, b: int| 0 <= a < b < sv.len() implies bytes_lt(
+                (#[trigger] sv[a]).0,
+                (#[trigger] sv[b]).0,
+            ) by {
                 assert(sv[a] == ops@[i + a]@);
                 assert(sv[b] == ops@[i + b]@);
             }
-            assert(writes(t, sv) =~= w.subrange(i as int, j as int));
+            assert(writes(t, kops_view(run@)) =~= w.subrange(i as int, j as int));
             assert(w.take(i as int) + w.subrange(i as int, j as int) =~= w.take(j as int));
             lemma_apply_log_cat(Some(db0), w.take(i as int), w.subrange(i as int, j as int));
         }
@@ -647,25 +662,27 @@ fn apply_run<S: Storage>(m: &mut HashMap<u32, Arc<Keyed<S>>>, t: u32, run: &[Key
         run@.len() > 0,
     ensures
         map_ok(final(m)),
-        r is Ok ==> apply_log(Some(map_view(old(m)@)), writes(t, ops_view(run@))) == Some(map_view(final(m)@)),
-        apply_log(Some(map_view(old(m)@)), writes(t, ops_view(run@))) is None ==> r is Err,
-        r matches Err(ReplayError::Invalid) ==> apply_log(Some(map_view(old(m)@)), writes(t, ops_view(run@))) is None,
+        r is Ok ==> apply_log(Some(map_view(old(m)@)), writes(t, kops_view(run@))) == Some(map_view(final(m)@)),
+        apply_log(Some(map_view(old(m)@)), writes(t, kops_view(run@))) is None ==> r is Err,
+        r matches Err(ReplayError::Invalid) ==> apply_log(Some(map_view(old(m)@)), writes(t, kops_view(run@))) is None,
 {
     let ghost db = map_view(m@);
+    let ghost k = kops_view(run@);
     let ghost s = ops_view(run@);
     proof {
         lemma_inv(m);
+        lemma_kops_bytes(run@);
     }
     let next = match m.get(&t) {
         None => {
             proof {
-                lemma_missing(db, t, s);
+                lemma_missing(db, t, k);
             }
             return Err(ReplayError::Invalid);
         },
         Some(tree) => {
             proof {
-                lemma_writes(db, t, s);
+                lemma_writes(db, t, k);
                 lemma_writes_ok(db[t], s);
             }
             match tree.apply_checked(run) {

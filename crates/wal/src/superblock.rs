@@ -14,7 +14,10 @@ broadcast use crate::codec::le::group_le;
 
 pub const SB_MAGIC: u32 = 0x42534C43;  // "CLSB"
 
-pub const SB_VERSION: u32 = 1;
+/// The version of the on-disk format: the superblock and the log records
+/// it leads to. Version 2: a write's key is a word or a byte string
+/// (`enc_lkey`), and a table's primary key is a list of columns (`enc_pk`).
+pub const SB_VERSION: u32 = 2;
 
 pub const SB_SIZE: usize = 64;
 

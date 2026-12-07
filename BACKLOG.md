@@ -44,6 +44,7 @@ what to do about it.
 ### storage
 
 - [Point lookups at scale](backlog/point-lookups-at-scale.md)
+- [Word keys at the cost of integer keys](backlog/word-keys-cost.md)
 
 ### durability
 

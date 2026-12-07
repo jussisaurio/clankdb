@@ -1,5 +1,5 @@
-//! Every row of a table holds its key in the primary-key column: the type
-//! invariant `Keyed::inv`. Write batches apply in two places, replay
+//! The key of every row of a table is the encoding of its primary-key
+//! columns: the type invariant `Keyed::inv`. Write batches apply in two places, replay
 //! (`state::apply_parts`) and statements (`Txn::apply_batches`), both
 //! through the verified `Keyed::apply_checked`. A batch with an upsert row
 //! whose key column does not hold the op's key must be refused there with
@@ -9,15 +9,15 @@ use clank::state::{apply_parts, DbState};
 use clank::txn::Txn;
 use clank::vfs::{SimVfs, Vfs};
 use clank::{ColType, Error, MemLimits, TableDef, Value};
-use clank_spec::{ColDef, KeyOp};
+use clank_spec::{ColDef, Key, KeyOp};
 use clank_wal::{LogOp, RecordPart};
 use std::sync::Arc;
 
 const T: u32 = 1;
 
 /// `t (name TEXT, id INTEGER PRIMARY KEY)`: the key is column 1; with `pk`
-/// `None`, the same columns and no key.
-fn def(pk: Option<u32>) -> TableDef {
+/// empty, the same columns and no key.
+fn def(pk: Vec<u32>) -> TableDef {
     TableDef {
         id: T,
         name: b"t".to_vec(),
@@ -29,7 +29,7 @@ fn def(pk: Option<u32>) -> TableDef {
     }
 }
 
-fn state(pk: Option<u32>) -> DbState {
+fn state(pk: Vec<u32>) -> DbState {
     let vfs = Arc::new(SimVfs::new()) as Arc<dyn Vfs>;
     let mut s = DbState::new(Arc::new(PageCache::open(&vfs, 16, false).unwrap()));
     apply_parts(&mut s, &[RecordPart::Op(LogOp::CreateTable(def(pk)))]).unwrap();
@@ -41,7 +41,7 @@ fn row(id: Value) -> Vec<Value> {
 }
 
 fn put(key: i64, id: Value) -> KeyOp {
-    KeyOp { key, row: Some(row(id)) }
+    KeyOp { key: Key::int(key), row: Some(row(id)) }
 }
 
 /// Key 5 with a key column of 6, and with a NULL key column (which fits
@@ -53,50 +53,50 @@ fn bad_ids() -> [Value; 2] {
 #[test]
 fn replay_refuses_a_row_that_disagrees_with_its_key() {
     for bad in bad_ids() {
-        let mut s = state(Some(1));
+        let mut s = state(vec![1]);
         let ops = vec![put(4, Value::Int(4)), put(5, bad.clone())];
         let r = apply_parts(&mut s, &[RecordPart::Writes { table: T, ops }]);
         assert!(matches!(r, Err(Error::Corrupt(_))), "{r:?}");
-        let r = apply_parts(&mut s, &[RecordPart::Op(LogOp::Put { table: T, key: 5, row: row(bad) })]);
+        let r = apply_parts(&mut s, &[RecordPart::Op(LogOp::Put { table: T, key: Key::int(5), row: row(bad) })]);
         assert!(matches!(r, Err(Error::Corrupt(_))), "{r:?}");
         let t = s.tree(T).unwrap();
-        assert_eq!(t.get(4).unwrap(), None);
-        assert_eq!(t.get(5).unwrap(), None);
+        assert_eq!(t.get(&Key::int(4)).unwrap(), None);
+        assert_eq!(t.get(&Key::int(5)).unwrap(), None);
     }
 }
 
 #[test]
 fn a_statement_cannot_write_a_row_that_disagrees_with_its_key() {
     for bad in bad_ids() {
-        let mut txn = Txn::begin(Arc::new(state(Some(1))), None, MemLimits::default());
+        let mut txn = Txn::begin(Arc::new(state(vec![1])), None, MemLimits::default());
         let r = txn.apply_batches(vec![(T, vec![put(4, Value::Int(4)), put(5, bad)])]);
         assert!(matches!(r, Err(Error::Constraint(_))), "{r:?}");
         assert!(txn.is_read_only());
-        assert_eq!(txn.get(T, 4).unwrap(), None);
-        assert_eq!(txn.get(T, 5).unwrap(), None);
+        assert_eq!(txn.get(T, &Key::int(4)).unwrap(), None);
+        assert_eq!(txn.get(T, &Key::int(5)).unwrap(), None);
     }
 }
 
 #[test]
 fn rows_that_hold_their_keys_apply() {
-    let mut s = state(Some(1));
+    let mut s = state(vec![1]);
     let ops = vec![put(4, Value::Int(4)), put(5, Value::Int(5))];
     apply_parts(&mut s, &[RecordPart::Writes { table: T, ops }]).unwrap();
-    assert_eq!(s.tree(T).unwrap().get(5).unwrap(), Some(row(Value::Int(5))));
+    assert_eq!(s.tree(T).unwrap().get(&Key::int(5)).unwrap(), Some(row(Value::Int(5))));
     let mut txn = Txn::begin(Arc::new(s), None, MemLimits::default());
-    txn.apply_batches(vec![(T, vec![KeyOp { key: 4, row: None }, put(6, Value::Int(6))])]).unwrap();
-    assert_eq!(txn.get(T, 4).unwrap(), None);
-    assert_eq!(txn.get(T, 5).unwrap(), Some(row(Value::Int(5))));
-    assert_eq!(txn.get(T, 6).unwrap(), Some(row(Value::Int(6))));
+    txn.apply_batches(vec![(T, vec![KeyOp { key: Key::int(4), row: None }, put(6, Value::Int(6))])]).unwrap();
+    assert_eq!(txn.get(T, &Key::int(4)).unwrap(), None);
+    assert_eq!(txn.get(T, &Key::int(5)).unwrap(), Some(row(Value::Int(5))));
+    assert_eq!(txn.get(T, &Key::int(6)).unwrap(), Some(row(Value::Int(6))));
 }
 
 #[test]
 fn a_table_without_a_key_takes_any_row() {
-    let mut s = state(None);
+    let mut s = state(vec![]);
     let ops = vec![put(5, Value::Int(6))];
     apply_parts(&mut s, &[RecordPart::Writes { table: T, ops }]).unwrap();
     let mut txn = Txn::begin(Arc::new(s), None, MemLimits::default());
     txn.apply_batches(vec![(T, vec![put(7, Value::Null)])]).unwrap();
-    assert_eq!(txn.get(T, 5).unwrap(), Some(row(Value::Int(6))));
-    assert_eq!(txn.get(T, 7).unwrap(), Some(row(Value::Null)));
+    assert_eq!(txn.get(T, &Key::int(5)).unwrap(), Some(row(Value::Int(6))));
+    assert_eq!(txn.get(T, &Key::int(7)).unwrap(), Some(row(Value::Null)));
 }

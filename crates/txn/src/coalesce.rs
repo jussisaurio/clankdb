@@ -13,13 +13,15 @@ use vstd::prelude::*;
 
 verus! {
 
+broadcast use group_bytes_lt;
+
 // ---------------------------------------------------------------------------
 // Generic key/value sequences: `entries_map` and `ops_map` are both instances
 // of `kv_map`, so the bookkeeping lemmas are proven once.
 // ---------------------------------------------------------------------------
 
 /// Map view of a key/value sequence (later entries win).
-pub open spec fn kv_map<V>(s: Seq<(i64, V)>) -> Map<i64, V>
+pub open spec fn kv_map<V>(s: Seq<(Seq<u8>, V)>) -> Map<Seq<u8>, V>
     decreases s.len(),
 {
     if s.len() == 0 {
@@ -30,18 +32,18 @@ pub open spec fn kv_map<V>(s: Seq<(i64, V)>) -> Map<i64, V>
 }
 
 /// `k` is the key of some element of `s`.
-pub open spec fn kv_has_key<V>(s: Seq<(i64, V)>, k: i64) -> bool {
+pub open spec fn kv_has_key<V>(s: Seq<(Seq<u8>, V)>, k: Seq<u8>) -> bool {
     exists|i: int| 0 <= i < s.len() && (#[trigger] s[i]).0 == k
 }
 
 /// Strictly increasing keys.
-pub open spec fn kv_sorted<V>(s: Seq<(i64, V)>) -> bool {
-    forall|i: int, j: int| 0 <= i < j < s.len() ==> (#[trigger] s[i]).0 < (#[trigger] s[j]).0
+pub open spec fn kv_sorted<V>(s: Seq<(Seq<u8>, V)>) -> bool {
+    forall|i: int, j: int| 0 <= i < j < s.len() ==> bytes_lt((#[trigger] s[i]).0, (#[trigger] s[j]).0)
 }
 
 /// Every key of `s` is strictly greater than `lo`.
-pub open spec fn kv_above<V>(s: Seq<(i64, V)>, lo: i64) -> bool {
-    forall|i: int| 0 <= i < s.len() ==> lo < (#[trigger] s[i]).0
+pub open spec fn kv_above<V>(s: Seq<(Seq<u8>, V)>, lo: Seq<u8>) -> bool {
+    forall|i: int| 0 <= i < s.len() ==> bytes_lt(lo, (#[trigger] s[i]).0)
 }
 
 pub(crate) proof fn lemma_entries_map_is_kv(s: Seq<Entry>)
@@ -65,19 +67,19 @@ proof fn lemma_ops_map_is_kv(s: Seq<OpV>)
 }
 
 /// The domain of `kv_map(s)` is the key set of `s`.
-pub proof fn lemma_kv_map_dom<V>(s: Seq<(i64, V)>)
+pub proof fn lemma_kv_map_dom<V>(s: Seq<(Seq<u8>, V)>)
     ensures
-        forall|k: i64| #[trigger] kv_map(s).contains_key(k) <==> kv_has_key(s, k),
+        forall|k: Seq<u8>| #[trigger] kv_map(s).contains_key(k) <==> kv_has_key(s, k),
     decreases s.len(),
 {
     if s.len() == 0 {
-        assert(kv_map(s) == Map::<i64, V>::empty());
+        assert(kv_map(s) == Map::<Seq<u8>, V>::empty());
     } else {
         let d = s.drop_last();
         lemma_kv_map_dom(d);
         let l = s.last();
         assert(kv_map(s) == kv_map(d).insert(l.0, l.1));
-        assert forall|k: i64| #[trigger] kv_map(s).contains_key(k) <==> kv_has_key(s, k) by {
+        assert forall|k: Seq<u8>| #[trigger] kv_map(s).contains_key(k) <==> kv_has_key(s, k) by {
             assert(kv_map(s).contains_key(k) <==> (kv_map(d).contains_key(k) || k == l.0));
             if kv_has_key(s, k) {
                 let i = choose|i: int| 0 <= i < s.len() && (#[trigger] s[i]).0 == k;
@@ -102,7 +104,7 @@ pub proof fn lemma_kv_map_dom<V>(s: Seq<(i64, V)>)
 }
 
 /// Appending updates the map view.
-pub proof fn lemma_kv_map_push<V>(s: Seq<(i64, V)>, x: (i64, V))
+pub proof fn lemma_kv_map_push<V>(s: Seq<(Seq<u8>, V)>, x: (Seq<u8>, V))
     ensures
         kv_map(s.push(x)) == kv_map(s).insert(x.0, x.1),
 {
@@ -111,7 +113,7 @@ pub proof fn lemma_kv_map_push<V>(s: Seq<(i64, V)>, x: (i64, V))
 }
 
 /// Prepending an element with a fresh key inserts it into the map view.
-pub proof fn lemma_kv_map_cons<V>(x: (i64, V), s: Seq<(i64, V)>)
+pub proof fn lemma_kv_map_cons<V>(x: (Seq<u8>, V), s: Seq<(Seq<u8>, V)>)
     requires
         !kv_has_key(s, x.0),
     ensures
@@ -120,10 +122,10 @@ pub proof fn lemma_kv_map_cons<V>(x: (i64, V), s: Seq<(i64, V)>)
 {
     let t = seq![x] + s;
     if s.len() == 0 {
-        assert(t.drop_last() =~= Seq::<(i64, V)>::empty());
+        assert(t.drop_last() =~= Seq::<(Seq<u8>, V)>::empty());
         assert(t.last() == x);
-        assert(kv_map(Seq::<(i64, V)>::empty()) == Map::<i64, V>::empty());
-        assert(kv_map(s) == Map::<i64, V>::empty());
+        assert(kv_map(Seq::<(Seq<u8>, V)>::empty()) == Map::<Seq<u8>, V>::empty());
+        assert(kv_map(s) == Map::<Seq<u8>, V>::empty());
         assert(kv_map(t) == kv_map(t.drop_last()).insert(x.0, x.1));
     } else {
         let d = s.drop_last();
@@ -145,7 +147,7 @@ pub proof fn lemma_kv_map_cons<V>(x: (i64, V), s: Seq<(i64, V)>)
 
 /// For a sorted sequence, the map view is "first element inserted into the
 /// view of the rest".
-pub proof fn lemma_kv_map_sorted_cons<V>(s: Seq<(i64, V)>)
+pub proof fn lemma_kv_map_sorted_cons<V>(s: Seq<(Seq<u8>, V)>)
     requires
         kv_sorted(s),
         s.len() > 0,
@@ -155,7 +157,7 @@ pub proof fn lemma_kv_map_sorted_cons<V>(s: Seq<(i64, V)>)
         kv_above(s.drop_first(), s[0].0),
 {
     let r = s.drop_first();
-    assert forall|i: int| 0 <= i < r.len() implies s[0].0 < (#[trigger] r[i]).0 by {
+    assert forall|i: int| 0 <= i < r.len() implies bytes_lt(s[0].0, (#[trigger] r[i]).0) by {
         assert(r[i] == s[i + 1]);
     }
     assert(seq![s[0]] + r =~= s);
@@ -163,7 +165,7 @@ pub proof fn lemma_kv_map_sorted_cons<V>(s: Seq<(i64, V)>)
 }
 
 /// The value at a key of a sorted sequence.
-pub proof fn lemma_kv_map_index<V>(s: Seq<(i64, V)>, i: int)
+pub proof fn lemma_kv_map_index<V>(s: Seq<(Seq<u8>, V)>, i: int)
     requires
         kv_sorted(s),
         0 <= i < s.len(),
@@ -181,7 +183,7 @@ pub proof fn lemma_kv_map_index<V>(s: Seq<(i64, V)>, i: int)
 }
 
 /// Sorted key/value sequences are determined by their map view.
-pub proof fn lemma_kv_map_injective<V>(s1: Seq<(i64, V)>, s2: Seq<(i64, V)>)
+pub proof fn lemma_kv_map_injective<V>(s1: Seq<(Seq<u8>, V)>, s2: Seq<(Seq<u8>, V)>)
     requires
         kv_sorted(s1),
         kv_sorted(s2),
@@ -196,14 +198,14 @@ pub proof fn lemma_kv_map_injective<V>(s1: Seq<(i64, V)>, s2: Seq<(i64, V)>)
         if s2.len() > 0 {
             assert(kv_has_key(s2, s2[0].0));
             assert(kv_map(s2).contains_key(s2[0].0));
-            assert(kv_map(s1) == Map::<i64, V>::empty());
+            assert(kv_map(s1) == Map::<Seq<u8>, V>::empty());
             assert(kv_map(s1).contains_key(s2[0].0));
         }
         assert(s1 =~= s2);
     } else if s2.len() == 0 {
         assert(kv_has_key(s1, s1[0].0));
         assert(kv_map(s1).contains_key(s1[0].0));
-        assert(kv_map(s2) == Map::<i64, V>::empty());
+        assert(kv_map(s2) == Map::<Seq<u8>, V>::empty());
         assert(kv_map(s2).contains_key(s1[0].0));
     } else {
         // Both first keys are the minimum of the common key set.
@@ -219,14 +221,14 @@ pub proof fn lemma_kv_map_injective<V>(s1: Seq<(i64, V)>, s2: Seq<(i64, V)>)
         }
         let i1 = choose|i: int| 0 <= i < s1.len() && (#[trigger] s1[i]).0 == s2[0].0;
         let i2 = choose|i: int| 0 <= i < s2.len() && (#[trigger] s2[i]).0 == s1[0].0;
-        assert(s1[0].0 <= s2[0].0) by {
+        assert(!bytes_lt(s2[0].0, s1[0].0)) by {
             if i1 > 0 {
-                assert(s1[0].0 < s1[i1].0);
+                assert(bytes_lt(s1[0].0, s1[i1].0));
             }
         }
-        assert(s2[0].0 <= s1[0].0) by {
+        assert(!bytes_lt(s1[0].0, s2[0].0)) by {
             if i2 > 0 {
-                assert(s2[0].0 < s2[i2].0);
+                assert(bytes_lt(s2[0].0, s2[i2].0));
             }
         }
         lemma_kv_map_index(s1, 0);
@@ -240,12 +242,10 @@ pub proof fn lemma_kv_map_injective<V>(s1: Seq<(i64, V)>, s2: Seq<(i64, V)>)
         lemma_kv_map_dom(r2);
         assert(kv_map(r1) =~= kv_map(s1).remove(s1[0].0));
         assert(kv_map(r2) =~= kv_map(s2).remove(s2[0].0));
-        assert forall|i: int, j: int| 0 <= i < j < r1.len() implies (#[trigger] r1[i]).0 < (
-        #[trigger] r1[j]).0 by {
+        assert forall|i: int, j: int| 0 <= i < j < r1.len() implies bytes_lt((#[trigger] r1[i]).0, (#[trigger] r1[j]).0) by {
             assert(r1[i] == s1[i + 1] && r1[j] == s1[j + 1]);
         }
-        assert forall|i: int, j: int| 0 <= i < j < r2.len() implies (#[trigger] r2[i]).0 < (
-        #[trigger] r2[j]).0 by {
+        assert forall|i: int, j: int| 0 <= i < j < r2.len() implies bytes_lt((#[trigger] r2[i]).0, (#[trigger] r2[j]).0) by {
             assert(r2[i] == s2[i + 1] && r2[j] == s2[j + 1]);
         }
         lemma_kv_map_injective(r1, r2);
@@ -258,14 +258,14 @@ pub proof fn lemma_kv_map_injective<V>(s1: Seq<(i64, V)>, s2: Seq<(i64, V)>)
 // The map algebra of `apply_ops_map`.
 // ---------------------------------------------------------------------------
 
-pub proof fn lemma_aom_empty(m: Map<i64, Seq<Val>>)
+pub proof fn lemma_aom_empty(m: Map<Seq<u8>, Seq<Val>>)
     ensures
         apply_ops_map(m, Map::empty()) == m,
 {
     assert(apply_ops_map(m, Map::empty()) =~= m);
 }
 
-pub proof fn lemma_aom_insert_op(m: Map<i64, Seq<Val>>, o: Map<i64, Option<Seq<Val>>>, k: i64, v: Option<Seq<Val>>)
+pub proof fn lemma_aom_insert_op(m: Map<Seq<u8>, Seq<Val>>, o: Map<Seq<u8>, Option<Seq<Val>>>, k: Seq<u8>, v: Option<Seq<Val>>)
     ensures
         apply_ops_map(m, o.insert(k, v)) == (match v {
             Some(r) => apply_ops_map(m, o).insert(k, r),
@@ -284,7 +284,7 @@ pub proof fn lemma_aom_insert_op(m: Map<i64, Seq<Val>>, o: Map<i64, Option<Seq<V
     }
 }
 
-pub proof fn lemma_aom_insert_base_fresh(m: Map<i64, Seq<Val>>, o: Map<i64, Option<Seq<Val>>>, k: i64, r: Seq<Val>)
+pub proof fn lemma_aom_insert_base_fresh(m: Map<Seq<u8>, Seq<Val>>, o: Map<Seq<u8>, Option<Seq<Val>>>, k: Seq<u8>, r: Seq<Val>)
     requires
         !o.contains_key(k),
     ensures
@@ -293,7 +293,7 @@ pub proof fn lemma_aom_insert_base_fresh(m: Map<i64, Seq<Val>>, o: Map<i64, Opti
     assert(apply_ops_map(m.insert(k, r), o) =~= apply_ops_map(m, o).insert(k, r));
 }
 
-pub proof fn lemma_aom_insert_base_shadowed(m: Map<i64, Seq<Val>>, o: Map<i64, Option<Seq<Val>>>, k: i64, r: Seq<Val>)
+pub proof fn lemma_aom_insert_base_shadowed(m: Map<Seq<u8>, Seq<Val>>, o: Map<Seq<u8>, Option<Seq<Val>>>, k: Seq<u8>, r: Seq<Val>)
     requires
         o.contains_key(k),
     ensures
@@ -302,7 +302,7 @@ pub proof fn lemma_aom_insert_base_shadowed(m: Map<i64, Seq<Val>>, o: Map<i64, O
     assert(apply_ops_map(m.insert(k, r), o) =~= apply_ops_map(m, o));
 }
 
-pub proof fn lemma_aom_absent(m: Map<i64, Seq<Val>>, o: Map<i64, Option<Seq<Val>>>, k: i64)
+pub proof fn lemma_aom_absent(m: Map<Seq<u8>, Seq<Val>>, o: Map<Seq<u8>, Option<Seq<Val>>>, k: Seq<u8>)
     requires
         !m.contains_key(k),
         !o.contains_key(k),
@@ -313,7 +313,7 @@ pub proof fn lemma_aom_absent(m: Map<i64, Seq<Val>>, o: Map<i64, Option<Seq<Val>
     assert(apply_ops_map(m, o).remove(k) =~= apply_ops_map(m, o));
 }
 
-pub proof fn lemma_aom_compose(m: Map<i64, Seq<Val>>, a: Map<i64, Option<Seq<Val>>>, b: Map<i64, Option<Seq<Val>>>)
+pub proof fn lemma_aom_compose(m: Map<Seq<u8>, Seq<Val>>, a: Map<Seq<u8>, Option<Seq<Val>>>, b: Map<Seq<u8>, Option<Seq<Val>>>)
     ensures
         apply_ops_map(apply_ops_map(m, a), b) == apply_ops_map(m, a.union_prefer_right(b)),
 {
@@ -324,7 +324,7 @@ pub proof fn lemma_aom_compose(m: Map<i64, Seq<Val>>, a: Map<i64, Option<Seq<Val
 // `apply_ops` on sorted inputs.
 // ---------------------------------------------------------------------------
 
-proof fn lemma_sorted_drop_first<V>(s: Seq<(i64, V)>)
+proof fn lemma_sorted_drop_first<V>(s: Seq<(Seq<u8>, V)>)
     requires
         kv_sorted(s),
         s.len() > 0,
@@ -333,31 +333,29 @@ proof fn lemma_sorted_drop_first<V>(s: Seq<(i64, V)>)
         kv_above(s.drop_first(), s[0].0),
 {
     let r = s.drop_first();
-    assert forall|i: int, j: int| 0 <= i < j < r.len() implies (#[trigger] r[i]).0 < (
-    #[trigger] r[j]).0 by {
+    assert forall|i: int, j: int| 0 <= i < j < r.len() implies bytes_lt((#[trigger] r[i]).0, (#[trigger] r[j]).0) by {
         assert(r[i] == s[i + 1] && r[j] == s[j + 1]);
     }
-    assert forall|i: int| 0 <= i < r.len() implies s[0].0 < (#[trigger] r[i]).0 by {
+    assert forall|i: int| 0 <= i < r.len() implies bytes_lt(s[0].0, (#[trigger] r[i]).0) by {
         assert(r[i] == s[i + 1]);
     }
 }
 
-proof fn lemma_above_drop_first<V>(s: Seq<(i64, V)>, lo: i64)
+proof fn lemma_above_drop_first<V>(s: Seq<(Seq<u8>, V)>, lo: Seq<u8>)
     requires
         kv_above(s, lo),
         s.len() > 0,
     ensures
         kv_above(s.drop_first(), lo),
 {
-    assert forall|i: int| 0 <= i < s.drop_first().len() implies lo < (
-    #[trigger] s.drop_first()[i]).0 by {
+    assert forall|i: int| 0 <= i < s.drop_first().len() implies bytes_lt(lo, (#[trigger] s.drop_first()[i]).0) by {
         assert(s.drop_first()[i] == s[i + 1]);
     }
 }
 
 /// Every key of `apply_ops(base, ops)` comes from `base` or `ops`; in
 /// particular a common strict lower bound is preserved.
-pub proof fn lemma_apply_ops_above(base: Seq<Entry>, ops: Seq<OpV>, lo: i64)
+pub proof fn lemma_apply_ops_above(base: Seq<Entry>, ops: Seq<OpV>, lo: Seq<u8>)
     requires
         kv_above(base, lo),
         kv_above(ops, lo),
@@ -373,28 +371,28 @@ pub proof fn lemma_apply_ops_above(base: Seq<Entry>, ops: Seq<OpV>, lo: i64)
         let rest = apply_ops(base, ops.drop_first());
         assert(res == op_entries(ops[0]) + rest);
         assert(kv_above(op_entries(ops[0]), lo));
-        assert forall|i: int| 0 <= i < res.len() implies lo < (#[trigger] res[i]).0 by {
+        assert forall|i: int| 0 <= i < res.len() implies bytes_lt(lo, (#[trigger] res[i]).0) by {
             if i >= op_entries(ops[0]).len() {
                 assert(res[i] == rest[i - op_entries(ops[0]).len()]);
             }
         }
-    } else if base[0].0 < ops[0].0 {
+    } else if bytes_lt(base[0].0, ops[0].0) {
         lemma_above_drop_first(base, lo);
         lemma_apply_ops_above(base.drop_first(), ops, lo);
         let rest = apply_ops(base.drop_first(), ops);
         assert(res == seq![base[0]] + rest);
-        assert forall|i: int| 0 <= i < res.len() implies lo < (#[trigger] res[i]).0 by {
+        assert forall|i: int| 0 <= i < res.len() implies bytes_lt(lo, (#[trigger] res[i]).0) by {
             if i >= 1 {
                 assert(res[i] == rest[i - 1]);
             }
         }
-    } else if ops[0].0 < base[0].0 {
+    } else if bytes_lt(ops[0].0, base[0].0) {
         lemma_above_drop_first(ops, lo);
         lemma_apply_ops_above(base, ops.drop_first(), lo);
         let rest = apply_ops(base, ops.drop_first());
         assert(res == op_entries(ops[0]) + rest);
         assert(kv_above(op_entries(ops[0]), lo));
-        assert forall|i: int| 0 <= i < res.len() implies lo < (#[trigger] res[i]).0 by {
+        assert forall|i: int| 0 <= i < res.len() implies bytes_lt(lo, (#[trigger] res[i]).0) by {
             if i >= op_entries(ops[0]).len() {
                 assert(res[i] == rest[i - op_entries(ops[0]).len()]);
             }
@@ -406,7 +404,7 @@ pub proof fn lemma_apply_ops_above(base: Seq<Entry>, ops: Seq<OpV>, lo: i64)
         let rest = apply_ops(base.drop_first(), ops.drop_first());
         assert(res == op_entries(ops[0]) + rest);
         assert(kv_above(op_entries(ops[0]), lo));
-        assert forall|i: int| 0 <= i < res.len() implies lo < (#[trigger] res[i]).0 by {
+        assert forall|i: int| 0 <= i < res.len() implies bytes_lt(lo, (#[trigger] res[i]).0) by {
             if i >= op_entries(ops[0]).len() {
                 assert(res[i] == rest[i - op_entries(ops[0]).len()]);
             }
@@ -432,8 +430,7 @@ proof fn lemma_prepend_op(op: OpV, rest: Seq<Entry>)
         Some(r) => {
             assert(!kv_has_key(rest, op.0));
             lemma_kv_map_cons((op.0, r), rest);
-            assert forall|i: int, j: int| 0 <= i < j < t.len() implies (#[trigger] t[i]).0 < (
-            #[trigger] t[j]).0 by {
+            assert forall|i: int, j: int| 0 <= i < j < t.len() implies bytes_lt((#[trigger] t[i]).0, (#[trigger] t[j]).0) by {
                 assert(t[j] == rest[j - 1]);
                 if i > 0 {
                     assert(t[i] == rest[i - 1]);
@@ -458,8 +455,7 @@ proof fn lemma_prepend_entry(e: Entry, rest: Seq<Entry>)
 {
     let t = seq![e] + rest;
     lemma_kv_map_cons(e, rest);
-    assert forall|i: int, j: int| 0 <= i < j < t.len() implies (#[trigger] t[i]).0 < (
-    #[trigger] t[j]).0 by {
+    assert forall|i: int, j: int| 0 <= i < j < t.len() implies bytes_lt((#[trigger] t[i]).0, (#[trigger] t[j]).0) by {
         assert(t[j] == rest[j - 1]);
         if i > 0 {
             assert(t[i] == rest[i - 1]);
@@ -478,7 +474,7 @@ proof fn lemma_apply_ops_map_kv(base: Seq<Entry>, ops: Seq<OpV>)
 {
     let res = apply_ops(base, ops);
     if ops.len() == 0 {
-        assert(kv_map(ops) =~= Map::<i64, Option<Seq<Val>>>::empty());
+        assert(kv_map(ops) =~= Map::<Seq<u8>, Option<Seq<Val>>>::empty());
         lemma_aom_empty(kv_map(base));
     } else if base.len() == 0 {
         let o = ops[0];
@@ -494,16 +490,16 @@ proof fn lemma_apply_ops_map_kv(base: Seq<Entry>, ops: Seq<OpV>)
         lemma_kv_map_dom(base);
         lemma_kv_map_dom(ops2);
         lemma_aom_absent(kv_map(base), kv_map(ops2), o.0);
-    } else if base[0].0 < ops[0].0 {
+    } else if bytes_lt(base[0].0, ops[0].0) {
         let b = base[0];
         let base2 = base.drop_first();
         lemma_sorted_drop_first(base);
         lemma_kv_map_sorted_cons(base);
         lemma_apply_ops_map_kv(base2, ops);
         assert(kv_above(ops, b.0)) by {
-            assert forall|i: int| 0 <= i < ops.len() implies b.0 < (#[trigger] ops[i]).0 by {
+            assert forall|i: int| 0 <= i < ops.len() implies bytes_lt(b.0, (#[trigger] ops[i]).0) by {
                 if i > 0 {
-                    assert(ops[0].0 < ops[i].0);
+                    assert(bytes_lt(ops[0].0, ops[i].0));
                 }
             }
         }
@@ -518,16 +514,16 @@ proof fn lemma_apply_ops_map_kv(base: Seq<Entry>, ops: Seq<OpV>)
             }
         }
         lemma_aom_insert_base_fresh(kv_map(base2), kv_map(ops), b.0, b.1);
-    } else if ops[0].0 < base[0].0 {
+    } else if bytes_lt(ops[0].0, base[0].0) {
         let o = ops[0];
         let ops2 = ops.drop_first();
         lemma_sorted_drop_first(ops);
         lemma_kv_map_sorted_cons(ops);
         lemma_apply_ops_map_kv(base, ops2);
         assert(kv_above(base, o.0)) by {
-            assert forall|i: int| 0 <= i < base.len() implies o.0 < (#[trigger] base[i]).0 by {
+            assert forall|i: int| 0 <= i < base.len() implies bytes_lt(o.0, (#[trigger] base[i]).0) by {
                 if i > 0 {
-                    assert(base[0].0 < base[i].0);
+                    assert(bytes_lt(base[0].0, base[i].0));
                 }
             }
         }
@@ -572,7 +568,7 @@ proof fn lemma_apply_ops_map_kv(base: Seq<Entry>, ops: Seq<OpV>)
 // ---------------------------------------------------------------------------
 
 /// Map-view bookkeeping for one step of the merge.
-proof fn lemma_take_push<V>(s: Seq<(i64, V)>, i: int)
+proof fn lemma_take_push<V>(s: Seq<(Seq<u8>, V)>, i: int)
     requires
         0 <= i < s.len(),
     ensures
@@ -613,9 +609,9 @@ pub fn coalesce(older: &[KeyOp], newer: &[KeyOp]) -> (r: Vec<KeyOp>)
         assert(a.take(0) =~= Seq::<OpV>::empty());
         assert(b.take(0) =~= Seq::<OpV>::empty());
         assert(ops_view(out@) =~= Seq::<OpV>::empty());
-        assert(kv_map(Seq::<OpV>::empty()) =~= Map::<i64, Option<Seq<Val>>>::empty());
-        assert(Map::<i64, Option<Seq<Val>>>::empty().union_prefer_right(Map::empty()) =~= Map::<
-            i64,
+        assert(kv_map(Seq::<OpV>::empty()) =~= Map::<Seq<u8>, Option<Seq<Val>>>::empty());
+        assert(Map::<Seq<u8>, Option<Seq<Val>>>::empty().union_prefer_right(Map::empty()) =~= Map::<
+            Seq<u8>,
             Option<Seq<Val>>,
         >::empty());
     }
@@ -631,18 +627,18 @@ pub fn coalesce(older: &[KeyOp], newer: &[KeyOp]) -> (r: Vec<KeyOp>)
             kv_map(ops_view(out@)) == kv_map(a.take(i as int)).union_prefer_right(
                 kv_map(b.take(j as int)),
             ),
-            i < a.len() ==> forall|t: int| 0 <= t < j ==> (#[trigger] b[t]).0 < a[i as int].0,
-            j < b.len() ==> forall|t: int| 0 <= t < i ==> (#[trigger] a[t]).0 < b[j as int].0,
+            i < a.len() ==> forall|t: int| 0 <= t < j ==> bytes_lt((#[trigger] b[t]).0, a[i as int].0),
+            j < b.len() ==> forall|t: int| 0 <= t < i ==> bytes_lt((#[trigger] a[t]).0, b[j as int].0),
             i < a.len() ==> forall|t: int|
-                0 <= t < out@.len() ==> (#[trigger] ops_view(out@)[t]).0 < a[i as int].0,
+                0 <= t < out@.len() ==> bytes_lt((#[trigger] ops_view(out@)[t]).0, a[i as int].0),
             j < b.len() ==> forall|t: int|
-                0 <= t < out@.len() ==> (#[trigger] ops_view(out@)[t]).0 < b[j as int].0,
+                0 <= t < out@.len() ==> bytes_lt((#[trigger] ops_view(out@)[t]).0, b[j as int].0),
         decreases older.len() + newer.len() - i - j,
     {
         let ghost out0 = ops_view(out@);
         let ghost ma = kv_map(a.take(i as int));
         let ghost mb = kv_map(b.take(j as int));
-        if j == newer.len() || (i < older.len() && older[i].key < newer[j].key) {
+        if j == newer.len() || (i < older.len() && key_less(&older[i].key, &newer[j].key)) {
             // take older[i]
             let op = older[i].clone_op();
             proof {
@@ -667,8 +663,7 @@ pub fn coalesce(older: &[KeyOp], newer: &[KeyOp]) -> (r: Vec<KeyOp>)
             proof {
                 let ov = ops_view(out@);
                 assert(ov == out0.push(a[i - 1]));
-                assert forall|s: int, t: int| 0 <= s < t < ov.len() implies (#[trigger] ov[s]).0 < (
-                #[trigger] ov[t]).0 by {
+                assert forall|s: int, t: int| 0 <= s < t < ov.len() implies bytes_lt((#[trigger] ov[s]).0, (#[trigger] ov[t]).0) by {
                     if t == ov.len() - 1 {
                         assert(ov[s] == out0[s]);
                     } else {
@@ -676,27 +671,23 @@ pub fn coalesce(older: &[KeyOp], newer: &[KeyOp]) -> (r: Vec<KeyOp>)
                     }
                 }
                 if i < a.len() {
-                    assert(a[i - 1].0 < a[i as int].0);
-                    assert forall|t: int| 0 <= t < out@.len() implies (#[trigger] ops_view(
-                        out@,
-                    )[t]).0 < a[i as int].0 by {
+                    assert(bytes_lt(a[i - 1].0, a[i as int].0));
+                    assert forall|t: int| 0 <= t < out@.len() implies bytes_lt((#[trigger] ops_view(out@)[t]).0, a[i as int].0) by {
                         if t < out@.len() - 1 {
                             assert(ov[t] == out0[t]);
                         }
                     }
-                    assert forall|t: int| 0 <= t < j implies (#[trigger] b[t]).0 < a[i as int].0 by {
-                        assert(b[t].0 < a[i - 1].0);
+                    assert forall|t: int| 0 <= t < j implies bytes_lt((#[trigger] b[t]).0, a[i as int].0) by {
+                        assert(bytes_lt(b[t].0, a[i - 1].0));
                     }
                 }
                 if j < b.len() {
-                    assert forall|t: int| 0 <= t < out@.len() implies (#[trigger] ops_view(
-                        out@,
-                    )[t]).0 < b[j as int].0 by {
+                    assert forall|t: int| 0 <= t < out@.len() implies bytes_lt((#[trigger] ops_view(out@)[t]).0, b[j as int].0) by {
                         if t < out@.len() - 1 {
                             assert(ov[t] == out0[t]);
                         }
                     }
-                    assert forall|t: int| 0 <= t < i implies (#[trigger] a[t]).0 < b[j as int].0 by {
+                    assert forall|t: int| 0 <= t < i implies bytes_lt((#[trigger] a[t]).0, b[j as int].0) by {
                         if t < i - 1 {
                         }
                     }
@@ -704,7 +695,7 @@ pub fn coalesce(older: &[KeyOp], newer: &[KeyOp]) -> (r: Vec<KeyOp>)
             }
         } else {
             // take newer[j], dropping an equal older key
-            let same = i < older.len() && older[i].key == newer[j].key;
+            let same = i < older.len() && key_same(&older[i].key, &newer[j].key);
             let op = newer[j].clone_op();
             proof {
                 assert(b[j as int] == newer@[j as int]@);
@@ -732,8 +723,7 @@ pub fn coalesce(older: &[KeyOp], newer: &[KeyOp]) -> (r: Vec<KeyOp>)
             proof {
                 let ov = ops_view(out@);
                 assert(ov == out0.push(b[j - 1]));
-                assert forall|s: int, t: int| 0 <= s < t < ov.len() implies (#[trigger] ov[s]).0 < (
-                #[trigger] ov[t]).0 by {
+                assert forall|s: int, t: int| 0 <= s < t < ov.len() implies bytes_lt((#[trigger] ov[s]).0, (#[trigger] ov[t]).0) by {
                     if t == ov.len() - 1 {
                         assert(ov[s] == out0[s]);
                     } else {
@@ -741,36 +731,32 @@ pub fn coalesce(older: &[KeyOp], newer: &[KeyOp]) -> (r: Vec<KeyOp>)
                     }
                 }
                 if j < b.len() {
-                    assert(b[j - 1].0 < b[j as int].0);
-                    assert forall|t: int| 0 <= t < out@.len() implies (#[trigger] ops_view(
-                        out@,
-                    )[t]).0 < b[j as int].0 by {
+                    assert(bytes_lt(b[j - 1].0, b[j as int].0));
+                    assert forall|t: int| 0 <= t < out@.len() implies bytes_lt((#[trigger] ops_view(out@)[t]).0, b[j as int].0) by {
                         if t < out@.len() - 1 {
                             assert(ov[t] == out0[t]);
                         }
                     }
-                    assert forall|t: int| 0 <= t < i implies (#[trigger] a[t]).0 < b[j as int].0 by {
+                    assert forall|t: int| 0 <= t < i implies bytes_lt((#[trigger] a[t]).0, b[j as int].0) by {
                         if same && t == i - 1 {
                         } else {
-                            assert(a[t].0 < b[j - 1].0);
+                            assert(bytes_lt(a[t].0, b[j - 1].0));
                         }
                     }
                 }
                 if i < a.len() {
                     if same {
-                        assert(a[i - 1].0 < a[i as int].0);
+                        assert(bytes_lt(a[i - 1].0, a[i as int].0));
                     }
-                    assert forall|t: int| 0 <= t < out@.len() implies (#[trigger] ops_view(
-                        out@,
-                    )[t]).0 < a[i as int].0 by {
+                    assert forall|t: int| 0 <= t < out@.len() implies bytes_lt((#[trigger] ops_view(out@)[t]).0, a[i as int].0) by {
                         if t < out@.len() - 1 {
                             assert(ov[t] == out0[t]);
                         }
                     }
-                    assert forall|t: int| 0 <= t < j implies (#[trigger] b[t]).0 < a[i as int].0 by {
+                    assert forall|t: int| 0 <= t < j implies bytes_lt((#[trigger] b[t]).0, a[i as int].0) by {
                         if t < j - 1 {
                             if same {
-                                assert(b[t].0 < b[j - 1].0);
+                                assert(bytes_lt(b[t].0, b[j - 1].0));
                             }
                         }
                     }
@@ -855,7 +841,7 @@ mod tests {
     use super::*;
 
     fn op(key: i64, v: Option<i64>) -> KeyOp {
-        KeyOp { key, row: v.map(|x| vec![Value::Int(x)]) }
+        KeyOp { key: Key::int(key), row: v.map(|x| vec![Value::Int(x)]) }
     }
 
     fn flat(ops: &[KeyOp]) -> Vec<(i64, Option<i64>)> {
@@ -865,7 +851,7 @@ mod tests {
                     Value::Int(x) => x,
                     _ => panic!("unexpected value"),
                 });
-                (o.key, v)
+                (o.key.as_int().expect("word key"), v)
             })
             .collect()
     }

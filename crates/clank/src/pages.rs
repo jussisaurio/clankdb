@@ -158,11 +158,10 @@ impl Shared {
             _ => return Err(StorageError::Corrupt),
         };
         // The tree's reference names the leaf it stored here.
-        let keys = leaf.keys();
-        if keys.len() != r.len() || keys.first() != Some(&r.first()) || keys.last() != Some(&r.last()) {
-            return Err(StorageError::Corrupt);
+        match leaf.ends() {
+            Some((first, last)) if leaf.len() == r.len() && first == r.first() && last == r.last() => Ok(leaf),
+            _ => Err(StorageError::Corrupt),
         }
-        Ok(leaf)
     }
 
     /// Count `e` if it is a page that failed validation (in the simulator).

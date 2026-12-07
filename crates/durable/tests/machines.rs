@@ -47,9 +47,9 @@ const FULL: bool = !cfg!(debug_assertions);
 
 /// The operations of epoch `e`. Every fourth epoch's record spans blocks.
 fn ops(e: u64) -> Vec<LogOp> {
-    let mut v = vec![LogOp::Del { table: (e % 3) as u32, key: e as i64 }];
+    let mut v = vec![LogOp::Del { table: (e % 3) as u32, key: clank_wal::Key::W(e) }];
     if e.is_multiple_of(4) {
-        v.extend((0..400).map(|i| LogOp::Del { table: 9, key: (e * 1000 + i) as i64 }));
+        v.extend((0..400).map(|i| LogOp::Del { table: 9, key: clank_wal::Key::W(e * 1000 + i) }));
     }
     v
 }
@@ -60,12 +60,12 @@ fn payload(e: u64) -> Vec<u8> {
     out
 }
 
-type State = BTreeSet<(u32, i64)>;
+type State = BTreeSet<(u32, u64)>;
 
 fn apply(s: &mut State, ops: Vec<LogOp>) {
     for op in ops {
         match op {
-            LogOp::Del { table, key } => {
+            LogOp::Del { table, key: clank_wal::Key::W(key) } => {
                 s.insert((table, key));
             },
             _ => panic!("unexpected op"),
@@ -95,9 +95,9 @@ fn ckpt_image(epoch: u64, id: u64) -> (CkptImage, Vec<u8>) {
         img = img.take().and_then(|i| i.push(rec.ops));
     };
     emit(vec![], &mut out);
-    let keys: Vec<(u32, i64)> = expected(epoch).into_iter().collect();
+    let keys: Vec<(u32, u64)> = expected(epoch).into_iter().collect();
     for c in keys.chunks(300) {
-        emit(c.iter().map(|&(table, key)| LogOp::Del { table, key }).collect(), &mut out);
+        emit(c.iter().map(|&(table, key)| LogOp::Del { table, key: clank_wal::Key::W(key) }).collect(), &mut out);
     }
     (img.expect("the image fits"), out)
 }

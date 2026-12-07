@@ -1,29 +1,31 @@
-//! A table version that knows its primary-key column.
+//! A table version that knows its key.
 //!
-//! [`Keyed`] wraps a [`Storage`] version with the table's primary-key
-//! column (if any). Its type invariant is `pk_consistent`: the key column
-//! of every row holds the row's key. The key-range restriction of a scan
-//! (`clank_exec::scan_where`) relies on it.
+//! [`Keyed`] wraps a [`Storage`] version with the table's key definition
+//! (if any): which columns make a row's key and how they encode. Its type
+//! invariant is `pk_consistent`: every row's key is the key of the row's
+//! values. The key-range restriction of a scan (`clank_exec::scan_where`)
+//! relies on it.
 //!
 //! Only verified code makes a `Keyed`, and every way to make one keeps the
 //! invariant: an empty table has no rows, `snapshot` shares the rows, and
-//! `apply_checked` applies a batch only if every upsert row's key column
-//! holds the op's key (`ops_pk_ok`, one compare per written row), so the
-//! new rows keep it (`lemma_apply_pk`). Reads cost nothing extra.
+//! `apply_checked` applies a batch only if every upsert row's key is the
+//! op's key (`ops_pk_ok`, one compare per written row for a word key), so
+//! the new rows keep it (`lemma_apply_pk`). Reads cost nothing extra.
 use crate::leaf::*;
 use crate::storage::*;
 use clank_spec::*;
 use std::alloc::Allocator;
+use std::sync::Arc;
 use vstd::prelude::*;
 
 verus! {
 
-/// One version of a table and its primary-key column. See the module
-/// documentation.
+/// One version of a table and its key. See the module documentation.
 pub struct Keyed<S: Storage> {
     tree: S,
-    /// The primary-key column, if the table has one.
-    pk: Option<usize>,
+    /// How a row's key is made, if the table has a key. Shared by the
+    /// table's versions.
+    key: Option<Arc<KeyDef>>,
 }
 
 impl<S: Storage> Keyed<S> {
@@ -37,14 +39,17 @@ impl<S: Storage> Keyed<S> {
         self.tree.schema()
     }
 
-    /// The primary-key column.
-    pub closed spec fn pk_view(&self) -> Option<usize> {
-        self.pk
+    /// The key definition.
+    pub closed spec fn key_view(&self) -> Option<KeyDefV> {
+        match self.key {
+            Some(d) => Some(d@),
+            None => None,
+        }
     }
 
-    /// With a primary key, its column holds every row's key.
+    /// With a key definition, every row's key is the key of its values.
     pub closed spec fn inv(&self) -> bool {
-        self.pk matches Some(k) ==> pk_consistent(self.tree.entries(), k as nat)
+        self.key_view() matches Some(d) ==> pk_consistent(self.tree.entries(), d)
     }
 
     #[verifier::type_invariant]
@@ -60,25 +65,28 @@ impl<S: Storage> Keyed<S> {
         self.tree.lemma_wf();
     }
 
-    /// An empty table with primary-key column `pk`.
-    pub fn new(ctx: &S::Ctx, schema: Vec<ColType>, pk: Option<u32>) -> (r: Result<Keyed<S>, StorageError>)
+    /// An empty table keyed by `key`.
+    pub fn new(ctx: &S::Ctx, schema: Vec<ColType>, key: Option<KeyDef>) -> (r: Result<
+        Keyed<S>,
+        StorageError,
+    >)
         ensures
             r matches Ok(t) ==> t.inv(),
             r matches Ok(t) ==> {
                 &&& t.entries() == Seq::<Entry>::empty()
                 &&& t.schema() == schema@
-                &&& t.pk_view() == (match pk {
-                    Some(k) => Some(k as usize),
-                    None => None::<usize>,
+                &&& t.key_view() == (match key {
+                    Some(d) => Some(d@),
+                    None => None::<KeyDefV>,
                 })
             },
     {
         let tree = S::new(ctx, schema)?;
-        let pk = match pk {
-            Some(k) => Some(k as usize),
+        let key = match key {
+            Some(d) => Some(Arc::new(d)),
             None => None,
         };
-        Ok(Keyed { tree, pk })
+        Ok(Keyed { tree, key })
     }
 
     /// Another handle on this version, in O(1).
@@ -86,25 +94,36 @@ impl<S: Storage> Keyed<S> {
         ensures
             t.entries() == self.entries(),
             t.schema() == self.schema(),
-            t.pk_view() == self.pk_view(),
+            t.key_view() == self.key_view(),
             t.inv(),
     {
         proof {
             use_type_invariant(self);
         }
-        Keyed { tree: self.tree.snapshot(), pk: self.pk }
+        let key = match &self.key {
+            Some(d) => Some(Arc::clone(d)),
+            None => None,
+        };
+        Keyed { tree: self.tree.snapshot(), key }
     }
 
-    /// The primary-key column; with one, it holds every row's key.
-    pub fn pk(&self) -> (r: Option<usize>)
+    /// The key definition; with one, every row's key is the key of its
+    /// values.
+    pub fn key_def(&self) -> (r: Option<&KeyDef>)
         ensures
-            r == self.pk_view(),
-            r matches Some(k) ==> pk_consistent(self.entries(), k as nat),
+            match r {
+                Some(d) => self.key_view() == Some(d@),
+                None => self.key_view() is None,
+            },
+            r matches Some(d) ==> pk_consistent(self.entries(), d@),
     {
         proof {
             use_type_invariant(self);
         }
-        self.pk
+        match &self.key {
+            Some(d) => Some(&**d),
+            None => None,
+        }
     }
 
     pub fn schema_exec(&self) -> (r: &[ColType])
@@ -115,18 +134,18 @@ impl<S: Storage> Keyed<S> {
     }
 
     /// Point lookup.
-    pub fn get(&self, key: i64) -> (r: Result<Option<Vec<Value>>, StorageError>)
+    pub fn get(&self, key: &Key) -> (r: Result<Option<Vec<Value>>, StorageError>)
         ensures
-            r matches Ok(v) ==> opt_row_view(v) == lookup(self.entries(), key),
+            r matches Ok(v) ==> opt_row_view(v) == lookup(self.entries(), key@),
     {
         self.tree.get(key)
     }
 
     /// The largest key, if any.
-    pub fn max_key(&self) -> (r: Result<Option<i64>, StorageError>)
+    pub fn max_key(&self) -> (r: Result<Option<Key>, StorageError>)
         ensures
-            r matches Ok(k) ==> k == (if self.entries().len() == 0 {
-                None::<i64>
+            r matches Ok(k) ==> opt_key_view(k) == (if self.entries().len() == 0 {
+                None::<Seq<u8>>
             } else {
                 Some(self.entries().last().0)
             }),
@@ -134,13 +153,18 @@ impl<S: Storage> Keyed<S> {
         self.tree.max_key()
     }
 
-    /// The rows with keys in the inclusive range `[lo, hi]`, as morsels.
-    pub fn scan<A: Allocator>(&self, lo: i64, hi: i64, alloc: A) -> (r: Result<Vec<LeafSlice, A>, StorageError>)
+    /// The rows with keys in the half-open range `[lo, hi)` (`hi` `None`:
+    /// no upper bound), as morsels.
+    pub fn scan<A: Allocator>(&self, lo: &Key, hi: &Option<Key>, alloc: A) -> (r: Result<
+        Vec<LeafSlice, A>,
+        StorageError,
+    >)
         ensures
             r matches Ok(s) ==> {
                 &&& forall|i: int| 0 <= i < s@.len() ==> (#[trigger] s@[i]).wf()
-                &&& forall|i: int| 0 <= i < s@.len() ==> (#[trigger] s@[i]).leaf.schema() == self.schema()
-                &&& slices_entries(s@) == entries_in_range(self.entries(), lo, hi)
+                &&& forall|i: int|
+                    0 <= i < s@.len() ==> (#[trigger] s@[i]).leaf.schema() == self.schema()
+                &&& slices_entries(s@) == entries_in_range(self.entries(), lo@, opt_key_view(*hi))
             },
     {
         self.tree.scan(lo, hi, alloc)
@@ -148,24 +172,23 @@ impl<S: Storage> Keyed<S> {
 
     /// Apply a batch behind the certifying checks: `None` exactly when
     /// `ops` is not strictly sorted, does not fit the schema (`ops_valid`),
-    /// or has an upsert row whose key column does not hold its key
-    /// (`ops_pk_ok`).
+    /// or has an upsert row whose key is not the op's key (`ops_pk_ok`).
     pub fn apply_checked(&self, ops: &[KeyOp]) -> (r: Option<Result<Keyed<S>, StorageError>>)
         ensures
             r is None <==> !(ops_sorted(ops_view(ops@)) && ops_fit(ops_view(ops@), self.schema())
-                && (self.pk_view() matches Some(k) ==> ops_pk_consistent(ops_view(ops@), k as nat))),
+                && (self.key_view() matches Some(d) ==> ops_pk_consistent(ops_view(ops@), d))),
             r matches Some(Ok(n)) ==> n.inv(),
             r matches Some(Ok(n)) ==> {
                 &&& n.entries() == apply_ops(self.entries(), ops_view(ops@))
                 &&& n.schema() == self.schema()
-                &&& n.pk_view() == self.pk_view()
+                &&& n.key_view() == self.key_view()
             },
     {
         proof {
             use_type_invariant(self);
         }
-        if let Some(k) = self.pk {
-            if !ops_pk_ok(ops, k) {
+        if let Some(d) = &self.key {
+            if !ops_pk_ok(ops, d) {
                 return None;
             }
         }
@@ -173,12 +196,16 @@ impl<S: Storage> Keyed<S> {
             None => None,
             Some(Err(e)) => Some(Err(e)),
             Some(Ok(tree)) => {
+                let key = match &self.key {
+                    Some(d) => Some(Arc::clone(d)),
+                    None => None,
+                };
                 proof {
-                    if let Some(k) = self.pk {
-                        lemma_apply_pk(self.tree.entries(), ops_view(ops@), k as nat);
+                    if let Some(d) = self.key_view() {
+                        lemma_apply_pk(self.tree.entries(), ops_view(ops@), d);
                     }
                 }
-                Some(Ok(Keyed { tree, pk: self.pk }))
+                Some(Ok(Keyed { tree, key }))
             },
         }
     }

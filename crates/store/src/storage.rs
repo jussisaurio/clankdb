@@ -8,8 +8,9 @@
 //! * `apply(ops)` returns a new version whose entries are
 //!   `apply_ops(entries, ops)`;
 //! * `scan(lo, hi, alloc)` returns leaf slices (morsels) whose concatenation
-//!   is `entries_in_range(entries, lo, hi)`, in a vector drawn from `alloc`
-//!   (the caller's memory budget).
+//!   is `entries_in_range(entries, lo, hi)`, the rows with keys in the
+//!   half-open byte range `[lo, hi)` (`hi` `None`: no upper bound), in a
+//!   vector drawn from `alloc` (the caller's memory budget).
 //!
 //! Versions are persistent: every method takes `&self`, so `apply` leaves
 //! the old version's `entries()` unchanged, and `snapshot` returns another
@@ -90,16 +91,16 @@ pub trait Storage: Sized {
     ;
 
     /// Point lookup.
-    fn get(&self, key: i64) -> (r: Result<Option<Vec<Value>>, StorageError>)
+    fn get(&self, key: &Key) -> (r: Result<Option<Vec<Value>>, StorageError>)
         ensures
-            r matches Ok(v) ==> opt_row_view(v) == lookup(self.entries(), key),
+            r matches Ok(v) ==> opt_row_view(v) == lookup(self.entries(), key@),
     ;
 
     /// The largest key, if any.
-    fn max_key(&self) -> (r: Result<Option<i64>, StorageError>)
+    fn max_key(&self) -> (r: Result<Option<Key>, StorageError>)
         ensures
-            r matches Ok(k) ==> k == (if self.entries().len() == 0 {
-                None::<i64>
+            r matches Ok(k) ==> opt_key_view(k) == (if self.entries().len() == 0 {
+                None::<Seq<u8>>
             } else {
                 Some(self.entries().last().0)
             }),
@@ -117,8 +118,9 @@ pub trait Storage: Sized {
             },
     ;
 
-    /// The rows with keys in the inclusive range `[lo, hi]`, as morsels.
-    fn scan<A: Allocator>(&self, lo: i64, hi: i64, alloc: A) -> (r: Result<
+    /// The rows with keys in the half-open range `[lo, hi)` (`hi` `None`:
+    /// no upper bound), as morsels.
+    fn scan<A: Allocator>(&self, lo: &Key, hi: &Option<Key>, alloc: A) -> (r: Result<
         Vec<LeafSlice, A>,
         StorageError,
     >)
@@ -127,7 +129,7 @@ pub trait Storage: Sized {
                 &&& forall|i: int| 0 <= i < s@.len() ==> (#[trigger] s@[i]).wf()
                 &&& forall|i: int|
                     0 <= i < s@.len() ==> (#[trigger] s@[i]).leaf.schema() == self.schema()
-                &&& slices_entries(s@) == entries_in_range(self.entries(), lo, hi)
+                &&& slices_entries(s@) == entries_in_range(self.entries(), lo@, opt_key_view(*hi))
             },
     ;
 }

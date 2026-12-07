@@ -30,7 +30,8 @@ use std::sync::Arc;
 pub type Backend = clank_store::Tree<PageCache>;
 
 /// A table version: the backend, wrapped in the verified `Keyed`, whose
-/// type invariant is that every row's primary-key column holds its key.
+/// type invariant is that every row's key is the encoding of its
+/// primary-key columns.
 pub type Table = clank_store::Keyed<Backend>;
 
 #[derive(Clone)]

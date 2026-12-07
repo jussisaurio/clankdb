@@ -1,6 +1,8 @@
 //! Canonical binary encoding of epoch records. All integers little-endian;
 //! all lengths are u64. Decoding is the exact inverse of encoding (it rejects
 //! every byte string that is not the encoding of some record).
+/// The key of a logged write.
+pub use clank_spec::Key;
 use clank_spec::*;
 use vstd::bytes::*;
 use vstd::prelude::*;
@@ -44,18 +46,55 @@ pub mod le {
 
 verus! {
 
+/// A logged operation. A write keeps its key's shape: a `Key::W` decodes
+/// back to a `Key::W`, and a `Key::B` to a `Key::B` (`LogKeyV`).
 pub enum LogOp {
     CreateTable(TableDef),
     DropTable { table: u32 },
-    Put { table: u32, key: i64, row: Vec<Value> },
-    Del { table: u32, key: i64 },
+    Put { table: u32, key: Key, row: Vec<Value> },
+    Del { table: u32, key: Key },
+}
+
+/// The view of a logged key: its shape and its value. Two keys with the
+/// same bytes (`key_bytes`) and different shapes are different logged keys,
+/// so a key decodes to the shape it was encoded from.
+pub ghost enum LogKeyV {
+    W(u64),
+    B(Seq<u8>),
 }
 
 pub ghost enum LogOpV {
     CreateTable(TableDefV),
     DropTable(u32),
-    Put(u32, i64, Seq<Val>),
-    Del(u32, i64),
+    Put(u32, LogKeyV, Seq<Val>),
+    Del(u32, LogKeyV),
+}
+
+/// A key with its shape.
+pub open spec fn log_key(k: Key) -> LogKeyV {
+    match k {
+        Key::W(w) => LogKeyV::W(w),
+        Key::B(v) => LogKeyV::B(v@),
+    }
+}
+
+/// The bytes of a logged key: the view of the key it is
+/// (`lemma_log_key_bytes`).
+pub open spec fn key_bytes(k: LogKeyV) -> Seq<u8> {
+    match k {
+        LogKeyV::W(w) => be_bytes(8, w as nat),
+        LogKeyV::B(v) => v,
+    }
+}
+
+pub proof fn lemma_log_key_bytes(k: Key)
+    ensures
+        key_bytes(log_key(k)) == k@,
+{
+    match k {
+        Key::W(_) => {},
+        Key::B(_) => {},
+    }
 }
 
 impl View for LogOp {
@@ -65,8 +104,8 @@ impl View for LogOp {
         match self {
             LogOp::CreateTable(t) => LogOpV::CreateTable(t@),
             LogOp::DropTable { table } => LogOpV::DropTable(*table),
-            LogOp::Put { table, key, row } => LogOpV::Put(*table, *key, row.deep_view()),
-            LogOp::Del { table, key } => LogOpV::Del(*table, *key),
+            LogOp::Put { table, key, row } => LogOpV::Put(*table, log_key(*key), row.deep_view()),
+            LogOp::Del { table, key } => LogOpV::Del(*table, log_key(*key)),
         }
     }
 }
@@ -178,10 +217,32 @@ pub open spec fn enc_coldefs(s: Seq<ColDefV>) -> Seq<u8>
     }
 }
 
+/// A list of `u32`s, without its length.
+pub open spec fn enc_u32s(s: Seq<u32>) -> Seq<u8>
+    decreases s.len(),
+{
+    if s.len() == 0 {
+        Seq::empty()
+    } else {
+        enc_u32s(s.drop_last()) + enc_u32(s.last())
+    }
+}
+
+/// The primary key columns: their count, then their positions.
+pub open spec fn enc_pk(pk: Seq<u32>) -> Seq<u8> {
+    enc_len(pk.len()) + enc_u32s(pk)
+}
+
 pub open spec fn enc_tabledef(t: TableDefV) -> Seq<u8> {
-    enc_u32(t.0) + enc_bytes(t.1) + enc_len(t.2.len()) + enc_coldefs(t.2) + match t.3 {
-        None => seq![0u8],
-        Some(p) => seq![1u8] + enc_u32(p),
+    enc_u32(t.0) + enc_bytes(t.1) + enc_len(t.2.len()) + enc_coldefs(t.2) + enc_pk(t.3)
+}
+
+/// A key: a tag, then for a word (tag 0) its 8 bytes, for a byte string
+/// (tag 1) its length and its bytes.
+pub open spec fn enc_lkey(k: LogKeyV) -> Seq<u8> {
+    match k {
+        LogKeyV::W(w) => seq![0u8] + enc_u64(w),
+        LogKeyV::B(v) => seq![1u8] + enc_bytes(v),
     }
 }
 
@@ -189,8 +250,8 @@ pub open spec fn enc_op(op: LogOpV) -> Seq<u8> {
     match op {
         LogOpV::CreateTable(t) => seq![1u8] + enc_tabledef(t),
         LogOpV::DropTable(t) => seq![2u8] + enc_u32(t),
-        LogOpV::Put(t, k, r) => seq![3u8] + enc_u32(t) + enc_i64(k) + enc_row(r),
-        LogOpV::Del(t, k) => seq![4u8] + enc_u32(t) + enc_i64(k),
+        LogOpV::Put(t, k, r) => seq![3u8] + enc_u32(t) + enc_lkey(k) + enc_row(r),
+        LogOpV::Del(t, k) => seq![4u8] + enc_u32(t) + enc_lkey(k),
     }
 }
 
@@ -222,14 +283,22 @@ pub open spec fn row_encodable(r: Seq<Val>) -> bool {
 }
 
 pub open spec fn tabledef_encodable(t: TableDefV) -> bool {
-    len_ok(t.1.len()) && len_ok(t.2.len()) && forall|i: int|
-        0 <= i < t.2.len() ==> len_ok((#[trigger] t.2[i]).0.len())
+    len_ok(t.1.len()) && len_ok(t.2.len()) && (forall|i: int|
+        0 <= i < t.2.len() ==> len_ok((#[trigger] t.2[i]).0.len())) && len_ok(t.3.len())
+}
+
+pub open spec fn lkey_encodable(k: LogKeyV) -> bool {
+    match k {
+        LogKeyV::B(v) => len_ok(v.len()),
+        LogKeyV::W(_) => true,
+    }
 }
 
 pub open spec fn op_encodable(op: LogOpV) -> bool {
     match op {
         LogOpV::CreateTable(t) => tabledef_encodable(t),
-        LogOpV::Put(_, _, r) => row_encodable(r),
+        LogOpV::Put(_, k, r) => lkey_encodable(k) && row_encodable(r),
+        LogOpV::Del(_, k) => lkey_encodable(k),
         _ => true,
     }
 }
@@ -675,6 +744,55 @@ pub proof fn lemma_coldefs_step(b: Seq<u8>, p: int, s: Seq<ColDefV>, i: int)
     lemma_prefix_cat(b, p, enc_coldefs(s.take(i)), enc_coldef(s[i]));
 }
 
+pub proof fn lemma_u32s_snoc(s: Seq<u32>, i: int)
+    requires
+        0 <= i < s.len(),
+    ensures
+        enc_u32s(s.take(i + 1)) == enc_u32s(s.take(i)) + enc_u32(s[i]),
+{
+    assert(s.take(i + 1).drop_last() =~= s.take(i));
+}
+
+pub proof fn lemma_u32s_len(s: Seq<u32>)
+    ensures
+        enc_u32s(s).len() == 4 * s.len(),
+    decreases s.len(),
+{
+    if s.len() > 0 {
+        lemma_u32s_len(s.drop_last());
+    }
+}
+
+pub proof fn lemma_u32s_prefix(b: Seq<u8>, p: int, s: Seq<u32>, i: int)
+    requires
+        prefix_at(b, p, enc_u32s(s)),
+        0 <= i <= s.len(),
+    ensures
+        prefix_at(b, p, enc_u32s(s.take(i))),
+    decreases s.len(),
+{
+    if i == s.len() {
+        assert(s.take(i) =~= s);
+    } else {
+        lemma_prefix_cat(b, p, enc_u32s(s.drop_last()), enc_u32(s.last()));
+        lemma_u32s_prefix(b, p, s.drop_last(), i);
+        assert(s.drop_last().take(i) =~= s.take(i));
+    }
+}
+
+pub proof fn lemma_u32s_step(b: Seq<u8>, p: int, s: Seq<u32>, i: int)
+    requires
+        prefix_at(b, p, enc_u32s(s)),
+        0 <= i < s.len(),
+    ensures
+        enc_u32s(s.take(i + 1)) == enc_u32s(s.take(i)) + enc_u32(s[i]),
+        prefix_at(b, p + enc_u32s(s.take(i)).len(), enc_u32(s[i])),
+{
+    lemma_u32s_prefix(b, p, s, i + 1);
+    lemma_u32s_snoc(s, i);
+    lemma_prefix_cat(b, p, enc_u32s(s.take(i)), enc_u32(s[i]));
+}
+
 pub proof fn lemma_ops_snoc(s: Seq<LogOpV>, i: int)
     requires
         0 <= i < s.len(),
@@ -795,13 +913,6 @@ pub proof fn lemma_coldef_split(b: Seq<u8>, p: int, w: ColDefV)
     lemma_prefix_cat3(b, p, enc_bytes(w.0), enc_coltype(w.1), seq![flag_byte(w.2)]);
 }
 
-pub open spec fn enc_pk(pk: Option<u32>) -> Seq<u8> {
-    match pk {
-        None => seq![0u8],
-        Some(p) => seq![1u8] + enc_u32(p),
-    }
-}
-
 pub proof fn lemma_tabledef_split(b: Seq<u8>, p: int, w: TableDefV)
     ensures
         prefix_at(b, p, enc_tabledef(w)) <==> (prefix_at(b, p, enc_u32(w.0)) && prefix_at(
@@ -827,23 +938,41 @@ pub proof fn lemma_tabledef_split(b: Seq<u8>, p: int, w: TableDefV)
     );
 }
 
-pub proof fn lemma_pk_split(b: Seq<u8>, p: int, o: Option<u32>)
+pub proof fn lemma_pk_split(b: Seq<u8>, p: int, o: Seq<u32>)
+    ensures
+        prefix_at(b, p, enc_pk(o)) <==> (prefix_at(b, p, enc_len(o.len())) && prefix_at(
+            b,
+            p + 8,
+            enc_u32s(o),
+        )),
+{
+    lemma_prefix_cat(b, p, enc_len(o.len()), enc_u32s(o));
+}
+
+pub open spec fn lkey_tag(k: LogKeyV) -> u8 {
+    match k {
+        LogKeyV::W(_) => 0,
+        LogKeyV::B(_) => 1,
+    }
+}
+
+pub proof fn lemma_lkey_split(b: Seq<u8>, p: int, k: LogKeyV)
     requires
-        prefix_at(b, p, enc_pk(o)),
+        prefix_at(b, p, enc_lkey(k)),
     ensures
         0 <= p < b.len(),
-        b[p] == (if o is Some {
-            1u8
-        } else {
-            0u8
-        }),
-        o matches Some(x) ==> prefix_at(b, p + 1, enc_u32(x)),
+        b[p] == lkey_tag(k),
+        k matches LogKeyV::W(w) ==> prefix_at(b, p + 1, enc_u64(w)),
+        k matches LogKeyV::B(v) ==> prefix_at(b, p + 1, enc_bytes(v)),
 {
-    lemma_prefix_first(b, p, enc_pk(o));
-    match o {
-        None => {},
-        Some(x) => {
-            lemma_prefix_cat(b, p, seq![1u8], enc_u32(x));
+    assert(enc_lkey(k).len() >= 1 && enc_lkey(k)[0] == lkey_tag(k));
+    lemma_prefix_first(b, p, enc_lkey(k));
+    match k {
+        LogKeyV::W(w) => {
+            lemma_prefix_cat(b, p, seq![0u8], enc_u64(w));
+        },
+        LogKeyV::B(v) => {
+            lemma_prefix_cat(b, p, seq![1u8], enc_bytes(v));
         },
     }
 }
@@ -875,12 +1004,12 @@ pub proof fn lemma_op_split(b: Seq<u8>, p: int, w: LogOpV)
         w matches LogOpV::Put(t, k, r) ==> (prefix_at(b, p + 1, enc_u32(t)) && prefix_at(
             b,
             p + 5,
-            enc_i64(k),
-        ) && prefix_at(b, p + 13, enc_row(r))),
+            enc_lkey(k),
+        ) && prefix_at(b, p + 5 + enc_lkey(k).len(), enc_row(r))),
         w matches LogOpV::Del(t, k) ==> (prefix_at(b, p + 1, enc_u32(t)) && prefix_at(
             b,
             p + 5,
-            enc_i64(k),
+            enc_lkey(k),
         )),
 {
     lemma_op_tag(w);
@@ -893,10 +1022,10 @@ pub proof fn lemma_op_split(b: Seq<u8>, p: int, w: LogOpV)
             lemma_prefix_cat(b, p, seq![2u8], enc_u32(t));
         },
         LogOpV::Put(t, k, r) => {
-            lemma_prefix_cat4(b, p, seq![3u8], enc_u32(t), enc_i64(k), enc_row(r));
+            lemma_prefix_cat4(b, p, seq![3u8], enc_u32(t), enc_lkey(k), enc_row(r));
         },
         LogOpV::Del(t, k) => {
-            lemma_prefix_cat3(b, p, seq![4u8], enc_u32(t), enc_i64(k));
+            lemma_prefix_cat3(b, p, seq![4u8], enc_u32(t), enc_lkey(k));
         },
     }
 }
@@ -1087,19 +1216,60 @@ proof fn lemma_coldefs_at(b: Seq<u8>, p: int, s: Seq<ColDefV>, t: Seq<ColDefV>)
     }
 }
 
-proof fn lemma_pk_at(b: Seq<u8>, p: int, x: Option<u32>, y: Option<u32>)
+proof fn lemma_u32s_at(b: Seq<u8>, p: int, s: Seq<u32>, t: Seq<u32>)
+    requires
+        prefix_at(b, p, enc_u32s(s)),
+        prefix_at(b, p, enc_u32s(t)),
+        s.len() == t.len(),
+    ensures
+        s == t,
+    decreases s.len(),
+{
+    if s.len() == 0 {
+        assert(s =~= t);
+    } else {
+        lemma_prefix_cat(b, p, enc_u32s(s.drop_last()), enc_u32(s.last()));
+        lemma_prefix_cat(b, p, enc_u32s(t.drop_last()), enc_u32(t.last()));
+        lemma_u32s_at(b, p, s.drop_last(), t.drop_last());
+        lemma_u32_at(b, p + enc_u32s(s.drop_last()).len(), s.last(), t.last());
+        assert(s =~= s.drop_last().push(s.last()));
+        assert(t =~= t.drop_last().push(t.last()));
+    }
+}
+
+proof fn lemma_pk_at(b: Seq<u8>, p: int, x: Seq<u32>, y: Seq<u32>)
     requires
         prefix_at(b, p, enc_pk(x)),
         prefix_at(b, p, enc_pk(y)),
+        len_ok(x.len()),
+        len_ok(y.len()),
     ensures
         x == y,
 {
     lemma_pk_split(b, p, x);
     lemma_pk_split(b, p, y);
-    if let Some(u) = x {
-        if let Some(v) = y {
-            lemma_u32_at(b, p + 1, u, v);
-        }
+    lemma_len_at(b, p, x.len(), y.len());
+    lemma_u32s_at(b, p + 8, x, y);
+}
+
+proof fn lemma_lkey_at(b: Seq<u8>, p: int, x: LogKeyV, y: LogKeyV)
+    requires
+        prefix_at(b, p, enc_lkey(x)),
+        prefix_at(b, p, enc_lkey(y)),
+        lkey_encodable(x),
+        lkey_encodable(y),
+    ensures
+        x == y,
+{
+    lemma_lkey_split(b, p, x);
+    lemma_lkey_split(b, p, y);
+    match x {
+        LogKeyV::W(u) => if let LogKeyV::W(v) = y {
+            lemma_u64_at(b, p + 1, u, v);
+        },
+        LogKeyV::B(u) => if let LogKeyV::B(v) = y {
+            lemma_bytes_at(b, p + 1, u, v);
+        },
     }
 }
 
@@ -1157,12 +1327,12 @@ proof fn lemma_op_at(b: Seq<u8>, p: int, x: LogOpV, y: LogOpV)
         },
         LogOpV::Put(s, k, r) => if let LogOpV::Put(t, l, q) = y {
             lemma_u32_at(b, p + 1, s, t);
-            lemma_i64_at(b, p + 5, k, l);
-            lemma_row_at(b, p + 13, r, q);
+            lemma_lkey_at(b, p + 5, k, l);
+            lemma_row_at(b, p + 5 + enc_lkey(k).len(), r, q);
         },
         LogOpV::Del(s, k) => if let LogOpV::Del(t, l) = y {
             lemma_u32_at(b, p + 1, s, t);
-            lemma_i64_at(b, p + 5, k, l);
+            lemma_lkey_at(b, p + 5, k, l);
         },
     }
 }
@@ -1308,6 +1478,59 @@ fn encode_coldef(c: &ColDef, out: &mut Vec<u8>)
     assert(out@ =~= o + enc_coldef(c@));
 }
 
+/// Append the encoding of the key `k`. A word key is copied without an
+/// allocation.
+fn encode_key(k: &Key, out: &mut Vec<u8>)
+    ensures
+        final(out)@ == old(out)@ + enc_lkey(log_key(*k)),
+        lkey_encodable(log_key(*k)),
+{
+    let ghost o = out@;
+    match k {
+        Key::W(w) => {
+            out.push(0u8);
+            push_u64(out, *w);
+            assert(out@ =~= o + enc_lkey(log_key(*k)));
+        },
+        Key::B(v) => {
+            out.push(1u8);
+            push_bytes(out, v.as_slice());
+            assert(out@ =~= o + enc_lkey(log_key(*k)));
+        },
+    }
+}
+
+/// Append the encoding of the primary key columns `pk`.
+fn encode_pk(pk: &Vec<u32>, out: &mut Vec<u8>)
+    ensures
+        final(out)@ == old(out)@ + enc_pk(pk@),
+        len_ok(pk@.len()),
+{
+    push_len(out, pk.len());
+    let ghost o = out@;
+    let mut i: usize = 0;
+    assert(pk@.take(0) =~= Seq::<u32>::empty());
+    assert(enc_u32s(pk@.take(0)) =~= Seq::<u8>::empty());
+    assert(out@ =~= o + enc_u32s(pk@.take(0)));
+    while i < pk.len()
+        invariant
+            i <= pk@.len(),
+            len_ok(pk@.len()),
+            o == old(out)@ + enc_len(pk@.len()),
+            out@ == o + enc_u32s(pk@.take(i as int)),
+        decreases pk@.len() - i,
+    {
+        push_u32(out, pk[i]);
+        proof {
+            lemma_u32s_snoc(pk@, i as int);
+        }
+        assert(out@ =~= o + enc_u32s(pk@.take(i + 1)));
+        i += 1;
+    }
+    assert(pk@.take(i as int) =~= pk@);
+    assert(out@ =~= old(out)@ + enc_pk(pk@));
+}
+
 fn encode_tabledef(t: &TableDef, out: &mut Vec<u8>)
     ensures
         final(out)@ == old(out)@ + enc_tabledef(t@),
@@ -1338,15 +1561,7 @@ fn encode_tabledef(t: &TableDef, out: &mut Vec<u8>)
         i += 1;
     }
     assert(dv.take(i as int) =~= dv);
-    let ghost o2 = out@;
-    match t.pk {
-        None => out.push(0u8),
-        Some(p) => {
-            out.push(1u8);
-            push_u32(out, p);
-        },
-    }
-    assert(out@ =~= o2 + enc_pk(t.pk));
+    encode_pk(&t.pk, out);
     assert(out@ =~= old(out)@ + enc_tabledef(t@));
 }
 
@@ -1370,14 +1585,14 @@ fn encode_op(op: &LogOp, out: &mut Vec<u8>)
         LogOp::Put { table, key, row } => {
             out.push(3u8);
             push_u32(out, *table);
-            push_u64(out, i64_to_bits(*key));
+            encode_key(key, out);
             encode_row(row, out);
             assert(out@ =~= o + enc_op(op@));
         },
         LogOp::Del { table, key } => {
             out.push(4u8);
             push_u32(out, *table);
-            push_u64(out, i64_to_bits(*key));
+            encode_key(key, out);
             assert(out@ =~= o + enc_op(op@));
         },
     }
@@ -1424,8 +1639,38 @@ pub enum RecordPart {
     Writes { table: u32, ops: Vec<KeyOp> },
 }
 
+/// The view of a logged write: its key, with its shape, and its row
+/// (`None`: a delete). `write_bytes` is its view on byte keys.
+pub type WriteV = (LogKeyV, Option<Seq<Val>>);
+
+/// The logged view of the write `o`.
+pub open spec fn kop_view(o: KeyOp) -> WriteV {
+    (log_key(o.key), o@.1)
+}
+
+/// The logged write `w` on byte keys.
+pub open spec fn write_bytes(w: WriteV) -> OpV {
+    (key_bytes(w.0), w.1)
+}
+
+pub open spec fn writes_bytes(s: Seq<WriteV>) -> Seq<OpV> {
+    s.map_values(|w: WriteV| write_bytes(w))
+}
+
+/// On byte keys, the logged views of writes are their views.
+pub proof fn lemma_kops_bytes(s: Seq<KeyOp>)
+    ensures
+        writes_bytes(kops_view(s)) == ops_view(s),
+{
+    assert forall|i: int| 0 <= i < s.len() implies #[trigger] writes_bytes(kops_view(s))[i]
+        == ops_view(s)[i] by {
+        lemma_log_key_bytes(s[i].key);
+    }
+    assert(writes_bytes(kops_view(s)) =~= ops_view(s));
+}
+
 /// The logged operation of the write `op` to `table`.
-pub open spec fn write_op(table: u32, op: OpV) -> LogOpV {
+pub open spec fn write_op(table: u32, op: WriteV) -> LogOpV {
     match op.1 {
         Some(r) => LogOpV::Put(table, op.0, r),
         None => LogOpV::Del(table, op.0),
@@ -1436,7 +1681,9 @@ pub open spec fn write_op(table: u32, op: OpV) -> LogOpV {
 pub open spec fn part_ops(p: RecordPart) -> Seq<LogOpV> {
     match p {
         RecordPart::Op(op) => seq![op@],
-        RecordPart::Writes { table, ops } => ops@.map_values(|o: KeyOp| write_op(table, o@)),
+        RecordPart::Writes { table, ops } => ops@.map_values(
+            |o: KeyOp| write_op(table, kop_view(o)),
+        ),
     }
 }
 
@@ -1454,23 +1701,23 @@ pub open spec fn parts_ops(ps: Seq<RecordPart>) -> Seq<LogOpV>
 /// Append the encoding of the write `op` to `table`.
 fn encode_write(table: u32, op: &KeyOp, out: &mut Vec<u8>)
     ensures
-        final(out)@ == old(out)@ + enc_op(write_op(table, op@)),
-        op_encodable(write_op(table, op@)),
+        final(out)@ == old(out)@ + enc_op(write_op(table, kop_view(*op))),
+        op_encodable(write_op(table, kop_view(*op))),
 {
     let ghost o = out@;
     match &op.row {
         Some(row) => {
             out.push(3u8);
             push_u32(out, table);
-            push_u64(out, i64_to_bits(op.key));
+            encode_key(&op.key, out);
             encode_row(row, out);
-            assert(out@ =~= o + enc_op(write_op(table, op@)));
+            assert(out@ =~= o + enc_op(write_op(table, kop_view(*op))));
         },
         None => {
             out.push(4u8);
             push_u32(out, table);
-            push_u64(out, i64_to_bits(op.key));
-            assert(out@ =~= o + enc_op(write_op(table, op@)));
+            encode_key(&op.key, out);
+            assert(out@ =~= o + enc_op(write_op(table, kop_view(*op))));
         },
     }
 }
@@ -1546,14 +1793,14 @@ pub fn encode_parts(epoch: u64, parts: &[RecordPart], out: &mut Vec<u8>)
                 n = n + 1;
             },
             RecordPart::Writes { table, ops } => {
-                let ghost f = |o: KeyOp| write_op(*table, o@);
+                let ghost f = |o: KeyOp| write_op(*table, kop_view(o));
                 let mut k: usize = 0;
                 assert(ops@.take(0).map_values(f) =~= Seq::<LogOpV>::empty());
                 assert(acc =~= acc0 + ops@.take(0).map_values(f));
                 while k < ops.len()
                     invariant
                         k <= ops@.len(),
-                        f == (|o: KeyOp| write_op(*table, o@)),
+                        f == (|o: KeyOp| write_op(*table, kop_view(o))),
                         o == head + spec_u64_to_le_bytes(0),
                         acc == acc0 + ops@.take(k as int).map_values(f),
                         n == acc.len(),
@@ -1563,7 +1810,7 @@ pub fn encode_parts(epoch: u64, parts: &[RecordPart], out: &mut Vec<u8>)
                 {
                     encode_write(*table, &ops[k], out);
                     proof {
-                        let w = write_op(*table, ops@[k as int]@);
+                        let w = write_op(*table, kop_view(ops@[k as int]));
                         assert(acc.push(w).drop_last() =~= acc);
                         assert(ops@.take(k + 1).map_values(f) =~= ops@.take(k as int).map_values(
                             f,
@@ -1601,12 +1848,12 @@ pub fn encode_parts(epoch: u64, parts: &[RecordPart], out: &mut Vec<u8>)
 /// table, in order.
 pub ghost enum PartV {
     Op(LogOpV),
-    Writes(u32, Seq<OpV>),
+    Writes(u32, Seq<WriteV>),
 }
 
-/// The views of a sequence of writes.
-pub open spec fn kops_view(s: Seq<KeyOp>) -> Seq<OpV> {
-    s.map_values(|o: KeyOp| o@)
+/// The logged views of a sequence of writes.
+pub open spec fn kops_view(s: Seq<KeyOp>) -> Seq<WriteV> {
+    s.map_values(|o: KeyOp| kop_view(o))
 }
 
 impl View for RecordPart {
@@ -1628,7 +1875,7 @@ pub open spec fn parts_view(ps: Seq<RecordPart>) -> Seq<PartV> {
 pub open spec fn pv_ops(p: PartV) -> Seq<LogOpV> {
     match p {
         PartV::Op(op) => seq![op],
-        PartV::Writes(t, ks) => ks.map_values(|k: OpV| write_op(t, k)),
+        PartV::Writes(t, ks) => ks.map_values(|k: WriteV| write_op(t, k)),
     }
 }
 
@@ -1644,7 +1891,7 @@ pub open spec fn pvs_ops(ps: Seq<PartV>) -> Seq<LogOpV>
 }
 
 /// The write `(table, (key, row))` that `op` is, if it is one.
-pub open spec fn as_write(op: LogOpV) -> Option<(u32, OpV)> {
+pub open spec fn as_write(op: LogOpV) -> Option<(u32, WriteV)> {
     match op {
         LogOpV::Put(t, k, r) => Some((t, (k, Some(r)))),
         LogOpV::Del(t, k) => Some((t, (k, None))),
@@ -1687,7 +1934,7 @@ pub open spec fn parts_wf(ps: Seq<RecordPart>) -> bool {
 
 /// Add the write `k` to `table` to parts: it extends a last part that
 /// writes `table`, and otherwise starts a part.
-pub open spec fn add_write(ps: Seq<PartV>, t: u32, k: OpV) -> Seq<PartV> {
+pub open spec fn add_write(ps: Seq<PartV>, t: u32, k: WriteV) -> Seq<PartV> {
     match ps.last() {
         PartV::Writes(s, ks) => if ps.len() > 0 && s == t {
             ps.drop_last().push(PartV::Writes(t, ks.push(k)))
@@ -1723,7 +1970,7 @@ pub open spec fn into_parts_spec(ops: Seq<LogOpV>) -> Seq<PartV> {
     add_ops(Seq::empty(), ops)
 }
 
-proof fn lemma_as_write(t: u32, k: OpV)
+proof fn lemma_as_write(t: u32, k: WriteV)
     ensures
         as_write(write_op(t, k)) == Some((t, k)),
 {
@@ -1751,7 +1998,7 @@ proof fn lemma_add_ops_cat(ps: Seq<PartV>, x: Seq<LogOpV>, y: Seq<LogOpV>)
 
 /// The writes of a nonempty part, added after a part that does not write
 /// the same table, make that part.
-proof fn lemma_add_writes(q: Seq<PartV>, t: u32, ks: Seq<OpV>)
+proof fn lemma_add_writes(q: Seq<PartV>, t: u32, ks: Seq<WriteV>)
     requires
         ks.len() > 0,
         !(q.len() > 0 && same_writes(q.last(), PartV::Writes(t, ks))),
@@ -2002,7 +2249,7 @@ pub fn parts_valid(parts: &[RecordPart]) -> (b: bool)
 fn split_write(op: LogOp) -> (r: Result<(u32, KeyOp), LogOp>)
     ensures
         match r {
-            Ok((t, k)) => as_write(op@) == Some((t, k@)),
+            Ok((t, k)) => as_write(op@) == Some((t, kop_view(k))),
             Err(o) => o@ == op@ && as_write(op@) is None,
         },
 {
@@ -2062,7 +2309,7 @@ pub fn into_parts(ops: Vec<LogOp>) -> (r: Vec<RecordPart>)
         assert(op@ == dv[i as int]);
         match split_write(op) {
             Ok((table, k)) => {
-                let ghost kv = k@;
+                let ghost kv = kop_view(k);
                 if !cur.is_empty() && cur_t != table {
                     let ghost c = PartV::Writes(cur_t, kops_view(cur@));
                     parts.push(RecordPart::Writes { table: cur_t, ops: cur });
@@ -2634,6 +2881,242 @@ fn parse_coldefs(b: &[u8], p: usize, n: usize) -> (r: Option<(Vec<ColDef>, usize
     Some((cols, q))
 }
 
+/// Parses `n` `u32`s.
+fn parse_u32s(b: &[u8], p: usize, n: usize) -> (r: Option<(Vec<u32>, usize)>)
+    requires
+        p <= b@.len(),
+    ensures
+        r matches Some((v, q)) ==> v@.len() == n && q == p + enc_u32s(v@).len() && prefix_at(
+            b@,
+            p as int,
+            enc_u32s(v@),
+        ),
+        forall|s: Seq<u32>|
+            s.len() == n && #[trigger] prefix_at(b@, p as int, enc_u32s(s)) ==> (r matches Some(
+                (v, q),
+            ) && v@ == s),
+{
+    let mut v: Vec<u32> = Vec::new();
+    let mut q = p;
+    let mut i: usize = 0;
+    assert(v@ =~= Seq::<u32>::empty());
+    assert(b@.subrange(p as int, p as int) =~= Seq::<u8>::empty());
+    assert(enc_u32s(v@) =~= Seq::<u8>::empty());
+    while i < n
+        invariant
+            i <= n,
+            p <= q <= b@.len(),
+            v@.len() == i,
+            q == p + enc_u32s(v@).len(),
+            prefix_at(b@, p as int, enc_u32s(v@)),
+            forall|s: Seq<u32>|
+                s.len() == n && #[trigger] prefix_at(b@, p as int, enc_u32s(s)) ==> v@ == s.take(
+                    i as int,
+                ),
+        decreases n - i,
+    {
+        let r1 = read_u32(b, q);
+        match r1 {
+            None => {
+                proof {
+                    assert forall|s: Seq<u32>|
+                        s.len() == n && #[trigger] prefix_at(
+                            b@,
+                            p as int,
+                            enc_u32s(s),
+                        ) implies false by {
+                        lemma_u32s_step(b@, p as int, s, i as int);
+                        assert(prefix_at(b@, q as int, enc_u32(s[i as int])));
+                    }
+                }
+                return None;
+            },
+            Some((x, q2)) => {
+                let ghost v0 = v@;
+                v.push(x);
+                proof {
+                    assert(v@.drop_last() =~= v0);
+                    assert(enc_u32s(v@) == enc_u32s(v0) + enc_u32(x));
+                    lemma_prefix_cat(b@, p as int, enc_u32s(v0), enc_u32(x));
+                    assert forall|s: Seq<u32>|
+                        s.len() == n && #[trigger] prefix_at(
+                            b@,
+                            p as int,
+                            enc_u32s(s),
+                        ) implies v@ == s.take(i + 1) by {
+                        lemma_u32s_step(b@, p as int, s, i as int);
+                        assert(prefix_at(b@, q as int, enc_u32(s[i as int])));
+                        lemma_prefix_eq(b@, q as int, enc_u32(s[i as int]), enc_u32(x));
+                        assert(s.take(i + 1) =~= s.take(i as int).push(s[i as int]));
+                    }
+                }
+                q = q2;
+                i += 1;
+            },
+        }
+    }
+    proof {
+        assert forall|s: Seq<u32>|
+            s.len() == n && #[trigger] prefix_at(b@, p as int, enc_u32s(s)) implies v@ == s by {
+            assert(s.take(n as int) =~= s);
+        }
+    }
+    Some((v, q))
+}
+
+/// Parses the primary key columns.
+fn parse_pk(b: &[u8], p: usize) -> (r: Option<(Vec<u32>, usize)>)
+    ensures
+        r matches Some((v, q)) ==> q == p + enc_pk(v@).len() && prefix_at(
+            b@,
+            p as int,
+            enc_pk(v@),
+        ) && len_ok(v@.len()),
+        forall|s: Seq<u32>|
+            len_ok(s.len()) && #[trigger] prefix_at(b@, p as int, enc_pk(s)) ==> (r matches Some(
+                (v, q),
+            ) && v@ == s),
+{
+    let r1 = read_len(b, p);
+    let (n, q1) = match r1 {
+        None => {
+            proof {
+                assert forall|s: Seq<u32>|
+                    len_ok(s.len()) && #[trigger] prefix_at(b@, p as int, enc_pk(s)) implies false by {
+                    lemma_pk_split(b@, p as int, s);
+                    lemma_u32s_len(s);
+                    assert(prefix_at(b@, p as int, enc_len(s.len())));
+                }
+            }
+            return None;
+        },
+        Some(x) => x,
+    };
+    proof {
+        assert forall|s: Seq<u32>|
+            len_ok(s.len()) && #[trigger] prefix_at(b@, p as int, enc_pk(s)) implies s.len() == n
+            && prefix_at(b@, q1 as int, enc_u32s(s)) by {
+            lemma_pk_split(b@, p as int, s);
+            lemma_prefix_eq(b@, p as int, enc_len(s.len()), enc_len(n as nat));
+        }
+    }
+    let r2 = parse_u32s(b, q1, n);
+    match r2 {
+        None => {
+            proof {
+                assert forall|s: Seq<u32>|
+                    len_ok(s.len()) && #[trigger] prefix_at(b@, p as int, enc_pk(s)) implies false by {
+                    assert(prefix_at(b@, q1 as int, enc_u32s(s)));
+                }
+            }
+            None
+        },
+        Some((v, q2)) => {
+            proof {
+                lemma_pk_split(b@, p as int, v@);
+                assert(len_ok(n as nat));
+            }
+            Some((v, q2))
+        },
+    }
+}
+
+/// Parses a key. A word key is read without an allocation.
+fn parse_key(b: &[u8], p: usize) -> (r: Option<(Key, usize)>)
+    ensures
+        r matches Some((k, q)) ==> q == p + enc_lkey(log_key(k)).len() && prefix_at(
+            b@,
+            p as int,
+            enc_lkey(log_key(k)),
+        ) && lkey_encodable(log_key(k)),
+        forall|w: LogKeyV|
+            lkey_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_lkey(w)) ==> (r matches Some(
+                (k, q),
+            ) && log_key(k) == w),
+{
+    if p >= b.len() {
+        proof {
+                assert forall|w: LogKeyV|
+                    lkey_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_lkey(w)) implies false by {
+                    lemma_lkey_split(b@, p as int, w);
+                }
+        }
+        return None;
+    }
+    let tag = b[p];
+    if tag == 0 {
+        match read_u64(b, p + 1) {
+            None => {
+                proof {
+                    assert forall|w: LogKeyV|
+                        lkey_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_lkey(w)) implies false by {
+                        lemma_lkey_split(b@, p as int, w);
+                    }
+                }
+                None
+            },
+            Some((x, q)) => {
+                let k = Key::W(x);
+                proof {
+                    lemma_prefix_byte(b@, p as int, 0u8);
+                    lemma_prefix_cat(b@, p as int, seq![0u8], enc_u64(x));
+                    assert(enc_lkey(log_key(k)) == seq![0u8] + enc_u64(x));
+                    assert forall|w: LogKeyV|
+                        lkey_encodable(w) && #[trigger] prefix_at(
+                            b@,
+                            p as int,
+                            enc_lkey(w),
+                        ) implies log_key(k) == w by {
+                        lemma_lkey_split(b@, p as int, w);
+                        if let LogKeyV::W(y) = w {
+                            lemma_prefix_eq(b@, p + 1, enc_u64(y), enc_u64(x));
+                        }
+                    }
+                }
+                Some((k, q))
+            },
+        }
+    } else if tag == 1 {
+        match parse_bytes(b, p + 1) {
+            None => {
+                proof {
+                    assert forall|w: LogKeyV|
+                        lkey_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_lkey(w)) implies false by {
+                        lemma_lkey_split(b@, p as int, w);
+                    }
+                }
+                None
+            },
+            Some((v, q)) => {
+                let ghost vv = v@;
+                let k = Key::B(v);
+                proof {
+                    lemma_prefix_byte(b@, p as int, 1u8);
+                    lemma_prefix_cat(b@, p as int, seq![1u8], enc_bytes(vv));
+                    assert(enc_lkey(log_key(k)) == seq![1u8] + enc_bytes(vv));
+                    assert forall|w: LogKeyV|
+                        lkey_encodable(w) && #[trigger] prefix_at(
+                            b@,
+                            p as int,
+                            enc_lkey(w),
+                        ) implies log_key(k) == w by {
+                        lemma_lkey_split(b@, p as int, w);
+                    }
+                }
+                Some((k, q))
+            },
+        }
+    } else {
+        proof {
+                assert forall|w: LogKeyV|
+                    lkey_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_lkey(w)) implies false by {
+                    lemma_lkey_split(b@, p as int, w);
+                }
+        }
+        None
+    }
+}
+
 fn parse_tabledef(b: &[u8], p: usize) -> (r: Option<(TableDef, usize)>)
     ensures
         r matches Some((t, q)) ==> q == p + enc_tabledef(t@).len() && prefix_at(
@@ -2750,76 +3233,30 @@ fn parse_tabledef(b: &[u8], p: usize) -> (r: Option<(TableDef, usize)>)
             assert(prefix_at(b@, q3 as int, enc_coldefs(w.2)));
         }
     }
-    if q4 >= b.len() {
-        proof {
-            assert forall|w: TableDefV|
-                tabledef_encodable(w) && #[trigger] prefix_at(
-                    b@,
-                    p as int,
-                    enc_tabledef(w),
-                ) implies false by {
-                lemma_pk_split(b@, q4 as int, w.3);
-            }
-        }
-        return None;
-    }
-    let pb = b[q4];
-    let (pk, q5): (Option<u32>, usize) = if pb == 0 {
-        proof {
-            lemma_prefix_byte(b@, q4 as int, 0u8);
-        }
-        (None, q4 + 1)
-    } else if pb == 1 {
-        let r5 = read_u32(b, q4 + 1);
-        match r5 {
-            None => {
-                proof {
-                    assert forall|w: TableDefV|
-                        tabledef_encodable(w) && #[trigger] prefix_at(
-                            b@,
-                            p as int,
-                            enc_tabledef(w),
-                        ) implies false by {
-                        lemma_pk_split(b@, q4 as int, w.3);
-                    }
+    let r5 = parse_pk(b, q4);
+    let (pk, q5) = match r5 {
+        None => {
+            proof {
+                assert forall|w: TableDefV|
+                    tabledef_encodable(w) && #[trigger] prefix_at(
+                        b@,
+                        p as int,
+                        enc_tabledef(w),
+                    ) implies false by {
+                    assert(prefix_at(b@, q4 as int, enc_pk(w.3)));
                 }
-                return None;
-            },
-            Some((x, q)) => {
-                proof {
-                    lemma_prefix_byte(b@, q4 as int, 1u8);
-                    lemma_prefix_cat(b@, q4 as int, seq![1u8], enc_u32(x));
-                }
-                (Some(x), q)
-            },
-        }
-    } else {
-        proof {
-            assert forall|w: TableDefV|
-                tabledef_encodable(w) && #[trigger] prefix_at(
-                    b@,
-                    p as int,
-                    enc_tabledef(w),
-                ) implies false by {
-                lemma_pk_split(b@, q4 as int, w.3);
             }
-        }
-        return None;
+            return None;
+        },
+        Some(x) => x,
     };
-    assert(prefix_at(b@, q4 as int, enc_pk(pk)) && q5 == q4 + enc_pk(pk).len());
     let t = TableDef { id, name, cols, pk };
     proof {
         lemma_tabledef_split(b@, p as int, t@);
         assert forall|w: TableDefV|
             tabledef_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_tabledef(w)) implies t@
             == w by {
-            lemma_pk_split(b@, q4 as int, w.3);
-            match w.3 {
-                Some(x) => {
-                    lemma_prefix_eq(b@, q4 + 1, enc_u32(x), enc_u32(pk.unwrap()));
-                },
-                None => {},
-            }
+            assert(prefix_at(b@, q4 as int, enc_pk(w.3)));
         }
     }
     Some((t, q5))
@@ -2944,20 +3381,25 @@ fn parse_op_put(b: &[u8], p: usize) -> (r: Option<(LogOp, usize)>)
         },
         Some(x) => x,
     };
-    let r2 = read_u64(b, q1);
-    let (x, q2) = match r2 {
+    let r2 = parse_key(b, q1);
+    let (k, q2) = match r2 {
         None => {
             proof {
                 assert forall|w: LogOpV|
                     op_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_op(w)) implies false by {
                     lemma_op_split(b@, p as int, w);
+                    match w {
+                        LogOpV::Put(_, k2, _) => {
+                            assert(prefix_at(b@, q1 as int, enc_lkey(k2)));
+                        },
+                        _ => {},
+                    }
                 }
             }
             return None;
         },
         Some(y) => y,
     };
-    let k = bits_to_i64(x);
     let r3 = parse_row(b, q2);
     let (row, q3) = match r3 {
         None => {
@@ -2966,7 +3408,9 @@ fn parse_op_put(b: &[u8], p: usize) -> (r: Option<(LogOp, usize)>)
                     op_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_op(w)) implies false by {
                     lemma_op_split(b@, p as int, w);
                     match w {
-                        LogOpV::Put(_, _, rw) => {
+                        LogOpV::Put(_, k2, rw) => {
+                            assert(prefix_at(b@, q1 as int, enc_lkey(k2)));
+                            assert(k2 == log_key(k));
                             assert(prefix_at(b@, q2 as int, enc_row(rw)));
                         },
                         _ => {},
@@ -2979,16 +3423,23 @@ fn parse_op_put(b: &[u8], p: usize) -> (r: Option<(LogOp, usize)>)
     };
     proof {
         lemma_prefix_byte(b@, p as int, 3u8);
-        lemma_prefix_cat4(b@, p as int, seq![3u8], enc_u32(t), enc_i64(k), enc_row(row.deep_view()));
+        lemma_prefix_cat4(
+            b@,
+            p as int,
+            seq![3u8],
+            enc_u32(t),
+            enc_lkey(log_key(k)),
+            enc_row(row.deep_view()),
+        );
         assert forall|w: LogOpV|
             op_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_op(w)) implies w
-            == LogOpV::Put(t, k, row.deep_view()) by {
+            == LogOpV::Put(t, log_key(k), row.deep_view()) by {
             lemma_op_split(b@, p as int, w);
             match w {
                 LogOpV::Put(t2, k2, rw) => {
                     lemma_prefix_eq(b@, p + 1, enc_u32(t2), enc_u32(t));
-                    lemma_prefix_eq(b@, p + 5, enc_i64(k2), enc_u64(x));
-                    lemma_i64_bits_inj(k2, k);
+                    assert(prefix_at(b@, q1 as int, enc_lkey(k2)));
+                    assert(k2 == log_key(k));
                     assert(prefix_at(b@, q2 as int, enc_row(rw)));
                 },
                 _ => {},
@@ -3027,32 +3478,36 @@ fn parse_op_del(b: &[u8], p: usize) -> (r: Option<(LogOp, usize)>)
         },
         Some(x) => x,
     };
-    let r2 = read_u64(b, q1);
-    let (x, q2) = match r2 {
+    let r2 = parse_key(b, q1);
+    let (k, q2) = match r2 {
         None => {
             proof {
                 assert forall|w: LogOpV|
                     op_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_op(w)) implies false by {
                     lemma_op_split(b@, p as int, w);
+                    match w {
+                        LogOpV::Del(_, k2) => {
+                            assert(prefix_at(b@, q1 as int, enc_lkey(k2)));
+                        },
+                        _ => {},
+                    }
                 }
             }
             return None;
         },
         Some(y) => y,
     };
-    let k = bits_to_i64(x);
     proof {
         lemma_prefix_byte(b@, p as int, 4u8);
-        lemma_prefix_cat3(b@, p as int, seq![4u8], enc_u32(t), enc_i64(k));
+        lemma_prefix_cat3(b@, p as int, seq![4u8], enc_u32(t), enc_lkey(log_key(k)));
         assert forall|w: LogOpV|
             op_encodable(w) && #[trigger] prefix_at(b@, p as int, enc_op(w)) implies w
-            == LogOpV::Del(t, k) by {
+            == LogOpV::Del(t, log_key(k)) by {
             lemma_op_split(b@, p as int, w);
             match w {
                 LogOpV::Del(t2, k2) => {
                     lemma_prefix_eq(b@, p + 1, enc_u32(t2), enc_u32(t));
-                    lemma_prefix_eq(b@, p + 5, enc_i64(k2), enc_u64(x));
-                    lemma_i64_bits_inj(k2, k);
+                    assert(prefix_at(b@, q1 as int, enc_lkey(k2)));
                 },
                 _ => {},
             }
@@ -3285,12 +3740,12 @@ mod tests {
                         ColDef { name: b"id".to_vec(), ty: ColType::Int, not_null: true },
                         ColDef { name: b"name".to_vec(), ty: ColType::Text, not_null: false },
                     ],
-                    pk: Some(0),
+                    pk: vec![1, 0],
                 }),
-                LogOp::CreateTable(TableDef { id: 8, name: vec![], cols: vec![], pk: None }),
+                LogOp::CreateTable(TableDef { id: 8, name: vec![], cols: vec![], pk: vec![] }),
                 LogOp::Put {
                     table: 7,
-                    key: -5,
+                    key: Key::W(5),
                     row: vec![
                         Value::Int(-5),
                         Value::Text(b"bob".to_vec()),
@@ -3302,8 +3757,9 @@ mod tests {
                         Value::Int(i64::MAX),
                     ],
                 },
-                LogOp::Put { table: 8, key: 0, row: vec![] },
-                LogOp::Del { table: 7, key: i64::MIN },
+                LogOp::Put { table: 8, key: Key::B(b"k".to_vec()), row: vec![] },
+                LogOp::Del { table: 7, key: Key::W(u64::MAX) },
+                LogOp::Del { table: 7, key: Key::B(vec![0; 8]) },
                 LogOp::DropTable { table: 8 },
             ],
         }
@@ -3328,14 +3784,26 @@ mod tests {
         assert_eq!(d.ops.len(), r.ops.len());
         match (&d.ops[0], &d.ops[2]) {
             (LogOp::CreateTable(t), LogOp::Put { table, key, row }) => {
-                assert_eq!((t.id, t.name.as_slice(), t.cols.len(), t.pk), (7, &b"users"[..], 2, Some(0)));
+                assert_eq!(
+                    (t.id, t.name.as_slice(), t.cols.len(), t.pk.as_slice()),
+                    (7, &b"users"[..], 2, &[1u32, 0][..])
+                );
                 assert_eq!(t.cols[1].name, b"name".to_vec());
                 assert_eq!(t.cols[1].ty, ColType::Text);
                 assert!(t.cols[0].not_null && !t.cols[1].not_null);
-                assert_eq!((*table, *key), (7, -5));
+                assert_eq!((*table, key), (7, &Key::W(5)));
                 assert_eq!(row[1], Value::Text(b"bob".to_vec()));
                 assert_eq!(row[6], Value::Int(i64::MIN));
                 assert_eq!(row[4], Value::Bool(true));
+            },
+            _ => panic!("wrong op kinds"),
+        }
+        match (&d.ops[1], &d.ops[3], &d.ops[5]) {
+            (LogOp::CreateTable(t), LogOp::Put { key: k, .. }, LogOp::Del { key: l, .. }) => {
+                assert!(t.pk.is_empty());
+                assert_eq!(k, &Key::B(b"k".to_vec()));
+                // Eight bytes stay a byte string.
+                assert_eq!(l, &Key::B(vec![0; 8]));
             },
             _ => panic!("wrong op kinds"),
         }
@@ -3372,19 +3840,41 @@ mod tests {
     }
 
     #[test]
+    fn keys_keep_their_shape() {
+        let keys = [Key::W(0), Key::W(u64::MAX), Key::B(vec![]), Key::B(vec![0; 8]), Key::B(vec![7; 9])];
+        for key in keys {
+            let b = one_op(LogOp::Del { table: 2, key: key.clone() });
+            // epoch(8) count(8) op-tag(1) table(4) key-tag(1) ...
+            assert_eq!(b.len(), 16 + 1 + 4 + 1 + if let Key::B(v) = &key { 8 + v.len() } else { 8 });
+            match &decode_record(&b).expect("valid encoding decodes").ops[0] {
+                LogOp::Del { table: 2, key: k } => assert_eq!(k, &key),
+                _ => panic!("wrong op kind"),
+            }
+        }
+    }
+
+    #[test]
     fn rejects_bad_tags_and_flags() {
         // epoch(8) count(8) op-tag(1) ...
-        let mut b = one_op(LogOp::Del { table: 1, key: 2 });
+        let mut b = one_op(LogOp::Del { table: 1, key: Key::W(2) });
         assert!(decode_record(&b).is_some());
         for tag in [0u8, 5, 255] {
             b[16] = tag;
             assert!(decode_record(&b).is_none(), "op tag {tag} accepted");
         }
 
-        // Put: op-tag(1) table(4) key(8) row-len(8) value-tag(1) payload
-        let base = one_op(LogOp::Put { table: 1, key: 2, row: vec![Value::Bool(true)] });
+        // Put: op-tag(1) table(4) key-tag(1) key(8) row-len(8) value-tag(1)
+        // payload
+        let base = one_op(LogOp::Put { table: 1, key: Key::W(2), row: vec![Value::Bool(true)] });
         assert!(decode_record(&base).is_some());
-        let vt = 16 + 1 + 4 + 8 + 8;
+        let kt = 16 + 1 + 4;
+        assert_eq!(base[kt], 0);
+        for tag in [2u8, 255] {
+            let mut b = base.clone();
+            b[kt] = tag;
+            assert!(decode_record(&b).is_none(), "key tag {tag} accepted");
+        }
+        let vt = kt + 1 + 8 + 8;
         assert_eq!(base[vt], 3);
         for tag in [4u8, 200] {
             let mut b = base.clone();
@@ -3396,21 +3886,21 @@ mod tests {
         assert!(decode_record(&b).is_none());
 
         // CreateTable: op-tag(1) id(4) name-len(8) name(1) ncols(8)
-        //   col: name-len(8) name(1) coltype(1) not-null(1)   then pk tag
+        //   col: name-len(8) name(1) coltype(1) not-null(1)   then pk-len(8)
         let base = one_op(LogOp::CreateTable(TableDef {
             id: 3,
             name: b"t".to_vec(),
             cols: vec![ColDef { name: b"c".to_vec(), ty: ColType::Int, not_null: true }],
-            pk: None,
+            pk: vec![],
         }));
         assert!(decode_record(&base).is_some());
         let col = 16 + 1 + 4 + 8 + 1 + 8;
         let ty = col + 8 + 1;
         let nn = ty + 1;
         let pk = nn + 1;
-        assert_eq!((base[ty], base[nn], base[pk]), (0, 1, 0));
-        assert_eq!(pk + 1, base.len());
-        for (at, v) in [(ty, 2u8), (nn, 2), (pk, 2), (pk, 1)] {
+        assert_eq!((base[ty], base[nn], &base[pk..]), (0, 1, &[0u8; 8][..]));
+        // A pk count with no columns after it, or a huge one.
+        for (at, v) in [(ty, 2u8), (nn, 2), (pk, 1), (pk + 7, 1)] {
             let mut b = base.clone();
             b[at] = v;
             assert!(decode_record(&b).is_none(), "byte {at} = {v} accepted");

@@ -1,13 +1,14 @@
 //! The tables a log gives: what the logged operations mean.
 //!
 //! The state is a map from table id to the table's column types, its key
-//! column and its rows (`DbV`). One logged operation changes it
+//! definition and its rows (`DbV`). One logged operation changes it
 //! (`apply_op`): `CreateTable` adds an empty table under an id that is not
 //! in use, `DropTable` removes a table, and `Put` and `Del` apply a batch
-//! of one write (`apply_ops`) to a table that exists. An upsert applies
-//! only if its row fits the table's columns and holds its key in the key
-//! column. An operation that does not apply makes the state `None`, and it
-//! stays `None`. `apply_log` applies operations in order, and `replay`
+//! of one write (`apply_ops`) on the bytes of its key (`key_bytes`) to a
+//! table that exists. An upsert applies only if its row fits the table's
+//! columns and, if the table has a primary key, the row's key
+//! (`row_key`) is the write's key. An operation that does not apply makes
+//! the state `None`, and it stays `None`. `apply_log` applies operations in order, and `replay`
 //! applies records, epoch by epoch.
 // Used only by specs, which rustc builds erase.
 #[cfg(verus_keep_ghost)]
@@ -17,8 +18,9 @@ use vstd::prelude::*;
 
 verus! {
 
-/// One table: its column types, its key column and its rows.
-pub type TableV = (Seq<ColType>, Option<usize>, Seq<Entry>);
+/// One table: its column types, its key definition (`None`: keyed by a
+/// hidden rowid) and its rows.
+pub type TableV = (Seq<ColType>, Option<KeyDefV>, Seq<Entry>);
 
 /// The tables, by id.
 pub type DbV = Map<u32, TableV>;
@@ -28,20 +30,12 @@ pub open spec fn def_schema(d: TableDefV) -> Seq<ColType> {
     d.2.map_values(|c: ColDefV| c.1)
 }
 
-/// The key column of a table definition.
-pub open spec fn def_pk(d: TableDefV) -> Option<usize> {
-    match d.3 {
-        Some(k) => Some(k as usize),
-        None => None,
-    }
-}
-
 /// The write `op` may apply to table `t`: an upsert row fits the columns
-/// and, if the table has a key column, holds the key there.
+/// and, if the table has a key definition, its key is the write's key.
 pub open spec fn write_ok(t: TableV, op: OpV) -> bool {
     match op.1 {
         Some(r) => row_fits(r, t.0) && match t.1 {
-            Some(k) => k < r.len() && r[k as int] == Val::Int(op.0),
+            Some(d) => row_key(d, r) == Some(op.0),
             None => true,
         },
         None => true,
@@ -57,6 +51,13 @@ pub open spec fn apply_write(db: DbV, id: u32, op: OpV) -> Option<DbV> {
     }
 }
 
+/// A logged write applies on the bytes of its key.
+pub proof fn lemma_apply_write_op(db: DbV, t: u32, w: WriteV)
+    ensures
+        apply_op(db, write_op(t, w)) == apply_write(db, t, write_bytes(w)),
+{
+}
+
 /// The tables after the logged operation `op`, or `None` if it does not
 /// apply.
 pub open spec fn apply_op(db: DbV, op: LogOpV) -> Option<DbV> {
@@ -64,15 +65,15 @@ pub open spec fn apply_op(db: DbV, op: LogOpV) -> Option<DbV> {
         LogOpV::CreateTable(d) => if db.contains_key(d.0) {
             None
         } else {
-            Some(db.insert(d.0, (def_schema(d), def_pk(d), Seq::empty())))
+            Some(db.insert(d.0, (def_schema(d), table_key(d), Seq::empty())))
         },
         LogOpV::DropTable(id) => if db.contains_key(id) {
             Some(db.remove(id))
         } else {
             None
         },
-        LogOpV::Put(id, k, r) => apply_write(db, id, (k, Some(r))),
-        LogOpV::Del(id, k) => apply_write(db, id, (k, None)),
+        LogOpV::Put(id, k, r) => apply_write(db, id, (key_bytes(k), Some(r))),
+        LogOpV::Del(id, k) => apply_write(db, id, (key_bytes(k), None)),
     }
 }
 

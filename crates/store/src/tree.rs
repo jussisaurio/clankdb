@@ -25,6 +25,8 @@ use vstd::prelude::*;
 
 verus! {
 
+broadcast use {group_bytes_lt, lemma_lt_succ};
+
 /// A touched leaf with fewer rows than this is merged with a neighbour.
 const LEAF_MIN: usize = 128;
 
@@ -50,7 +52,7 @@ enum Node<R> {
 #[allow(dead_code)]
 struct Inner<R> {
     /// `mins[i]` is the smallest key of `kids[i]`.
-    mins: Vec<i64>,
+    mins: Keys,
     kids: Vec<Node<R>>,
     /// Ghost: the rows of this subtree (the concatenation of the children).
     ents: Ghost<Seq<Entry>>,
@@ -81,11 +83,11 @@ spec fn node_height<R>(n: Node<R>) -> nat {
     }
 }
 
-spec fn node_first<R>(n: Node<R>) -> i64 {
+spec fn node_first<R>(n: Node<R>) -> Seq<u8> {
     node_ents(n)[0].0
 }
 
-spec fn node_last<R>(n: Node<R>) -> i64 {
+spec fn node_last<R>(n: Node<R>) -> Seq<u8> {
     node_ents(n).last().0
 }
 
@@ -104,7 +106,7 @@ spec fn kids_ok<R>(s: Seq<Node<R>>, sch: Seq<ColType>, h: nat) -> bool {
     &&& forall|i: int| 0 <= i < s.len() ==> node_good(#[trigger] s[i], sch, h)
     &&& forall|i: int|
         #![trigger node_last(s[i])]
-        0 <= i < s.len() - 1 ==> node_last(s[i]) < node_first(s[i + 1])
+        0 <= i < s.len() - 1 ==> bytes_lt(node_last(s[i]), node_first(s[i + 1]))
 }
 
 spec fn node_fn<R>() -> spec_fn(Node<R>) -> Seq<Entry> {
@@ -123,13 +125,31 @@ impl<R> Inner<R> {
         &&& self.ht@ >= 1
         &&& kids_ok(self.kids@, self.sch@, (self.ht@ - 1) as nat)
         &&& forall|i: int|
-            0 <= i < self.kids@.len() ==> #[trigger] self.mins@[i] == node_first(self.kids@[i])
+            0 <= i < self.kids@.len() ==> (#[trigger] self.mins@[i])@ == node_first(self.kids@[i])
         &&& self.ents@ == nodes_cat(self.kids@)
     }
 
     #[verifier::type_invariant]
     spec fn type_inv(&self) -> bool {
         self.inv()
+    }
+
+    /// The separators are strictly increasing.
+    proof fn lemma_mins(&self)
+        requires
+            self.inv(),
+        ensures
+            keys_strict_in(self.mins@, 0, self.mins@.len() as int),
+    {
+        let kids = self.kids@;
+        let hk = (self.ht@ - 1) as nat;
+        assert forall|i: int, j: int| 0 <= i < j < self.mins@.len() implies bytes_lt(
+            (#[trigger] self.mins@[i])@,
+            (#[trigger] self.mins@[j])@,
+        ) by {
+            lemma_kids_order(kids, self.sch@, hk, i, j);
+            lemma_node(kids[i], self.sch@, hk);
+        }
     }
 }
 
@@ -140,10 +160,14 @@ proof fn lemma_node<R>(n: Node<R>, sch: Seq<ColType>, h: nat)
     requires
         node_good(n, sch, h),
     ensures
-        node_first(n) <= node_last(n),
-        keys_in(node_ents(n), node_first(n) as int, node_last(n) + 1),
+        !bytes_lt(node_last(n), node_first(n)),
+        keys_in(node_ents(n), node_first(n), Some(node_last(n).push(0))),
 {
-    lemma_sorted_keys_in(node_ents(n));
+    let e = node_ents(n);
+    lemma_sorted_keys_in(e);
+    if e.len() > 1 {
+        assert(bytes_lt(e[0].0, e[e.len() - 1].0));
+    }
 }
 
 proof fn lemma_kids_sub<R>(s: Seq<Node<R>>, sch: Seq<ColType>, h: nat, a: int, b: int)
@@ -159,10 +183,10 @@ proof fn lemma_kids_sub<R>(s: Seq<Node<R>>, sch: Seq<ColType>, h: nat, a: int, b
     }
     assert forall|i: int|
         #![trigger node_last(t[i])]
-        0 <= i < t.len() - 1 implies node_last(t[i]) < node_first(t[i + 1]) by {
+        0 <= i < t.len() - 1 implies bytes_lt(node_last(t[i]), node_first(t[i + 1])) by {
         assert(t[i] == s[a + i]);
         assert(t[i + 1] == s[a + i + 1]);
-        assert(node_last(s[a + i]) < node_first(s[a + i + 1]));
+        assert(bytes_lt(node_last(s[a + i]), node_first(s[a + i + 1])));
     }
 }
 
@@ -177,7 +201,11 @@ proof fn lemma_kids<R>(s: Seq<Node<R>>, sch: Seq<ColType>, h: nat)
         s.len() > 0 ==> nodes_cat(s).len() > 0,
         s.len() > 0 ==> nodes_cat(s)[0].0 == node_first(s[0]),
         s.len() > 0 ==> nodes_cat(s).last().0 == node_last(s.last()),
-        s.len() > 0 ==> keys_in(nodes_cat(s), node_first(s[0]) as int, node_last(s.last()) + 1),
+        s.len() > 0 ==> keys_in(
+            nodes_cat(s),
+            node_first(s[0]),
+            Some(node_last(s.last()).push(0)),
+        ),
     decreases s.len(),
 {
     if s.len() > 0 {
@@ -194,39 +222,27 @@ proof fn lemma_kids<R>(s: Seq<Node<R>>, sch: Seq<ColType>, h: nat)
         if p.len() > 0 {
             assert(p.last() == s[s.len() - 2]);
             assert(p[0] == s[0]);
-            assert(node_last(s[s.len() - 2]) < node_first(s[s.len() - 2 + 1]));
-            lemma_keys_in_weaken(
-                a,
-                node_first(p[0]) as int,
-                node_last(p.last()) + 1,
-                kmin(),
-                node_first(x) as int,
-            );
-            lemma_keys_in_weaken(
-                b,
-                node_first(x) as int,
-                node_last(x) + 1,
-                node_first(x) as int,
-                kmax(),
-            );
-            lemma_sorted_add(a, b, node_first(x) as int);
-            lemma_fit_add(a, b, sch);
+            assert(bytes_lt(node_last(s[s.len() - 2]), node_first(s[s.len() - 2 + 1])));
+            let lo = node_first(s[0]);
+            let hi = Some(node_last(x).push(0));
+            assert(a[0].0 == node_first(s[0]));
             lemma_node(s[0], sch, h);
+            lemma_kids_order(s, sch, h, 0, s.len() - 1);
+            assert(bytes_lt(node_first(s[0]), node_first(x)));
+            assert(bytes_lt(node_last(p.last()), node_last(x)));
             lemma_keys_in_weaken(
                 a,
-                node_first(p[0]) as int,
-                node_last(p.last()) + 1,
-                node_first(s[0]) as int,
-                node_last(x) + 1,
+                node_first(p[0]),
+                Some(node_last(p.last()).push(0)),
+                kmin(),
+                Some(node_first(x)),
             );
-            lemma_keys_in_weaken(
-                b,
-                node_first(x) as int,
-                node_last(x) + 1,
-                node_first(s[0]) as int,
-                node_last(x) + 1,
-            );
-            lemma_keys_in_add(a, b, node_first(s[0]) as int, node_last(x) + 1);
+            lemma_keys_in_weaken(b, node_first(x), hi, node_first(x), kmax());
+            lemma_sorted_add(a, b, node_first(x));
+            lemma_fit_add(a, b, sch);
+            lemma_keys_in_weaken(a, node_first(p[0]), Some(node_last(p.last()).push(0)), lo, hi);
+            lemma_keys_in_weaken(b, node_first(x), hi, lo, hi);
+            lemma_keys_in_add(a, b, lo, hi);
             assert((a + b)[0] == a[0]);
             assert((a + b).last() == b.last());
         } else {
@@ -243,10 +259,10 @@ proof fn lemma_kids_order<R>(s: Seq<Node<R>>, sch: Seq<ColType>, h: nat, i: int,
         kids_ok(s, sch, h),
         0 <= i < j < s.len(),
     ensures
-        node_last(s[i]) < node_first(s[j]),
+        bytes_lt(node_last(s[i]), node_first(s[j])),
     decreases j - i,
 {
-    assert(node_last(s[j - 1]) < node_first(s[j - 1 + 1]));
+    assert(bytes_lt(node_last(s[j - 1]), node_first(s[j - 1 + 1])));
     if i < j - 1 {
         lemma_kids_order(s, sch, h, i, j - 1);
         lemma_node(s[j - 1], sch, h);
@@ -258,7 +274,7 @@ proof fn lemma_kids_append<R>(a: Seq<Node<R>>, b: Seq<Node<R>>, sch: Seq<ColType
     requires
         kids_ok(a, sch, h),
         kids_ok(b, sch, h),
-        a.len() > 0 && b.len() > 0 ==> node_last(a.last()) < node_first(b[0]),
+        a.len() > 0 && b.len() > 0 ==> bytes_lt(node_last(a.last()), node_first(b[0])),
     ensures
         kids_ok(a + b, sch, h),
         nodes_cat(a + b) == nodes_cat(a) + nodes_cat(b),
@@ -273,18 +289,18 @@ proof fn lemma_kids_append<R>(a: Seq<Node<R>>, b: Seq<Node<R>>, sch: Seq<ColType
     }
     assert forall|i: int|
         #![trigger node_last(s[i])]
-        0 <= i < s.len() - 1 implies node_last(s[i]) < node_first(s[i + 1]) by {
+        0 <= i < s.len() - 1 implies bytes_lt(node_last(s[i]), node_first(s[i + 1])) by {
         if i < a.len() - 1 {
             assert(s[i] == a[i]);
             assert(s[i + 1] == a[i + 1]);
-            assert(node_last(a[i]) < node_first(a[i + 1]));
+            assert(bytes_lt(node_last(a[i]), node_first(a[i + 1])));
         } else if i == a.len() - 1 {
             assert(s[i] == a.last());
             assert(s[i + 1] == b[0]);
         } else {
             assert(s[i] == b[i - a.len()]);
             assert(s[i + 1] == b[i - a.len() + 1]);
-            assert(node_last(b[i - a.len()]) < node_first(b[i - a.len() + 1]));
+            assert(bytes_lt(node_last(b[i - a.len()]), node_first(b[i - a.len() + 1])));
         }
     }
     lemma_cat_add(a, b, node_fn::<R>());
@@ -297,14 +313,14 @@ proof fn lemma_kids_range_in<R>(
     h: nat,
     a: int,
     b: int,
-    lo: int,
-    hi: int,
+    lo: Seq<u8>,
+    hi: Option<Seq<u8>>,
 )
     requires
         kids_ok(s, sch, h),
         0 <= a <= b <= s.len(),
-        a < b ==> lo <= node_first(s[a]),
-        a < b ==> node_last(s[b - 1]) < hi,
+        a < b ==> !bytes_lt(node_first(s[a]), lo),
+        a < b ==> below(node_last(s[b - 1]), hi),
     ensures
         keys_in(nodes_cat(s.subrange(a, b)), lo, hi),
 {
@@ -314,7 +330,13 @@ proof fn lemma_kids_range_in<R>(
     if a < b {
         assert(t[0] == s[a]);
         assert(t.last() == s[b - 1]);
-        lemma_keys_in_weaken(nodes_cat(t), node_first(t[0]) as int, node_last(t.last()) + 1, lo, hi);
+        lemma_keys_in_weaken(
+            nodes_cat(t),
+            node_first(t[0]),
+            Some(node_last(t.last()).push(0)),
+            lo,
+            hi,
+        );
     }
 }
 
@@ -338,8 +360,8 @@ proof fn lemma_kids_around<R>(s: Seq<Node<R>>, sch: Seq<ColType>, h: nat, c: int
         nodes_cat(s) == nodes_cat(s.subrange(0, c)) + node_ents(s[c]) + nodes_cat(
             s.subrange(c + 1, s.len() as int),
         ),
-        keys_in(nodes_cat(s.subrange(0, c)), kmin(), node_first(s[c]) as int),
-        keys_in(nodes_cat(s.subrange(c + 1, s.len() as int)), node_last(s[c]) + 1, kmax()),
+        keys_in(nodes_cat(s.subrange(0, c)), kmin(), Some(node_first(s[c]))),
+        keys_in(nodes_cat(s.subrange(c + 1, s.len() as int)), node_last(s[c]).push(0), kmax()),
 {
     lemma_cat_split3(s, c, c + 1, node_fn::<R>());
     assert(s.subrange(c, c + 1) =~= seq![s[c]]);
@@ -347,12 +369,12 @@ proof fn lemma_kids_around<R>(s: Seq<Node<R>>, sch: Seq<ColType>, h: nat, c: int
     if c > 0 {
         lemma_kids_order(s, sch, h, c - 1, c);
     }
-    lemma_kids_range_in(s, sch, h, 0, c, kmin(), node_first(s[c]) as int);
+    lemma_kids_range_in(s, sch, h, 0, c, kmin(), Some(node_first(s[c])));
     if c + 1 < s.len() {
         lemma_kids_order(s, sch, h, c, c + 1);
         lemma_node(s[s.len() - 1], sch, h);
     }
-    lemma_kids_range_in(s, sch, h, c + 1, s.len() as int, node_last(s[c]) + 1, kmax());
+    lemma_kids_range_in(s, sch, h, c + 1, s.len() as int, node_last(s[c]).push(0), kmax());
 }
 
 // ---------------------------------------------------------------------------
@@ -369,11 +391,11 @@ fn clone_node<R>(n: &Node<R>) -> (r: Node<R>)
 }
 
 /// O(1): the smallest key of a subtree.
-fn first_key<R>(n: &Node<R>, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<nat>) -> (k: i64)
+fn first_key<R>(n: &Node<R>, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<nat>) -> (k: Key)
     requires
         node_good(*n, sch, h),
     ensures
-        k == node_first(*n),
+        k@ == node_first(*n),
 {
     match n {
         Node::Leaf(l) => l.first(),
@@ -382,17 +404,17 @@ fn first_key<R>(n: &Node<R>, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<na
                 use_type_invariant(&**x);
                 lemma_kids(x.kids@, x.sch@, (x.ht@ - 1) as nat);
             }
-            x.mins[0]
+            x.mins.get(0)
         },
     }
 }
 
 /// O(height): the largest key of a subtree.
-fn last_key<R>(n: &Node<R>, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<nat>) -> (k: i64)
+fn last_key<R>(n: &Node<R>, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<nat>) -> (k: Key)
     requires
         node_good(*n, sch, h),
     ensures
-        k == node_last(*n),
+        k@ == node_last(*n),
     decreases h,
 {
     match n {
@@ -422,14 +444,14 @@ fn is_small<R>(n: &Node<R>) -> bool {
 fn node_get<R, P: Pages<Page = R>>(
     pages: &P,
     n: &Node<R>,
-    key: i64,
+    key: &Key,
     Ghost(sch): Ghost<Seq<ColType>>,
     Ghost(h): Ghost<nat>,
 ) -> (r: Result<Option<Vec<Value>>, StorageError>)
     requires
         node_good(*n, sch, h),
     ensures
-        r matches Ok(v) ==> opt_row_view(v) == lookup(node_ents(*n), key),
+        r matches Ok(v) ==> opt_row_view(v) == lookup(node_ents(*n), key@),
     decreases h,
 {
     match n {
@@ -440,12 +462,14 @@ fn node_get<R, P: Pages<Page = R>>(
                 l.lemma_wf();
             }
             let ghost e = l.entries();
-            assert forall|i: int, j: int| 0 <= i < j < ks@.len() implies #[trigger] ks@[i]
-                < #[trigger] ks@[j] by {
-                assert(e[i].0 < e[j].0);
+            assert forall|i: int, j: int| 0 <= i < j < ks@.len() implies bytes_lt(
+                (#[trigger] ks@[i])@,
+                (#[trigger] ks@[j])@,
+            ) by {
+                assert(bytes_lt(e[i].0, e[j].0));
             }
-            let i = lower_bound(ks, 0, ks.len(), key);
-            if i < ks.len() && ks[i] == key {
+            let i = ks.lower_bound(0, ks.len(), key);
+            if i < ks.len() && ks.same_at(i, key) {
                 proof {
                     lemma_lookup_sorted(e, i as int);
                 }
@@ -455,13 +479,19 @@ fn node_get<R, P: Pages<Page = R>>(
                 }
             } else {
                 proof {
-                    assert forall|t: int| 0 <= t < e.len() implies (#[trigger] e[t]).0 != key by {
-                        assert(e[t].0 == ks@[t]);
-                        if t > i {
-                            assert(ks@[i as int] < ks@[t]);
+                    assert forall|t: int| 0 <= t < e.len() implies (#[trigger] e[t]).0 != key@ by {
+                        assert(e[t].0 == ks@[t]@);
+                        if t >= i {
+                            assert(!bytes_lt(ks@[t]@, key@));
+                            if t > i {
+                                assert(bytes_lt(ks@[i as int]@, ks@[t]@));
+                            }
+                            assert(!bytes_lt(ks@[i as int]@, key@));
+                            assert(ks@[i as int]@ != key@);
+                            assert(bytes_lt(key@, ks@[i as int]@));
                         }
                     }
-                    lemma_lookup_none(e, key);
+                    lemma_lookup_none(e, key@);
                 }
                 Ok(None)
             }
@@ -472,53 +502,47 @@ fn node_get<R, P: Pages<Page = R>>(
             }
             let ghost kids = x.kids@;
             let ghost hk = (h - 1) as nat;
-            let mins = x.mins.as_slice();
+            let mins = &x.mins;
             proof {
-                assert forall|i: int, j: int| 0 <= i < j < mins@.len() implies #[trigger] mins@[i]
-                    < #[trigger] mins@[j] by {
-                    lemma_kids_order(kids, sch, hk, i, j);
-                    lemma_node(kids[i], sch, hk);
-                }
+                x.lemma_mins();
             }
-            let u = upper_bound(mins, 0, mins.len(), key);
+            let u = mins.upper_bound(0, mins.len(), key);
             if u == 0 {
                 proof {
                     lemma_kids(kids, sch, hk);
-                    assert(mins@[0] > key);
+                    assert(bytes_lt(key@, mins@[0]@));
                     assert forall|t: int| 0 <= t < x.ents@.len() implies (#[trigger] x.ents@[t]).0
-                        != key by {
-                        assert(node_first(kids[0]) <= x.ents@[t].0);
+                        != key@ by {
+                        assert(key_in(x.ents@[t].0, node_first(kids[0]), Some(node_last(kids.last()).push(0))));
                     }
-                    lemma_lookup_none(x.ents@, key);
+                    lemma_lookup_none(x.ents@, key@);
                 }
                 return Ok(None);
             }
             let c = u - 1;
             proof {
                 lemma_kids_around(kids, sch, hk, c as int);
-                assert(x.mins@[c as int] == node_first(kids[c as int]));
-                assert(mins@[c as int] <= key);
+                assert(x.mins@[c as int]@ == node_first(kids[c as int]));
+                assert(!bytes_lt(key@, mins@[c as int]@));
                 lemma_keys_in_weaken(
                     nodes_cat(kids.subrange(0, c as int)),
                     kmin(),
-                    node_first(kids[c as int]) as int,
+                    Some(node_first(kids[c as int])),
                     kmin(),
-                    key as int,
+                    Some(key@),
                 );
                 if c + 1 < kids.len() {
-                    assert(x.mins@[c + 1] == node_first(kids[c + 1]));
+                    assert(x.mins@[c + 1]@ == node_first(kids[c + 1]));
+                    assert(bytes_lt(key@, mins@[c + 1]@));
                     lemma_kids_range_in(
                         kids,
                         sch,
                         hk,
                         c + 1,
                         kids.len() as int,
-                        key + 1,
+                        key@.push(0),
                         kmax(),
                     );
-                    lemma_kids(kids.subrange(c + 1, kids.len() as int), sch, hk);
-                    lemma_node(kids[kids.len() - 1], sch, hk);
-                    assert(mins@[c + 1] > key);
                 } else {
                     assert(kids.subrange(c + 1, kids.len() as int) =~= Seq::<Node<R>>::empty());
                     lemma_cat_empty(node_fn::<R>());
@@ -527,7 +551,7 @@ fn node_get<R, P: Pages<Page = R>>(
                     nodes_cat(kids.subrange(0, c as int)),
                     node_ents(kids[c as int]),
                     nodes_cat(kids.subrange(c + 1, kids.len() as int)),
-                    key,
+                    key@,
                 );
             }
             node_get(pages, &x.kids[c], key, Ghost(sch), Ghost(hk))
@@ -535,19 +559,157 @@ fn node_get<R, P: Pages<Page = R>>(
     }
 }
 
-/// Append to `out` the slices of `n` that hold keys in `[lo, hi]`.
+/// The view of an optional borrowed upper bound.
+spec fn hi_view(hi: Option<&Key>) -> Option<Seq<u8>> {
+    match hi {
+        Some(h) => Some(h@),
+        None => None,
+    }
+}
+
+/// Append to `out` the slices of `n` that hold keys in `[lo, hi)` (`hi`
+/// `None`: no upper bound).
+/// The rows of leaf `l` in `[lo, hi)`: `l.entries()[s..t]`. A side of the
+/// leaf already in range (by the first and last keys `lr` holds) needs no
+/// search, so a scan reads the keys of at most the two leaves at the ends of
+/// its range.
+fn leaf_span<R>(lr: &LeafRef<R>, l: &Leaf, lo: &Key, hi: Option<&Key>) -> (r: (usize, usize))
+    requires
+        l.entries() == lr.entries(),
+    ensures
+        r.0 <= r.1 <= l.entries().len(),
+        entries_in_range(l.entries(), lo@, hi_view(hi)) == l.entries().subrange(
+            r.0 as int,
+            r.1 as int,
+        ),
+{
+    let ks = l.keys();
+    proof {
+        l.lemma_wf();
+    }
+    let ghost e = l.entries();
+    let nk = ks.len();
+    let first_in = !lr.first_less(lo);
+    let last_in = lr.last_below(hi);
+    let s = if first_in {
+        0
+    } else {
+        ks.lower_bound(0, nk, lo)
+    };
+    let t = if last_in {
+        nk
+    } else {
+        match hi {
+            Some(hk) => ks.lower_bound(s, nk, hk),
+            None => nk,
+        }
+    };
+    proof {
+        assert(hi_view(hi) == (match hi {
+            Some(hk) => Some(hk@),
+            None => None::<Seq<u8>>,
+        }));
+        assert forall|i: int| 0 <= i < s implies bytes_lt((#[trigger] e[i]).0, lo@) by {
+            assert(e[i].0 == ks@[i]@);
+        }
+        assert forall|i: int| s <= i < t implies in_range(#[trigger] e[i], lo@, hi_view(hi)) by {
+            assert(e[i].0 == ks@[i]@);
+            if first_in && i > 0 {
+                assert(bytes_lt(e[0].0, e[i].0));
+            }
+            if last_in && i < nk - 1 {
+                assert(bytes_lt(e[i].0, e[nk - 1].0));
+            }
+        }
+        assert forall|i: int| t <= i < e.len() implies !below((#[trigger] e[i]).0, hi_view(hi)) by {
+            assert(e[i].0 == ks@[i]@);
+        }
+        lemma_range_sorted(e, s as int, t as int, lo@, hi_view(hi));
+    }
+    (s, t)
+}
+
+/// The children `c0..c1` of `x` that can hold keys in `[lo, hi)`: `c0` is
+/// the last child starting at or before `lo`, `c1` the first starting at or
+/// after `hi`.
+fn kid_span<R>(x: &Inner<R>, lo: &Key, hi: Option<&Key>) -> (r: (usize, usize))
+    ensures
+        r.0 <= r.1 <= x.kids@.len(),
+        entries_in_range(x.ents@, lo@, hi_view(hi)) == entries_in_range(
+            nodes_cat(x.kids@.subrange(r.0 as int, r.1 as int)),
+            lo@,
+            hi_view(hi),
+        ),
+{
+    proof {
+        use_type_invariant(x);
+        x.lemma_mins();
+    }
+    let ghost kids = x.kids@;
+    let ghost sch = x.sch@;
+    let ghost hk = (x.ht@ - 1) as nat;
+    let mins = &x.mins;
+    let m = mins.len();
+    let u = mins.upper_bound(0, m, lo);
+    let c0 = if u == 0 {
+        0
+    } else {
+        u - 1
+    };
+    let c1 = match hi {
+        Some(hb) => mins.lower_bound(c0, m, hb),
+        None => m,
+    };
+    proof {
+        lemma_cat_split3(kids, c0 as int, c1 as int, node_fn::<R>());
+        lemma_cat_empty(node_fn::<R>());
+        if c0 > 0 {
+            lemma_kids_order(kids, sch, hk, c0 - 1, c0 as int);
+            assert(x.mins@[c0 as int]@ == node_first(kids[c0 as int]));
+            assert(!bytes_lt(lo@, mins@[c0 as int]@));
+        }
+        lemma_kids_range_in(kids, sch, hk, 0, c0 as int, kmin(), Some(lo@));
+        let q = nodes_cat(kids.subrange(c1 as int, m as int));
+        match hi {
+            Some(hb) => {
+                if c1 < m {
+                    assert(x.mins@[c1 as int]@ == node_first(kids[c1 as int]));
+                    assert(!bytes_lt(mins@[c1 as int]@, hb@));
+                }
+                lemma_kids_range_in(kids, sch, hk, c1 as int, m as int, hb@, kmax());
+                assert forall|i: int| 0 <= i < q.len() implies !below(
+                    (#[trigger] q[i]).0,
+                    hi_view(hi),
+                ) by {
+                    assert(key_in(q[i].0, hb@, kmax()));
+                }
+            },
+            None => {
+                assert(kids.subrange(c1 as int, m as int) =~= Seq::<Node<R>>::empty());
+            },
+        }
+        lemma_range_mid(
+            nodes_cat(kids.subrange(0, c0 as int)),
+            nodes_cat(kids.subrange(c0 as int, c1 as int)),
+            q,
+            lo@,
+            hi_view(hi),
+        );
+    }
+    (c0, c1)
+}
+
 fn scan_node<R, P: Pages<Page = R>, A: Allocator>(
     pages: &P,
     n: &Node<R>,
-    lo: i64,
-    hi: i64,
+    lo: &Key,
+    hi: Option<&Key>,
     out: &mut Vec<LeafSlice, A>,
     Ghost(sch): Ghost<Seq<ColType>>,
     Ghost(h): Ghost<nat>,
 ) -> (r: Result<(), StorageError>)
     requires
         node_good(*n, sch, h),
-        lo <= hi,
         forall|i: int| 0 <= i < old(out)@.len() ==> (#[trigger] old(out)@[i]).wf(),
         forall|i: int| 0 <= i < old(out)@.len() ==> (#[trigger] old(out)@[i]).leaf.schema() == sch,
     ensures
@@ -557,8 +719,8 @@ fn scan_node<R, P: Pages<Page = R>, A: Allocator>(
                 0 <= i < final(out)@.len() ==> (#[trigger] final(out)@[i]).leaf.schema() == sch
             &&& slices_entries(final(out)@) == slices_entries(old(out)@) + entries_in_range(
                 node_ents(*n),
-                lo,
-                hi,
+                lo@,
+                hi_view(hi),
             )
         },
     decreases h,
@@ -566,54 +728,8 @@ fn scan_node<R, P: Pages<Page = R>, A: Allocator>(
     match n {
         Node::Leaf(lr) => {
             let l = pages.load(lr)?;
-            let ks = l.keys();
-            proof {
-                l.lemma_wf();
-            }
             let ghost e = l.entries();
-            assert forall|i: int, j: int| 0 <= i < j < ks@.len() implies #[trigger] ks@[i]
-                < #[trigger] ks@[j] by {
-                assert(e[i].0 < e[j].0);
-            }
-            // A side of the leaf already in range (by the first and last
-            // keys the tree holds) needs no search, so a scan reads the keys
-            // of at most the two leaves at the ends of its range.
-            let nk = ks.len();
-            let first_in = lr.first() >= lo;
-            let last_in = lr.last() <= hi;
-            let s = if first_in {
-                0
-            } else {
-                lower_bound(ks, 0, nk, lo)
-            };
-            let t = if last_in {
-                nk
-            } else {
-                upper_bound(ks, s, nk, hi)
-            };
-            proof {
-                assert forall|i: int| s <= i < t implies #[trigger] ks@[i] >= lo && ks@[i] <= hi by {
-                    assert(e[i].0 == ks@[i]);
-                    if first_in && i > 0 {
-                        assert(e[0].0 < e[i].0);
-                    }
-                    if last_in && i < nk - 1 {
-                        assert(e[i].0 < e[nk - 1].0);
-                    }
-                }
-            }
-            proof {
-                assert forall|i: int| 0 <= i < s implies (#[trigger] e[i]).0 < lo by {
-                    assert(e[i].0 == ks@[i]);
-                }
-                assert forall|i: int| s <= i < t implies in_range(#[trigger] e[i], lo, hi) by {
-                    assert(e[i].0 == ks@[i]);
-                }
-                assert forall|i: int| t <= i < e.len() implies (#[trigger] e[i]).0 > hi by {
-                    assert(e[i].0 == ks@[i]);
-                }
-                lemma_range_sorted(e, s as int, t as int, lo, hi);
-            }
+            let (s, t) = leaf_span(lr, &l, lo, hi);
             if s < t {
                 let ghost old_out = out@;
                 if try_push(out, LeafSlice { leaf: l, start: s, end: t }).is_err() {
@@ -634,48 +750,12 @@ fn scan_node<R, P: Pages<Page = R>, A: Allocator>(
             let ghost kids = x.kids@;
             let ghost hk = (h - 1) as nat;
             let ghost old_out = out@;
-            let mins = x.mins.as_slice();
-            let m = mins.len();
+            let ghost m = kids.len();
+            let (c0, c1) = kid_span(x, lo, hi);
             proof {
-                assert forall|i: int, j: int| 0 <= i < j < mins@.len() implies #[trigger] mins@[i]
-                    < #[trigger] mins@[j] by {
-                    lemma_kids_order(kids, sch, hk, i, j);
-                    lemma_node(kids[i], sch, hk);
-                }
-            }
-            let u = upper_bound(mins, 0, m, lo);
-            let c0 = if u == 0 {
-                0
-            } else {
-                u - 1
-            };
-            let c1 = upper_bound(mins, c0, m, hi);
-            proof {
-                lemma_cat_split3(kids, c0 as int, c1 as int, node_fn::<R>());
-                if c0 > 0 {
-                    lemma_kids_order(kids, sch, hk, c0 - 1, c0 as int);
-                    assert(x.mins@[c0 as int] == node_first(kids[c0 as int]));
-                    assert(mins@[c0 as int] <= lo);
-                }
-                if c1 < m {
-                    assert(x.mins@[c1 as int] == node_first(kids[c1 as int]));
-                    assert(mins@[c1 as int] > hi);
-                }
-                lemma_kids_range_in(kids, sch, hk, 0, c0 as int, kmin(), lo as int);
-                if c1 < m {
-                    lemma_node(kids[m - 1], sch, hk);
-                }
-                lemma_kids_range_in(kids, sch, hk, c1 as int, m as int, hi + 1, kmax());
-                lemma_range_mid(
-                    nodes_cat(kids.subrange(0, c0 as int)),
-                    nodes_cat(kids.subrange(c0 as int, c1 as int)),
-                    nodes_cat(kids.subrange(c1 as int, m as int)),
-                    lo,
-                    hi,
-                );
-                assert(kids.subrange(c0 as int, c0 as int) =~= Seq::<Node<R>>::empty());
                 lemma_cat_empty(node_fn::<R>());
-                lemma_range_none(Seq::<Entry>::empty(), lo, hi);
+                assert(kids.subrange(c0 as int, c0 as int) =~= Seq::<Node<R>>::empty());
+                lemma_range_none(Seq::<Entry>::empty(), lo@, hi_view(hi));
                 assert(slices_entries(old_out) + Seq::<Entry>::empty() =~= slices_entries(old_out));
             }
             let mut c = c0;
@@ -686,13 +766,12 @@ fn scan_node<R, P: Pages<Page = R>, A: Allocator>(
                     kids == x.kids@,
                     kids_ok(kids, sch, hk),
                     hk + 1 == h,
-                    lo <= hi,
                     forall|i: int| 0 <= i < out@.len() ==> (#[trigger] out@[i]).wf(),
                     forall|i: int| 0 <= i < out@.len() ==> (#[trigger] out@[i]).leaf.schema() == sch,
                     slices_entries(out@) == slices_entries(old_out) + entries_in_range(
                         nodes_cat(kids.subrange(c0 as int, c as int)),
-                        lo,
-                        hi,
+                        lo@,
+                        hi_view(hi),
                     ),
                 decreases c1 - c,
             {
@@ -706,13 +785,13 @@ fn scan_node<R, P: Pages<Page = R>, A: Allocator>(
                     lemma_range_add(
                         nodes_cat(kids.subrange(c0 as int, c as int)),
                         node_ents(kids[c as int]),
-                        lo,
-                        hi,
+                        lo@,
+                        hi_view(hi),
                     );
                     assert(slices_entries(out@) =~= slices_entries(old_out) + entries_in_range(
                         nodes_cat(kids.subrange(c0 as int, c + 1)),
-                        lo,
-                        hi,
+                        lo@,
+                        hi_view(hi),
                     ));
                 }
                 c += 1;
@@ -729,7 +808,7 @@ fn scan_node<R, P: Pages<Page = R>, A: Allocator>(
 spec fn piece_rest(p: Piece, off: int) -> Seq<Entry> {
     match p {
         Piece::Run(l, s, e) => l.entries().subrange(s + off, e as int),
-        Piece::Put(k, r) => seq![(k, r.deep_view())],
+        Piece::Put(k, r) => seq![(k@, r.deep_view())],
     }
 }
 
@@ -813,7 +892,7 @@ fn flush<'a, R, P: Pages<Page = R>>(
         lemma_kids(out@, sch@, 0);
         lemma_kids_one(node, sch@, 0);
         if out@.len() > 0 {
-            assert(cc[0].0 >= dd.last().0 + 1);
+            assert(key_in(dd[dd.len() - 1].0, kmin(), Some(cc[0].0)));
         }
         lemma_kids_append(out@, seq![node], sch@, 0);
         assert(out@.push(node) =~= out@ + seq![node]);
@@ -900,7 +979,7 @@ fn build_leaves<'a, R, P: Pages<Page = R>>(pages: &P, sch: &[ColType], ps: &[Pie
         let ghost tail = plan_ents(ps@.subrange(i + 1, np as int));
         match &ps[i] {
             Piece::Put(k, r) => {
-                let ghost x = seq![(*k, r.deep_view())];
+                let ghost x = seq![((*k)@, r.deep_view())];
                 cur.push(Piece::Put(*k, *r));
                 cur_n += 1;
                 i += 1;
@@ -1004,9 +1083,11 @@ fn merge_plan<'a>(l: &'a Leaf, ops: &'a [KeyOp], a: usize, b: usize) -> (ps: Vec
     proof {
         l.lemma_wf();
     }
-    assert forall|x: int, y: int| 0 <= x < y < ks@.len() implies #[trigger] ks@[x]
-        < #[trigger] ks@[y] by {
-        assert(le[x].0 < le[y].0);
+    assert forall|x: int, y: int| 0 <= x < y < ks@.len() implies bytes_lt(
+        (#[trigger] ks@[x])@,
+        (#[trigger] ks@[y])@,
+    ) by {
+        assert(bytes_lt(le[x].0, le[y].0));
     }
     let mut ps: Vec<Piece<'a>> = Vec::new();
     let mut i: usize = 0;
@@ -1022,8 +1103,9 @@ fn merge_plan<'a>(l: &'a Leaf, ops: &'a [KeyOp], a: usize, b: usize) -> (ps: Vec
             i <= n,
             n == le.len(),
             ks@.len() == n,
-            forall|t: int| 0 <= t < n ==> #[trigger] ks@[t] == le[t].0,
-            forall|x: int, y: int| 0 <= x < y < ks@.len() ==> #[trigger] ks@[x] < #[trigger] ks@[y],
+            forall|t: int| 0 <= t < n ==> (#[trigger] ks@[t])@ == le[t].0,
+            forall|x: int, y: int|
+                0 <= x < y < ks@.len() ==> bytes_lt((#[trigger] ks@[x])@, (#[trigger] ks@[y])@),
             o == ops_view(ops@),
             ops_sorted(o),
             ops_fit(o, l.schema()),
@@ -1034,8 +1116,8 @@ fn merge_plan<'a>(l: &'a Leaf, ops: &'a [KeyOp], a: usize, b: usize) -> (ps: Vec
                 == total,
         decreases b - j,
     {
-        let k = ops[j].key;
-        let i2 = lower_bound(ks, i, n, k);
+        let k = &ops[j].key;
+        let i2 = ks.lower_bound(i, n, k);
         let ghost base = le.subrange(i as int, n as int);
         let ghost base2 = le.subrange(i2 as int, n as int);
         let ghost oo = o.subrange(j as int, b as int);
@@ -1044,10 +1126,10 @@ fn merge_plan<'a>(l: &'a Leaf, ops: &'a [KeyOp], a: usize, b: usize) -> (ps: Vec
         let ghost run = le.subrange(i as int, i2 as int);
         proof {
             assert(oo[0] == o[j as int]);
-            assert(oo[0].0 == k);
-            assert forall|t: int| 0 <= t < i2 - i implies (#[trigger] base[t]).0 < oo[0].0 by {
+            assert(oo[0].0 == k@);
+            assert forall|t: int| 0 <= t < i2 - i implies bytes_lt((#[trigger] base[t]).0, oo[0].0) by {
                 assert(base[t] == le[i + t]);
-                assert(ks@[i + t] < k);
+                assert(bytes_lt(ks@[i + t]@, k@));
             }
             lemma_apply_run(base, oo, (i2 - i) as int);
             assert(base.subrange(0, (i2 - i) as int) =~= run);
@@ -1066,7 +1148,7 @@ fn merge_plan<'a>(l: &'a Leaf, ops: &'a [KeyOp], a: usize, b: usize) -> (ps: Vec
             assert(plan_ents(ps@) == plan_ents(ps0) + run);
             assert(plan_ents(ps@) + apply_ops(base2, oo) =~= total);
         }
-        let eq = i2 < n && ks[i2] == k;
+        let eq = i2 < n && ks.same_at(i2, k);
         let ghost ps1 = ps@;
         let ghost nb = if eq {
             le.subrange(i2 + 1, n as int)
@@ -1082,7 +1164,9 @@ fn merge_plan<'a>(l: &'a Leaf, ops: &'a [KeyOp], a: usize, b: usize) -> (ps: Vec
             } else {
                 if base2.len() > 0 {
                     assert(base2[0] == le[i2 as int]);
-                    assert(ks@[i2 as int] >= k);
+                    assert(!bytes_lt(ks@[i2 as int]@, k@));
+                    assert(ks@[i2 as int]@ != k@);
+                    assert(bytes_lt(k@, ks@[i2 as int]@));
                 }
                 lemma_apply_step_op(base2, oo);
             }
@@ -1092,7 +1176,7 @@ fn merge_plan<'a>(l: &'a Leaf, ops: &'a [KeyOp], a: usize, b: usize) -> (ps: Vec
             Some(r) => {
                 proof {
                     assert(o[j as int] == ops@[j as int]@);
-                    assert(op_entries(oo[0]) == seq![(k, r.deep_view())]);
+                    assert(op_entries(oo[0]) == seq![(k@, r.deep_view())]);
                 }
                 ps.push(Piece::Put(k, r));
                 proof {
@@ -1155,8 +1239,8 @@ fn make_inner<R>(
         node_good(r, sch, h + 1),
         node_ents(r) == nodes_cat(kids@.subrange(a as int, b as int)),
 {
-    let mut mins: Vec<i64> = Vec::new();
-    let mut ks: Vec<Node<R>> = Vec::new();
+    let mut mins = Keys::with_capacity(b - a);
+    let mut ks: Vec<Node<R>> = Vec::with_capacity(b - a);
     let mut i = a;
     while i < b
         invariant
@@ -1164,11 +1248,11 @@ fn make_inner<R>(
             kids_ok(kids@, sch, h),
             ks@ == kids@.subrange(a as int, i as int),
             mins@.len() == ks@.len(),
-            forall|t: int| 0 <= t < ks@.len() ==> #[trigger] mins@[t] == node_first(ks@[t]),
+            forall|t: int| 0 <= t < ks@.len() ==> (#[trigger] mins@[t])@ == node_first(ks@[t]),
         decreases b - i,
     {
         let k = first_key(&kids[i], Ghost(sch), Ghost(h));
-        mins.push(k);
+        mins = mins.pushed(k);
         ks.push(clone_node(&kids[i]));
         proof {
             assert(ks@ =~= kids@.subrange(a as int, i + 1));
@@ -1281,7 +1365,7 @@ fn combine<R, P: Pages<Page = R>>(
     requires
         node_good(*p, sch@, h),
         node_good(*q, sch@, h),
-        node_last(*p) < node_first(*q),
+        bytes_lt(node_last(*p), node_first(*q)),
     ensures
         r matches Ok(r) ==> kids_ok(r@, sch@, h),
         r matches Ok(r) ==> nodes_cat(r@) == node_ents(*p) + node_ents(*q),
@@ -1293,9 +1377,21 @@ fn combine<R, P: Pages<Page = R>>(
     proof {
         lemma_node(*p, sch@, h);
         lemma_node(*q, sch@, h);
-        lemma_keys_in_weaken(ep, node_first(*p) as int, node_last(*p) + 1, kmin(), node_first(*q) as int);
-        lemma_keys_in_weaken(eq, node_first(*q) as int, node_last(*q) + 1, node_first(*q) as int, kmax());
-        lemma_sorted_add(ep, eq, node_first(*q) as int);
+        lemma_keys_in_weaken(
+            ep,
+            node_first(*p),
+            Some(node_last(*p).push(0)),
+            kmin(),
+            Some(node_first(*q)),
+        );
+        lemma_keys_in_weaken(
+            eq,
+            node_first(*q),
+            Some(node_last(*q).push(0)),
+            node_first(*q),
+            kmax(),
+        );
+        lemma_sorted_add(ep, eq, node_first(*q));
     }
     match p {
         Node::Leaf(rp) => match q {
@@ -1379,7 +1475,7 @@ fn push_combine<R, P: Pages<Page = R>>(
     requires
         kids_ok(old(kids)@, sch@, h),
         node_good(n, sch@, h),
-        old(kids)@.len() > 0 ==> node_last(old(kids)@.last()) < node_first(n),
+        old(kids)@.len() > 0 ==> bytes_lt(node_last(old(kids)@.last()), node_first(n)),
     ensures
         r is Ok ==> kids_ok(final(kids)@, sch@, h),
         r is Ok ==> nodes_cat(final(kids)@) == nodes_cat(old(kids)@) + node_ents(n),
@@ -1415,7 +1511,7 @@ fn push_combine<R, P: Pages<Page = R>>(
             assert((node_ents(p) + node_ents(n))[0] == node_ents(p)[0]);
             if len > 1 {
                 assert(k1.last() == k0[len - 2]);
-                assert(node_last(k0[len - 2]) < node_first(k0[len - 2 + 1]));
+                assert(bytes_lt(node_last(k0[len - 2]), node_first(k0[len - 2 + 1])));
             }
             lemma_kids_append(k1, r0, sch@, h);
         }
@@ -1448,7 +1544,7 @@ fn append_nodes<R, P: Pages<Page = R>>(
     requires
         kids_ok(old(kids)@, sch@, h),
         kids_ok(r@, sch@, h),
-        old(kids)@.len() > 0 && r@.len() > 0 ==> node_last(old(kids)@.last()) < node_first(r@[0]),
+        old(kids)@.len() > 0 && r@.len() > 0 ==> bytes_lt(node_last(old(kids)@.last()), node_first(r@[0])),
     ensures
         res is Ok ==> kids_ok(final(kids)@, sch@, h),
         res is Ok ==> nodes_cat(final(kids)@) == nodes_cat(old(kids)@) + nodes_cat(r@),
@@ -1467,7 +1563,7 @@ fn append_nodes<R, P: Pages<Page = R>>(
             kids_ok(r@, sch@, h),
             kids_ok(kids@, sch@, h),
             nodes_cat(kids@) == nodes_cat(k0) + nodes_cat(r@.subrange(0, i as int)),
-            kids@.len() > 0 && i < r@.len() ==> node_last(kids@.last()) < node_first(r@[i as int]),
+            kids@.len() > 0 && i < r@.len() ==> bytes_lt(node_last(kids@.last()), node_first(r@[i as int])),
         decreases r@.len() - i,
     {
         let ghost kb = kids@;
@@ -1481,7 +1577,7 @@ fn append_nodes<R, P: Pages<Page = R>>(
         proof {
             lemma_cat_prefix_step(r@, i as int, node_fn::<R>());
             if i + 1 < r@.len() {
-                assert(node_last(r@[i as int]) < node_first(r@[i + 1]));
+                assert(bytes_lt(node_last(r@[i as int]), node_first(r@[i + 1])));
             }
             assert(nodes_cat(kids@) =~= nodes_cat(k0) + nodes_cat(r@.subrange(0, i + 1)));
         }
@@ -1493,15 +1589,15 @@ fn append_nodes<R, P: Pages<Page = R>>(
     Ok(())
 }
 
-/// First index in `[j, b)` whose op key is `>= bound`.
-fn ops_lower_bound(ops: &[KeyOp], j: usize, b: usize, bound: i64) -> (r: usize)
+/// First index in `[j, b)` whose op key is not below `bound`.
+fn ops_lower_bound(ops: &[KeyOp], j: usize, b: usize, bound: &Key) -> (r: usize)
     requires
         j <= b <= ops@.len(),
         ops_sorted(ops_view(ops@)),
     ensures
         j <= r <= b,
-        forall|t: int| j <= t < r ==> (#[trigger] ops_view(ops@)[t]).0 < bound,
-        forall|t: int| r <= t < b ==> (#[trigger] ops_view(ops@)[t]).0 >= bound,
+        forall|t: int| j <= t < r ==> bytes_lt((#[trigger] ops_view(ops@)[t]).0, bound@),
+        forall|t: int| r <= t < b ==> !bytes_lt((#[trigger] ops_view(ops@)[t]).0, bound@),
 {
     let ghost o = ops_view(ops@);
     let mut lo = j;
@@ -1511,28 +1607,28 @@ fn ops_lower_bound(ops: &[KeyOp], j: usize, b: usize, bound: i64) -> (r: usize)
             j <= lo <= hi <= b <= ops@.len(),
             o == ops_view(ops@),
             ops_sorted(o),
-            forall|t: int| j <= t < lo ==> (#[trigger] o[t]).0 < bound,
-            forall|t: int| hi <= t < b ==> (#[trigger] o[t]).0 >= bound,
+            forall|t: int| j <= t < lo ==> bytes_lt((#[trigger] o[t]).0, bound@),
+            forall|t: int| hi <= t < b ==> !bytes_lt((#[trigger] o[t]).0, bound@),
         decreases hi - lo,
     {
         let mid = lo + (hi - lo) / 2;
         proof {
             assert(o[mid as int] == ops@[mid as int]@);
         }
-        if ops[mid].key < bound {
+        if key_less(&ops[mid].key, bound) {
             proof {
-                assert forall|t: int| j <= t < mid + 1 implies (#[trigger] o[t]).0 < bound by {
+                assert forall|t: int| j <= t < mid + 1 implies bytes_lt((#[trigger] o[t]).0, bound@) by {
                     if t < mid {
-                        assert(o[t].0 < o[mid as int].0);
+                        assert(bytes_lt(o[t].0, o[mid as int].0));
                     }
                 }
             }
             lo = mid + 1;
         } else {
             proof {
-                assert forall|t: int| mid <= t < b implies (#[trigger] o[t]).0 >= bound by {
+                assert forall|t: int| mid <= t < b implies !bytes_lt((#[trigger] o[t]).0, bound@) by {
                     if t > mid {
-                        assert(o[mid as int].0 < o[t].0);
+                        assert(bytes_lt(o[mid as int].0, o[t].0));
                     }
                 }
             }
@@ -1542,17 +1638,19 @@ fn ops_lower_bound(ops: &[KeyOp], j: usize, b: usize, bound: i64) -> (r: usize)
     lo
 }
 
-spec fn lower_of<R>(kids: Seq<Node<R>>, c: int) -> int {
+/// The lower bound of the keys that belong to child `c`.
+spec fn lower_of<R>(kids: Seq<Node<R>>, c: int) -> Seq<u8> {
     if c == 0 {
         kmin()
     } else {
-        node_first(kids[c]) as int
+        node_first(kids[c])
     }
 }
 
-spec fn upper_of<R>(kids: Seq<Node<R>>, c: int) -> int {
+/// The (exclusive) upper bound of the keys that belong to child `c`.
+spec fn upper_of<R>(kids: Seq<Node<R>>, c: int) -> Option<Seq<u8>> {
     if c + 1 < kids.len() {
-        node_first(kids[c + 1]) as int
+        Some(node_first(kids[c + 1]))
     } else {
         kmax()
     }
@@ -1577,13 +1675,13 @@ proof fn lemma_inner_step<R>(
         0 <= c < kids.len(),
         0 <= a <= j <= j2 <= b <= o.len(),
         prev == apply_ops(nodes_cat(kids.subrange(0, c)), o.subrange(a, j)),
-        keys_in(prev, kmin(), lower_of(kids, c)),
+        keys_in(prev, kmin(), Some(lower_of(kids, c))),
         ops_keys_in(o.subrange(j, b), lower_of(kids, c), kmax()),
-        ops_keys_in(o.subrange(a, j), kmin(), lower_of(kids, c)),
-        forall|t: int| j <= t < j2 ==> (#[trigger] o[t]).0 < upper_of(kids, c),
-        forall|t: int| j2 <= t < b ==> (#[trigger] o[t]).0 >= upper_of(kids, c),
+        ops_keys_in(o.subrange(a, j), kmin(), Some(lower_of(kids, c))),
+        forall|t: int| j <= t < j2 ==> below((#[trigger] o[t]).0, upper_of(kids, c)),
+        forall|t: int| j2 <= t < b ==> !below((#[trigger] o[t]).0, upper_of(kids, c)),
     ensures
-        lower_of(kids, c) <= node_first(kids[c]),
+        !bytes_lt(node_first(kids[c]), lower_of(kids, c)),
         apply_ops(nodes_cat(kids.subrange(0, c + 1)), o.subrange(a, j2)) == prev + apply_ops(
             node_ents(kids[c]),
             o.subrange(j, j2),
@@ -1596,10 +1694,10 @@ proof fn lemma_inner_step<R>(
         c + 1 < kids.len() ==> keys_in(
             prev + apply_ops(node_ents(kids[c]), o.subrange(j, j2)),
             kmin(),
-            lower_of(kids, c + 1),
+            Some(lower_of(kids, c + 1)),
         ),
         c + 1 < kids.len() ==> ops_keys_in(o.subrange(j2, b), lower_of(kids, c + 1), kmax()),
-        c + 1 < kids.len() ==> ops_keys_in(o.subrange(a, j2), kmin(), lower_of(kids, c + 1)),
+        c + 1 < kids.len() ==> ops_keys_in(o.subrange(a, j2), kmin(), Some(lower_of(kids, c + 1))),
 {
     let child = kids[c];
     let ec = node_ents(child);
@@ -1619,11 +1717,11 @@ proof fn lemma_inner_step<R>(
         lemma_cat_empty(node_fn::<R>());
         assert(kids.subrange(0, 0) =~= Seq::<Node<R>>::empty());
     }
-    assert(t <= node_first(child));
-    assert(keys_in(base, kmin(), t));
-    lemma_keys_in_weaken(ec, node_first(child) as int, node_last(child) + 1, t, kmax());
-    lemma_keys_in_weaken(ec, node_first(child) as int, node_last(child) + 1, t, u);
-    assert forall|i: int| 0 <= i < oc.len() implies t <= (#[trigger] oc[i]).0 < u by {
+    assert(!bytes_lt(node_first(child), t));
+    assert(keys_in(base, kmin(), Some(t)));
+    lemma_keys_in_weaken(ec, node_first(child), Some(node_last(child).push(0)), t, kmax());
+    lemma_keys_in_weaken(ec, node_first(child), Some(node_last(child).push(0)), t, u);
+    assert forall|i: int| 0 <= i < oc.len() implies key_in((#[trigger] oc[i]).0, t, u) by {
         assert(oc[i] == o[j + i]);
         assert(o.subrange(j, b)[i] == o[j + i]);
     }
@@ -1633,21 +1731,30 @@ proof fn lemma_inner_step<R>(
     assert(pa + oc =~= o.subrange(a, j2));
     lemma_apply_keys_in(ec, oc, t, u);
     if c + 1 < kids.len() {
-        assert(lower_of(kids, c + 1) == u);
-        lemma_keys_in_weaken(prev, kmin(), t, kmin(), u);
+        let u2 = node_first(kids[c + 1]);
+        assert(lower_of(kids, c + 1) == u2);
+        assert(u == Some(u2));
+        assert(bytes_lt(node_first(child), u2));
+        assert(bytes_lt(t, u2));
+        lemma_keys_in_weaken(prev, kmin(), Some(t), kmin(), u);
         lemma_keys_in_weaken(res, t, u, kmin(), u);
         lemma_keys_in_add(prev, res, kmin(), u);
-        assert forall|i: int| 0 <= i < o.subrange(j2, b).len() implies u <= (#[trigger] o.subrange(
-            j2,
-            b,
-        )[i]).0 < kmax() by {
+        assert forall|i: int| 0 <= i < o.subrange(j2, b).len() implies key_in(
+            (#[trigger] o.subrange(j2, b)[i]).0,
+            u2,
+            kmax(),
+        ) by {
             assert(o.subrange(j2, b)[i] == o[j2 + i]);
         }
-        assert forall|i: int| 0 <= i < o.subrange(a, j2).len() implies kmin() <= (
-        #[trigger] o.subrange(a, j2)[i]).0 < u by {
+        assert forall|i: int| 0 <= i < o.subrange(a, j2).len() implies key_in(
+            (#[trigger] o.subrange(a, j2)[i]).0,
+            kmin(),
+            u,
+        ) by {
             assert(o.subrange(a, j2)[i] == o[a + i]);
             if a + i < j {
                 assert(pa[i] == o[a + i]);
+                assert(bytes_lt(pa[i].0, t));
             } else {
                 assert(oc[a + i - j] == o[a + i]);
             }
@@ -1705,8 +1812,11 @@ fn apply_node<R, P: Pages<Page = R>>(
                 lemma_cat_empty(node_fn::<R>());
                 assert(kids.subrange(0, 0) =~= Seq::<Node<R>>::empty());
                 assert(o.subrange(a as int, a as int) =~= Seq::<OpV>::empty());
-                assert forall|t: int| 0 <= t < o.subrange(a as int, b as int).len() implies kmin()
-                    <= (#[trigger] o.subrange(a as int, b as int)[t]).0 < kmax() by {
+                assert forall|t: int| 0 <= t < o.subrange(a as int, b as int).len() implies key_in(
+                    (#[trigger] o.subrange(a as int, b as int)[t]).0,
+                    kmin(),
+                    kmax(),
+                ) by {
                     assert(o.subrange(a as int, b as int)[t] == o[a + t]);
                 }
             }
@@ -1717,7 +1827,7 @@ fn apply_node<R, P: Pages<Page = R>>(
                     kids_ok(kids, sch@, hk),
                     hk + 1 == h,
                     x.mins@.len() == m,
-                    forall|i: int| 0 <= i < m ==> #[trigger] x.mins@[i] == node_first(kids[i]),
+                    forall|i: int| 0 <= i < m ==> (#[trigger] x.mins@[i])@ == node_first(kids[i]),
                     nodes_cat(kids) == node_ents(*n),
                     o == ops_view(ops@),
                     ops_sorted(o),
@@ -1729,7 +1839,7 @@ fn apply_node<R, P: Pages<Page = R>>(
                         nodes_cat(kids.subrange(0, c as int)),
                         o.subrange(a as int, j as int),
                     ),
-                    c < m ==> keys_in(nodes_cat(out@), kmin(), lower_of(kids, c as int)),
+                    c < m ==> keys_in(nodes_cat(out@), kmin(), Some(lower_of(kids, c as int))),
                     c < m ==> ops_keys_in(
                         o.subrange(j as int, b as int),
                         lower_of(kids, c as int),
@@ -1738,13 +1848,13 @@ fn apply_node<R, P: Pages<Page = R>>(
                     c < m ==> ops_keys_in(
                         o.subrange(a as int, j as int),
                         kmin(),
-                        lower_of(kids, c as int),
+                        Some(lower_of(kids, c as int)),
                     ),
                     c == m ==> j == b,
                 decreases m - c,
             {
                 let j2 = if c + 1 < m {
-                    ops_lower_bound(ops, j, b, x.mins[c + 1])
+                    ops_lower_bound(ops, j, b, &x.mins.get(c + 1))
                 } else {
                     b
                 };
@@ -1756,7 +1866,7 @@ fn apply_node<R, P: Pages<Page = R>>(
                 );
                 proof {
                     if c + 1 < m {
-                        assert(x.mins@[c + 1] == node_first(kids[c + 1]));
+                        assert(x.mins@[c + 1]@ == node_first(kids[c + 1]));
                     }
                     lemma_inner_step(
                         kids,
@@ -1773,7 +1883,7 @@ fn apply_node<R, P: Pages<Page = R>>(
                     assert(node_good(kids[c as int], sch@, hk));
                     lemma_kids(out0, sch@, hk);
                     if out0.len() > 0 {
-                        assert(prev[prev.len() - 1].0 < lower_of(kids, c as int));
+                        assert(bytes_lt(prev[prev.len() - 1].0, lower_of(kids, c as int)));
                     }
                 }
                 if j2 == j {
@@ -1792,7 +1902,10 @@ fn apply_node<R, P: Pages<Page = R>>(
                     proof {
                         lemma_kids(r@, sch@, hk);
                         if r@.len() > 0 {
-                            assert(res[0].0 >= lower_of(kids, c as int));
+                            assert(key_in(res[0].0, lower_of(kids, c as int), upper_of(kids, c as int)));
+                            if out0.len() > 0 {
+                                assert(bytes_lt(prev[prev.len() - 1].0, res[0].0));
+                            }
                         }
                     }
                     match append_nodes(pages, &mut out, sch, &r, Ghost(hk)) {
@@ -1973,7 +2086,7 @@ impl<P: Pages> Storage for Tree<P> {
     }
 
     /// Point lookup.
-    fn get(&self, key: i64) -> (r: Result<Option<Vec<Value>>, StorageError>) {
+    fn get(&self, key: &Key) -> (r: Result<Option<Vec<Value>>, StorageError>) {
         proof {
             use_type_invariant(self);
         }
@@ -1984,7 +2097,7 @@ impl<P: Pages> Storage for Tree<P> {
     }
 
     /// Largest key, if any.
-    fn max_key(&self) -> (r: Result<Option<i64>, StorageError>)
+    fn max_key(&self) -> (r: Result<Option<Key>, StorageError>)
         ensures
             r is Ok,
     {
@@ -2015,7 +2128,7 @@ impl<P: Pages> Storage for Tree<P> {
         }
         match &self.root {
             None => {
-                let no_keys: Vec<i64> = Vec::new();
+                let no_keys: Vec<Key> = Vec::new();
                 let no_rows: Vec<Vec<Value>> = Vec::new();
                 let empty = Leaf::from_rows(sch, no_keys.as_slice(), no_rows.as_slice());
                 proof {
@@ -2036,8 +2149,9 @@ impl<P: Pages> Storage for Tree<P> {
         }
     }
 
-    /// Range scan over the inclusive key range `[lo, hi]`.
-    fn scan<A: Allocator>(&self, lo: i64, hi: i64, alloc: A) -> (r: Result<
+    /// Range scan over the half-open key range `[lo, hi)` (`hi` `None`: no
+    /// upper bound).
+    fn scan<A: Allocator>(&self, lo: &Key, hi: &Option<Key>, alloc: A) -> (r: Result<
         Vec<LeafSlice, A>,
         StorageError,
     >) {
@@ -2045,28 +2159,29 @@ impl<P: Pages> Storage for Tree<P> {
             use_type_invariant(self);
         }
         let mut out: Vec<LeafSlice, A> = Vec::new_in(alloc);
-        if lo > hi {
-            proof {
-                lemma_range_empty_when_inverted(self.entries(), lo, hi);
-            }
-            return Ok(out);
+        let hb: Option<&Key> = match hi {
+            Some(h) => Some(h),
+            None => None,
+        };
+        proof {
+            assert(hi_view(hb) == opt_key_view(*hi));
         }
         match &self.root {
             Some(n) => {
                 proof {
                     assert(slices_entries(out@) == Seq::<Entry>::empty());
-                    assert(Seq::<Entry>::empty() + entries_in_range(node_ents(*n), lo, hi)
-                        =~= entries_in_range(node_ents(*n), lo, hi));
+                    assert(Seq::<Entry>::empty() + entries_in_range(node_ents(*n), lo@, hi_view(hb))
+                        =~= entries_in_range(node_ents(*n), lo@, hi_view(hb)));
                 }
                 let ghost h = node_height(*n);
-                match scan_node(&*self.pages, n, lo, hi, &mut out, Ghost(self.schema@), Ghost(h)) {
+                match scan_node(&*self.pages, n, lo, hb, &mut out, Ghost(self.schema@), Ghost(h)) {
                     Ok(()) => {},
                     Err(e) => return Err(e),
                 }
             },
             None => {
                 proof {
-                    lemma_range_none(Seq::<Entry>::empty(), lo, hi);
+                    lemma_range_none(Seq::<Entry>::empty(), lo@, opt_key_view(*hi));
                 }
             },
         }
@@ -2159,7 +2274,7 @@ mod tests {
     }
 
     fn to_ops(b: &Batch) -> Vec<KeyOp> {
-        b.iter().map(|(k, r)| KeyOp { key: *k, row: r.clone() }).collect()
+        b.iter().map(|(k, r)| KeyOp { key: Key::int(*k), row: r.clone() }).collect()
     }
 
     fn apply_model(m: &mut Model, b: &Batch) {
@@ -2201,16 +2316,20 @@ mod tests {
                     Some(d) => assert_eq!(*d, depth, "leaves at different depths"),
                     None => *leaf_depth = Some(depth),
                 }
-                let ks = l.page().keys();
-                for k in ks {
+                let page = l.page();
+                for i in 0..page.len() {
+                    let k = page.key(i).as_int().unwrap();
                     if let Some(p) = prev {
-                        assert!(*p < *k, "keys out of order");
+                        assert!(*p < k, "keys out of order");
                     }
-                    *prev = Some(*k);
+                    *prev = Some(k);
                 }
                 *leaves += 1;
                 *rows += len;
-                (ks[0], ks[len - 1])
+                let (a, b) = (page.key(0), page.key(len - 1));
+                assert_eq!(l.first(), a);
+                assert_eq!(l.last(), b);
+                (a.as_int().unwrap(), b.as_int().unwrap())
             },
             Node::Inner(x) => {
                 let m = x.kids.len();
@@ -2225,7 +2344,7 @@ mod tests {
                 let mut last = 0;
                 for (i, c) in x.kids.iter().enumerate() {
                     let (f, l) = walk(c, depth + 1, false, leaf_depth, leaves, rows, prev);
-                    assert_eq!(x.mins[i], f, "separator mismatch");
+                    assert_eq!(x.mins.get(i).as_int(), Some(f), "separator mismatch");
                     if first.is_none() {
                         first = Some(f);
                     }
@@ -2265,15 +2384,27 @@ mod tests {
         }
     }
 
-    fn scan_rows(t: &MemTree, lo: i64, hi: i64) -> Vec<(i64, Vec<Value>)> {
+    /// The rows of the half-open key range `[lo, hi)` (`hi` `None`: no upper
+    /// bound).
+    fn scan_keys(t: &MemTree, lo: &Key, hi: &Option<Key>) -> Vec<(i64, Vec<Value>)> {
         let mut out = Vec::new();
         for s in t.scan(lo, hi, std::alloc::Global).unwrap() {
             assert!(s.start < s.end && s.end <= s.leaf.len(), "empty or bad slice");
             for i in s.start..s.end {
-                out.push((s.leaf.key(i), s.leaf.row(i).unwrap()));
+                out.push((s.leaf.key(i).as_int().unwrap(), s.leaf.row(i).unwrap()));
             }
         }
         out
+    }
+
+    /// The rows with keys in the inclusive integer range `[lo, hi]`.
+    fn scan_rows(t: &MemTree, lo: i64, hi: i64) -> Vec<(i64, Vec<Value>)> {
+        let h = if hi == i64::MAX { None } else { Some(Key::int(hi + 1)) };
+        scan_keys(t, &Key::int(lo), &h)
+    }
+
+    fn scan_all(t: &MemTree) -> Vec<LeafSlice> {
+        t.scan(&Key::empty(), &None, std::alloc::Global).unwrap()
     }
 
     fn check(t: &MemTree, m: &Model) {
@@ -2281,14 +2412,15 @@ mod tests {
         let all = scan_rows(t, i64::MIN, i64::MAX);
         let want: Vec<(i64, Vec<Value>)> = m.iter().map(|(k, v)| (*k, v.clone())).collect();
         assert_eq!(all, want);
-        assert_eq!(t.max_key().unwrap(), m.keys().next_back().copied());
+        assert_eq!(scan_keys(t, &Key::empty(), &None), want);
+        assert_eq!(t.max_key().unwrap().map(|k| k.as_int().unwrap()), m.keys().next_back().copied());
         assert_eq!(t.schema_exec(), schema().as_slice());
     }
 
     fn check_gets(t: &MemTree, m: &Model, rng: &mut Rng, lo: i64, span: u64, n: usize) {
         for _ in 0..n {
             let k = lo + rng.below(span) as i64;
-            assert_eq!(t.get(k).unwrap(), m.get(&k).cloned(), "get({})", k);
+            assert_eq!(t.get(&Key::int(k)).unwrap(), m.get(&k).cloned(), "get({})", k);
         }
     }
 
@@ -2348,8 +2480,9 @@ mod tests {
         }
         check(&t, &m);
         check_gets(&t, &m, &mut rng, -10, 200_020, 5000);
-        assert_eq!(t.get(-1).unwrap(), None);
-        assert_eq!(t.get(200_001).unwrap(), None);
+        assert_eq!(t.get(&Key::int(-1)).unwrap(), None);
+        assert_eq!(t.get(&Key::int(200_001)).unwrap(), None);
+        assert_eq!(t.get(&Key::empty()).unwrap(), None);
     }
 
     #[test]
@@ -2384,8 +2517,8 @@ mod tests {
         assert!(t.root.is_none());
         assert_eq!(leaf_count(&t), 0);
         assert_eq!(t.max_key().unwrap(), None);
-        assert!(t.scan(i64::MIN, i64::MAX, std::alloc::Global).unwrap().is_empty());
-        assert_eq!(t.get(5).unwrap(), None);
+        assert!(scan_all(&t).is_empty());
+        assert_eq!(t.get(&Key::int(5)).unwrap(), None);
         // Delete everything in one batch.
         let mut b = Batch::new();
         for k in 0..20_000i64 {
@@ -2405,7 +2538,7 @@ mod tests {
         b.insert(7, Some(row_for(7, 1)));
         let t4 = apply_both(&t3, &mut m2, &b);
         check(&t4, &m2);
-        assert_eq!(t4.get(7).unwrap(), Some(row_for(7, 1)));
+        assert_eq!(t4.get(&Key::int(7)).unwrap(), Some(row_for(7, 1)));
     }
 
     fn leaf_ptrs(n: &Node<Leaf>, out: &mut Vec<*const Leaf>) {
@@ -2467,8 +2600,8 @@ mod tests {
         }
         t = apply_both(&t, &mut m, &b);
         check(&t, &m);
-        assert_eq!(t.max_key().unwrap(), Some(i64::MAX));
-        assert_eq!(t.get(i64::MIN).unwrap(), Some(row_for(i64::MIN, 9)));
+        assert_eq!(t.max_key().unwrap(), Some(Key::int(i64::MAX)));
+        assert_eq!(t.get(&Key::int(i64::MIN)).unwrap(), Some(row_for(i64::MIN, 9)));
         let mut cases: Vec<(i64, i64)> = vec![
             (i64::MIN, i64::MAX),
             (i64::MIN, i64::MIN),
@@ -2488,11 +2621,9 @@ mod tests {
         // Ranges that start or end on a leaf's first or last key, or one
         // past it: a scan searches a leaf's keys only on a side where the
         // range cuts it.
-        let bounds: Vec<(i64, i64)> = t
-            .scan(i64::MIN, i64::MAX, std::alloc::Global)
-            .unwrap()
+        let bounds: Vec<(i64, i64)> = scan_all(&t)
             .iter()
-            .map(|s| (s.leaf.key(s.start), s.leaf.key(s.end - 1)))
+            .map(|s| (s.leaf.key(s.start).as_int().unwrap(), s.leaf.key(s.end - 1).as_int().unwrap()))
             .collect();
         assert!(bounds.len() > 8, "too few leaves: {}", bounds.len());
         for (i, &(f, l)) in bounds.iter().enumerate() {
@@ -2510,6 +2641,19 @@ mod tests {
                 if lo <= hi { m.range(lo..=hi).map(|(k, v)| (*k, v.clone())).collect() } else { Vec::new() };
             assert_eq!(got, want, "scan({}, {})", lo, hi);
         }
+        // Byte-key bounds against a word tree: the empty key is before
+        // every key, and a key one byte longer than a word sorts right
+        // after that word.
+        let all: Vec<(i64, Vec<Value>)> = m.iter().map(|(k, v)| (*k, v.clone())).collect();
+        assert_eq!(scan_keys(&t, &Key::empty(), &Some(Key::empty())), Vec::new());
+        let mut b5 = Key::int(0).to_bytes();
+        b5.push(0);
+        let want: Vec<(i64, Vec<Value>)> = m.range(1..).map(|(k, v)| (*k, v.clone())).collect();
+        assert_eq!(scan_keys(&t, &Key::B(b5.clone()), &None), want);
+        let want: Vec<(i64, Vec<Value>)> = m.range(..=0).map(|(k, v)| (*k, v.clone())).collect();
+        assert_eq!(scan_keys(&t, &Key::empty(), &Some(Key::B(b5))), want);
+        assert_eq!(scan_keys(&t, &Key::B(Key::int(0).to_bytes()), &None).len(), m.range(0..).count());
+        assert_eq!(scan_keys(&t, &Key::empty(), &None), all);
     }
 
     #[test]
@@ -2587,14 +2731,14 @@ mod tests {
             pages.loads.store(budget, Ordering::SeqCst);
             pages.stores.store(usize::MAX, Ordering::SeqCst);
             assert_eq!(t.apply(&to_ops(&b)).err(), Some(StorageError::Corrupt));
-            assert_eq!(t.scan(i64::MIN, i64::MAX, std::alloc::Global).err(), Some(StorageError::Corrupt));
+            assert_eq!(t.scan(&Key::empty(), &None, std::alloc::Global).err(), Some(StorageError::Corrupt));
             pages.loads.store(0, Ordering::SeqCst);
-            assert_eq!(t.get(17).err(), Some(StorageError::Corrupt));
+            assert_eq!(t.get(&Key::int(17)).err(), Some(StorageError::Corrupt));
             pages.loads.store(usize::MAX, Ordering::SeqCst);
         }
         // The tree is unchanged by the failed calls.
-        assert_eq!(t.get(17).unwrap(), Some(row_for(17, 17)));
-        let all = t.scan(i64::MIN, i64::MAX, std::alloc::Global).unwrap();
+        assert_eq!(t.get(&Key::int(17)).unwrap(), Some(row_for(17, 17)));
+        let all = t.scan(&Key::empty(), &None, std::alloc::Global).unwrap();
         assert_eq!(all.iter().map(|s| s.end - s.start).sum::<usize>(), 50_000);
     }
 }

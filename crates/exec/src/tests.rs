@@ -230,7 +230,8 @@ fn sample_rows(keys: &[i64]) -> Vec<Vec<Value>> {
 }
 
 fn leaf(keys: &[i64]) -> Arc<Leaf> {
-    Arc::new(Leaf::from_rows(&SCHEMA, keys, &sample_rows(keys)))
+    let ks: Vec<Key> = keys.iter().map(|&k| Key::int(k)).collect();
+    Arc::new(Leaf::from_rows(&SCHEMA, &ks, &sample_rows(keys)))
 }
 
 fn whole(l: &Arc<Leaf>) -> LeafSlice {

@@ -4,6 +4,8 @@ use vstd::prelude::*;
 
 verus! {
 
+broadcast use group_bytes_lt;
+
 /// What a transaction submits for commit: the epoch its snapshot reflects,
 /// the key ranges it read, and the keys it writes (strictly sorted).
 pub struct CommitRequest {
@@ -12,13 +14,13 @@ pub struct CommitRequest {
     pub writes: Vec<GKey>,
 }
 
-pub type ReqV = (u64, Seq<KeyRange>, Seq<GKey>);
+pub type ReqV = (u64, Seq<KeyRangeV>, Seq<GKeyV>);
 
 impl View for CommitRequest {
     type V = ReqV;
 
     open spec fn view(&self) -> ReqV {
-        (self.snapshot, self.reads@, self.writes@)
+        (self.snapshot, ranges_view(self.reads@), gkeys_view(self.writes@))
     }
 }
 
@@ -30,7 +32,7 @@ pub open spec fn reqs_view(s: Seq<CommitRequest>) -> Seq<ReqV> {
 /// `base+1 ..= base+sets.len()`.
 pub ghost struct HistV {
     pub base: u64,
-    pub sets: Seq<Seq<GKey>>,
+    pub sets: Seq<Seq<GKeyV>>,
 }
 
 impl HistV {
@@ -39,7 +41,7 @@ impl HistV {
     }
 
     /// Write set of epoch `e` (requires `base < e <= latest`).
-    pub open spec fn writes_of(self, e: int) -> Seq<GKey> {
+    pub open spec fn writes_of(self, e: int) -> Seq<GKeyV> {
         self.sets[e - self.base - 1]
     }
 }
@@ -55,7 +57,7 @@ impl View for History {
     type V = HistV;
 
     closed spec fn view(&self) -> HistV {
-        HistV { base: self.base, sets: self.sets@.map_values(|s: Vec<GKey>| s@) }
+        HistV { base: self.base, sets: self.sets@.map_values(|s: Vec<GKey>| gkeys_view(s@)) }
     }
 }
 
@@ -68,17 +70,17 @@ pub struct WriteSet {
 }
 
 impl View for WriteSet {
-    type V = Seq<GKey>;
+    type V = Seq<GKeyV>;
 
-    closed spec fn view(&self) -> Seq<GKey> {
-        self.keys@
+    closed spec fn view(&self) -> Seq<GKeyV> {
+        gkeys_view(self.keys@)
     }
 }
 
 impl WriteSet {
     #[verifier::type_invariant]
     spec fn inv(&self) -> bool {
-        gkeys_sorted(self.keys@)
+        gkeys_sorted(gkeys_view(self.keys@))
     }
 
     /// The number of keys.
@@ -126,7 +128,7 @@ pub open spec fn decisions(h: HistV, reqs: Seq<ReqV>) -> Seq<bool>
 }
 
 /// `k` is written by some committed request.
-pub open spec fn committed_write(reqs: Seq<ReqV>, dec: Seq<bool>, k: GKey) -> bool {
+pub open spec fn committed_write(reqs: Seq<ReqV>, dec: Seq<bool>, k: GKeyV) -> bool {
     exists|j: int| 0 <= j < reqs.len() && dec[j] && (#[trigger] reqs[j].2).contains(k)
 }
 
@@ -229,7 +231,7 @@ pub proof fn lemma_decisions_index(h: HistV, reqs: Seq<ReqV>, i: int)
 }
 
 /// `committed_write` along a prefix.
-proof fn lemma_committed_step(reqs: Seq<ReqV>, dec: Seq<bool>, i: int, ok: bool, k: GKey)
+proof fn lemma_committed_step(reqs: Seq<ReqV>, dec: Seq<bool>, i: int, ok: bool, k: GKeyV)
     requires
         0 <= i < reqs.len(),
         dec.len() == i,
@@ -267,40 +269,54 @@ proof fn lemma_committed_step(reqs: Seq<ReqV>, dec: Seq<bool>, i: int, ok: bool,
 // Sorted key sets and binary search.
 // ---------------------------------------------------------------------------
 
-/// Index of the first key of the sorted `ws` that is not below `t`.
-fn lower_bound(ws: &[GKey], t: GKey) -> (idx: usize)
+/// Index of the first key of the sorted `ws` that is not below the key
+/// `key` of tree `table`.
+fn lower_bound(ws: &[GKey], table: u32, key: &Key) -> (idx: usize)
     requires
-        gkeys_sorted(ws@),
+        gkeys_sorted(gkeys_view(ws@)),
     ensures
         idx <= ws@.len(),
-        forall|j: int| 0 <= j < idx ==> gkey_lt(#[trigger] ws@[j], t),
-        forall|j: int| idx <= j < ws@.len() ==> !gkey_lt(#[trigger] ws@[j], t),
+        forall|j: int|
+            0 <= j < idx ==> gkey_lt(#[trigger] gkeys_view(ws@)[j], GKeyV { table, key: key@ }),
+        forall|j: int|
+            idx <= j < ws@.len() ==> !gkey_lt(
+                #[trigger] gkeys_view(ws@)[j],
+                GKeyV { table, key: key@ },
+            ),
 {
+    let ghost wv = gkeys_view(ws@);
+    let ghost t = GKeyV { table, key: key@ };
     let mut lo: usize = 0;
     let mut hi: usize = ws.len();
     while lo < hi
         invariant
             0 <= lo <= hi <= ws@.len(),
-            gkeys_sorted(ws@),
-            forall|j: int| 0 <= j < lo ==> gkey_lt(#[trigger] ws@[j], t),
-            forall|j: int| hi <= j < ws@.len() ==> !gkey_lt(#[trigger] ws@[j], t),
+            wv == gkeys_view(ws@),
+            t == (GKeyV { table, key: key@ }),
+            gkeys_sorted(wv),
+            forall|j: int| 0 <= j < lo ==> gkey_lt(#[trigger] wv[j], t),
+            forall|j: int| hi <= j < ws@.len() ==> !gkey_lt(#[trigger] wv[j], t),
         decreases hi - lo,
     {
         let mid = lo + (hi - lo) / 2;
-        if gkey_lt_exec(ws[mid], t) {
+        let g = &ws[mid];
+        proof {
+            assert(wv[mid as int] == g@);
+        }
+        if g.table < table || (g.table == table && key_less(&g.key, key)) {
             proof {
-                assert forall|j: int| 0 <= j <= mid implies gkey_lt(#[trigger] ws@[j], t) by {
+                assert forall|j: int| 0 <= j <= mid implies gkey_lt(#[trigger] wv[j], t) by {
                     if j < mid {
-                        assert(gkey_lt(ws@[j], ws@[mid as int]));
+                        assert(gkey_lt(wv[j], wv[mid as int]));
                     }
                 }
             }
             lo = mid + 1;
         } else {
             proof {
-                assert forall|j: int| mid <= j < ws@.len() implies !gkey_lt(#[trigger] ws@[j], t) by {
+                assert forall|j: int| mid <= j < ws@.len() implies !gkey_lt(#[trigger] wv[j], t) by {
                     if j > mid {
-                        assert(gkey_lt(ws@[mid as int], ws@[j]));
+                        assert(gkey_lt(wv[mid as int], wv[j]));
                     }
                 }
             }
@@ -311,27 +327,38 @@ fn lower_bound(ws: &[GKey], t: GKey) -> (idx: usize)
 }
 
 /// Range `r` contains some key of the sorted `ws`: one binary search.
-fn range_hits(ws: &[GKey], r: KeyRange) -> (b: bool)
+fn range_hits(ws: &[GKey], r: &KeyRange) -> (b: bool)
     requires
-        gkeys_sorted(ws@),
+        gkeys_sorted(gkeys_view(ws@)),
     ensures
-        b == (exists|j: int| 0 <= j < ws@.len() && range_contains(r, #[trigger] ws@[j])),
+        b == (exists|j: int|
+            0 <= j < ws@.len() && range_contains(r@, #[trigger] gkeys_view(ws@)[j])),
 {
-    let t = GKey { table: r.table, key: r.lo };
-    let idx = lower_bound(ws, t);
-    let b = idx < ws.len() && ws[idx].table == r.table && ws[idx].key <= r.hi;
+    let ghost wv = gkeys_view(ws@);
+    let ghost t = GKeyV { table: r.table, key: r.lo@ };
+    let idx = lower_bound(ws, r.table, &r.lo);
+    let b = idx < ws.len() && ws[idx].table == r.table && key_below(
+        &ws[idx].key,
+        match &r.hi {
+            Some(h) => Some(h),
+            None => None,
+        },
+    );
     proof {
+        if idx < ws.len() {
+            assert(wv[idx as int] == ws@[idx as int]@);
+        }
         if b {
-            assert(!gkey_lt(ws@[idx as int], t));
-            assert(range_contains(r, ws@[idx as int]));
+            assert(!gkey_lt(wv[idx as int], t));
+            assert(range_contains(r@, wv[idx as int]));
         } else {
-            assert forall|j: int| 0 <= j < ws@.len() implies !range_contains(r, #[trigger] ws@[j]) by {
-                if range_contains(r, ws@[j]) {
-                    assert(!gkey_lt(ws@[j], t));
+            assert forall|j: int| 0 <= j < ws@.len() implies !range_contains(r@, #[trigger] wv[j]) by {
+                if range_contains(r@, wv[j]) {
+                    assert(!gkey_lt(wv[j], t));
                     assert(j >= idx);
-                    assert(!gkey_lt(ws@[idx as int], t));
+                    assert(!gkey_lt(wv[idx as int], t));
                     if j > idx {
-                        assert(gkey_lt(ws@[idx as int], ws@[j]));
+                        assert(gkey_lt(wv[idx as int], wv[j]));
                     }
                 }
             }
@@ -344,27 +371,34 @@ fn range_hits(ws: &[GKey], r: KeyRange) -> (b: bool)
 /// Cost O(|reads| * log |ws|).
 pub fn reads_hit(reads: &[KeyRange], ws: &[GKey]) -> (b: bool)
     requires
-        gkeys_sorted(ws@),
+        gkeys_sorted(gkeys_view(ws@)),
     ensures
-        b == ranges_hit(reads@, ws@),
+        b == ranges_hit(ranges_view(reads@), gkeys_view(ws@)),
 {
+    let ghost rv = ranges_view(reads@);
+    let ghost wv = gkeys_view(ws@);
     let mut i: usize = 0;
     while i < reads.len()
         invariant
             0 <= i <= reads@.len(),
-            gkeys_sorted(ws@),
+            rv == ranges_view(reads@),
+            wv == gkeys_view(ws@),
+            gkeys_sorted(wv),
             forall|a: int, j: int|
                 0 <= a < i && 0 <= j < ws@.len() ==> !range_contains(
-                    #[trigger] reads@[a],
-                    #[trigger] ws@[j],
+                    #[trigger] rv[a],
+                    #[trigger] wv[j],
                 ),
         decreases reads.len() - i,
     {
-        if range_hits(ws, reads[i]) {
+        proof {
+            assert(rv[i as int] == reads@[i as int]@);
+        }
+        if range_hits(ws, &reads[i]) {
             proof {
                 let j = choose|j: int|
-                    0 <= j < ws@.len() && range_contains(reads@[i as int], #[trigger] ws@[j]);
-                assert(range_contains(reads@[i as int], ws@[j]));
+                    0 <= j < ws@.len() && range_contains(reads@[i as int]@, #[trigger] wv[j]);
+                assert(range_contains(rv[i as int], wv[j]));
             }
             return true;
         }
@@ -376,12 +410,17 @@ pub fn reads_hit(reads: &[KeyRange], ws: &[GKey]) -> (b: bool)
 /// Sorted, duplicate-free union of two sorted key sequences (linear merge).
 pub fn merge_union(a: &[GKey], b: &[GKey]) -> (m: Vec<GKey>)
     requires
-        gkeys_sorted(a@),
-        gkeys_sorted(b@),
+        gkeys_sorted(gkeys_view(a@)),
+        gkeys_sorted(gkeys_view(b@)),
     ensures
-        gkeys_sorted(m@),
-        forall|k: GKey| #[trigger] m@.contains(k) <==> a@.contains(k) || b@.contains(k),
+        gkeys_sorted(gkeys_view(m@)),
+        forall|k: GKeyV| #[trigger]
+            gkeys_view(m@).contains(k) <==> gkeys_view(a@).contains(k) || gkeys_view(
+                b@,
+            ).contains(k),
 {
+    let ghost av = gkeys_view(a@);
+    let ghost bv = gkeys_view(b@);
     let cap = if a.len() <= usize::MAX - b.len() {
         a.len() + b.len()
     } else {
@@ -392,130 +431,151 @@ pub fn merge_union(a: &[GKey], b: &[GKey]) -> (m: Vec<GKey>)
     let mut j: usize = 0;
     while i < a.len() || j < b.len()
         invariant
+            av == gkeys_view(a@),
+            bv == gkeys_view(b@),
             0 <= i <= a@.len(),
             0 <= j <= b@.len(),
-            gkeys_sorted(a@),
-            gkeys_sorted(b@),
-            gkeys_sorted(out@),
-            forall|k: GKey|
-                #[trigger] out@.contains(k) <==> a@.take(i as int).contains(k) || b@.take(
-                    j as int,
-                ).contains(k),
+            gkeys_sorted(av),
+            gkeys_sorted(bv),
+            gkeys_sorted(gkeys_view(out@)),
+            forall|k: GKeyV|
+                #[trigger] gkeys_view(out@).contains(k) <==> av.take(i as int).contains(k)
+                    || bv.take(j as int).contains(k),
             i < a@.len() ==> forall|t: int|
-                0 <= t < out@.len() ==> gkey_lt(#[trigger] out@[t], a@[i as int]),
+                0 <= t < out@.len() ==> gkey_lt(#[trigger] gkeys_view(out@)[t], av[i as int]),
             j < b@.len() ==> forall|t: int|
-                0 <= t < out@.len() ==> gkey_lt(#[trigger] out@[t], b@[j as int]),
+                0 <= t < out@.len() ==> gkey_lt(#[trigger] gkeys_view(out@)[t], bv[j as int]),
         decreases a.len() + b.len() - i - j,
     {
-        let ghost o0 = out@;
+        let ghost o0 = gkeys_view(out@);
         let ghost i0 = i as int;
         let ghost j0 = j as int;
+        proof {
+            if i < a.len() {
+                assert(av[i as int] == a@[i as int]@);
+            }
+            if j < b.len() {
+                assert(bv[j as int] == b@[j as int]@);
+            }
+        }
         let x: GKey;
-        if j == b.len() || (i < a.len() && gkey_lt_exec(a[i], b[j])) {
-            x = a[i];
+        if j == b.len() || (i < a.len() && gkey_lt_exec(&a[i], &b[j])) {
+            x = a[i].clone_gkey();
             i += 1;
-        } else if i == a.len() || gkey_lt_exec(b[j], a[i]) {
-            x = b[j];
+        } else if i == a.len() || gkey_lt_exec(&b[j], &a[i]) {
+            x = b[j].clone_gkey();
             j += 1;
         } else {
             proof {
-                assert(a@[i as int] == b@[j as int]);
+                assert(av[i as int] == bv[j as int]);
             }
-            x = a[i];
+            x = a[i].clone_gkey();
             i += 1;
             j += 1;
         }
+        let ghost xv = x@;
+        proof {
+            if i > i0 {
+                assert(xv == av[i0]);
+            } else {
+                assert(xv == bv[j0]);
+            }
+            if i > i0 && j > j0 {
+                assert(xv == bv[j0]);
+            }
+        }
         out.push(x);
         proof {
-            assert(out@ == o0.push(x));
-            assert forall|k: GKey| #[trigger] out@.contains(k) <==> a@.take(i as int).contains(k)
-                || b@.take(j as int).contains(k) by {
-                if out@.contains(k) {
-                    let t = choose|t: int| 0 <= t < out@.len() && out@[t] == k;
+            let ov = gkeys_view(out@);
+            assert(ov =~= o0.push(xv));
+            assert forall|k: GKeyV| #[trigger] ov.contains(k) <==> av.take(i as int).contains(k)
+                || bv.take(j as int).contains(k) by {
+                if ov.contains(k) {
+                    let t = choose|t: int| 0 <= t < ov.len() && ov[t] == k;
                     if t < o0.len() {
                         assert(o0[t] == k);
                         assert(o0.contains(k));
-                        if a@.take(i0).contains(k) {
-                            let u = choose|u: int| 0 <= u < i0 && a@.take(i0)[u] == k;
-                            assert(a@.take(i as int)[u] == k);
+                        if av.take(i0).contains(k) {
+                            let u = choose|u: int| 0 <= u < i0 && av.take(i0)[u] == k;
+                            assert(av.take(i as int)[u] == k);
                         } else {
-                            assert(b@.take(j0).contains(k));
-                            let u = choose|u: int| 0 <= u < j0 && b@.take(j0)[u] == k;
-                            assert(b@.take(j as int)[u] == k);
+                            assert(bv.take(j0).contains(k));
+                            let u = choose|u: int| 0 <= u < j0 && bv.take(j0)[u] == k;
+                            assert(bv.take(j as int)[u] == k);
                         }
                     } else {
                         if i > i0 {
-                            assert(a@.take(i as int)[i0] == k);
+                            assert(av.take(i as int)[i0] == k);
                         } else {
-                            assert(b@.take(j as int)[j0] == k);
+                            assert(bv.take(j as int)[j0] == k);
                         }
                     }
                 }
-                if a@.take(i as int).contains(k) {
-                    let u = choose|u: int| 0 <= u < i && a@.take(i as int)[u] == k;
+                if av.take(i as int).contains(k) {
+                    let u = choose|u: int| 0 <= u < i && av.take(i as int)[u] == k;
                     if u < i0 {
-                        assert(a@.take(i0)[u] == k);
+                        assert(av.take(i0)[u] == k);
                         assert(o0.contains(k));
                         let t = choose|t: int| 0 <= t < o0.len() && o0[t] == k;
-                        assert(out@[t] == k);
+                        assert(ov[t] == k);
                     } else {
-                        assert(out@[o0.len() as int] == k);
+                        assert(ov[o0.len() as int] == k);
                     }
                 }
-                if b@.take(j as int).contains(k) {
-                    let u = choose|u: int| 0 <= u < j && b@.take(j as int)[u] == k;
+                if bv.take(j as int).contains(k) {
+                    let u = choose|u: int| 0 <= u < j && bv.take(j as int)[u] == k;
                     if u < j0 {
-                        assert(b@.take(j0)[u] == k);
+                        assert(bv.take(j0)[u] == k);
                         assert(o0.contains(k));
                         let t = choose|t: int| 0 <= t < o0.len() && o0[t] == k;
-                        assert(out@[t] == k);
+                        assert(ov[t] == k);
                     } else {
-                        assert(out@[o0.len() as int] == k);
+                        assert(ov[o0.len() as int] == k);
                     }
                 }
             }
-            assert forall|s: int, t: int| 0 <= s < t < out@.len() implies gkey_lt(
-                #[trigger] out@[s],
-                #[trigger] out@[t],
+            assert forall|s: int, t: int| 0 <= s < t < ov.len() implies gkey_lt(
+                #[trigger] ov[s],
+                #[trigger] ov[t],
             ) by {
                 if t < o0.len() {
-                    assert(out@[s] == o0[s] && out@[t] == o0[t]);
+                    assert(ov[s] == o0[s] && ov[t] == o0[t]);
                 } else {
-                    assert(out@[s] == o0[s]);
+                    assert(ov[s] == o0[s]);
                 }
             }
             if i < a@.len() {
-                assert(gkey_lt(x, a@[i as int])) by {
+                assert(gkey_lt(xv, av[i as int])) by {
                     if i > i0 {
-                        assert(gkey_lt(a@[i0], a@[i as int]));
+                        assert(gkey_lt(av[i0], av[i as int]));
                     }
                 }
                 assert forall|t: int| 0 <= t < out@.len() implies gkey_lt(
-                    #[trigger] out@[t],
-                    a@[i as int],
+                    #[trigger] ov[t],
+                    av[i as int],
                 ) by {
                     if t < o0.len() {
-                        assert(out@[t] == o0[t]);
+                        assert(ov[t] == o0[t]);
                         if i > i0 {
-                            assert(gkey_lt(a@[i0], a@[i as int]));
+                            assert(gkey_lt(av[i0], av[i as int]));
                         }
                     }
                 }
             }
             if j < b@.len() {
-                assert(gkey_lt(x, b@[j as int])) by {
+                assert(gkey_lt(xv, bv[j as int])) by {
                     if j > j0 {
-                        assert(gkey_lt(b@[j0], b@[j as int]));
+                        assert(gkey_lt(bv[j0], bv[j as int]));
                     }
                 }
                 assert forall|t: int| 0 <= t < out@.len() implies gkey_lt(
-                    #[trigger] out@[t],
-                    b@[j as int],
+                    #[trigger] ov[t],
+                    bv[j as int],
                 ) by {
                     if t < o0.len() {
-                        assert(out@[t] == o0[t]);
+                        assert(ov[t] == o0[t]);
                         if j > j0 {
-                            assert(gkey_lt(b@[j0], b@[j as int]));
+                            assert(gkey_lt(bv[j0], bv[j as int]));
                         }
                     }
                 }
@@ -523,32 +583,35 @@ pub fn merge_union(a: &[GKey], b: &[GKey]) -> (m: Vec<GKey>)
         }
     }
     proof {
-        assert(a@.take(a@.len() as int) =~= a@);
-        assert(b@.take(b@.len() as int) =~= b@);
+        assert(av.take(av.len() as int) =~= av);
+        assert(bv.take(bv.len() as int) =~= bv);
     }
     out
 }
 
 fn copy_keys(s: &[GKey]) -> (v: Vec<GKey>)
     ensures
-        v@ == s@,
+        gkeys_view(v@) == gkeys_view(s@),
 {
     let mut v: Vec<GKey> = Vec::with_capacity(s.len());
     let mut i: usize = 0;
     while i < s.len()
         invariant
             0 <= i <= s@.len(),
-            v@ == s@.take(i as int),
+            gkeys_view(v@) == gkeys_view(s@).take(i as int),
         decreases s.len() - i,
     {
-        v.push(s[i]);
+        let ghost v0 = gkeys_view(v@);
+        let c = s[i].clone_gkey();
+        v.push(c);
         i += 1;
         proof {
-            assert(v@ =~= s@.take(i as int));
+            assert(gkeys_view(v@) =~= v0.push(s@[i - 1]@));
+            assert(gkeys_view(v@) =~= gkeys_view(s@).take(i as int));
         }
     }
     proof {
-        assert(s@.take(s@.len() as int) =~= s@);
+        assert(gkeys_view(s@).take(s@.len() as int) =~= gkeys_view(s@));
     }
     v
 }
@@ -561,42 +624,44 @@ fn copy_keys(s: &[GKey]) -> (v: Vec<GKey>)
 // ---------------------------------------------------------------------------
 
 spec fn runs_sorted(runs: Seq<Vec<GKey>>) -> bool {
-    forall|r: int| 0 <= r < runs.len() ==> gkeys_sorted((#[trigger] runs[r])@)
+    forall|r: int| 0 <= r < runs.len() ==> gkeys_sorted(gkeys_view((#[trigger] runs[r])@))
 }
 
-spec fn runs_contain(runs: Seq<Vec<GKey>>, k: GKey) -> bool {
-    exists|r: int| 0 <= r < runs.len() && (#[trigger] runs[r])@.contains(k)
+spec fn runs_contain(runs: Seq<Vec<GKey>>, k: GKeyV) -> bool {
+    exists|r: int| 0 <= r < runs.len() && gkeys_view((#[trigger] runs[r])@).contains(k)
 }
 
-spec fn runs_hit_spec(runs: Seq<Vec<GKey>>, reads: Seq<KeyRange>) -> bool {
-    exists|r: int| 0 <= r < runs.len() && ranges_hit(reads, (#[trigger] runs[r])@)
+spec fn runs_hit_spec(runs: Seq<Vec<GKey>>, reads: Seq<KeyRangeV>) -> bool {
+    exists|r: int| 0 <= r < runs.len() && ranges_hit(reads, gkeys_view((#[trigger] runs[r])@))
 }
 
-proof fn lemma_runs_push(runs: Seq<Vec<GKey>>, v: Vec<GKey>, k: GKey)
+proof fn lemma_runs_push(runs: Seq<Vec<GKey>>, v: Vec<GKey>, k: GKeyV)
     ensures
-        runs_contain(runs.push(v), k) <==> runs_contain(runs, k) || v@.contains(k),
+        runs_contain(runs.push(v), k) <==> runs_contain(runs, k) || gkeys_view(v@).contains(k),
 {
     let rs = runs.push(v);
     if runs_contain(rs, k) {
-        let r = choose|r: int| 0 <= r < rs.len() && (#[trigger] rs[r])@.contains(k);
+        let r = choose|r: int| 0 <= r < rs.len() && gkeys_view((#[trigger] rs[r])@).contains(k);
         if r < runs.len() {
             assert(rs[r] == runs[r]);
         }
     }
     if runs_contain(runs, k) {
-        let r = choose|r: int| 0 <= r < runs.len() && (#[trigger] runs[r])@.contains(k);
+        let r = choose|r: int| 0 <= r < runs.len() && gkeys_view((#[trigger] runs[r])@).contains(k);
         assert(rs[r] == runs[r]);
     }
-    if v@.contains(k) {
+    if gkeys_view(v@).contains(k) {
         assert(rs[runs.len() as int] == v);
     }
 }
 
-proof fn lemma_runs_pop(runs: Seq<Vec<GKey>>, k: GKey)
+proof fn lemma_runs_pop(runs: Seq<Vec<GKey>>, k: GKeyV)
     requires
         runs.len() > 0,
     ensures
-        runs_contain(runs, k) <==> runs_contain(runs.drop_last(), k) || runs.last()@.contains(k),
+        runs_contain(runs, k) <==> runs_contain(runs.drop_last(), k) || gkeys_view(
+            runs.last()@,
+        ).contains(k),
 {
     assert(runs.drop_last().push(runs.last()) =~= runs);
     lemma_runs_push(runs.drop_last(), runs.last(), k);
@@ -608,11 +673,11 @@ proof fn lemma_runs_hit_committed(
     runs: Seq<Vec<GKey>>,
     reqs: Seq<ReqV>,
     dec: Seq<bool>,
-    reads: Seq<KeyRange>,
+    reads: Seq<KeyRangeV>,
 )
     requires
         dec.len() == reqs.len(),
-        forall|k: GKey| runs_contain(runs, k) <==> committed_write(reqs, dec, k),
+        forall|k: GKeyV| runs_contain(runs, k) <==> committed_write(reqs, dec, k),
     ensures
         runs_hit_spec(runs, reads) <==> batch_conflict(reqs.push((0, reads, Seq::empty())), dec, reqs.len() as int),
 {
@@ -620,8 +685,9 @@ proof fn lemma_runs_hit_committed(
     let n = reqs.len() as int;
     assert(ext[n].1 == reads);
     if runs_hit_spec(runs, reads) {
-        let r = choose|r: int| 0 <= r < runs.len() && ranges_hit(reads, (#[trigger] runs[r])@);
-        let w = runs[r]@;
+        let r = choose|r: int|
+            0 <= r < runs.len() && ranges_hit(reads, gkeys_view((#[trigger] runs[r])@));
+        let w = gkeys_view(runs[r]@);
         let (a, b) = choose|a: int, b: int|
             0 <= a < reads.len() && 0 <= b < w.len() && range_contains(
                 #[trigger] reads[a],
@@ -651,10 +717,11 @@ proof fn lemma_runs_hit_committed(
         assert(w.contains(k));
         assert(committed_write(reqs, dec, k));
         assert(runs_contain(runs, k));
-        let r = choose|r: int| 0 <= r < runs.len() && (#[trigger] runs[r])@.contains(k);
-        let m = choose|m: int| 0 <= m < runs[r]@.len() && runs[r]@[m] == k;
-        assert(range_contains(reads[a], runs[r]@[m]));
-        assert(ranges_hit(reads, runs[r]@));
+        let r = choose|r: int| 0 <= r < runs.len() && gkeys_view((#[trigger] runs[r])@).contains(k);
+        let rw = gkeys_view(runs[r]@);
+        let m = choose|m: int| 0 <= m < rw.len() && rw[m] == k;
+        assert(range_contains(reads[a], rw[m]));
+        assert(ranges_hit(reads, rw));
         assert(runs_hit_spec(runs, reads));
     }
 }
@@ -663,19 +730,20 @@ fn runs_hit(runs: &Vec<Vec<GKey>>, reads: &[KeyRange]) -> (b: bool)
     requires
         runs_sorted(runs@),
     ensures
-        b == runs_hit_spec(runs@, reads@),
+        b == runs_hit_spec(runs@, ranges_view(reads@)),
 {
     let mut r: usize = 0;
     while r < runs.len()
         invariant
             0 <= r <= runs@.len(),
             runs_sorted(runs@),
-            forall|q: int| 0 <= q < r ==> !ranges_hit(reads@, (#[trigger] runs@[q])@),
+            forall|q: int|
+                0 <= q < r ==> !ranges_hit(ranges_view(reads@), gkeys_view((#[trigger] runs@[q])@)),
         decreases runs.len() - r,
     {
         if reads_hit(reads, runs[r].as_slice()) {
             proof {
-                assert(ranges_hit(reads@, runs@[r as int]@));
+                assert(ranges_hit(ranges_view(reads@), gkeys_view(runs@[r as int]@)));
             }
             return true;
         }
@@ -690,20 +758,24 @@ fn runs_hit(runs: &Vec<Vec<GKey>>, reads: &[KeyRange]) -> (b: bool)
 fn runs_push(runs: &mut Vec<Vec<GKey>>, v: Vec<GKey>)
     requires
         runs_sorted(old(runs)@),
-        gkeys_sorted(v@),
+        gkeys_sorted(gkeys_view(v@)),
     ensures
         runs_sorted(final(runs)@),
-        forall|k: GKey|
-            runs_contain(final(runs)@, k) <==> runs_contain(old(runs)@, k) || v@.contains(k),
+        forall|k: GKeyV|
+            runs_contain(final(runs)@, k) <==> runs_contain(old(runs)@, k) || gkeys_view(
+                v@,
+            ).contains(k),
 {
     let ghost r0 = runs@;
-    let ghost vv = v@;
+    let ghost vv = gkeys_view(v@);
     runs.push(v);
     proof {
-        assert forall|k: GKey| #[trigger] runs_contain(runs@, k) <==> runs_contain(r0, k) || vv.contains(k) by {
+        assert forall|k: GKeyV| #[trigger] runs_contain(runs@, k) <==> runs_contain(r0, k) || vv.contains(k) by {
             lemma_runs_push(r0, v, k);
         }
-        assert forall|r: int| 0 <= r < runs@.len() implies gkeys_sorted((#[trigger] runs@[r])@) by {
+        assert forall|r: int| 0 <= r < runs@.len() implies gkeys_sorted(
+            gkeys_view((#[trigger] runs@[r])@),
+        ) by {
             if r < r0.len() {
                 assert(runs@[r] == r0[r]);
             }
@@ -712,7 +784,7 @@ fn runs_push(runs: &mut Vec<Vec<GKey>>, v: Vec<GKey>)
     while runs.len() >= 2 && runs[runs.len() - 2].len() / 2 <= runs[runs.len() - 1].len()
         invariant
             runs_sorted(runs@),
-            forall|k: GKey| #[trigger] runs_contain(runs@, k) <==> runs_contain(r0, k) || vv.contains(k),
+            forall|k: GKeyV| #[trigger] runs_contain(runs@, k) <==> runs_contain(r0, k) || vv.contains(k),
         decreases runs@.len(),
     {
         let ghost s0 = runs@;
@@ -726,20 +798,20 @@ fn runs_push(runs: &mut Vec<Vec<GKey>>, v: Vec<GKey>)
                     assert(s0[s0.len() - 1] == y);
                     assert(s1[s1.len() - 1] == x);
                     assert(runs@ == s2);
-                    assert(gkeys_sorted(x@) && gkeys_sorted(y@)) by {
+                    assert(gkeys_sorted(gkeys_view(x@)) && gkeys_sorted(gkeys_view(y@))) by {
                         assert(s0[s0.len() - 2] == x);
                     }
                 }
                 let m = merge_union(x.as_slice(), y.as_slice());
                 runs.push(m);
                 proof {
-                    assert forall|k: GKey| #[trigger] runs_contain(runs@, k) <==> runs_contain(r0, k) || vv.contains(k) by {
+                    assert forall|k: GKeyV| #[trigger] runs_contain(runs@, k) <==> runs_contain(r0, k) || vv.contains(k) by {
                         lemma_runs_pop(s0, k);
                         lemma_runs_pop(s1, k);
                         lemma_runs_push(s2, m, k);
                     }
                     assert forall|r: int| 0 <= r < runs@.len() implies gkeys_sorted(
-                        (#[trigger] runs@[r])@,
+                        gkeys_view((#[trigger] runs@[r])@),
                     ) by {
                         if r < s2.len() {
                             assert(runs@[r] == s2[r]);
@@ -762,17 +834,21 @@ fn runs_union(runs: Vec<Vec<GKey>>) -> (u: Vec<GKey>)
     requires
         runs_sorted(runs@),
     ensures
-        gkeys_sorted(u@),
-        forall|k: GKey| #[trigger] u@.contains(k) <==> runs_contain(runs@, k),
+        gkeys_sorted(gkeys_view(u@)),
+        forall|k: GKeyV| #[trigger] gkeys_view(u@).contains(k) <==> runs_contain(runs@, k),
 {
     let ghost r0 = runs@;
     let mut runs = runs;
     let mut acc: Vec<GKey> = Vec::new();
+    proof {
+        assert(gkeys_view(acc@) =~= Seq::<GKeyV>::empty());
+    }
     while runs.len() > 0
         invariant
             runs_sorted(runs@),
-            gkeys_sorted(acc@),
-            forall|k: GKey| acc@.contains(k) || runs_contain(runs@, k) <==> runs_contain(r0, k),
+            gkeys_sorted(gkeys_view(acc@)),
+            forall|k: GKeyV|
+                gkeys_view(acc@).contains(k) || runs_contain(runs@, k) <==> runs_contain(r0, k),
         decreases runs@.len(),
     {
         let ghost s0 = runs@;
@@ -782,7 +858,7 @@ fn runs_union(runs: Vec<Vec<GKey>>) -> (u: Vec<GKey>)
                     assert(s0[s0.len() - 1] == x);
                     assert(runs@ == s0.drop_last());
                     assert forall|r: int| 0 <= r < runs@.len() implies gkeys_sorted(
-                        (#[trigger] runs@[r])@,
+                        gkeys_view((#[trigger] runs@[r])@),
                     ) by {
                         assert(runs@[r] == s0[r]);
                     }
@@ -790,7 +866,11 @@ fn runs_union(runs: Vec<Vec<GKey>>) -> (u: Vec<GKey>)
                 let m = merge_union(x.as_slice(), acc.as_slice());
                 acc = m;
                 proof {
-                    assert forall|k: GKey| acc@.contains(k) || runs_contain(runs@, k) <==> runs_contain(r0, k) by {
+                    assert forall|k: GKeyV|
+                        gkeys_view(acc@).contains(k) || runs_contain(runs@, k) <==> runs_contain(
+                            r0,
+                            k,
+                        ) by {
                         lemma_runs_pop(s0, k);
                     }
                 }
@@ -803,7 +883,7 @@ fn runs_union(runs: Vec<Vec<GKey>>) -> (u: Vec<GKey>)
         }
     }
     proof {
-        assert forall|k: GKey| #[trigger] acc@.contains(k) <==> runs_contain(r0, k) by {
+        assert forall|k: GKeyV| #[trigger] gkeys_view(acc@).contains(k) <==> runs_contain(r0, k) by {
             assert(!runs_contain(runs@, k));
         }
     }
@@ -817,18 +897,18 @@ fn runs_union(runs: Vec<Vec<GKey>>) -> (u: Vec<GKey>)
 impl History {
     pub closed spec fn wf(&self) -> bool {
         &&& self.base + self.sets@.len() <= u64::MAX
-        &&& forall|i: int| 0 <= i < self.sets@.len() ==> gkeys_sorted(#[trigger] self.sets@[i]@)
+        &&& forall|i: int| 0 <= i < self.sets@.len() ==> gkeys_sorted(gkeys_view(#[trigger] self.sets@[i]@))
     }
 
     pub fn new(epoch: u64) -> (h: History)
         ensures
             h.wf(),
             h@.base == epoch,
-            h@.sets == Seq::<Seq<GKey>>::empty(),
+            h@.sets == Seq::<Seq<GKeyV>>::empty(),
     {
         let h = History { base: epoch, sets: VecDeque::new() };
         proof {
-            assert(h@.sets =~= Seq::<Seq<GKey>>::empty());
+            assert(h@.sets =~= Seq::<Seq<GKeyV>>::empty());
         }
         h
     }
@@ -872,9 +952,7 @@ impl History {
         self.sets.push_back(writes.keys);
         proof {
             assert(self@.sets =~= old(self)@.sets.push(w));
-            assert forall|i: int| 0 <= i < self.sets@.len() implies gkeys_sorted(
-                #[trigger] self.sets@[i]@,
-            ) by {
+            assert forall|i: int| 0 <= i < self.sets@.len() implies gkeys_sorted(gkeys_view(#[trigger] self.sets@[i]@)) by {
                 if i < old(self).sets@.len() {
                     assert(self.sets@[i] == old(self).sets@[i]);
                 }
@@ -893,7 +971,7 @@ impl History {
             old(self)@.base < upto <= old(self)@.latest() ==> final(self)@.base == upto && final(self)@.sets
                 == old(self)@.sets.subrange(upto - old(self)@.base, old(self)@.sets.len() as int),
             upto > old(self)@.latest() ==> final(self)@.base == old(self)@.latest() && final(self)@.sets
-                == Seq::<Seq<GKey>>::empty(),
+                == Seq::<Seq<GKeyV>>::empty(),
     {
         if upto <= self.base {
             return;
@@ -924,16 +1002,14 @@ impl History {
         }
         self.base = nb;
         proof {
-            let f = |s: Vec<GKey>| s@;
+            let f = |s: Vec<GKey>| gkeys_view(s@);
             assert(self@.sets =~= s0.map_values(f).subrange(k as int, s0.len() as int));
             assert(old(self)@.sets == s0.map_values(f));
             if upto > old(self)@.latest() {
                 assert(k == s0.len());
-                assert(self@.sets =~= Seq::<Seq<GKey>>::empty());
+                assert(self@.sets =~= Seq::<Seq<GKeyV>>::empty());
             }
-            assert forall|i: int| 0 <= i < self.sets@.len() implies gkeys_sorted(
-                #[trigger] self.sets@[i]@,
-            ) by {
+            assert forall|i: int| 0 <= i < self.sets@.len() implies gkeys_sorted(gkeys_view(#[trigger] self.sets@[i]@)) by {
                 assert(self.sets@[i] == s0[i + k]);
             }
         }
@@ -963,18 +1039,18 @@ fn hist_ok(h: &History, r: &CommitRequest) -> (b: bool)
             start == r.snapshot - h.base,
             h.wf(),
             h.base <= r.snapshot <= h@.latest(),
-            gkeys_sorted(r.writes@),
+            gkeys_sorted(gkeys_view(r.writes@)),
             forall|e: int|
-                r.snapshot < e <= h.base + idx ==> !#[trigger] ranges_hit(r.reads@, h@.writes_of(e)),
+                r.snapshot < e <= h.base + idx ==> !#[trigger] ranges_hit(ranges_view(r.reads@), h@.writes_of(e)),
         decreases h.sets@.len() - idx,
     {
         let ghost e = h.base + idx + 1;
         proof {
-            assert(h@.writes_of(e) == h.sets@[idx as int]@);
+            assert(h@.writes_of(e) == gkeys_view(h.sets@[idx as int]@));
         }
         if reads_hit(r.reads.as_slice(), h.sets[idx].as_slice()) {
             proof {
-                assert(r@.1 == r.reads@);
+                assert(r@.1 == ranges_view(r.reads@));
                 assert(r@.0 < e <= h@.latest() && ranges_hit(r@.1, h@.writes_of(e)));
                 assert(!req_ok(h@, r@));
             }
@@ -998,7 +1074,7 @@ pub fn validate_batch(h: &History, reqs: &[CommitRequest]) -> (r: (Vec<bool>, Wr
     ensures
         r.0@ == decisions(h@, reqs_view(reqs@)),
         gkeys_sorted(r.1@),
-        forall|k: GKey| #![trigger r.1@.contains(k)] #![trigger committed_write(reqs_view(reqs@), r.0@, k)] r.1@.contains(k) <==> committed_write(reqs_view(reqs@), r.0@, k),
+        forall|k: GKeyV| #![trigger r.1@.contains(k)] #![trigger committed_write(reqs_view(reqs@), r.0@, k)] r.1@.contains(k) <==> committed_write(reqs_view(reqs@), r.0@, k),
 {
     let ghost rv = reqs_view(reqs@);
     let mut dec: Vec<bool> = Vec::with_capacity(reqs.len());
@@ -1016,7 +1092,7 @@ pub fn validate_batch(h: &History, reqs: &[CommitRequest]) -> (r: (Vec<bool>, Wr
             dec@ == decisions(h@, rv.take(i as int)),
             dec@.len() == i,
             runs_sorted(runs@),
-            forall|k: GKey| runs_contain(runs@, k) <==> committed_write(rv.take(i as int), dec@, k),
+            forall|k: GKeyV| runs_contain(runs@, k) <==> committed_write(rv.take(i as int), dec@, k),
         decreases reqs.len() - i,
     {
         let r = &reqs[i];
@@ -1024,7 +1100,7 @@ pub fn validate_batch(h: &History, reqs: &[CommitRequest]) -> (r: (Vec<bool>, Wr
             assert(rv[i as int] == r@);
             lemma_decisions_step(h@, rv, i as int);
             lemma_runs_hit_committed(runs@, rv.take(i as int), dec@, r@.1);
-            let ext = rv.take(i as int).push((0u64, r@.1, Seq::<GKey>::empty()));
+            let ext = rv.take(i as int).push((0u64, r@.1, Seq::<GKeyV>::empty()));
             assert(batch_conflict(ext, dec@, i as int) == batch_conflict(rv, dec@, i as int)) by {
                 if batch_conflict(ext, dec@, i as int) {
                     let j = choose|j: int| 0 <= j < i && #[trigger] dec@[j] && ranges_hit(ext[i as int].1, ext[j].2);
@@ -1043,12 +1119,12 @@ pub fn validate_batch(h: &History, reqs: &[CommitRequest]) -> (r: (Vec<bool>, Wr
             runs_push(&mut runs, w);
         }
         proof {
-            assert forall|k: GKey| runs_contain(runs@, k) <==> committed_write(rv.take(i + 1), dec@.push(ok), k) by {
+            assert forall|k: GKeyV| runs_contain(runs@, k) <==> committed_write(rv.take(i + 1), dec@.push(ok), k) by {
                 lemma_committed_step(rv, dec@, i as int, ok, k);
                 if !(ok && r.writes.len() > 0) {
                     assert(runs@ == runs0);
                     if ok {
-                        assert(!r.writes@.contains(k));
+                        assert(!gkeys_view(r.writes@).contains(k));
                     }
                 }
             }
@@ -1070,11 +1146,17 @@ mod tests {
     use super::*;
 
     fn k(table: u32, key: i64) -> GKey {
-        GKey { table, key }
+        GKey { table, key: Key::int(key) }
     }
 
+    /// The integer keys `lo..=hi` of tree `table`, as the half-open range
+    /// from `lo` to the key after `hi`.
     fn rg(table: u32, lo: i64, hi: i64) -> KeyRange {
-        KeyRange { table, lo, hi }
+        KeyRange { table, lo: Key::int(lo), hi: Key::int(hi).point_hi() }
+    }
+
+    fn by_key(a: &GKey, b: &GKey) -> std::cmp::Ordering {
+        (a.table, &a.key).cmp(&(b.table, &b.key))
     }
 
     fn req(snapshot: u64, reads: Vec<KeyRange>, writes: Vec<GKey>) -> CommitRequest {
@@ -1197,18 +1279,18 @@ mod tests {
         let mut reqs = Vec::new();
         for i in 0..200i64 {
             let mut w: Vec<GKey> = (0..(i % 7 + 1)).map(|d| k(1, (i * 3 + d * 5) % 500)).collect();
-            w.sort_by_key(|g| (g.table, g.key));
+            w.sort_by(by_key);
             w.dedup();
             reqs.push(req(0, vec![], w));
         }
-        let mut expected: Vec<GKey> = reqs.iter().flat_map(|r| r.writes.iter().copied()).collect();
-        expected.sort_by_key(|g| (g.table, g.key));
+        let mut expected: Vec<GKey> = reqs.iter().flat_map(|r| r.writes.iter().cloned()).collect();
+        expected.sort_by(by_key);
         expected.dedup();
-        let hit = expected[expected.len() / 2];
+        let hit = expected[expected.len() / 2].clone();
         let miss = (0..500).map(|x| k(1, x)).find(|g| !expected.contains(g));
-        reqs.push(req(0, vec![rg(1, hit.key, hit.key)], vec![]));
-        if let Some(m) = miss {
-            reqs.push(req(0, vec![rg(1, m.key, m.key)], vec![]));
+        reqs.push(req(0, vec![KeyRange::point(1, &hit.key)], vec![]));
+        if let Some(m) = &miss {
+            reqs.push(req(0, vec![KeyRange::point(1, &m.key)], vec![]));
         }
         let (dec, all) = validate_batch(&h, &reqs);
         assert!(dec[..200].iter().all(|&d| d));
@@ -1235,5 +1317,23 @@ mod tests {
         assert!(!reads_hit(&[rg(2, -2, 100), rg(0, -100, 100), rg(3, 0, 0)], &ws));
         assert!(!reads_hit(&[rg(1, 5, 3)], &ws));
         assert!(!reads_hit(&[rg(1, 0, 9)], &[]));
+    }
+
+    #[test]
+    fn reads_hit_byte_keys() {
+        let bk = |s: &[u8]| GKey { table: 1, key: Key::B(s.to_vec()) };
+        let br = |lo: &[u8], hi: Option<&[u8]>| KeyRange {
+            table: 1,
+            lo: Key::B(lo.to_vec()),
+            hi: hi.map(|h| Key::B(h.to_vec())),
+        };
+        let ws = [bk(b"ab"), bk(b"abc"), bk(b"b")];
+        assert!(reads_hit(&[br(b"abb", Some(b"abd"))], &ws));
+        // Half-open: the upper bound `b` itself is outside.
+        assert!(!reads_hit(&[br(b"abd", Some(b"b"))], &ws));
+        assert!(reads_hit(&[br(b"abd", None)], &ws));
+        assert!(!reads_hit(&[br(b"a", Some(b"ab"))], &ws));
+        assert!(reads_hit(&[KeyRange::point(1, &Key::B(b"ab".to_vec()))], &ws));
+        assert!(!reads_hit(&[KeyRange::point(1, &Key::B(b"abb".to_vec()))], &ws));
     }
 }

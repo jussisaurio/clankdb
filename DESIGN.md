@@ -49,12 +49,13 @@ backlog item.
    scheduling.
 5. **Optimizations carry theorems.** Restricting a scan to the extracted key
    range, and dropping the conjuncts that the range already decides, are
-   proven not to change a successful result (`lemma_key_restricts`, then
-   `lemma_restricts_select` and `lemma_restricts_group`). These need
-   `pk_consistent`: each row's primary-key column equals its tree key.
-   That is the type invariant of a
-   table version (`Keyed::inv`, Storage), which a run-time check of one
-   compare per written row keeps where write batches apply. So the
+   proven not to change a successful result (`lemma_word_restricts` and
+   `lemma_prefix_restricts`, then `lemma_restricts_select` and
+   `lemma_restricts_group`). These need `pk_consistent`: each row's tree
+   key is the encoding of its primary-key columns. That is the type
+   invariant of a table version (`Keyed::inv`, Storage), which a run-time
+   check per written row (one compare for an INTEGER key) keeps where
+   write batches apply. So the
    restricted scan that the glue calls, `scan_where`, has no precondition:
    its `ensures` says that the key range with the residual predicate
    selects and aggregates as the whole table with the predicate does. Join
@@ -188,7 +189,8 @@ while the database fits in memory, a write that copies its whole leaf,
 an `i64` as the only key, a query spec that fixes the physical plan, no
 plan, and rows of boxed values between operators. This section is the
 design that replaces them. It is the target: the code has the old
-shapes, and the sections after this one describe the code as it is.
+shapes, except where a part says it is built, and the sections after
+this one describe the code as it is.
 Principles 1, 4 and 5 change with the query core (Q1, Q2).
 
 The spec types are in `clank_spec::keyenc` (keys) and `clank_spec::plan`
@@ -221,8 +223,21 @@ key finds the table row, and equal values of c need no special case. A
 UNIQUE index checks the prefix of c in the commit lane (S6).
 
 In the spec, an entry becomes (bytes, row), a global key becomes (tree,
-bytes), and a key range becomes a range of bytes. The `i64` key goes from
-every layer. Builds: `backlog/keys-and-indexes.md`.
+bytes), and a key range becomes a range of bytes.
+
+Built, except the indexes (S6): every layer keys by bytes (`Key`,
+`KeyDef`, `row_key`), composite and TEXT primary keys work, and a table
+without one has a hidden row id. Both obligations are proven
+(`proof_enc_keeps_order`, `proof_enc_injective`). A `Key` is a word
+(`Key::W`, a `u64` whose 8 big-endian bytes are the key) or bytes
+(`Key::B`). A tree keyed by one INTEGER NOT NULL ASC column holds only
+words (`word_key`), so its keys compare, and a leaf stores them, as one
+integer each, as before; the paths around them still cost more than
+with `i64` keys (`backlog/word-keys-cost.md`). A predicate on one INTEGER key gives a range
+with `split_key_range`, as before (`lemma_word_restricts`); equality on
+the leading columns of any other key gives a byte prefix
+(`lemma_prefix_restricts`). Indexes build in
+`backlog/keys-and-indexes.md`.
 
 ### S2. Pages
 
@@ -431,8 +446,7 @@ pages. Query: the plan and its rewrites (Q1, Q2), then batches (Q3),
 then floating point (Q4). The tracks meet at the cursor, which gives
 batches.
 
-What goes: the `i64` key in entries, ranges and the storage interface;
-`checkpoint_image` and its image; results as ordered lists; the join
+What goes: `checkpoint_image` and its image; results as ordered lists; the join
 spec's first error in (l, r) order; pushdown only of predicates that
 cannot fail. What carries over: the checked arithmetic, the comparators
 and the vector loops of `clank-exec` (their contracts move to batches);
@@ -490,17 +504,20 @@ contract on `Ok`. A backend proves what it can. The paged tree proves
 The engine converts `StorageError` into its own `Error` (`OutOfMemory`,
 `Io`, `Corrupt`).
 
-**Primary-key column.** The engine holds each table version as a `Keyed<S>`
-(`keyed.rs`): a `Storage` version and the table's primary-key column, if it
-has one. Its type invariant (`Keyed::inv`) is `pk_consistent`: the key
-column of every row holds the row's key. Only verified code makes a
-`Keyed`, and each way keeps the invariant: `new` has no rows, `snapshot`
-shares them, and `Keyed::apply_checked` applies a batch only if the key
-column of every upsert row holds the op's key (the certifying check
-`ops_pk_ok`, one compare per written row) and `ops_valid` passes;
-`lemma_apply_pk` gives the invariant of the result. The check is on the
-write path only. A read costs nothing extra: `Keyed::pk` is a field read
-whose `ensures` gives `pk_consistent` to `scan_where` (Query execution).
+**Primary key.** The engine holds each table version as a `Keyed<S>`
+(`keyed.rs`): a `Storage` version and the table's key definition
+(`KeyDef`: the positions of the PRIMARY KEY columns and how each is
+encoded), if it has one. Its type invariant (`Keyed::inv`) is
+`pk_consistent`: the tree key of every row is the encoding of its key
+columns (`row_key`). Only verified code makes a `Keyed`, and each way
+keeps the invariant: `new` has no rows, `snapshot` shares them, and
+`Keyed::apply_checked` applies a batch only if the key of every upsert
+row is the op's key (the certifying check `ops_pk_ok`, which encodes the
+row's key and compares; for an INTEGER key, one compare per written row
+with no allocation) and `ops_valid` passes; `lemma_apply_pk` gives the
+invariant of the result. The check is on the write path only. A read
+costs nothing extra: `Keyed::key_def` is a field read whose `ensures`
+gives `pk_consistent` to `scan_where` (Query execution).
 Both places where batches apply refuse a batch that fails the check and
 leave the table as it was: commit and replay (`Tables::apply_parts`,
 `Tables::replay`) with `ReplayError::Invalid`, which the glue reports as
@@ -525,7 +542,7 @@ a frame whose leaf is held anywhere else, so a scan result stays valid
 while the pool evicts other frames.
 
 **Backend: the paged tree** (`tree.rs`). `Tree<P: Pages>`, a persistent
-copy-on-write B+tree keyed by `i64`. Inner nodes are in memory and are
+copy-on-write B+tree keyed by `Key`. Inner nodes are in memory and are
 shared between versions with `Arc`. Leaves are immutable PAX blocks (one
 vector per column, up to 1024 rows) in a page store `P`. For each leaf the
 tree holds a `LeafRef`: the store's handle, the first and last key, the row
@@ -552,7 +569,9 @@ contract. The implementation is driver code outside Verus (trust ledger).
 **Leaf codec** (`leaf/codec.rs`). `Leaf::encode` appends `Leaf::bytes()`,
 the byte encoding of the leaf. `Leaf::decode` accepts exactly the
 encodings of leaves: for the encoding of a leaf it returns a leaf with the
-same rows and schema, and for any other bytes it returns `Corrupt`.
+same rows and schema, and for any other bytes it returns `Corrupt`. A leaf
+whose keys are all words stores each in 8 bytes; any other leaf stores
+each key as its length and its bytes.
 
 **Buffer pool** (`pool.rs`). `Pool` is a sans-I/O cache of decoded leaves
 by page number, with clock eviction. Its abstract state, `view()`, is a
@@ -643,7 +662,11 @@ and fills in the parameters on each run. When the values name every column
 in order, each input row becomes the stored row in place; when the keys
 ascend, the rows are the statement's batch without a sort. A read range
 that overlaps or adjoins the previous one of the same table extends it
-(the same set of keys), so the keys of a bulk load are one range.
+(the same set of keys), so the keys of a bulk load are one range. A
+transaction that writes nothing commits at its snapshot without
+validation, so an autocommit SELECT does not record its reads
+(`Txn::begin_query`); `Pipeline::send` refuses such a transaction if it
+wrote.
 
 ### Durability (`clank-wal`, `clank-durable`; drivers `durability.rs`, `commit.rs`)
 
@@ -850,11 +873,11 @@ that the commit lane applied.
 
 **The tables a log gives** (`clank_wal::tables`, `clank-state`). The
 table state is a map from table id to the table's column types, key
-column and rows (`DbV`). A logged operation changes it (`apply_op`):
+definition and rows (`DbV`). A logged operation changes it (`apply_op`):
 `CreateTable` adds an empty table under an id not in use, `DropTable`
 removes a table, and `Put` and `Del` are a batch of one write
 (`apply_ops`) to a table that exists, whose row fits the columns and
-holds its key in the key column. An operation that does not apply makes
+whose key is the encoding of the row's key columns (`row_key`). An operation that does not apply makes
 the state `None`. `apply_log` applies operations in order, `replay`
 applies records epoch by epoch, and `tables_of` replays records from no
 tables. `Tables` (`clank-state`) holds one `Keyed` table version per id,
@@ -1071,14 +1094,17 @@ Not under a budget yet (`backlog/query-state-budget.md`):
 * **Single-table SELECT**: `scan_where` narrows the scan to the key range
   that `split_key_range` extracts from the WHERE clause and returns the
   residual predicate (the conjuncts the range does not decide, in order;
-  for `id BETWEEN ? AND ?` nothing is left). Its `ensures` says that the
+  for `id BETWEEN ? AND ?` nothing is left). That is for a table keyed by
+  one INTEGER column; for any other key, the range is the byte prefix
+  that equality conjuncts give the leading key columns, and the residual
+  is the whole predicate. Its `ensures` says that the
   slices with the residual give the result of the whole table with the
   predicate, for `select_spec` and `group_agg_spec`, whenever the latter
   succeeds; and, per row (`restricts`, which UPDATE, DELETE and the scans
   of a join use), that no row outside the range satisfies the predicate
   and that inside it the residual filters as the predicate does. It has no
   precondition: `pk_consistent` comes from the table's type invariant
-  (`Keyed::pk`, Storage). `select`
+  (`Keyed::key_def`, Storage). `select`
   (verified: equal to a left-to-right fold over the scanned rows) does
   filter, projection and limit directly over leaf slices. Scans and
   aggregations run as morsels (8 leaves, or 4096 materialized rows) on all
@@ -1209,14 +1235,14 @@ evaluating it as a residual on all pairs.
 
 | crate         | verified items | what is proven                                                     |
 |---------------|---------------:|--------------------------------------------------------------------|
-| `clank-spec`  |  54 | value model, the meaning of byte keys and of plans (`clank_spec::keyenc`, `clank_spec::plan`), `apply_ops`, catalog and key lemmas, `apply_ops` keeps `pk_consistent` (`lemma_apply_pk`) and its check `ops_pk_ok`, fallible growth (`try_push`, `try_filled`) |
-| `clank-store` | 212 | `Storage` interface; `Keyed` (type invariant `pk_consistent`, kept by `Keyed::apply_checked`); PAX leaf and COW B+tree over a page store refine `entries`/`apply_ops`/`entries_in_range`; leaf codec (`decode` accepts exactly the encodings); buffer pool (capacity, no pinned or dirty eviction, refines a map from page to bytes) |
+| `clank-spec`  | 136 | value model, the meaning of byte keys and of plans (`clank_spec::keyenc`, `clank_spec::plan`); the key encoding keeps the order of the values and is injective (`proof_enc_keeps_order`, `proof_enc_injective`); `Key` (a word or bytes, viewed as bytes) and its order `key_less`; `KeyDef::key_of` = `row_key`; `apply_ops`, catalog and key lemmas, `apply_ops` keeps `pk_consistent` (`lemma_apply_pk`) and its check `ops_pk_ok`, fallible growth (`try_push`, `try_filled`) |
+| `clank-store` | 271 | `Storage` interface over byte keys; `Keyed` (type invariant `pk_consistent`: each tree key is the encoding of its row's key columns, kept by `Keyed::apply_checked`); PAX leaf (keys as words or as byte strings, `Keys`) and COW B+tree over a page store refine `entries`/`apply_ops`/`entries_in_range`; leaf codec (`decode` accepts exactly the encodings); buffer pool (capacity, no pinned or dirty eviction, refines a map from page to bytes) |
 | `clank-txn`   |  98 | `validate_batch` (its union of committed writes is a `WriteSet`, whose type invariant is the key order `History::push` needs), `coalesce` and `coalesce_checked`, `OpRuns` (`into_ops` = right-biased union of the batches pushed), `theorem_serializable` and its witness (`witness_serializable`) |
-| `clank-wal`   | 181 | codec round-trip, an encoding has one record (`lemma_record_inj`), `encode_parts` = `enc_record` of the parts' operations, `into_parts` makes well-formed parts with the given operations and well-formed parts are the grouping of their operations (`lemma_into_parts_inv`), block framing, `recover` under `crash_ok` and as a function (`scan`, `lemma_scan_crash`), no block past a crash's torn tail has a mark past it (`lemma_tail_crash`, checked by `tail_witness`), superblock codec; the tables a log gives (`apply_log`, `replay`, `tables_of`; `lemma_apply_log_cat`, `lemma_replay_cat`) |
+| `clank-wal`   | 199 | codec round-trip (keys and key definitions included), an encoding has one record (`lemma_record_inj`), `encode_parts` = `enc_record` of the parts' operations, `into_parts` makes well-formed parts with the given operations and well-formed parts are the grouping of their operations (`lemma_into_parts_inv`), block framing, `recover` under `crash_ok` and as a function (`scan`, `lemma_scan_crash`), no block past a crash's torn tail has a mark past it (`lemma_tail_crash`, checked by `tail_witness`), superblock codec; the tables a log gives (`apply_log`, `replay`, `tables_of`; `lemma_apply_log_cat`, `lemma_replay_cat`) |
 | `clank-state` | 24 | `Tables` (type invariant: each table version keeps `Keyed::inv`): `Tables::apply_parts` gives `apply_log` of the parts' operations and `Tables::replay` gives `replay` of one record and returns its parts, each fails when the spec is `None`, fails with `ReplayError::Invalid` only then, and otherwise fails only with a storage error; a sorted batch does what its writes do one by one (`lemma_writes`) |
 | `clank-durable` | 356 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model; committer (P7, `lemma_seals`); engine machine (P8, `Engine::lemma_safe`, `cut_ok`; log GC through checkpoint plus recovery, `Engine::lemma_gc`); writer/checkpointer IO disjointness (`lemma_ckpt_keeps_writer`, `lemma_writer_keeps_ckpt`); the lift to one disk over every interleaving of their IO (P6, `Engine::lemma_lift`); recovery leaves no newer log generation or checkpoint (`Recovery::finish`); crash images of the log generations meet wal's `crash_ok` with every acknowledged payload durable (`Engine::lemma_crash`); crash images of the manifest name the start or a requested superblock, whose checkpoint survives with exactly its image (`Engine::lemma_crash_ck`); the frames carry the submitted payloads in epoch order (`Engine::lemma_safe`, `frs`, `co_frs`); recovery on a plan disk (`theorem_restart`) and on every crash image of every engine run, to the records it hands out (Theorem 1, `theorem_durable`) and to the tables they give (`theorem_durable_tables`, `images_hold`); payloads and checkpoint images framed by construction (`Payload`, `CkptImage`, `lemma_imgs_ok`); a run that meets every hypothesis of Theorem 1 (`witness::witness_durable`) |
-| `clank-exec`  | 472 | `eval`, `select`, `pred_exec`, `split_key_range`, `scan_where` (the restricted scan selects and aggregates as the whole table), aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), morsel-parallel SELECT: `select_morsels` = `select_spec`, `project_morsels` = `sel_rows`, `filter_morsels` = `filter_spec`, `join_morsels` = `join_spec`, errors included (`lemma_chunks`, `concat_rows`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound`, the comparators `val_order`/`row_order`/`sort_order` match `val_lt`/`row_lt`/`sort_lt`, each a strict total order, and `keys_fit` checks `sort_order`'s precondition; the vector path: `vec_eval` = `eval` on every active lane, `vec_keep` = `pred_holds`, and the batch fold with direct-indexed keys = the per-row fold (`lemma_eval_list_lanes`, `lemma_dmap_keys`) |
-| **total**     | **1397** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
+| `clank-exec`  | 485 | `eval`, `select`, `pred_exec`, `split_key_range`, `scan_where` (the restricted scan selects and aggregates as the whole table; a range of word keys, or the byte range of an equality prefix of the key columns, `lemma_prefix_restricts`), aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), morsel-parallel SELECT: `select_morsels` = `select_spec`, `project_morsels` = `sel_rows`, `filter_morsels` = `filter_spec`, `join_morsels` = `join_spec`, errors included (`lemma_chunks`, `concat_rows`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound`, the comparators `val_order`/`row_order`/`sort_order` match `val_lt`/`row_lt`/`sort_lt`, each a strict total order, and `keys_fit` checks `sort_order`'s precondition; the vector path: `vec_eval` = `eval` on every active lane, `vec_keep` = `pred_holds`, and the batch fold with direct-indexed keys = the per-row fold (`lemma_eval_list_lanes`, `lemma_dmap_keys`) |
+| **total**     | **1569** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
 
 `cargo xtask verify` runs Verus on each crate in the image that
 `crates/bench/Dockerfile` defines (linux/arm64 on every machine; the
@@ -1664,8 +1690,10 @@ system call, `vfs::barrier_fsync`, the only
   table's scan skips the sort. The store's `scan` is proven to return the
   entries in the key range of a key-sorted tree, so the scan is in key
   order. Not proven: that `filter_rows` and `project` keep the row order,
-  and that the order of the key column's values is the `i64` key order
-  (tested differentially);
+  and that the ORDER BY order of the key column's values is the order of
+  their keys (`proof_enc_keeps_order` proves that the byte order of keys
+  is `key_lt`, which is not proven equal to the ORDER BY comparator;
+  tested differentially);
 * read-set recording in `Txn` — the well-formedness hypothesis of
   `theorem_serializable` (every key a transaction's writes depend on lies in
   a recorded read range). Reads are recorded by construction. The snapshot
@@ -1697,7 +1725,8 @@ system call, `vfs::barrier_fsync`, the only
   outside the recorded ranges, with the same allocated keys, and asserts
   the same results and the same writes. This is an argument about the
   glue, not a proof;
-* `pk_consistent` (each row's primary-key column equals its tree key) is
+* `pk_consistent` (each row's tree key is the encoding of its
+  primary-key columns) is
   not trusted: it is the type invariant `Keyed::inv` (Storage), kept by
   the check `ops_pk_ok` in `Keyed::apply_checked`, and `scan_where` proves
   from it, with no precondition, that a scan restricted to a key range
@@ -1705,7 +1734,7 @@ system call, `vfs::barrier_fsync`, the only
   the scans of a join). What remains is glue: that `scan_source` filters
   the slices with the residual that `scan_where` returns, which is the
   composition of kernels (Query results). A glue bug that writes a row
-  whose key column disagrees with its key now fails the statement with
+  whose key columns disagree with its key now fails the statement with
   `Error::Constraint` instead of corrupting later scans;
 * the preconditions of verified functions that the glue calls, which
   Verus does not check at the call site. `checks/hypotheses.txt` lists
@@ -1801,6 +1830,7 @@ system call, `vfs::barrier_fsync`, the only
 **Semantic deviations from SQLite** (by design): strict typing (no type
 affinity, no mixed-type comparison); integer overflow and division by zero
 are errors; BOOLEAN is a real type; key changes in UPDATE are checked on the
-final state. A row inserted without a key gets a key not in use when its
+final state; PRIMARY KEY columns are NOT NULL (SQLite allows NULL in a
+PRIMARY KEY other than an INTEGER PRIMARY KEY). A row inserted without a key gets a key not in use when its
 transaction commits, not necessarily one above every key at that time
 (SQLite without AUTOINCREMENT promises only an unused key too).

@@ -26,7 +26,7 @@ use clank::state::{apply_parts, DbState};
 use clank::txn::{merge_ranges, KeySource, RowIds, Txn};
 use clank::vfs::{SimRng, SimVfs, Vfs};
 use clank::{ColType, Database, MemLimits, Options, Output, TableDef, Value};
-use clank_spec::{KeyOp, KeyRange};
+use clank_spec::{Key, KeyOp, KeyRange};
 use clank_wal::{LogOp, RecordPart};
 use rusqlite::types::ValueRef;
 use std::cell::RefCell;
@@ -675,12 +675,14 @@ struct Run {
     job: Option<CommitJob>,
 }
 
-type Writes = Vec<(u32, Vec<(i64, Option<Vec<Value>>)>)>;
+type Writes = Vec<(u32, Vec<(Key, Option<Vec<Value>>)>)>;
 
 impl Run {
     fn writes(&self) -> Option<Writes> {
         let job = self.job.as_ref()?;
-        Some(job.ops.iter().map(|(t, ops)| (*t, ops.iter().map(|o| (o.key, o.row.clone())).collect())).collect())
+        Some(
+            job.ops.iter().map(|(t, ops)| (*t, ops.iter().map(|o| (o.key.clone(), o.row.clone())).collect())).collect(),
+        )
     }
 }
 
@@ -728,7 +730,7 @@ fn apply_job(s: &mut DbState, job: CommitJob) {
 fn random_row(def: &TableDef, key: i64, rng: &mut SimRng) -> Vec<Value> {
     (0..def.cols.len())
         .map(|c| {
-            if def.pk == Some(c as u32) {
+            if def.pk.as_slice() == [c as u32] {
                 Value::Int(key)
             } else if rng.below(5) == 0 {
                 Value::Null
@@ -739,6 +741,14 @@ fn random_row(def: &TableDef, key: i64, rng: &mut SimRng) -> Vec<Value> {
             }
         })
         .collect()
+}
+
+/// The integer keys `lo..=hi` that the range `r` of a table keyed by an
+/// INTEGER PRIMARY KEY holds.
+fn int_bounds(r: &KeyRange) -> (i64, i64) {
+    let lo = r.lo.as_int().unwrap_or(i64::MIN);
+    let hi = r.hi.as_ref().map_or(i64::MAX, |h| h.as_int().map_or(i64::MAX, |h| h.saturating_sub(1)));
+    (lo, hi)
 }
 
 /// A copy of `s` that differs from it only outside `reads`: rows deleted,
@@ -752,22 +762,30 @@ fn perturb(s: &DbState, reads: &[KeyRange], rng: &mut SimRng) -> (DbState, u64) 
         let ranges: Vec<&KeyRange> = reads.iter().filter(|r| r.table == def.id).collect();
         let mut keys = BTreeSet::new();
         for r in &ranges {
-            keys.insert(r.lo.saturating_sub(1));
-            keys.insert(r.hi.saturating_add(1));
+            let (lo, hi) = int_bounds(r);
+            keys.insert(lo.saturating_sub(1));
+            keys.insert(hi.saturating_add(1));
         }
-        keys.extend(tree.max_key().unwrap());
+        keys.extend(tree.max_key().unwrap().and_then(|k| k.as_int()));
         for _ in 0..8 {
             keys.insert(rng.below(120) as i64 - 10);
         }
         keys.insert(200 + rng.below(1000) as i64);
         let mut ops = Vec::new();
         for k in keys {
-            if ranges.iter().any(|r| r.lo <= k && k <= r.hi) || rng.below(4) == 0 {
+            if ranges.iter().any(|r| {
+                let (lo, hi) = int_bounds(r);
+                lo <= k && k <= hi
+            }) || rng.below(4) == 0
+            {
                 continue;
             }
-            let row =
-                if tree.get(k).unwrap().is_some() && rng.below(2) == 0 { None } else { Some(random_row(def, k, rng)) };
-            ops.push(KeyOp { key: k, row });
+            let row = if tree.get(&Key::int(k)).unwrap().is_some() && rng.below(2) == 0 {
+                None
+            } else {
+                Some(random_row(def, k, rng))
+            };
+            ops.push(KeyOp { key: Key::int(k), row });
         }
         changed += ops.len() as u64;
         apply_parts(&mut out, &[RecordPart::Writes { table: def.id, ops }]).unwrap();

@@ -323,6 +323,11 @@ impl Pipeline {
         if t.is_read_only() {
             return Pending::Done(Ok(epoch));
         }
+        if !t.tracks_reads() {
+            // A query's transaction wrote: without its reads it cannot be
+            // validated.
+            return Pending::Done(Err(Error::Txn("a query cannot write".into())));
+        }
         let (rtx, rrx) = std::sync::mpsc::sync_channel(1);
         let Some(job) = t.into_job(rtx) else { return Pending::Done(Ok(epoch)) };
         let sent = match &self.sim {

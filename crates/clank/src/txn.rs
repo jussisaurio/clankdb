@@ -20,14 +20,17 @@ use crate::error::{Error, Result};
 use crate::mem::{Budget, MemLimits};
 use crate::state::{DbState, Table};
 use clank_exec::{scan_where, Expr};
-use clank_spec::{GKey, KeyOp, KeyRange, TableDef, Value, CATALOG_KEY, CATALOG_TABLE};
+use clank_spec::{key_less, GKey, Key, KeyOp, KeyRange, TableDef, Value, CATALOG_KEY, CATALOG_TABLE};
 use clank_store::LeafSlice;
 use clank_txn::{CommitRequest, OpRuns};
 use std::alloc::Allocator;
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
-pub type Ops = BTreeMap<i64, Option<Vec<Value>>>;
+/// One statement's writes to one table. A table's keys have one shape
+/// (`Key`), so the derived order is the byte order of the keys.
+pub type Ops = BTreeMap<Key, Option<Vec<Value>>>;
 
 struct TxnTable {
     /// Snapshot table with this transaction's writes applied.
@@ -44,6 +47,9 @@ pub struct Txn {
     ddl: Vec<Ddl>,
     tables: BTreeMap<u32, TxnTable>,
     reads: Vec<KeyRange>,
+    /// Whether reads are recorded: false for one autocommit query
+    /// (`Txn::begin_query`).
+    track: bool,
     /// The budget this transaction's statements are counted in: its own,
     /// or the database's if it has no limit (none: no limit at all).
     mem: Option<Arc<Budget>>,
@@ -58,12 +64,12 @@ pub struct StmtWrites {
 }
 
 impl StmtWrites {
-    pub fn put(&mut self, table: u32, key: i64, row: Option<Vec<Value>>) {
+    pub fn put(&mut self, table: u32, key: Key, row: Option<Vec<Value>>) {
         self.tables.entry(table).or_default().insert(key, row);
     }
 
-    pub fn get(&self, table: u32, key: i64) -> Option<&Option<Vec<Value>>> {
-        self.tables.get(&table)?.get(&key)
+    pub fn get(&self, table: u32, key: &Key) -> Option<&Option<Vec<Value>>> {
+        self.tables.get(&table)?.get(key)
     }
 
     pub fn count(&self) -> u64 {
@@ -81,20 +87,61 @@ fn tree_of<'a>(snap: &'a DbState, tables: &'a BTreeMap<u32, TxnTable>, id: u32) 
     }
 }
 
-/// Record that keys `lo..=hi` of `table` were read. A range that overlaps
-/// or adjoins the previous one of the same table extends it: the union is
-/// the same set of keys.
-fn note_read(reads: &mut Vec<KeyRange>, table: u32, lo: i64, hi: i64) {
-    if lo > hi {
+/// The byte order of keys (the verified `key_less`), for keys of any
+/// shapes: a range of a tree of words may start at the empty key.
+pub fn key_cmp(a: &Key, b: &Key) -> Ordering {
+    if key_less(a, b) {
+        Ordering::Less
+    } else if key_less(b, a) {
+        Ordering::Greater
+    } else {
+        Ordering::Equal
+    }
+}
+
+/// Key `k` is not above the exclusive upper bound `hi` (`None`: above
+/// every key): a range that ends at `hi` reaches a range that starts at
+/// `k`.
+#[inline]
+fn reaches(k: &Key, hi: &Option<Key>) -> bool {
+    hi.as_ref().is_none_or(|h| !key_less(h, k))
+}
+
+/// The larger of two exclusive upper bounds.
+#[inline]
+fn max_hi(a: &mut Option<Key>, b: Option<Key>) {
+    let keep = match (&*a, &b) {
+        (None, _) => true,
+        (Some(x), Some(y)) => !key_less(x, y),
+        (Some(_), None) => false,
+    };
+    if !keep {
+        *a = b;
+    }
+}
+
+/// Record that keys `[lo, hi)` of `table` were read (`hi` `None`: no upper
+/// bound). A range that overlaps or adjoins the previous one of the same
+/// table extends it: the union is the same set of keys.
+#[inline(always)]
+fn note_read(reads: &mut Vec<KeyRange>, table: u32, lo: Key, hi: Option<Key>) {
+    if !hi.as_ref().is_none_or(|h| key_less(&lo, h)) {
         return;
     }
     if let Some(last) = reads.last_mut() {
-        if last.table == table && last.lo <= lo && lo <= last.hi.saturating_add(1) {
-            last.hi = last.hi.max(hi);
+        if last.table == table && !key_less(&lo, &last.lo) && reaches(&lo, &last.hi) {
+            max_hi(&mut last.hi, hi);
             return;
         }
     }
     reads.push(KeyRange { table, lo, hi });
+}
+
+/// Record that key `k` of `table` was read: for a word, `[k, k + 1)`,
+/// which holds no other word.
+#[inline(always)]
+fn note_key(reads: &mut Vec<KeyRange>, table: u32, k: &Key) {
+    note_read(reads, table, k.clone_key(), k.point_hi());
 }
 
 impl Txn {
@@ -102,7 +149,29 @@ impl Txn {
     pub fn begin(snap: Arc<DbState>, db_mem: Option<&Arc<Budget>>, limits: MemLimits) -> Txn {
         let catalog = snap.catalog.clone();
         let mem = Budget::nest(db_mem, limits.transaction);
-        Txn { snap, catalog, ddl: Vec::new(), tables: BTreeMap::new(), reads: Vec::new(), mem, query_mem: limits.query }
+        Txn {
+            snap,
+            catalog,
+            ddl: Vec::new(),
+            tables: BTreeMap::new(),
+            reads: Vec::new(),
+            track: true,
+            mem,
+            query_mem: limits.query,
+        }
+    }
+
+    /// Start the transaction of one autocommit query. A query writes
+    /// nothing, so it commits at its snapshot without validation, and
+    /// what it reads is not recorded. `Pipeline::send` refuses it if it
+    /// wrote.
+    pub fn begin_query(snap: Arc<DbState>, db_mem: Option<&Arc<Budget>>, limits: MemLimits) -> Txn {
+        Txn { track: false, ..Txn::begin(snap, db_mem, limits) }
+    }
+
+    /// Whether this transaction records its reads (not `begin_query`).
+    pub fn tracks_reads(&self) -> bool {
+        self.track
     }
 
     /// The epoch of the snapshot this transaction reads.
@@ -146,13 +215,17 @@ impl Txn {
         alloc: A,
     ) -> Result<(Vec<LeafSlice, A>, Option<Expr>)> {
         let (slices, rest, lo, hi) = scan_where(self.tree_ref(table), pred, alloc)?;
-        note_read(&mut self.reads, table, lo, hi);
+        if self.track {
+            note_read(&mut self.reads, table, lo, hi);
+        }
         Ok((slices, rest))
     }
 
     /// Point read. Records the key.
-    pub fn get(&mut self, table: u32, key: i64) -> Result<Option<Vec<Value>>> {
-        note_read(&mut self.reads, table, key, key);
+    pub fn get(&mut self, table: u32, key: &Key) -> Result<Option<Vec<Value>>> {
+        if self.track {
+            note_key(&mut self.reads, table, key);
+        }
         Ok(self.tree_ref(table).get(key)?)
     }
 
@@ -166,7 +239,7 @@ impl Txn {
 
     pub fn create_table(&mut self, mut def: TableDef) -> Result<()> {
         def.id = self.catalog.next_id;
-        let empty = Table::new(&self.snap.pages, def.schema(), def.pk)?;
+        let empty = Table::new(&self.snap.pages, def.schema(), def.key_def())?;
         Arc::make_mut(&mut self.catalog).create(def.clone())?;
         self.tables.insert(def.id, TxnTable { cur: Arc::new(empty), ops: OpRuns::empty() });
         self.ddl.push(Ddl::Create(def));
@@ -229,11 +302,11 @@ impl Txn {
         }
         let mut reads = self.reads;
         // Every writing transaction depends on the schema it saw.
-        reads.push(KeyRange { table: CATALOG_TABLE, lo: CATALOG_KEY, hi: CATALOG_KEY });
+        reads.push(KeyRange::point(CATALOG_TABLE, &Key::int(CATALOG_KEY)));
         let reads = merge_ranges(reads);
         let mut writes = Vec::new();
         if !self.ddl.is_empty() {
-            writes.push(GKey { table: CATALOG_TABLE, key: CATALOG_KEY });
+            writes.push(GKey { table: CATALOG_TABLE, key: Key::int(CATALOG_KEY) });
         }
         let mut ops = Vec::new();
         for (table, t) in self.tables {
@@ -241,7 +314,7 @@ impl Txn {
                 continue;
             }
             let batch = t.ops.into_ops();
-            writes.extend(batch.iter().map(|op| GKey { table, key: op.key }));
+            writes.extend(batch.iter().map(|op| GKey { table, key: op.key.clone_key() }));
             ops.push((table, batch));
         }
         Some(CommitJob { req: CommitRequest { snapshot: self.snap.epoch, reads, writes }, ddl: self.ddl, ops, reply })
@@ -257,7 +330,7 @@ impl Txn {
 pub struct NewKeys<'t> {
     table: u32,
     tree: &'t Table,
-    max: Option<i64>,
+    max: Option<Key>,
     reads: &'t mut Vec<KeyRange>,
 }
 
@@ -267,10 +340,11 @@ impl NewKeys<'_> {
     /// largest explicit key). Returns the first, and records all `n` as
     /// read.
     pub fn alloc(&mut self, ids: &dyn KeySource, above: Option<i64>, n: usize) -> Result<i64> {
-        let floor = self.max.into_iter().chain(above).max().map_or(1, |m| i128::from(m).saturating_add(1));
+        let max = self.max.as_ref().and_then(Key::as_int);
+        let floor = max.into_iter().chain(above).max().map_or(1, |m| i128::from(m).saturating_add(1));
         let first = ids.alloc(self.table, floor, n)?;
         let span = i64::try_from(n).unwrap_or(i64::MAX).saturating_sub(1);
-        note_read(self.reads, self.table, first, first.saturating_add(span));
+        note_read(self.reads, self.table, Key::int(first), Key::int(first.saturating_add(span)).point_hi());
         Ok(first)
     }
 
@@ -278,21 +352,21 @@ impl NewKeys<'_> {
     /// per inserted row; without the inlining, the call costs about 12
     /// instructions a row (`cargo xtask perf`, load).
     #[inline(always)]
-    pub fn taken(&mut self, key: i64) -> Result<bool> {
-        note_read(self.reads, self.table, key, key);
+    pub fn taken(&mut self, key: &Key) -> Result<bool> {
+        note_key(self.reads, self.table, key);
         // No key is above the largest: skip the lookup.
-        Ok(self.max.is_some_and(|m| key <= m) && self.tree.get(key)?.is_some())
+        Ok(self.max.as_ref().is_some_and(|m| !key_less(m, key)) && self.tree.get(key)?.is_some())
     }
 }
 
 /// Sort and coalesce overlapping/adjacent ranges per table.
 pub fn merge_ranges(mut v: Vec<KeyRange>) -> Vec<KeyRange> {
-    v.sort_by_key(|r| (r.table, r.lo, r.hi));
+    v.sort_by(|a, b| a.table.cmp(&b.table).then_with(|| key_cmp(&a.lo, &b.lo)));
     let mut out: Vec<KeyRange> = Vec::with_capacity(v.len());
     for r in v {
         if let Some(last) = out.last_mut() {
-            if last.table == r.table && (r.lo <= last.hi || r.lo as i128 == last.hi as i128 + 1) {
-                last.hi = last.hi.max(r.hi);
+            if last.table == r.table && reaches(&r.lo, &last.hi) {
+                max_hi(&mut last.hi, r.hi);
                 continue;
             }
         }

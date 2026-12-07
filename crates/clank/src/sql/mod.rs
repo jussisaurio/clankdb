@@ -52,6 +52,13 @@ pub struct Prepared {
     values: Option<bind::ValuesPlan>,
 }
 
+impl Prepared {
+    /// A SELECT: it reads and writes nothing.
+    pub fn is_query(&self) -> bool {
+        matches!(self.ast, Statement::Query(_))
+    }
+}
+
 /// Parse a SQL string into statements without plans.
 pub fn prepare(sql: &str) -> Result<Vec<Prepared>> {
     Ok(parse(sql)?

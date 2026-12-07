@@ -1459,11 +1459,11 @@ mod tests {
     use super::*;
     use clank_spec::Value;
 
-    /// A record whose encoding is `46 + n` bytes.
+    /// A record whose encoding is `47 + n` bytes.
     fn rec(epoch: u64, n: usize) -> EpochRecord {
         EpochRecord {
             epoch,
-            ops: vec![LogOp::Put { table: 1, key: epoch as i64, row: vec![Value::Text(vec![epoch as u8; n])] }],
+            ops: vec![LogOp::Put { table: 1, key: Key::W(epoch), row: vec![Value::Text(vec![epoch as u8; n])] }],
         }
     }
 
@@ -1495,8 +1495,8 @@ mod tests {
         vec![
             rec(1, 10),
             rec(2, 5000),             // 2 blocks
-            rec(3, PAYLOAD_MAX - 46), // exactly one full block
-            rec(4, PAYLOAD_MAX - 45), // one byte into a second block
+            rec(3, PAYLOAD_MAX - 47), // exactly one full block
+            rec(4, PAYLOAD_MAX - 46), // one byte into a second block
             rec(5, 3 * PAYLOAD_MAX),  // 4 blocks
             rec(6, 0),
         ]

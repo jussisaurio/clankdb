@@ -26,6 +26,16 @@ pub fn norm(name: &str) -> String {
     name.to_ascii_lowercase()
 }
 
+/// The column of a one-column INTEGER PRIMARY KEY (SQLite's rowid alias):
+/// the row's key is its value, and a NULL inserted into it asks for a new
+/// key. A table without one is keyed by its PRIMARY KEY columns, or by a
+/// hidden rowid without them.
+pub fn rowid_col(def: &TableDef) -> Option<usize> {
+    let [p] = def.pk.as_slice() else { return None };
+    let c = usize::try_from(*p).ok()?;
+    (def.cols.get(c)?.ty == ColType::Int).then_some(c)
+}
+
 impl Catalog {
     pub fn get(&self, id: u32) -> Option<&Arc<TableDef>> {
         self.tables.get(&id)
@@ -76,10 +86,10 @@ impl Catalog {
         if self.tables.contains_key(&def.id) || self.names.contains_key(&name) {
             return Err(Error::Bind(format!("table {} already exists", def.name_str())));
         }
-        if let Some(pk) = def.pk {
-            match def.cols.get(pk as usize) {
-                Some(c) if c.ty == ColType::Int => {},
-                _ => return Err(Error::Corrupt("primary key must be an INTEGER column".into())),
+        for (i, &p) in def.pk.iter().enumerate() {
+            let col = usize::try_from(p).ok().and_then(|p| def.cols.get(p));
+            if col.is_none() || def.pk.iter().take(i).any(|&q| q == p) {
+                return Err(Error::Corrupt("bad primary key column".into()));
             }
         }
         self.next_id = self.next_id.max(def.id + 1);

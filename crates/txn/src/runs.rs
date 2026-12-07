@@ -15,8 +15,10 @@ use vstd::prelude::*;
 
 verus! {
 
+broadcast use group_bytes_lt;
+
 /// Map view of a sequence of batches: later batches win.
-pub open spec fn runs_map(rs: Seq<Seq<OpV>>) -> Map<i64, Option<Seq<Val>>>
+pub open spec fn runs_map(rs: Seq<Seq<OpV>>) -> Map<Seq<u8>, Option<Seq<Val>>>
     decreases rs.len(),
 {
     if rs.len() == 0 {
@@ -48,9 +50,9 @@ pub open spec fn runs_view(rs: Seq<Vec<KeyOp>>) -> Seq<Seq<OpV>> {
 }
 
 proof fn lemma_union_assoc(
-    a: Map<i64, Option<Seq<Val>>>,
-    b: Map<i64, Option<Seq<Val>>>,
-    c: Map<i64, Option<Seq<Val>>>,
+    a: Map<Seq<u8>, Option<Seq<Val>>>,
+    b: Map<Seq<u8>, Option<Seq<Val>>>,
+    c: Map<Seq<u8>, Option<Seq<Val>>>,
 )
     ensures
         a.union_prefer_right(b).union_prefer_right(c) == a.union_prefer_right(
@@ -62,7 +64,7 @@ proof fn lemma_union_assoc(
     ));
 }
 
-proof fn lemma_union_empty(a: Map<i64, Option<Seq<Val>>>)
+proof fn lemma_union_empty(a: Map<Seq<u8>, Option<Seq<Val>>>)
     ensures
         a.union_prefer_right(Map::empty()) == a,
         Map::empty().union_prefer_right(a) == a,
@@ -98,13 +100,12 @@ proof fn lemma_sorted_cat(x: Seq<OpV>, y: Seq<OpV>)
         ops_sorted(y),
         x.len() > 0,
         y.len() > 0,
-        x.last().0 < y[0].0,
+        bytes_lt(x.last().0, y[0].0),
     ensures
         ops_sorted(x + y),
 {
     let z = x + y;
-    assert forall|i: int, j: int| 0 <= i < j < z.len() implies (#[trigger] z[i]).0 < (
-    #[trigger] z[j]).0 by {
+    assert forall|i: int, j: int| 0 <= i < j < z.len() implies bytes_lt((#[trigger] z[i]).0, (#[trigger] z[j]).0) by {
         if j < x.len() {
             assert(z[i] == x[i] && z[j] == x[j]);
         } else if i >= x.len() {
@@ -112,10 +113,10 @@ proof fn lemma_sorted_cat(x: Seq<OpV>, y: Seq<OpV>)
         } else {
             assert(z[i] == x[i] && z[j] == y[j - x.len()]);
             if i < x.len() - 1 {
-                assert(x[i].0 < x[x.len() - 1].0);
+                assert(bytes_lt(x[i].0, x[x.len() - 1].0));
             }
             if j > x.len() {
-                assert(y[0].0 < y[j - x.len()].0);
+                assert(bytes_lt(y[0].0, y[j - x.len()].0));
             }
         }
     }
@@ -207,14 +208,14 @@ proof fn lemma_runs_ok_sorted(rs: Seq<Vec<KeyOp>>)
 }
 
 /// A sorted batch with a non-empty map view is not empty.
-proof fn lemma_nonempty(s: Seq<OpV>, k: i64)
+proof fn lemma_nonempty(s: Seq<OpV>, k: Seq<u8>)
     requires
         ops_map(s).contains_key(k),
     ensures
         s.len() > 0,
 {
     if s.len() == 0 {
-        assert(ops_map(s) == Map::<i64, Option<Seq<Val>>>::empty());
+        assert(ops_map(s) == Map::<Seq<u8>, Option<Seq<Val>>>::empty());
     }
 }
 
@@ -232,21 +233,20 @@ pub fn ops_are_sorted(b: &[KeyOp]) -> (r: bool)
         invariant
             v == ops_view(b@),
             1 <= i <= b.len(),
-            forall|s: int, t: int| 0 <= s < t < i ==> (#[trigger] v[s]).0 < (#[trigger] v[t]).0,
+            forall|s: int, t: int| 0 <= s < t < i ==> bytes_lt((#[trigger] v[s]).0, (#[trigger] v[t]).0),
         decreases b.len() - i,
     {
-        if b[i - 1].key >= b[i].key {
+        if !key_less(&b[i - 1].key, &b[i].key) {
             proof {
-                assert(v[i - 1].0 == b@[i - 1].key && v[i as int].0 == b@[i as int].key);
+                assert(v[i - 1].0 == b@[i - 1].key@ && v[i as int].0 == b@[i as int].key@);
             }
             return false;
         }
         proof {
-            assert(v[i - 1].0 < v[i as int].0);
-            assert forall|s: int, t: int| 0 <= s < t < i + 1 implies (#[trigger] v[s]).0 < (
-            #[trigger] v[t]).0 by {
+            assert(bytes_lt(v[i - 1].0, v[i as int].0));
+            assert forall|s: int, t: int| 0 <= s < t < i + 1 implies bytes_lt((#[trigger] v[s]).0, (#[trigger] v[t]).0) by {
                 if t == i && s < i - 1 {
-                    assert(v[s].0 < v[i - 1].0);
+                    assert(bytes_lt(v[s].0, v[i - 1].0));
                 }
             }
         }
@@ -281,7 +281,7 @@ pub fn merge_owned(a: Vec<KeyOp>, b: Vec<KeyOp>) -> (r: Vec<KeyOp>)
         }
         return a;
     }
-    if a[a.len() - 1].key < b[0].key {
+    if key_less(&a[a.len() - 1].key, &b[0].key) {
         let mut a = a;
         let mut b = b;
         a.append(&mut b);
@@ -304,7 +304,7 @@ pub struct OpRuns {
 
 impl OpRuns {
     /// The pending writes: the right-biased union of the batches pushed.
-    pub closed spec fn map(&self) -> Map<i64, Option<Seq<Val>>> {
+    pub closed spec fn map(&self) -> Map<Seq<u8>, Option<Seq<Val>>> {
         runs_map(runs_view(self.runs@))
     }
 
@@ -316,7 +316,7 @@ impl OpRuns {
     /// No writes.
     pub fn empty() -> (r: Self)
         ensures
-            r.map() == Map::<i64, Option<Seq<Val>>>::empty(),
+            r.map() == Map::<Seq<u8>, Option<Seq<Val>>>::empty(),
     {
         let r = OpRuns { runs: Vec::new() };
         proof {
@@ -328,7 +328,7 @@ impl OpRuns {
     /// Nothing was written: no batch has a key.
     pub fn is_empty(&self) -> (r: bool)
         ensures
-            r ==> self.map() == Map::<i64, Option<Seq<Val>>>::empty(),
+            r ==> self.map() == Map::<Seq<u8>, Option<Seq<Val>>>::empty(),
     {
         proof {
             use_type_invariant(self);
@@ -377,7 +377,7 @@ impl OpRuns {
             proof {
                 assert(runs@[n - 1]@.len() > 0);
             }
-            last[last.len() - 1].key < batch[0].key
+            key_less(&last[last.len() - 1].key, &batch[0].key)
         };
         if append {
             let ghost rs0 = runs@;
@@ -387,8 +387,8 @@ impl OpRuns {
                 assert(rs0 =~= runs@.push(last));
                 lemma_runs_map_push(runs@, last);
                 assert(ops_sorted(ops_view(rs0[rs0.len() - 1]@)));
-                assert(lv.last().0 == last@[last@.len() - 1].key);
-                assert(bv[0].0 == batch@[0].key);
+                assert(lv.last().0 == last@[last@.len() - 1].key@);
+                assert(bv[0].0 == batch@[0].key@);
                 lemma_sorted_cat(lv, bv);
                 lemma_ops_map_cat(lv, bv);
                 lemma_union_assoc(runs_map(runs_view(runs@)), ops_map(lv), ops_map(bv));

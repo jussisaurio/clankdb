@@ -631,11 +631,11 @@ mod tests {
     use clank_spec::*;
 
     fn leaf(k: i64) -> Arc<Leaf> {
-        Arc::new(Leaf::from_rows(&[ColType::Int], &[k], &[vec![Value::Int(k)]]))
+        Arc::new(Leaf::from_rows(&[ColType::Int], &[Key::int(k)], &[vec![Value::Int(k)]]))
     }
 
     fn key(l: &Arc<Leaf>) -> i64 {
-        l.key(0)
+        l.key(0).as_int().unwrap()
     }
 
     fn never(_: &Arc<Leaf>) -> bool {

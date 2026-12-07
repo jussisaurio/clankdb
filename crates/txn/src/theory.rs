@@ -14,15 +14,17 @@ use vstd::prelude::*;
 
 verus! {
 
-pub type Db = Map<GKey, Seq<Val>>;
+broadcast use group_bytes_lt;
+
+pub type Db = Map<GKeyV, Seq<Val>>;
 
 /// Writes: `Some(row)` = upsert, `None` = delete.
-pub type Ws = Map<GKey, Option<Seq<Val>>>;
+pub type Ws = Map<GKeyV, Option<Seq<Val>>>;
 
 pub open spec fn apply_ws(db: Db, ws: Ws) -> Db {
     Map::new(
-        db.dom().difference(ws.dom()).union(ws.dom().filter(|k: GKey| ws[k] is Some)),
-        |k: GKey|
+        db.dom().difference(ws.dom()).union(ws.dom().filter(|k: GKeyV| ws[k] is Some)),
+        |k: GKeyV|
             if ws.contains_key(k) {
                 ws[k]->Some_0
             } else {
@@ -31,27 +33,27 @@ pub open spec fn apply_ws(db: Db, ws: Ws) -> Db {
     )
 }
 
-pub open spec fn covered(reads: Seq<KeyRange>, k: GKey) -> bool {
+pub open spec fn covered(reads: Seq<KeyRangeV>, k: GKeyV) -> bool {
     exists|i: int| 0 <= i < reads.len() && range_contains(#[trigger] reads[i], k)
 }
 
 /// `a` and `b` are indistinguishable through `reads`.
-pub open spec fn agree_on(a: Db, b: Db, reads: Seq<KeyRange>) -> bool {
-    forall|k: GKey|
+pub open spec fn agree_on(a: Db, b: Db, reads: Seq<KeyRangeV>) -> bool {
+    forall|k: GKeyV|
         #[trigger] covered(reads, k) ==> a.contains_key(k) == b.contains_key(k) && (a.contains_key(
             k,
         ) ==> a[k] == b[k])
 }
 
 pub ghost struct Program {
-    pub reads: Seq<KeyRange>,
-    pub writes: Seq<GKey>,
+    pub reads: Seq<KeyRangeV>,
+    pub writes: Seq<GKeyV>,
     pub body: spec_fn(Db) -> Ws,
 }
 
 pub open spec fn program_wf(p: Program) -> bool {
     &&& forall|a: Db, b: Db| agree_on(a, b, p.reads) ==> (p.body)(a) == (p.body)(b)
-    &&& forall|db: Db, k: GKey| #[trigger] (p.body)(db).contains_key(k) ==> p.writes.contains(k)
+    &&& forall|db: Db, k: GKeyV| #[trigger] (p.body)(db).contains_key(k) ==> p.writes.contains(k)
 }
 
 /// The history is explained by a sequence of states and write sets:
@@ -61,7 +63,7 @@ pub open spec fn history_explains(h: HistV, states: Seq<Db>, ws: Seq<Ws>) -> boo
     &&& ws.len() == h.sets.len()
     &&& forall|i: int|
         #![trigger ws[i]]
-        0 <= i < h.sets.len() ==> states[i + 1] == apply_ws(states[i], ws[i]) && forall|k: GKey|
+        0 <= i < h.sets.len() ==> states[i + 1] == apply_ws(states[i], ws[i]) && forall|k: GKeyV|
             #[trigger] ws[i].contains_key(k) ==> h.sets[i].contains(k)
 }
 
@@ -112,7 +114,7 @@ pub open spec fn run_serial(start: Db, progs: Seq<Program>, dec: Seq<bool>, n: n
 // ---------------------------------------------------------------------------
 
 /// A write set that does not touch `k` leaves `k` alone.
-pub proof fn lemma_apply_ws_outside(db: Db, ws: Ws, k: GKey)
+pub proof fn lemma_apply_ws_outside(db: Db, ws: Ws, k: GKeyV)
     requires
         !ws.contains_key(k),
     ensures
@@ -121,33 +123,33 @@ pub proof fn lemma_apply_ws_outside(db: Db, ws: Ws, k: GKey)
 {
 }
 
-pub proof fn lemma_agree_refl(a: Db, reads: Seq<KeyRange>)
+pub proof fn lemma_agree_refl(a: Db, reads: Seq<KeyRangeV>)
     ensures
         agree_on(a, a, reads),
 {
 }
 
-pub proof fn lemma_agree_trans(a: Db, b: Db, c: Db, reads: Seq<KeyRange>)
+pub proof fn lemma_agree_trans(a: Db, b: Db, c: Db, reads: Seq<KeyRangeV>)
     requires
         agree_on(a, b, reads),
         agree_on(b, c, reads),
     ensures
         agree_on(a, c, reads),
 {
-    assert forall|k: GKey| #[trigger] covered(reads, k) implies a.contains_key(k) == c.contains_key(k)
+    assert forall|k: GKeyV| #[trigger] covered(reads, k) implies a.contains_key(k) == c.contains_key(k)
         && (a.contains_key(k) ==> a[k] == c[k]) by {}
 }
 
 /// Applying a write set that misses every range of `reads` is invisible
 /// through `reads`.
-pub proof fn lemma_agree_apply(db: Db, w: Ws, wkeys: Seq<GKey>, reads: Seq<KeyRange>)
+pub proof fn lemma_agree_apply(db: Db, w: Ws, wkeys: Seq<GKeyV>, reads: Seq<KeyRangeV>)
     requires
-        forall|k: GKey| #[trigger] w.contains_key(k) ==> wkeys.contains(k),
+        forall|k: GKeyV| #[trigger] w.contains_key(k) ==> wkeys.contains(k),
         !ranges_hit(reads, wkeys),
     ensures
         agree_on(db, apply_ws(db, w), reads),
 {
-    assert forall|k: GKey| #[trigger] covered(reads, k) implies db.contains_key(k) == apply_ws(
+    assert forall|k: GKeyV| #[trigger] covered(reads, k) implies db.contains_key(k) == apply_ws(
         db,
         w,
     ).contains_key(k) && (db.contains_key(k) ==> db[k] == apply_ws(db, w)[k]) by {
@@ -168,7 +170,7 @@ pub proof fn lemma_hist_agree(
     h: HistV,
     states: Seq<Db>,
     ws: Seq<Ws>,
-    reads: Seq<KeyRange>,
+    reads: Seq<KeyRangeV>,
     s: int,
 )
     requires
@@ -199,7 +201,7 @@ pub proof fn lemma_serial_agree(
     start: Db,
     progs: Seq<Program>,
     dec: Seq<bool>,
-    reads: Seq<KeyRange>,
+    reads: Seq<KeyRangeV>,
     n: nat,
 )
     requires
@@ -224,7 +226,7 @@ pub proof fn lemma_serial_agree(
         if dec[i] {
             let p = progs[i];
             let w = (p.body)(prev);
-            assert forall|k: GKey| #[trigger] w.contains_key(k) implies p.writes.contains(k) by {
+            assert forall|k: GKeyV| #[trigger] w.contains_key(k) implies p.writes.contains(k) by {
                 assert(program_wf(p));
             }
             lemma_agree_apply(prev, w, p.writes, reads);
@@ -344,12 +346,12 @@ pub proof fn theorem_serializable(
 
 /// A program that reads key `k` (through range `r`) and writes it: it
 /// deletes `k` if it is present and inserts an empty row if it is not.
-pub open spec fn toggle(k: GKey, r: KeyRange) -> Program {
+pub open spec fn toggle(k: GKeyV, r: KeyRangeV) -> Program {
     Program {
         reads: seq![r],
         writes: seq![k],
         body: |db: Db|
-            Map::<GKey, Option<Seq<Val>>>::empty().insert(
+            Map::<GKeyV, Option<Seq<Val>>>::empty().insert(
                 k,
                 if db.contains_key(k) {
                     None
@@ -360,10 +362,11 @@ pub open spec fn toggle(k: GKey, r: KeyRange) -> Program {
     }
 }
 
-/// A program that reads only `k` and writes only `k` is well formed.
-pub proof fn lemma_toggle_wf(k: GKey, r: KeyRange)
+/// A program that reads `k` (through a range that holds it) and writes
+/// only `k` is well formed.
+pub proof fn lemma_toggle_wf(k: GKeyV, r: KeyRangeV)
     requires
-        r.table == k.table && r.lo == k.key && r.hi == k.key,
+        range_contains(r, k),
     ensures
         program_wf(toggle(k, r)),
 {
@@ -373,25 +376,31 @@ pub proof fn lemma_toggle_wf(k: GKey, r: KeyRange)
     assert forall|a: Db, b: Db| agree_on(a, b, p.reads) implies (p.body)(a) == (p.body)(b) by {
         assert(a.contains_key(k) == b.contains_key(k));
     }
-    assert forall|db: Db, x: GKey| #[trigger] (p.body)(db).contains_key(x) implies p.writes.contains(x) by {
+    assert forall|db: Db, x: GKeyV| #[trigger] (p.body)(db).contains_key(x) implies p.writes.contains(x) by {
         assert(p.writes[0] == x);
     }
 }
 
 /// THE WITNESS of `theorem_serializable`: a history and a batch that meet
-/// its `requires`, so its hypotheses do not contradict each other. Epoch 1
-/// wrote key 1. Of the batch, request 0 reads and writes key 1 at the
+/// its `requires`, so its hypotheses do not contradict each other. Keys are
+/// the one-byte strings 1 and 2 of tree 1, read through the ranges
+/// `[1, 2)` and `[2, 3)`. Epoch 1 wrote key 1. Of the batch, request 0 reads and writes key 1 at the
 /// latest snapshot and commits; request 1 reads key 1 at snapshot 0 and
 /// aborts on epoch 1; request 2 reads key 1 at the latest snapshot and
 /// aborts on request 0; request 3 reads and writes key 2 and commits.
 pub proof fn witness_serializable() {
-    let k = GKey { table: 1, key: 1 };
-    let k2 = GKey { table: 1, key: 2 };
-    let r = KeyRange { table: 1, lo: 1, hi: 1 };
-    let r2 = KeyRange { table: 1, lo: 2, hi: 2 };
+    let k = GKeyV { table: 1, key: seq![1u8] };
+    let k2 = GKeyV { table: 1, key: seq![2u8] };
+    let r = KeyRangeV { table: 1, lo: seq![1u8], hi: Some(seq![2u8]) };
+    let r2 = KeyRangeV { table: 1, lo: seq![2u8], hi: Some(seq![3u8]) };
+    assert(bytes_lt(seq![1u8], seq![2u8]));
+    assert(bytes_lt(seq![2u8], seq![3u8]));
+    assert(range_contains(r, k));
+    assert(range_contains(r2, k2));
+    assert(!range_contains(r2, k));
     let h = HistV { base: 0, sets: seq![seq![k]] };
-    let db0 = Map::<GKey, Seq<Val>>::empty();
-    let w0 = Map::<GKey, Option<Seq<Val>>>::empty().insert(k, Some(Seq::empty()));
+    let db0 = Map::<GKeyV, Seq<Val>>::empty();
+    let w0 = Map::<GKeyV, Option<Seq<Val>>>::empty().insert(k, Some(Seq::empty()));
     let states = seq![db0, apply_ws(db0, w0)];
     let ws = seq![w0];
     let p = toggle(k, r);
