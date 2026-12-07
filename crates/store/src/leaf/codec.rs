@@ -16,6 +16,8 @@ use vstd::slice::*;
 /// module because a module-level `broadcast use` must not cover the lemma's
 /// own definition.
 mod le {
+    // Used only by ghost code, which rustc builds erase.
+    #[cfg(verus_keep_ghost)]
     use vstd::bytes::*;
     use vstd::prelude::*;
 

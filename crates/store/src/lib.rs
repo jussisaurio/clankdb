@@ -32,8 +32,6 @@
     clippy::match_like_matches_macro,
     clippy::needless_range_loop
 )]
-// Imports used only by ghost code look unused to plain rustc.
-#![allow(unused_imports)]
 pub mod leaf;
 mod lemmas;
 pub mod pages;

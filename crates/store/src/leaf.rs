@@ -1,3 +1,5 @@
+// Used only by ghost code, which rustc builds erase.
+#[cfg(verus_keep_ghost)]
 use crate::lemmas::*;
 use clank_spec::*;
 use std::sync::Arc;

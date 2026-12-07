@@ -1,6 +1,8 @@
 //! Pure spec-level lemmas about sorted entry sequences, `apply_ops`,
 //! `lookup` and `entries_in_range`, plus the generic concatenation `cat`
 //! used to give meaning to lists of tree nodes and leaf-building plans.
+// Used only by ghost code, which rustc builds erase.
+#[cfg(verus_keep_ghost)]
 use clank_spec::*;
 use vstd::prelude::*;
 

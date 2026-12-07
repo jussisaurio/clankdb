@@ -8,12 +8,6 @@ crates/store/src/lib.rs | clippy::collapsible_match, clippy::explicit_auto_deref
 crates/txn/src/lib.rs   | clippy::collapsible_match, clippy::explicit_auto_deref, clippy::implicit_saturating_sub, clippy::len_without_is_empty, clippy::len_zero, clippy::manual_is_multiple_of, clippy::manual_map, clippy::manual_range_contains, clippy::match_like_matches_macro, clippy::needless_range_loop, clippy::ptr_arg, clippy::single_match, clippy::vec_init_then_push | Verus idioms: clippy's rewrites are often not accepted by Verus
 crates/wal/src/lib.rs   | clippy::assign_op_pattern, clippy::chunks_exact_to_as_chunks, clippy::collapsible_match, clippy::manual_map, clippy::match_like_matches_macro, clippy::ptr_arg | Verus idioms: clippy's rewrites are often not accepted by Verus
 crates/exec/src/lib.rs  | clippy::assign_op_pattern, clippy::collapsible_match, clippy::manual_map, clippy::match_like_matches_macro, clippy::ptr_arg | Verus idioms: clippy's rewrites are often not accepted by Verus
-crates/spec/src/lib.rs    | unused_imports | imports used only by ghost code look unused to rustc
-crates/store/src/lib.rs   | unused_imports | imports used only by ghost code look unused to rustc
-crates/txn/src/theory.rs  | unused_imports | imports used only by ghost code look unused to rustc
-crates/wal/src/codec.rs   | unused_imports | imports used only by ghost code look unused to rustc
-crates/exec/src/join.rs   | unused_imports | imports used only by ghost code look unused to rustc
-crates/exec/src/keyrange.rs | unused_imports | imports used only by ghost code look unused to rustc
 crates/durable/src/model.rs | unused_imports | imports used only by ghost code look unused to rustc
 crates/durable/src/compose.rs | unused_imports | imports used only by ghost code look unused to rustc
 crates/store/src/tree.rs  | dead_code | ghost fields are erased in rustc builds, so they are never read

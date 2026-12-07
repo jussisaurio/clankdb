@@ -38,7 +38,6 @@
 //!   rows than the reference runs them on.
 use crate::expr::*;
 use crate::select::*;
-#[allow(unused_imports)]
 use clank_spec::*;
 use std::alloc::Allocator;
 use vstd::prelude::*;

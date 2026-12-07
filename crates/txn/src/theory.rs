@@ -6,7 +6,8 @@
 //! writes depend only on the keys inside its read ranges and only touch its
 //! declared write keys. (The engine guarantees this by recording every range
 //! it scans and every key it writes; see DESIGN.md, trust ledger.)
-#[allow(unused_imports)] // used by ghost code only
+// Used only by ghost code, which rustc builds erase.
+#[cfg(verus_keep_ghost)]
 use crate::validate::*;
 use clank_spec::*;
 use vstd::prelude::*;

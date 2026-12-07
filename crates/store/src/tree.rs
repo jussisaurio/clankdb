@@ -13,6 +13,8 @@
 //! `apply` rebuilds only the root-to-leaf paths touched by the batch and shares
 //! every other subtree (and every untouched leaf page) with the old version.
 use crate::leaf::*;
+// Used only by ghost code, which rustc builds erase.
+#[cfg(verus_keep_ghost)]
 use crate::lemmas::*;
 use crate::pages::*;
 use crate::storage::*;

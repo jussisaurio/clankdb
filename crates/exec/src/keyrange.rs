@@ -1,5 +1,6 @@
 use crate::expr::*;
-#[allow(unused_imports)] // used by ghost code only
+// Used only by ghost code, which rustc builds erase.
+#[cfg(verus_keep_ghost)]
 use crate::select::*;
 use clank_spec::*;
 use vstd::prelude::*;

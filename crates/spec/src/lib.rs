@@ -33,7 +33,6 @@
     clippy::match_like_matches_macro,
     clippy::needless_range_loop
 )]
-#![allow(unused_imports)]
 
 pub mod catalog;
 pub mod column;
