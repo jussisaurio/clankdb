@@ -1,0 +1,150 @@
+//! The tables a log gives: what the logged operations mean.
+//!
+//! The state is a map from table id to the table's column types, its key
+//! column and its rows (`DbV`). One logged operation changes it
+//! (`apply_op`): `CreateTable` adds an empty table under an id that is not
+//! in use, `DropTable` removes a table, and `Put` and `Del` apply a batch
+//! of one write (`apply_ops`) to a table that exists. An upsert applies
+//! only if its row fits the table's columns and holds its key in the key
+//! column. An operation that does not apply makes the state `None`, and it
+//! stays `None`. `apply_log` applies operations in order, and `replay`
+//! applies records, epoch by epoch.
+// Used only by specs, which rustc builds erase.
+#[cfg(verus_keep_ghost)]
+use crate::codec::*;
+use clank_spec::*;
+use vstd::prelude::*;
+
+verus! {
+
+/// One table: its column types, its key column and its rows.
+pub type TableV = (Seq<ColType>, Option<usize>, Seq<Entry>);
+
+/// The tables, by id.
+pub type DbV = Map<u32, TableV>;
+
+/// The column types of a table definition.
+pub open spec fn def_schema(d: TableDefV) -> Seq<ColType> {
+    d.2.map_values(|c: ColDefV| c.1)
+}
+
+/// The key column of a table definition.
+pub open spec fn def_pk(d: TableDefV) -> Option<usize> {
+    match d.3 {
+        Some(k) => Some(k as usize),
+        None => None,
+    }
+}
+
+/// The write `op` may apply to table `t`: an upsert row fits the columns
+/// and, if the table has a key column, holds the key there.
+pub open spec fn write_ok(t: TableV, op: OpV) -> bool {
+    match op.1 {
+        Some(r) => row_fits(r, t.0) && match t.1 {
+            Some(k) => k < r.len() && r[k as int] == Val::Int(op.0),
+            None => true,
+        },
+        None => true,
+    }
+}
+
+/// The tables after the write `op` to table `id`.
+pub open spec fn apply_write(db: DbV, id: u32, op: OpV) -> Option<DbV> {
+    if db.contains_key(id) && write_ok(db[id], op) {
+        Some(db.insert(id, (db[id].0, db[id].1, apply_ops(db[id].2, seq![op]))))
+    } else {
+        None
+    }
+}
+
+/// The tables after the logged operation `op`, or `None` if it does not
+/// apply.
+pub open spec fn apply_op(db: DbV, op: LogOpV) -> Option<DbV> {
+    match op {
+        LogOpV::CreateTable(d) => if db.contains_key(d.0) {
+            None
+        } else {
+            Some(db.insert(d.0, (def_schema(d), def_pk(d), Seq::empty())))
+        },
+        LogOpV::DropTable(id) => if db.contains_key(id) {
+            Some(db.remove(id))
+        } else {
+            None
+        },
+        LogOpV::Put(id, k, r) => apply_write(db, id, (k, Some(r))),
+        LogOpV::Del(id, k) => apply_write(db, id, (k, None)),
+    }
+}
+
+/// The tables after the operations `ops`, in order.
+pub open spec fn apply_log(db: Option<DbV>, ops: Seq<LogOpV>) -> Option<DbV>
+    decreases ops.len(),
+{
+    if ops.len() == 0 {
+        db
+    } else {
+        match apply_log(db, ops.drop_last()) {
+            Some(d) => apply_op(d, ops.last()),
+            None => None,
+        }
+    }
+}
+
+/// The tables after the records `recs`, epoch by epoch.
+pub open spec fn replay(db: Option<DbV>, recs: Seq<RecordV>) -> Option<DbV>
+    decreases recs.len(),
+{
+    if recs.len() == 0 {
+        db
+    } else {
+        apply_log(replay(db, recs.drop_last()), recs.last().1)
+    }
+}
+
+/// The tables that the records `recs` give, from no tables.
+pub open spec fn tables_of(recs: Seq<RecordV>) -> Option<DbV> {
+    replay(Some(Map::empty()), recs)
+}
+
+/// Once an operation does not apply, the state stays `None`.
+pub proof fn lemma_apply_log_none(ops: Seq<LogOpV>)
+    ensures
+        apply_log(None, ops) is None,
+    decreases ops.len(),
+{
+    if ops.len() > 0 {
+        lemma_apply_log_none(ops.drop_last());
+    }
+}
+
+/// Operations apply in order: `a` then `b`.
+pub proof fn lemma_apply_log_cat(db: Option<DbV>, a: Seq<LogOpV>, b: Seq<LogOpV>)
+    ensures
+        apply_log(db, a + b) == apply_log(apply_log(db, a), b),
+    decreases b.len(),
+{
+    if b.len() == 0 {
+        assert(a + b =~= a);
+    } else {
+        lemma_apply_log_cat(db, a, b.drop_last());
+        assert((a + b).drop_last() =~= a + b.drop_last());
+        assert((a + b).last() == b.last());
+    }
+}
+
+/// Records apply in order: `a` then `b`.
+pub proof fn lemma_replay_cat(db: Option<DbV>, a: Seq<RecordV>, b: Seq<RecordV>)
+    ensures
+        replay(db, a + b) == replay(replay(db, a), b),
+    decreases b.len(),
+{
+    if b.len() == 0 {
+        assert(a + b =~= a);
+    } else {
+        lemma_replay_cat(db, a, b.drop_last());
+        assert((a + b).drop_last() =~= a + b.drop_last());
+        assert((a + b).last() == b.last());
+    }
+}
+
+} // verus!

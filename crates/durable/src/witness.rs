@@ -1,10 +1,10 @@
-//! The hypotheses of Theorem 1 (`restart::theorem_durable`) can all hold
-//! at once: `witness_durable` runs recovery on an empty directory, commits
-//! one epoch through the engine until it is acknowledged, takes a crash
-//! image, recovers from it, and applies the theorem to that run. The
-//! machines are sans-I/O, so the run drives them against `MemDisk`, an
-//! in-memory disk whose every completion is the model's (`io_effect`) and
-//! truthful.
+//! The hypotheses of Theorem 1 (`rebuild::theorem_durable_tables`) can
+//! all hold at once: `witness_durable` runs recovery on an empty
+//! directory, commits one epoch through the engine until it is
+//! acknowledged, takes a crash image, recovers from it, and applies the
+//! theorem to that run. The machines are sans-I/O, so the run drives them
+//! against `MemDisk`, an in-memory disk whose every completion is the
+//! model's (`io_effect`) and truthful.
 use crate::engine::*;
 use crate::model::*;
 use crate::recovery::*;
@@ -12,7 +12,7 @@ use clank_wal::*;
 // Used only by proofs, which rustc builds erase: import them only when
 // Verus keeps the ghost code.
 #[cfg(verus_keep_ghost)]
-use crate::{compose::*, restart::*, writer::*};
+use crate::{compose::*, rebuild::*, restart::*, writer::*};
 use vstd::prelude::*;
 
 verus! {
@@ -879,7 +879,7 @@ pub fn witness_durable() -> (r: Option<(u64, u64)>)
         lemma_owed_pre(wt, en.writer().owed(), ResV::Ok);
         lemma_owed_pre(en.checkpointer().trace(), en.checkpointer().owed(), ResV::Ok);
         _rec2.lemma_safe();
-        theorem_durable(a0, t1, en, it, ResV::Ok, ResV::Ok, c, _rec2.trace());
+        theorem_durable_tables(a0, t1, en, it, ResV::Ok, ResV::Ok, c, _rec2.trace());
         assert(ack_le(side(it, true)[wt.len() - 1], e as int));
     }
     Some((a, e))

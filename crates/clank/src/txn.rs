@@ -77,7 +77,7 @@ impl StmtWrites {
 fn tree_of<'a>(snap: &'a DbState, tables: &'a BTreeMap<u32, TxnTable>, id: u32) -> &'a Table {
     match tables.get(&id) {
         Some(t) => &t.cur,
-        None => snap.trees.get(&id).expect("catalog and trees agree"),
+        None => snap.tables.get(id).expect("catalog and tables agree"),
     }
 }
 
@@ -204,7 +204,7 @@ impl Txn {
         for (table, tree, batch) in staged {
             let snap = &self.snap;
             let t = self.tables.entry(table).or_insert_with(|| TxnTable {
-                cur: snap.trees.get(&table).cloned().expect("table exists"),
+                cur: snap.tables.get(table).cloned().expect("table exists"),
                 ops: OpRuns::empty(),
             });
             // `apply_checked` checked that the batch is sorted, so `push`

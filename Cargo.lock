@@ -337,6 +337,7 @@ dependencies = [
  "clank-durable",
  "clank-exec",
  "clank-spec",
+ "clank-state",
  "clank-store",
  "clank-txn",
  "clank-wal",
@@ -380,6 +381,16 @@ dependencies = [
 name = "clank-spec"
 version = "0.1.0"
 dependencies = [
+ "vstd",
+]
+
+[[package]]
+name = "clank-state"
+version = "0.1.0"
+dependencies = [
+ "clank-spec",
+ "clank-store",
+ "clank-wal",
  "vstd",
 ]
 

@@ -6,9 +6,10 @@
 //! barrier) and the next head state. The record is kept in parts, which the
 //! verified `parts_valid` checks (replay's `into_parts` gives back exactly
 //! these parts), the verified `Payload::encode` encodes and `apply_parts`
-//! applies without copying the rows. Nothing here does I/O or blocks: the
-//! commit lane (`commit.rs`) submits the record to the engine machine and
-//! sends the replies.
+//! applies, through the verified `Tables::apply_parts`, without copying
+//! the rows. Both are specified by the same operations (`parts_ops`).
+//! Nothing here does I/O or blocks: the commit lane (`commit.rs`) submits
+//! the record to the engine machine and sends the replies.
 //!
 //! The builder is the only writer of the history and of the head state, so
 //! commit order is a pure function of the order in which requests arrive.

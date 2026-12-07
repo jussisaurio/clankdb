@@ -19,8 +19,10 @@
 //!   checkpoint trigger and the rotation boundary.
 //! * [`compose`]: the log writer's and the checkpointer's IO touch disjoint
 //!   files, so each keeps the other's start condition on one disk.
-//! * [`restart`]: recovery on a disk a crash left (Theorem 1,
-//!   `restart::theorem_durable`).
+//! * [`restart`]: recovery on a disk a crash left (Theorem 1, to the
+//!   records replayed: `restart::theorem_durable`).
+//! * [`rebuild`]: the tables those records give (Theorem 1, to the tables:
+//!   `rebuild::theorem_durable_tables`).
 //! * [`witness`]: a run that meets every hypothesis of Theorem 1, driven
 //!   against an in-memory disk.
 //!
@@ -34,6 +36,7 @@ pub mod committer;
 pub mod compose;
 pub mod engine;
 pub mod model;
+pub mod rebuild;
 pub mod recovery;
 pub mod restart;
 pub mod witness;

@@ -20,8 +20,10 @@ pub mod codec;
 pub mod crc;
 pub mod frame;
 pub mod superblock;
+pub mod tables;
 
 pub use codec::*;
 pub use crc::*;
 pub use frame::*;
 pub use superblock::*;
+pub use tables::*;

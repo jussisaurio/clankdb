@@ -1,0 +1,683 @@
+//! The tables of the database, changed only by verified replay.
+//!
+//! [`Tables`] maps each table id to a table version (`Keyed`). Its view is
+//! the table state of `clank_wal::tables` (`DbV`): for each table, its
+//! column types, its key column and its rows. Two functions change it, and
+//! their `ensures` say what they do in terms of that spec:
+//!
+//! * [`Tables::apply_parts`] applies the parts of one epoch record. If it
+//!   succeeds, the new state is `apply_log` of the old state and the
+//!   operations of the parts (`parts_ops`). If `apply_log` is `None`, it
+//!   fails; it fails with `Invalid` only then, and otherwise only with a
+//!   storage error.
+//! * [`Tables::replay`] applies one epoch record, whose operations it
+//!   groups into parts with `into_parts`. If it succeeds, the new state is
+//!   `replay` of the old state and the record, and it returns the parts.
+//!
+//! The type invariant of `Tables` is that its map is well formed and
+//! that each table version keeps its own invariant, so [`Tables::get`]
+//! hands out only versions whose invariant holds.
+//!
+//! A `Writes` part applies as batches: each maximal run of strictly
+//! increasing keys is one batch, through `Keyed::apply_checked`.
+//! `lemma_writes` shows that a sorted batch has the effect of its writes
+//! one by one.
+use clank_spec::*;
+use clank_store::*;
+use clank_wal::*;
+use std::collections::HashMap;
+use std::sync::Arc;
+use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::hash::{hash_map_inv, hash_map_wf};
+
+verus! {
+
+broadcast use {vstd::std_specs::hash::group_hash_axioms, vstd::laws_eq::group_laws_eq};
+
+/// Why replay stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayError {
+    /// An operation does not apply: `apply_log` is `None`.
+    Invalid,
+    /// The storage failed.
+    Storage(StorageError),
+}
+
+/// The state of one table version.
+pub open spec fn table_view<S: Storage>(t: Keyed<S>) -> TableV {
+    (t.schema(), t.pk_view(), t.entries())
+}
+
+/// The state of a map of table versions.
+pub open spec fn map_view<S: Storage>(m: Map<u32, Arc<Keyed<S>>>) -> DbV {
+    m.map_values(|t: Arc<Keyed<S>>| table_view(*t))
+}
+
+/// The logged operations of the writes `s` to table `t`.
+pub open spec fn writes(t: u32, s: Seq<OpV>) -> Seq<LogOpV> {
+    s.map_values(|o: OpV| write_op(t, o))
+}
+
+/// Every write of `s` may apply to the table `tv`.
+pub open spec fn writes_ok(tv: TableV, s: Seq<OpV>) -> bool {
+    forall|i: int| 0 <= i < s.len() ==> write_ok(tv, #[trigger] s[i])
+}
+
+/// The map is well formed, and each table version keeps its invariant.
+spec fn map_ok<S: Storage>(m: &HashMap<u32, Arc<Keyed<S>>>) -> bool {
+    &&& hash_map_wf(m)
+    &&& forall|k: u32| #[trigger] m@.contains_key(k) ==> (*m@[k]).inv()
+}
+
+/// The tables: a table version for each table id.
+pub struct Tables<S: Storage> {
+    map: HashMap<u32, Arc<Keyed<S>>>,
+}
+
+impl<S: Storage> View for Tables<S> {
+    type V = DbV;
+
+    closed spec fn view(&self) -> DbV {
+        map_view(self.map@)
+    }
+}
+
+impl<S: Storage> Tables<S> {
+    /// The map is well formed, so its operations do what its view says,
+    /// and each table version keeps its own invariant.
+    #[verifier::type_invariant]
+    spec fn wf(&self) -> bool {
+        map_ok(&self.map)
+    }
+
+    /// No tables.
+    pub fn empty() -> (r: Self)
+        ensures
+            r@ == Map::<u32, TableV>::empty(),
+    {
+        let r = Tables { map: HashMap::new() };
+        assert(r@ =~= Map::<u32, TableV>::empty());
+        r
+    }
+
+    /// The version of table `id`.
+    pub fn get(&self, id: u32) -> (r: Option<&Arc<Keyed<S>>>)
+        ensures
+            r is Some <==> self@.contains_key(id),
+            r matches Some(t) ==> table_view(**t) == self@[id],
+            r matches Some(t) ==> (**t).inv(),
+    {
+        proof {
+            use_type_invariant(self);
+            lemma_inv(&self.map);
+        }
+        self.map.get(&id)
+    }
+
+    /// Apply the parts of one epoch record, in order.
+    pub fn apply_parts(&mut self, ctx: &S::Ctx, parts: &[RecordPart]) -> (r: Result<(), ReplayError>)
+        ensures
+            r is Ok ==> apply_log(Some(old(self)@), parts_ops(parts@)) == Some(final(self)@),
+            apply_log(Some(old(self)@), parts_ops(parts@)) is None ==> r is Err,
+            r matches Err(ReplayError::Invalid) ==> apply_log(Some(old(self)@), parts_ops(parts@)) is None,
+    {
+        let mut me = Tables::empty();
+        core::mem::swap(&mut me, self);
+        proof {
+            use_type_invariant(&me);
+        }
+        let mut map = me.map;
+        let r = apply_parts_map(&mut map, ctx, parts);
+        *self = Tables { map };
+        r
+    }
+
+    /// Apply one epoch record: its operations, which the verified
+    /// `into_parts` groups into parts. It returns the parts, so that the
+    /// caller can read the record's table definitions without another pass
+    /// over its operations.
+    pub fn replay(&mut self, ctx: &S::Ctx, rec: EpochRecord) -> (r: Result<Vec<RecordPart>, ReplayError>)
+        ensures
+            r is Ok ==> replay(Some(old(self)@), seq![rec@]) == Some(final(self)@),
+            r matches Ok(ps) ==> parts_ops(ps@) == rec@.1,
+            r matches Ok(ps) ==> parts_view(ps@) == into_parts_spec(rec@.1),
+            replay(Some(old(self)@), seq![rec@]) is None ==> r is Err,
+            r matches Err(ReplayError::Invalid) ==> replay(Some(old(self)@), seq![rec@]) is None,
+    {
+        proof {
+            let s = seq![rec@];
+            assert(s.drop_last() =~= Seq::<RecordV>::empty());
+            assert(replay(Some(self@), s.drop_last()) == Some(self@));
+            assert(replay(Some(self@), s) == apply_log(Some(self@), rec@.1));
+        }
+        let parts = into_parts(rec.ops);
+        match self.apply_parts(ctx, parts.as_slice()) {
+            Ok(()) => Ok(parts),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl<S: Storage> Clone for Tables<S> {
+    /// Another map of the same table versions.
+    fn clone(&self) -> (r: Self)
+        ensures
+            r@ == self@,
+    {
+        proof {
+            use_type_invariant(self);
+            lemma_u32_clone_eq();
+        }
+        let map = self.map.clone();
+        proof {
+            assert forall|k: u32| #[trigger] map@.contains_key(k) implies map@[k] == self.map@[k] by {
+                lemma_arc_clone_eq::<Keyed<S>>(self.map@[k], map@[k]);
+            }
+            assert(map_view(map@) =~= map_view(self.map@));
+        }
+        Tables { map }
+    }
+}
+
+/// A `u32` clones to itself.
+proof fn lemma_u32_clone_eq()
+    ensures
+        vstd::pervasive::obeys_clone_eq::<u32>(),
+{
+    assert forall|a: u32, b: u32| #[trigger] vstd::pervasive::cloned(a, b) implies a == b by {
+        if vstd::pervasive::strictly_cloned(a, b) {
+        }
+    }
+}
+
+/// An `Arc` clones to itself.
+proof fn lemma_arc_clone_eq<T>(a: Arc<T>, b: Arc<T>)
+    requires
+        vstd::pervasive::cloned(a, b),
+    ensures
+        a == b,
+{
+    if vstd::pervasive::strictly_cloned(a, b) {
+    }
+}
+
+/// A well-formed map with `u32` keys holds no two equal keys.
+proof fn lemma_inv<V>(m: &HashMap<u32, V>)
+    requires
+        hash_map_wf(m),
+    ensures
+        hash_map_inv(m),
+{
+    assert(vstd::laws_eq::obeys_concrete_eq::<u32>());
+    reveal(vstd::laws_eq::obeys_concrete_eq);
+}
+
+/// One operation applies as `apply_op`.
+proof fn lemma_one(db: DbV, x: LogOpV)
+    ensures
+        apply_log(Some(db), seq![x]) == apply_op(db, x),
+{
+    assert(seq![x].drop_last() =~= Seq::<LogOpV>::empty());
+    assert(apply_log(Some(db), Seq::<LogOpV>::empty()) == Some(db));
+    assert(seq![x].last() == x);
+}
+
+/// The operations of parts `a` then `b`.
+proof fn lemma_parts_ops_cat(a: Seq<RecordPart>, b: Seq<RecordPart>)
+    ensures
+        parts_ops(a + b) == parts_ops(a) + parts_ops(b),
+    decreases b.len(),
+{
+    if b.len() == 0 {
+        assert(a + b =~= a);
+        assert(parts_ops(a) + parts_ops(b) =~= parts_ops(a));
+    } else {
+        lemma_parts_ops_cat(a, b.drop_last());
+        assert((a + b).drop_last() =~= a + b.drop_last());
+        assert((a + b).last() == b.last());
+        assert(parts_ops(a) + parts_ops(b.drop_last()) + part_ops(b.last()) =~= parts_ops(a) + (parts_ops(
+            b.drop_last(),
+        ) + part_ops(b.last())));
+    }
+}
+
+/// Writes to a table that does not exist do not apply.
+proof fn lemma_missing(db: DbV, t: u32, s: Seq<OpV>)
+    requires
+        !db.contains_key(t),
+        s.len() > 0,
+    ensures
+        apply_log(Some(db), writes(t, s)) is None,
+{
+    let w = writes(t, s);
+    lemma_apply_log_cat(Some(db), w.take(1), w.skip(1));
+    assert(w.take(1) + w.skip(1) =~= w);
+    assert(w.take(1) =~= seq![write_op(t, s[0])]);
+    lemma_one(db, write_op(t, s[0]));
+    lemma_apply_log_none(w.skip(1));
+}
+
+/// `writes_ok` is what `Keyed::apply_checked` checks besides sortedness.
+proof fn lemma_writes_ok(tv: TableV, s: Seq<OpV>)
+    ensures
+        writes_ok(tv, s) == (ops_fit(s, tv.0) && (tv.1 matches Some(k) ==> ops_pk_consistent(s, k as nat))),
+{
+    if writes_ok(tv, s) {
+        assert forall|i: int| 0 <= i < s.len() implies match (#[trigger] s[i]).1 {
+            Some(r) => row_fits(r, tv.0),
+            None => true,
+        } by {
+            assert(write_ok(tv, s[i]));
+        }
+        if let Some(k) = tv.1 {
+            assert forall|i: int| 0 <= i < s.len() implies match (#[trigger] s[i]).1 {
+                Some(r) => (k as nat) < r.len() && r[(k as nat) as int] == Val::Int(s[i].0),
+                None => true,
+            } by {
+                assert(write_ok(tv, s[i]));
+            }
+        }
+    }
+    if ops_fit(s, tv.0) && (tv.1 matches Some(k) ==> ops_pk_consistent(s, k as nat)) {
+        assert forall|i: int| 0 <= i < s.len() implies write_ok(tv, #[trigger] s[i]) by {
+            if let Some(k) = tv.1 {
+                assert(ops_pk_consistent(s, k as nat));
+            }
+        }
+    }
+}
+
+/// Rows below the key of `o` stay in front of the write `o`.
+proof fn lemma_apply_front(x: Seq<Entry>, y: Seq<Entry>, o: OpV)
+    requires
+        x.len() <= 1,
+        x.len() == 1 ==> x[0].0 < o.0,
+    ensures
+        apply_ops(x + y, seq![o]) == x + apply_ops(y, seq![o]),
+{
+    if x.len() == 0 {
+        assert(x + y =~= y);
+        assert(x + apply_ops(y, seq![o]) =~= apply_ops(y, seq![o]));
+    } else {
+        let b = x + y;
+        assert(b[0] == x[0]);
+        assert(b.drop_first() =~= y);
+        assert(x =~= seq![b[0]]);
+    }
+}
+
+/// A write above every key of `s` applies after `s` as it does at the end
+/// of the batch.
+proof fn lemma_apply_push(base: Seq<Entry>, s: Seq<OpV>, o: OpV)
+    requires
+        forall|i: int| 0 <= i < s.len() ==> (#[trigger] s[i]).0 < o.0,
+    ensures
+        apply_ops(apply_ops(base, s), seq![o]) == apply_ops(base, s.push(o)),
+    decreases base.len() + s.len(),
+{
+    let so = s.push(o);
+    if s.len() == 0 {
+        assert(so =~= seq![o]);
+    } else {
+        let s2 = s.drop_first();
+        assert(so[0] == s[0]);
+        assert(so.drop_first() =~= s2.push(o));
+        assert forall|i: int| 0 <= i < s2.len() implies (#[trigger] s2[i]).0 < o.0 by {
+            assert(s2[i] == s[i + 1]);
+        }
+        assert(s[0].0 < o.0);
+        if base.len() == 0 {
+            lemma_apply_push(base, s2, o);
+            lemma_apply_front(op_entries(s[0]), apply_ops(base, s2), o);
+        } else if base[0].0 < s[0].0 {
+            lemma_apply_push(base.drop_first(), s, o);
+            lemma_apply_front(seq![base[0]], apply_ops(base.drop_first(), s), o);
+        } else if s[0].0 < base[0].0 {
+            lemma_apply_push(base, s2, o);
+            lemma_apply_front(op_entries(s[0]), apply_ops(base, s2), o);
+        } else {
+            lemma_apply_push(base.drop_first(), s2, o);
+            lemma_apply_front(op_entries(s[0]), apply_ops(base.drop_first(), s2), o);
+        }
+    }
+}
+
+/// A sorted batch of writes to an existing table applies as `apply_ops`
+/// if every write may apply, and otherwise does not apply.
+proof fn lemma_writes(db: DbV, t: u32, s: Seq<OpV>)
+    requires
+        db.contains_key(t),
+        ops_sorted(s),
+    ensures
+        apply_log(Some(db), writes(t, s)) == (if writes_ok(db[t], s) {
+            Some(db.insert(t, (db[t].0, db[t].1, apply_ops(db[t].2, s))))
+        } else {
+            None::<DbV>
+        }),
+    decreases s.len(),
+{
+    let tv = db[t];
+    if s.len() == 0 {
+        assert(writes(t, s) =~= Seq::<LogOpV>::empty());
+        assert(db.insert(t, (tv.0, tv.1, apply_ops(tv.2, s))) =~= db);
+    } else {
+        let s1 = s.drop_last();
+        let o = s.last();
+        assert forall|i: int, j: int| 0 <= i < j < s1.len() implies (#[trigger] s1[i]).0 < (#[trigger] s1[j]).0 by {
+            assert(s1[i] == s[i] && s1[j] == s[j]);
+        }
+        lemma_writes(db, t, s1);
+        assert(writes(t, s).drop_last() =~= writes(t, s1));
+        assert(writes(t, s).last() == write_op(t, o));
+        if writes_ok(tv, s) {
+            assert forall|i: int| 0 <= i < s1.len() implies write_ok(tv, #[trigger] s1[i]) by {
+                assert(s1[i] == s[i]);
+            }
+            assert(write_ok(tv, s[s.len() - 1]));
+        }
+        if writes_ok(tv, s1) {
+            if write_ok(tv, o) {
+                assert forall|i: int| 0 <= i < s.len() implies write_ok(tv, #[trigger] s[i]) by {
+                    if i < s1.len() {
+                        assert(s1[i] == s[i]);
+                    }
+                }
+            }
+            let db1 = db.insert(t, (tv.0, tv.1, apply_ops(tv.2, s1)));
+            assert(o == (o.0, o.1));
+            assert(apply_op(db1, write_op(t, o)) == apply_write(db1, t, o));
+            assert forall|i: int| 0 <= i < s1.len() implies (#[trigger] s1[i]).0 < o.0 by {
+                assert(s1[i] == s[i]);
+            }
+            lemma_apply_push(tv.2, s1, o);
+            assert(s1.push(o) =~= s);
+            assert(db1.insert(t, (tv.0, tv.1, apply_ops(apply_ops(tv.2, s1), seq![o]))) =~= db.insert(
+                t,
+                (tv.0, tv.1, apply_ops(tv.2, s)),
+            ));
+        }
+    }
+}
+
+/// Apply the parts `parts`, in order, to the map `m`.
+#[verifier::loop_isolation(false)]
+fn apply_parts_map<S: Storage>(m: &mut HashMap<u32, Arc<Keyed<S>>>, ctx: &S::Ctx, parts: &[RecordPart]) -> (r:
+    Result<(), ReplayError>)
+    requires
+        map_ok(old(m)),
+    ensures
+        map_ok(final(m)),
+        r is Ok ==> apply_log(Some(map_view(old(m)@)), parts_ops(parts@)) == Some(map_view(final(m)@)),
+        apply_log(Some(map_view(old(m)@)), parts_ops(parts@)) is None ==> r is Err,
+        r matches Err(ReplayError::Invalid) ==> apply_log(Some(map_view(old(m)@)), parts_ops(parts@)) is None,
+{
+    let ghost db0 = map_view(m@);
+    let n = parts.len();
+    let mut i: usize = 0;
+    assert(parts@.take(0) =~= Seq::<RecordPart>::empty());
+    while i < n
+        invariant
+            map_ok(m),
+            n == parts@.len(),
+            i <= n,
+            apply_log(Some(db0), parts_ops(parts@.take(i as int))) == Some(map_view(m@)),
+        decreases n - i,
+    {
+        let r = apply_part(m, ctx, &parts[i]);
+        proof {
+            let a = parts_ops(parts@.take(i as int));
+            let b = part_ops(parts@[i as int]);
+            assert(parts@.take(i + 1).drop_last() =~= parts@.take(i as int));
+            assert(parts@.take(i + 1).last() == parts@[i as int]);
+            assert(parts_ops(parts@.take(i + 1)) == a + b);
+            lemma_apply_log_cat(Some(db0), a, b);
+        }
+        if let Err(e) = r {
+            proof {
+                if e is Invalid {
+                    let rest = parts@.skip(i + 1);
+                    lemma_parts_ops_cat(parts@.take(i + 1), rest);
+                    assert(parts@.take(i + 1) + rest =~= parts@);
+                    lemma_apply_log_cat(Some(db0), parts_ops(parts@.take(i + 1)), parts_ops(rest));
+                    lemma_apply_log_none(parts_ops(rest));
+                }
+            }
+            return Err(e);
+        }
+        i += 1;
+    }
+    assert(parts@.take(n as int) =~= parts@);
+    Ok(())
+}
+
+/// Apply the part `p` to the map `m`.
+fn apply_part<S: Storage>(m: &mut HashMap<u32, Arc<Keyed<S>>>, ctx: &S::Ctx, p: &RecordPart) -> (r: Result<
+    (),
+    ReplayError,
+>)
+    requires
+        map_ok(old(m)),
+    ensures
+        map_ok(final(m)),
+        r is Ok ==> apply_log(Some(map_view(old(m)@)), part_ops(*p)) == Some(map_view(final(m)@)),
+        apply_log(Some(map_view(old(m)@)), part_ops(*p)) is None ==> r is Err,
+        r matches Err(ReplayError::Invalid) ==> apply_log(Some(map_view(old(m)@)), part_ops(*p)) is None,
+{
+    match p {
+        RecordPart::Writes { table, ops } => {
+            assert(part_ops(*p) =~= writes(*table, ops_view(ops@)));
+            apply_writes(m, *table, ops.as_slice())
+        },
+        RecordPart::Op(op) => {
+            proof {
+                lemma_one(map_view(m@), op@);
+            }
+            apply_op_exec(m, ctx, op)
+        },
+    }
+}
+
+/// The column types of a table definition.
+fn schema_of(def: &TableDef) -> (r: Vec<ColType>)
+    ensures
+        r@ == def_schema(def@),
+{
+    let mut r: Vec<ColType> = Vec::with_capacity(def.cols.len());
+    let mut i: usize = 0;
+    while i < def.cols.len()
+        invariant
+            i <= def.cols@.len(),
+            r@.len() == i,
+            forall|j: int| 0 <= j < i ==> r@[j] == (#[trigger] def.cols@[j]).ty,
+        decreases def.cols@.len() - i,
+    {
+        r.push(def.cols[i].ty);
+        i += 1;
+    }
+    proof {
+        assert forall|j: int| 0 <= j < r@.len() implies r@[j] == #[trigger] def_schema(def@)[j] by {
+            assert(def@.2[j] == def.cols@[j]@);
+        }
+        assert(r@ =~= def_schema(def@));
+    }
+    r
+}
+
+/// Apply the logged operation `op` to the map `m`.
+fn apply_op_exec<S: Storage>(m: &mut HashMap<u32, Arc<Keyed<S>>>, ctx: &S::Ctx, op: &LogOp) -> (r: Result<
+    (),
+    ReplayError,
+>)
+    requires
+        map_ok(old(m)),
+    ensures
+        map_ok(final(m)),
+        r is Ok ==> apply_op(map_view(old(m)@), op@) == Some(map_view(final(m)@)),
+        apply_op(map_view(old(m)@), op@) is None ==> r is Err,
+        r matches Err(ReplayError::Invalid) ==> apply_op(map_view(old(m)@), op@) is None,
+{
+    let ghost db = map_view(m@);
+    proof {
+        lemma_inv(m);
+    }
+    match op {
+        LogOp::CreateTable(def) => {
+            if m.contains_key(&def.id) {
+                return Err(ReplayError::Invalid);
+            }
+            let t = match Keyed::<S>::new(ctx, schema_of(def), def.pk) {
+                Ok(t) => t,
+                Err(e) => return Err(ReplayError::Storage(e)),
+            };
+            m.insert(def.id, Arc::new(t));
+            assert(map_view(m@) =~= db.insert(def.id, (def_schema(def@), def_pk(def@), Seq::<Entry>::empty())));
+            Ok(())
+        },
+        LogOp::DropTable { table } => {
+            if m.remove(table).is_none() {
+                return Err(ReplayError::Invalid);
+            }
+            assert(map_view(m@) =~= db.remove(*table));
+            Ok(())
+        },
+        LogOp::Put { table, key, row } => {
+            let mut run: Vec<KeyOp> = Vec::with_capacity(1);
+            let w = KeyOp { key: *key, row: Some(clone_row(row)) };
+            run.push(w);
+            assert(writes(*table, ops_view(run@)) =~= seq![op@]);
+            proof {
+                lemma_one(db, op@);
+            }
+            apply_run(m, *table, run.as_slice())
+        },
+        LogOp::Del { table, key } => {
+            let mut run: Vec<KeyOp> = Vec::with_capacity(1);
+            let w = KeyOp { key: *key, row: None };
+            run.push(w);
+            assert(writes(*table, ops_view(run@)) =~= seq![op@]);
+            proof {
+                lemma_one(db, op@);
+            }
+            apply_run(m, *table, run.as_slice())
+        },
+    }
+}
+
+/// Apply the writes `ops` to table `t`: each maximal run of strictly
+/// increasing keys is one batch.
+#[verifier::loop_isolation(false)]
+fn apply_writes<S: Storage>(m: &mut HashMap<u32, Arc<Keyed<S>>>, t: u32, ops: &[KeyOp]) -> (r: Result<
+    (),
+    ReplayError,
+>)
+    requires
+        map_ok(old(m)),
+    ensures
+        map_ok(final(m)),
+        r is Ok ==> apply_log(Some(map_view(old(m)@)), writes(t, ops_view(ops@))) == Some(map_view(final(m)@)),
+        apply_log(Some(map_view(old(m)@)), writes(t, ops_view(ops@))) is None ==> r is Err,
+        r matches Err(ReplayError::Invalid) ==> apply_log(Some(map_view(old(m)@)), writes(t, ops_view(ops@))) is None,
+{
+    let ghost db0 = map_view(m@);
+    let ghost w = writes(t, ops_view(ops@));
+    let n = ops.len();
+    let mut i: usize = 0;
+    assert(w.take(0) =~= Seq::<LogOpV>::empty());
+    while i < n
+        invariant
+            map_ok(m),
+            n == ops@.len(),
+            w == writes(t, ops_view(ops@)),
+            i <= n,
+            apply_log(Some(db0), w.take(i as int)) == Some(map_view(m@)),
+        decreases n - i,
+    {
+        let mut j = i + 1;
+        while j < n && ops[j - 1].key < ops[j].key
+            invariant
+                i < j <= n,
+                n == ops@.len(),
+                forall|a: int, b: int| i <= a < b < j ==> (#[trigger] ops@[a]).key < (#[trigger] ops@[b]).key,
+            decreases n - j,
+        {
+            assert forall|a: int, b: int| i <= a < b < j + 1 implies (#[trigger] ops@[a]).key < (
+            #[trigger] ops@[b]).key by {
+                if b == j && a < j - 1 {
+                    assert(ops@[a].key < ops@[j - 1].key);
+                }
+            }
+            j += 1;
+        }
+        let run = vstd::slice::slice_subrange(ops, i, j);
+        let ghost sv = ops_view(run@);
+        proof {
+            assert forall|a: int, b: int| 0 <= a < b < sv.len() implies (#[trigger] sv[a]).0 < (#[trigger] sv[b]).0 by {
+                assert(sv[a] == ops@[i + a]@);
+                assert(sv[b] == ops@[i + b]@);
+            }
+            assert(writes(t, sv) =~= w.subrange(i as int, j as int));
+            assert(w.take(i as int) + w.subrange(i as int, j as int) =~= w.take(j as int));
+            lemma_apply_log_cat(Some(db0), w.take(i as int), w.subrange(i as int, j as int));
+        }
+        if let Err(e) = apply_run(m, t, run) {
+            proof {
+                if e is Invalid {
+                    assert(w.take(j as int) + w.skip(j as int) =~= w);
+                    lemma_apply_log_cat(Some(db0), w.take(j as int), w.skip(j as int));
+                    lemma_apply_log_none(w.skip(j as int));
+                }
+            }
+            return Err(e);
+        }
+        i = j;
+    }
+    assert(w.take(n as int) =~= w);
+    Ok(())
+}
+
+/// Apply the sorted, nonempty batch `run` to table `t`.
+fn apply_run<S: Storage>(m: &mut HashMap<u32, Arc<Keyed<S>>>, t: u32, run: &[KeyOp]) -> (r: Result<
+    (),
+    ReplayError,
+>)
+    requires
+        map_ok(old(m)),
+        ops_sorted(ops_view(run@)),
+        run@.len() > 0,
+    ensures
+        map_ok(final(m)),
+        r is Ok ==> apply_log(Some(map_view(old(m)@)), writes(t, ops_view(run@))) == Some(map_view(final(m)@)),
+        apply_log(Some(map_view(old(m)@)), writes(t, ops_view(run@))) is None ==> r is Err,
+        r matches Err(ReplayError::Invalid) ==> apply_log(Some(map_view(old(m)@)), writes(t, ops_view(run@))) is None,
+{
+    let ghost db = map_view(m@);
+    let ghost s = ops_view(run@);
+    proof {
+        lemma_inv(m);
+    }
+    let next = match m.get(&t) {
+        None => {
+            proof {
+                lemma_missing(db, t, s);
+            }
+            return Err(ReplayError::Invalid);
+        },
+        Some(tree) => {
+            proof {
+                lemma_writes(db, t, s);
+                lemma_writes_ok(db[t], s);
+            }
+            match tree.apply_checked(run) {
+                None => return Err(ReplayError::Invalid),
+                Some(Err(e)) => return Err(ReplayError::Storage(e)),
+                Some(Ok(n)) => n,
+            }
+        },
+    };
+    m.insert(t, Arc::new(next));
+    assert(map_view(m@) =~= db.insert(t, (db[t].0, db[t].1, apply_ops(db[t].2, s))));
+    Ok(())
+}
+
+} // verus!

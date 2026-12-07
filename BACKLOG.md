@@ -29,16 +29,6 @@ unverified; this file lists what to do about it.
   Done when: `corrupt_synced_log_record_is_not_cut` runs by default, the
   simulator corrupts reads of every log, and Corrupt reads in DESIGN.md
   lists no silent loss that a trust line does not state.
-- **Recovery's replay rebuilds the committed state.** Theorem 1 stops at
-  the records recovery hands out; `apply_parts`, which replays them into
-  the tables, is glue. Move replay into a verified crate, with an
-  `ensures` that the tables after replay are the state the committed
-  writes give, epoch by epoch, and connect it to `theorem_durable`'s
-  records. The checkpoint side (`checkpoint_image`) goes with
-  Shadow-paging checkpoints, which replaces it.
-  Owner: replay agent.
-  Done when: the glue replays only through the verified function, and the
-  Theorem 1 row in DESIGN.md reaches the table state for the log.
 
 ## Next
 
@@ -88,7 +78,11 @@ unverified; this file lists what to do about it.
   owner's next call is not `Idle` and a ranking measure decreases with
   each call. With fair lanes, every caller is answered. The glue only
   delivers the answers the engine returns. Also prove that a recovery run
-  ends (a ranking measure on the recovery machine).
+  ends (a ranking measure on the recovery machine). Then the two replay
+  loops of the trust ledger can follow: with ghost tables in the engine
+  and the recovery machine, check each call to `Tables::apply_parts` and
+  `Tables::replay` against the records the machine handles, so that
+  Theorem 1 reaches the commit lane's tables at the recovered epoch.
   Done when: the two lemmas and the recovery measure are proven, each
   line of `checks/waits.txt` names the ticket and lemma that answer it,
   and the trust ledger's liveness entry lists only scheduling fairness,
@@ -152,7 +146,7 @@ unverified; this file lists what to do about it.
   excess goes to storage and the cost grows with it, with no cliff. Needs
   Pool budget in bytes and Query state under the budget first.
 - **Two conventions as checks.** `checks/` rules that (a) the engine names
-  `clank_store::Tree` only in the alias `state::Table` (the type system
+  `clank_store::Tree` only in the alias `state::Backend` (the type system
   already keeps every table operation on the `Storage` trait), and (b)
   verified crates grow vectors on query paths only through
   `try_push`/`try_reserve`, so a new kernel cannot bring back an aborting

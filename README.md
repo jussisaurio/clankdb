@@ -36,7 +36,7 @@ fails when it differs.
 <!-- theorems: generated from checks/hypotheses.txt; `cargo xtask lint` prints it -->
 | Top-level theorem | Stated in Verus as | Hypotheses proven | checked at run time | argued or tested | open |
 |---|---|---|---|---|---|
-| Durability | `theorem_durable` | 2 | 0 | 5 | 0 |
+| Durability | `theorem_durable_tables` | 2 | 0 | 5 | 0 |
 | Serializability | `theorem_serializable` | 2 | 0 | 2 | 0 |
 | Query results | not yet: a theorem per kernel; binding, planning and their composition are glue | 2 | 1 | 4 | 0 |
 | Resources | not yet: a theorem per kernel (the spec result or `OutOfMemory`); the bound itself is open | 0 | 0 | 3 | 1 |
@@ -53,6 +53,7 @@ fails when it differs.
 | `crates/store`   | PAX leaves, persistent B+tree, primary-key invariant       | yes       |
 | `crates/txn`     | OCC validation, serializability theorem                    | yes       |
 | `crates/wal`     | record codec, block framing, recovery, superblock          | yes       |
+| `crates/state`   | the tables: replay of logged records (`apply_log`)         | yes       |
 | `crates/durable` | commit, checkpoint and recovery state machines, crash model | yes       |
 | `crates/exec`    | expressions, scans, key ranges, joins, aggregation, sort   | yes       |
 | `crates/clank`   | SQL front end, planner, drivers for the machines, VFS      | no (glue) |

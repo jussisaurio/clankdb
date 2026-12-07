@@ -9,6 +9,7 @@ clank | normal | arc-swap
 clank | normal | clank-durable
 clank | normal | clank-exec
 clank | normal | clank-spec
+clank | normal | clank-state
 clank | normal | clank-store
 clank | normal | clank-txn
 clank | normal | clank-wal
@@ -26,6 +27,10 @@ clank-exec | normal | clank-store
 clank-exec | normal | rayon
 clank-exec | normal | vstd
 clank-spec | normal | vstd
+clank-state | normal | clank-spec
+clank-state | normal | clank-store
+clank-state | normal | clank-wal
+clank-state | normal | vstd
 clank-store | normal | clank-spec
 clank-store | normal | vstd
 clank-txn | normal | clank-spec

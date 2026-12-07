@@ -16,7 +16,7 @@
 #![expect(clippy::disallowed_methods, reason = "driver: listed in checks/effects.txt")]
 use crate::error::{Error, Result};
 use crate::pages::PAGE_FILE;
-use crate::state::{apply_log_ops, DbState};
+use crate::state::{replay_records, DbState};
 use crate::vfs::{VFile, Vfs};
 use clank_durable::ckpt::{Checkpointer, CkptImage};
 use clank_durable::model::Res;
@@ -263,12 +263,10 @@ pub fn open_and_recover(vfs: &Arc<dyn Vfs>, mut state: DbState, sim: bool) -> Re
                 m.io_done(r)
             },
             RCmd::Replay(f, recs) => {
-                let log = matches!(f, FileId::Log(_));
-                for rec in recs {
-                    apply_log_ops(&mut state, rec.ops)?;
-                    state.epoch = rec.epoch;
-                    replayed += log as u64;
+                if matches!(f, FileId::Log(_)) {
+                    replayed += recs.len() as u64;
                 }
+                replay_records(&mut state, recs)?;
                 m.step()
             },
             RCmd::Done(_, gen, epoch) => {
@@ -303,7 +301,7 @@ pub fn checkpoint_image(state: &DbState, id: u64) -> Result<CkptImage> {
     let defs: Vec<TableDef> = state.catalog.tables().map(|d| (**d).clone()).collect();
     let mut img = emit(CkptImage::new(id, state.epoch), defs.iter().cloned().map(LogOp::CreateTable).collect())?;
     for def in &defs {
-        let tree = &state.trees[&def.id];
+        let tree = state.tables.get(def.id).ok_or_else(|| Error::Corrupt(format!("no table {}", def.id)))?;
         let mut ops = Vec::with_capacity(CKPT_CHUNK);
         for s in tree.scan(i64::MIN, i64::MAX, std::alloc::Global)? {
             for i in s.start..s.end {
