@@ -21,8 +21,8 @@
 //!    is created: `Create`, `Sync`, `SyncDir`. Recovery never appends to a
 //!    generation it found.
 //! 6. Every listed file the superblock does not name is removed, then
-//!    `SyncDir`. Given a listing of the whole directory, no log generation
-//!    above the new one and no checkpoint above the superblock's is left,
+//!    `SyncDir`. Given truthful results (`tq`), no log generation above
+//!    the new one and no checkpoint above the superblock's is left,
 //!    as an entry or a durable name (`clean`, `finish`).
 //! 7. `Done(sb, gen, epoch)`; `finish` hands out the log writer (on the new
 //!    generation) and the checkpointer (on the superblock).
@@ -189,7 +189,7 @@ pub open spec fn clean(d0: DiskM, d: DiskM, s: RS, sb: Superblock, g: u64) -> bo
     forall|f: FileId| newer(sb, g, f) && !#[trigger] unborn(d, f) ==> d0.files.contains_key(f) && !listed(s, f)
 }
 
-/// Given a listing of `d0` (`lists`), a clean disk holds no log generation
+/// Given a listing of `d0` (`truthful`), a clean disk holds no log generation
 /// above `g` and no checkpoint above `sb`'s.
 pub proof fn lemma_clean_fresh(d0: DiskM, d: DiskM, s: RS, sb: Superblock, g: u64)
     requires
@@ -241,11 +241,12 @@ proof fn lemma_kept_mf(d0: DiskM, d: DiskM, io: IoV, r: ResV)
 }
 
 /// `recs` and `blocks` are what `clank_wal::recover` returns for a file of
-/// generation `gen` holding `bytes` (its verified postcondition): for every
-/// log the file may hold by the crash model, a prefix of it containing every
-/// durable record.
+/// generation `gen` holding `bytes` (its verified postcondition): a function
+/// of the file's blocks (`scan`), and for every log the file may hold by the
+/// crash model, a prefix of it containing every durable record.
 pub open spec fn recovered_from(gen: u64, bytes: Seq<u8>, recs: Seq<RecordV>, blocks: u64) -> bool {
     &&& blocks <= disk_blocks(bytes).len()
+    &&& (recs, blocks as int) == scan(gen, disk_blocks(bytes), 0, Seq::empty())
     &&& forall|want: Seq<RecordV>, synced: nat| #[trigger]
         crash_ok(gen, want, synced, disk_blocks(bytes)) ==> exists|m: nat| #![trigger want.take(m as int)]
             synced <= m <= want.len() && recs == want.take(m as int) && blocks == log_blocks(
@@ -286,13 +287,16 @@ pub open spec fn fresh_image() -> Seq<u8> {
 ///   the fresh image (both slots, slot 1 holding `fresh_sb`), while empty.
 /// * `Picked(sb)`: the manifest's durable contents name `sb` (it is in its
 ///   slot and the other slot holds nothing newer) and equal what was read.
+/// * A completion is of the command issued just before it.
 /// * `Replay(ckpt i, recs)`: `i` is the superblock's checkpoint, replayed
-///   once, before any log; its durable contents are what was read; `recs`
+///   once, before any log; its durable contents are what was read, with
+///   nothing pending; `recs`
 ///   is what `recover` returns for them with exactly the superblock's block
 ///   count; every record carries the checkpoint epoch.
 /// * `Replay(log g, recs)`: after the checkpoint (if any); `g` is the next
 ///   generation (`log_gen`, then the previous replayed one plus one); `g`
-///   is listed; its durable contents are what was read; `recs` is what
+///   is listed; its durable contents are what was read, with nothing
+///   pending; `recs` is what
 ///   `recover` returns for them; epochs continue contiguously from the
 ///   state replayed so far.
 /// * A log generation is created only after the checkpoint and the logs
@@ -306,8 +310,9 @@ pub open spec fn fresh_image() -> Seq<u8> {
 /// * `Recovered(sb, g, e)`: `sb` was picked, its checkpoint and logs
 ///   replayed, `g` is the next generation and none from `g` on is listed,
 ///   `e` is the replayed epoch; the new generation is created, durably
-///   empty and its directory entry durable (`writer_start`), and the
-///   manifest durably names `sb` (`ckpt_start`, `mf_names`); a log
+///   empty and its directory entry durable (`writer_start`), the directory
+///   synced (every entry durable, no removed name left), and the manifest
+///   durably names `sb` (`ckpt_start`, `mf_names`); a log
 ///   generation above `g` or checkpoint above `sb`'s that is still on the
 ///   disk, as an entry or a durable name, was on `d0` and is not listed
 ///   (`clean`): so given a listing of `d0`, there is none (`finish`).
@@ -369,6 +374,7 @@ pub open spec fn rec_ok(d0: DiskM, t: Seq<Fact>, x: Fact) -> bool {
                 &&& !s.ckpt
                 &&& d.files.contains_key(f)
                 &&& d.files[f].durable == d.files[f].data
+                &&& d.files[f].pending.len() == 0
                 &&& recovered_from(i, d.files[f].durable, recs, sb.ckpt_blocks)
                 &&& forall|j: int| 0 <= j < recs.len() ==> (#[trigger] recs[j]).0 == sb.ckpt_epoch
             },
@@ -379,6 +385,7 @@ pub open spec fn rec_ok(d0: DiskM, t: Seq<Fact>, x: Fact) -> bool {
                 &&& listed(s, f)
                 &&& d.files.contains_key(f)
                 &&& d.files[f].durable == d.files[f].data
+                &&& d.files[f].pending.len() == 0
                 &&& exists|n: u64| #[trigger] recovered_from(g, d.files[f].durable, recs, n)
                 &&& forall|j: int| 0 <= j < recs.len() ==> (#[trigger] recs[j]).0 == s.ep + 1 + j
             },
@@ -394,9 +401,11 @@ pub open spec fn rec_ok(d0: DiskM, t: Seq<Fact>, x: Fact) -> bool {
             &&& writer_start(d, g)
             &&& ckpt_start(d, p)
             &&& mf_names(d, p)
+            &&& d.dnames == d.files.dom()
+            &&& d.grave == Map::<FileId, Seq<u8>>::empty()
             &&& clean(d0, d, s, p, g)
         },
-        Fact::Done(_, _) => true,
+        Fact::Done(io, _) => t.len() > 0 && t.last() == Fact::Issue(io),
         Fact::Fail => true,
         _ => false,
     }
@@ -406,12 +415,81 @@ pub open spec fn rq(d0: DiskM) -> spec_fn(Seq<Fact>, Fact) -> bool {
     |t: Seq<Fact>, x: Fact| rec_ok(d0, t, x)
 }
 
-pub open spec fn r_cmd_ok(t: Seq<Fact>, c: RCmd) -> bool {
+/// The records `recover` finds in log generation `h` of `d`.
+pub open spec fn log_recs(d: DiskM, h: u64) -> Seq<RecordV> {
+    scan(h, disk_blocks(d.files[FileId::Log(h)].data), 0, Seq::empty()).0
+}
+
+/// What `recover` finds in checkpoint image `bytes` agrees with `sb`: its
+/// block count, and every record at the checkpoint epoch.
+pub open spec fn ck_ok(sb: Superblock, bytes: Seq<u8>) -> bool {
+    let r = scan(sb.ckpt_id, disk_blocks(bytes), 0, Seq::empty());
+    &&& r.1 == sb.ckpt_blocks
+    &&& forall|j: int| 0 <= j < r.0.len() ==> (#[trigger] r.0[j]).0 == sb.ckpt_epoch
+}
+
+/// WHY RECOVERY FAILS. Failure `why` after trace `t` (on disk `d0`) is
+/// justified by the disk: no superblock in a listed manifest, a checkpoint
+/// that disagrees with the superblock, an epoch gap inside the next log
+/// generation, or a listed generation past the first unlisted one. `Io`,
+/// `CkptMissing`, `Overflow` and `Protocol` need no justification.
+pub open spec fn why_ok(d0: DiskM, t: Seq<Fact>, why: RFail) -> bool {
+    let d = disk_of(d0, t);
+    let s = rs(t);
+    let sb = s.picked->Some_0;
+    let mf = FileId::Manifest;
+    let ck = FileId::Ckpt(sb.ckpt_id);
+    let lg = FileId::Log(s.next);
+    match why {
+        RFail::NoSuperblock => {
+            &&& s.listed is Some
+            &&& s.picked is None
+            &&& (listed(s, mf) ==> d.files.contains_key(mf) && forall|o: Superblock|
+                !#[trigger] names_sb(d.files[mf].data, o))
+        },
+        RFail::CkptBlocks(_, _) => {
+            &&& s.picked is Some
+            &&& sb.ckpt_id != 0
+            &&& d.files.contains_key(ck)
+            &&& !ck_ok(sb, d.files[ck].data)
+        },
+        RFail::CkptEpoch => {
+            &&& s.picked is Some
+            &&& sb.ckpt_id != 0
+            &&& d.files.contains_key(ck)
+            &&& !ck_ok(sb, d.files[ck].data)
+        },
+        RFail::EpochGap(_, _) => {
+            &&& s.picked is Some
+            &&& (sb.ckpt_id != 0 ==> s.ckpt)
+            &&& listed(s, lg)
+            &&& d.files.contains_key(lg)
+            &&& exists|j: int|
+                0 <= j < log_recs(d, s.next).len() && (#[trigger] log_recs(d, s.next)[j]).0 != s.ep + 1 + j
+        },
+        RFail::StrayLog(h) => {
+            &&& s.picked is Some
+            &&& !listed(s, lg)
+            &&& h >= s.next
+            &&& listed(s, FileId::Log(h))
+        },
+        _ => true,
+    }
+}
+
+/// Command `c` is what trace `t` ends with; a failure is justified
+/// (`why_ok`) by the trace before it.
+pub open spec fn r_cmd_ok(d0: DiskM, t: Seq<Fact>, c: RCmd) -> bool {
     match c {
         RCmd::Io(io) => t.len() > 0 && t.last() == Fact::Issue(io@),
         RCmd::Replay(f, recs) => t.len() > 0 && t.last() == Fact::Replay(f, records_view(recs@)),
         RCmd::Done(sb, g, e) => t.len() > 0 && t.last() == Fact::Recovered(sb, g, e),
-        RCmd::Fail(_) => failed(t),
+        RCmd::Fail(why) => {
+            &&& failed(t)
+            &&& t.len() > 0
+            &&& t.last() == Fact::Fail
+            &&& why_ok(d0, t.drop_last(), why)
+        },
     }
 }
 
@@ -471,6 +549,7 @@ proof fn lemma_replay_log(d0: DiskM, t: Seq<Fact>, g: u64, recs: Seq<RecordV>, n
         listed(rs(t), FileId::Log(g)),
         disk_of(d0, t).files.contains_key(FileId::Log(g)),
         disk_of(d0, t).files[FileId::Log(g)].durable == disk_of(d0, t).files[FileId::Log(g)].data,
+        disk_of(d0, t).files[FileId::Log(g)].pending.len() == 0,
         recovered_from(g, disk_of(d0, t).files[FileId::Log(g)].durable, recs, n),
         forall|j: int| 0 <= j < recs.len() ==> (#[trigger] recs[j]).0 == rs(t).ep + 1 + j,
     ensures
@@ -478,6 +557,9 @@ proof fn lemma_replay_log(d0: DiskM, t: Seq<Fact>, g: u64, recs: Seq<RecordV>, n
 {
     let f = FileId::Log(g);
     let d = disk_of(d0, t);
+    let x = Fact::Replay(f, recs);
+    assert(x->Replay_0 == f && x->Replay_1 == recs);
+    assert(recovered_from(g, d.files[f].durable, recs, n));
     assert(exists|m: u64| #[trigger] recovered_from(g, d.files[f].durable, recs, m));
 }
 
@@ -552,9 +634,7 @@ pub fn pick(m: &[u8]) -> (r: Option<Superblock>)
     }
     let a = slot_of(m, 0);
     let b = slot_of(m, 1);
-    // The higher sequence number wins. (`clank_wal::pick_superblock` makes
-    // the same choice, but its contract does not say that it returns `Some`
-    // when a slot is valid.)
+    // The higher sequence number wins.
     let r = match a {
         Some(x) => match b {
             Some(y) => if x.seq >= y.seq {
@@ -677,7 +757,7 @@ fn any_data(names: &[FileId]) -> (r: bool)
 fn log_from(names: &[FileId], g: u64) -> (r: Option<u64>)
     ensures
         r is None ==> forall|h: u64| h >= g ==> !#[trigger] names@.contains(FileId::Log(h)),
-        r matches Some(h) ==> h >= g,
+        r matches Some(h) ==> h >= g && names@.contains(FileId::Log(h)),
 {
     let mut i: usize = 0;
     while i < names.len()
@@ -688,6 +768,7 @@ fn log_from(names: &[FileId], g: u64) -> (r: Option<u64>)
     {
         if let FileId::Log(h) = names[i] {
             if h >= g {
+                assert(names@[i as int] == FileId::Log(h));
                 return Some(h);
             }
         }
@@ -707,6 +788,7 @@ fn log_from(names: &[FileId], g: u64) -> (r: Option<u64>)
 fn same_epoch(recs: &[EpochRecord], e: u64) -> (b: bool)
     ensures
         b ==> forall|j: int| 0 <= j < recs@.len() ==> (#[trigger] records_view(recs@)[j]).0 == e,
+        !b ==> exists|j: int| 0 <= j < recs@.len() && (#[trigger] records_view(recs@)[j]).0 != e,
 {
     let mut i: usize = 0;
     while i < recs.len()
@@ -716,6 +798,7 @@ fn same_epoch(recs: &[EpochRecord], e: u64) -> (b: bool)
         decreases recs.len() - i,
     {
         if recs[i].epoch != e {
+            assert(records_view(recs@)[i as int].0 == recs@[i as int].epoch);
             return false;
         }
         assert(records_view(recs@)[i as int].0 == recs@[i as int].epoch);
@@ -730,6 +813,8 @@ fn next_epochs(recs: &[EpochRecord], start: u64) -> (r: Option<RFail>)
     ensures
         r is None ==> forall|j: int|
             0 <= j < recs@.len() ==> (#[trigger] records_view(recs@)[j]).0 == start + 1 + j,
+        r is Some ==> r == Some(RFail::Overflow) || (r->Some_0 is EpochGap && exists|j: int|
+            0 <= j < recs@.len() && (#[trigger] records_view(recs@)[j]).0 != start + 1 + j),
 {
     let mut e = start;
     let mut i: usize = 0;
@@ -746,6 +831,7 @@ fn next_epochs(recs: &[EpochRecord], start: u64) -> (r: Option<RFail>)
         let want = e + 1;
         let got = recs[i].epoch;
         if got != want {
+            assert(records_view(recs@)[i as int].0 == got);
             return Some(RFail::EpochGap(got, want));
         }
         assert(records_view(recs@)[i as int].0 == got);
@@ -826,6 +912,12 @@ impl Recovery {
         }
     }
 
+    /// A command is outstanding.
+    closed spec fn io_phase(&self) -> bool {
+        !(self.phase is Start || self.phase is Apply || self.phase is Gc || self.phase is Done
+            || self.phase is Failed)
+    }
+
     closed spec fn pre_pick(&self) -> bool {
         ||| self.phase is List
         ||| self.phase is LSyncDir
@@ -865,6 +957,7 @@ impl Recovery {
         &&& (!(self.phase is List) ==> s.listed == Some(self.names@) && s.other == self.other)
         &&& (!(self.phase is List) && !(self.phase is LSyncDir) ==> s.dsync)
         &&& (self.phase is List ==> t.len() == 1 && t[0] == Fact::Issue(IoV::List))
+        &&& (self.io_phase() ==> t.last() == Fact::Issue(self.pio()))
         &&& (!(self.phase is List) ==> {
             &&& t.len() >= 2
             &&& t[0] == Fact::Issue(IoV::List)
@@ -930,7 +1023,11 @@ impl Recovery {
                 &&& d.files[lg].durable == Seq::<u8>::empty()
                 &&& d.files[lg].pending.len() == 0
             },
-            RPhase::Gc => self.gc_ready(),
+            RPhase::Gc => {
+                &&& self.gc_ready()
+                &&& d.dnames == d.files.dom()
+                &&& d.grave == Map::<FileId, Seq<u8>>::empty()
+            },
             RPhase::Remove => {
                 &&& self.gc_ready()
                 &&& self.idx < self.dead@.len()
@@ -1021,7 +1118,7 @@ impl Recovery {
             rs(final(self).trace@) == rs(old(self).trace@),
             failed(final(self).trace@) == failed(old(self).trace@),
             grows(old(self).trace@, final(self).trace@),
-            r_cmd_ok(final(self).trace@, c),
+            r_cmd_ok(final(self).d0@, final(self).trace@, c),
     {
         let ghost t0 = self.trace@;
         let ghost x = Fact::Issue(io@);
@@ -1037,6 +1134,8 @@ impl Recovery {
     fn record(&mut self, Ghost(r): Ghost<ResV>)
         requires
             every(old(self).trace@, rq(old(self).d0@)),
+            old(self).trace@.len() > 0,
+            old(self).trace@.last() == Fact::Issue(old(self).pio()),
         ensures
             final(self).trace@ == old(self).trace@.push(Fact::Done(old(self).pio(), r)),
             final(self).phase == old(self).phase,
@@ -1073,15 +1172,17 @@ impl Recovery {
     fn fail(&mut self, why: RFail) -> (c: RCmd)
         requires
             every(old(self).trace@, rq(old(self).d0@)),
+            why_ok(old(self).d0@, old(self).trace@, why),
         ensures
             final(self).inv(),
             grows(old(self).trace@, final(self).trace@),
             final(self).d0 == old(self).d0,
-            r_cmd_ok(final(self).trace@, c),
+            r_cmd_ok(final(self).d0@, final(self).trace@, c),
     {
         let ghost t0 = self.trace@;
         proof {
             lemma_rpush(self.d0@, t0, Fact::Fail);
+            assert(t0.push(Fact::Fail).drop_last() =~= t0);
         }
         self.trace = Ghost(t0.push(Fact::Fail));
         self.phase = RPhase::Failed;
@@ -1092,11 +1193,14 @@ impl Recovery {
     fn fail_done(&mut self, r: Ghost<ResV>, why: RFail) -> (c: RCmd)
         requires
             every(old(self).trace@, rq(old(self).d0@)),
+            old(self).trace@.len() > 0,
+            old(self).trace@.last() == Fact::Issue(old(self).pio()),
+            why is Io || why is CkptMissing || why is Protocol,
         ensures
             final(self).inv(),
             grows(old(self).trace@, final(self).trace@),
             final(self).d0 == old(self).d0,
-            r_cmd_ok(final(self).trace@, c),
+            r_cmd_ok(final(self).d0@, final(self).trace@, c),
     {
         self.record(r);
         self.fail(why)
@@ -1112,7 +1216,7 @@ impl Recovery {
             final(self).inv(),
             old(self).trace().is_prefix_of(final(self).trace()),
             final(self).d0() == old(self).d0(),
-            r_cmd_ok(final(self).trace(), c),
+            r_cmd_ok(final(self).d0(), final(self).trace(), c),
     {
         let ghost t00 = self.trace@;
         let c = match self.phase {
@@ -1143,7 +1247,7 @@ impl Recovery {
             final(self).inv(),
             old(self).trace().is_prefix_of(final(self).trace()),
             final(self).d0() == old(self).d0(),
-            r_cmd_ok(final(self).trace(), c),
+            r_cmd_ok(final(self).d0(), final(self).trace(), c),
     {
         let ghost t00 = self.trace@;
         let c = match self.phase {
@@ -1177,10 +1281,10 @@ impl Recovery {
 
     /// Hand out the log writer (on the new generation, after the recovered
     /// epoch) and the checkpointer (on the recovered superblock), both
-    /// starting on the disk recovery left. Given that the listing was one
-    /// of the directory (`lq`), that disk holds no log generation above the
-    /// writer's and no checkpoint above the superblock's: an engine of the
-    /// two has `Engine::fresh_start`.
+    /// starting on the disk recovery left. Given truthful results (`tq`: the
+    /// listing names the whole directory), that disk holds no log generation
+    /// above the writer's and no checkpoint above the superblock's: an engine
+    /// of the two has `Engine::fresh_start`.
     pub fn finish(self) -> (r: Option<(LogWriter, Checkpointer)>)
         requires
             self.inv(),
@@ -1202,7 +1306,7 @@ impl Recovery {
                 &&& c.d0() == d
                 &&& w.g0() >= c.sb0().log_gen
                 &&& w.e0() >= start_ep(c.sb0())
-                &&& every(self.trace(), lq(self.d0())) ==> logs_fresh(d, w.g0()) && ckpts_fresh(
+                &&& every(self.trace(), tq(self.d0())) ==> logs_fresh(d, w.g0()) && ckpts_fresh(
                     d,
                     c.sb0().ckpt_id,
                 )
@@ -1215,8 +1319,8 @@ impl Recovery {
                     assert(ckpt_start(d, self.sb));
                     lemma_rs_ep(self.d0@, self.trace@);
                     let t = self.trace@;
-                    if every(t, lq(self.d0@)) {
-                        assert(lq(self.d0@)(t.take(1), t[1]));
+                    if every(t, tq(self.d0@)) {
+                        assert(tq(self.d0@)(t.take(1), t[1]));
                         assert(disk_of(self.d0@, Seq::<Fact>::empty()) == self.d0@);
                         assert(t.take(1).drop_last() =~= Seq::<Fact>::empty());
                         assert(disk_of(self.d0@, t.take(1)) == self.d0@);
@@ -1241,7 +1345,7 @@ impl Recovery {
             final(self).inv(),
             grows(old(self).trace@, final(self).trace@),
             final(self).d0 == old(self).d0,
-            r_cmd_ok(final(self).trace@, c),
+            r_cmd_ok(final(self).d0@, final(self).trace@, c),
     {
         let ghost rv = r@;
         match r {
@@ -1266,7 +1370,7 @@ impl Recovery {
             final(self).inv(),
             grows(old(self).trace@, final(self).trace@),
             final(self).d0 == old(self).d0,
-            r_cmd_ok(final(self).trace@, c),
+            r_cmd_ok(final(self).d0@, final(self).trace@, c),
     {
         let ghost rv = r@;
         match r {
@@ -1283,6 +1387,7 @@ impl Recovery {
                 if has_file(&self.names, FileId::Manifest) {
                     self.issue(Io::Open(FileId::Manifest), RPhase::MfOpen)
                 } else if self.other || any_data(&self.names) {
+                    assert(!listed(s, FileId::Manifest));
                     self.fail(RFail::NoSuperblock)
                 } else {
                     proof {
@@ -1304,7 +1409,7 @@ impl Recovery {
             final(self).inv(),
             grows(old(self).trace@, final(self).trace@),
             final(self).d0 == old(self).d0,
-            r_cmd_ok(final(self).trace@, c),
+            r_cmd_ok(final(self).d0@, final(self).trace@, c),
     {
         let ghost rv = r@;
         let mf = FileId::Manifest;
@@ -1372,7 +1477,7 @@ impl Recovery {
             final(self).inv(),
             grows(old(self).trace@, final(self).trace@),
             final(self).d0 == old(self).d0,
-            r_cmd_ok(final(self).trace@, c),
+            r_cmd_ok(final(self).d0@, final(self).trace@, c),
     {
         let ghost rv = r@;
         let mf = FileId::Manifest;
@@ -1436,7 +1541,7 @@ impl Recovery {
             final(self).inv(),
             grows(old(self).trace@, final(self).trace@),
             final(self).d0 == old(self).d0,
-            r_cmd_ok(final(self).trace@, c),
+            r_cmd_ok(final(self).d0@, final(self).trace@, c),
     {
         let ghost t0 = self.trace@;
         let ghost x = Fact::Picked(self.sb);
@@ -1475,7 +1580,7 @@ impl Recovery {
             final(self).inv(),
             grows(old(self).trace@, final(self).trace@),
             final(self).d0 == old(self).d0,
-            r_cmd_ok(final(self).trace@, c),
+            r_cmd_ok(final(self).d0@, final(self).trace@, c),
     {
         let ghost rv = r@;
         let id = self.sb.ckpt_id;
@@ -1503,11 +1608,20 @@ impl Recovery {
                         lemma_kept_newer(self.d0@, d0, io, rv, self.sb, self.gen);
                     }
                     let (recs, n) = recover(id, v.as_slice());
+                    let ghost d = disk_of(self.d0@, self.trace@);
+                    assert(d.files.contains_key(ck) && d.files[ck].data == v@);
+                    assert(rs(self.trace@).picked == Some(self.sb));
                     if n != self.sb.ckpt_blocks {
                         let want = self.sb.ckpt_blocks;
                         return self.fail(RFail::CkptBlocks(n, want));
                     }
                     if !same_epoch(&recs, self.sb.ckpt_epoch) {
+                        proof {
+                            let j = choose|j: int|
+                                0 <= j < recs@.len() && (#[trigger] records_view(recs@)[j]).0
+                                    != self.sb.ckpt_epoch;
+                            assert(scan(id, disk_blocks(v@), 0, Seq::empty()).0[j].0 != self.sb.ckpt_epoch);
+                        }
                         return self.fail(RFail::CkptEpoch);
                     }
                     self.recs = recs;
@@ -1550,14 +1664,17 @@ impl Recovery {
             final(self).inv(),
             grows(old(self).trace@, final(self).trace@),
             final(self).d0 == old(self).d0,
-            r_cmd_ok(final(self).trace@, c),
+            r_cmd_ok(final(self).d0@, final(self).trace@, c),
     {
         let g = self.gen;
         if has_file(&self.names, FileId::Log(g)) {
             self.issue(Io::Open(FileId::Log(g)), RPhase::LogOpen)
         } else {
             match log_from(&self.names, g) {
-                Some(h) => self.fail(RFail::StrayLog(h)),
+                Some(h) => {
+                    assert(listed(rs(self.trace@), FileId::Log(h)));
+                    self.fail(RFail::StrayLog(h))
+                },
                 None => self.issue(Io::Create(FileId::Log(g)), RPhase::NewCreate),
             }
         }
@@ -1571,7 +1688,7 @@ impl Recovery {
             final(self).inv(),
             grows(old(self).trace@, final(self).trace@),
             final(self).d0 == old(self).d0,
-            r_cmd_ok(final(self).trace@, c),
+            r_cmd_ok(final(self).d0@, final(self).trace@, c),
     {
         let ghost rv = r@;
         let g = self.gen;
@@ -1602,6 +1719,9 @@ impl Recovery {
                         return self.fail(RFail::Overflow);
                     }
                     let (recs, _n) = recover(g, v.as_slice());
+                    let ghost d = disk_of(self.d0@, self.trace@);
+                    assert(d.files.contains_key(lg) && d.files[lg].data == v@);
+                    assert(log_recs(d, g) == records_view(recs@));
                     if let Some(why) = next_epochs(&recs, self.epoch) {
                         return self.fail(why);
                     }
@@ -1667,7 +1787,7 @@ impl Recovery {
             final(self).inv(),
             grows(old(self).trace@, final(self).trace@),
             final(self).d0 == old(self).d0,
-            r_cmd_ok(final(self).trace@, c),
+            r_cmd_ok(final(self).d0@, final(self).trace@, c),
     {
         let ghost rv = r@;
         let g = self.gen;
@@ -1714,7 +1834,7 @@ impl Recovery {
             final(self).inv(),
             grows(old(self).trace@, final(self).trace@),
             final(self).d0 == old(self).d0,
-            r_cmd_ok(final(self).trace@, c),
+            r_cmd_ok(final(self).d0@, final(self).trace@, c),
     {
         let dead = dead_files(&self.sb, &self.names);
         if !dead.is_empty() {
@@ -1750,7 +1870,7 @@ impl Recovery {
             final(self).inv(),
             grows(old(self).trace@, final(self).trace@),
             final(self).d0 == old(self).d0,
-            r_cmd_ok(final(self).trace@, c),
+            r_cmd_ok(final(self).d0@, final(self).trace@, c),
     {
         let ghost rv = r@;
         let ghost d0 = disk_of(self.d0@, self.trace@);
@@ -1831,7 +1951,7 @@ impl Recovery {
             final(self).inv(),
             grows(old(self).trace@, final(self).trace@),
             final(self).d0 == old(self).d0,
-            r_cmd_ok(final(self).trace@, c),
+            r_cmd_ok(final(self).d0@, final(self).trace@, c),
     {
         let ghost t0 = self.trace@;
         let ghost x = Fact::Recovered(self.sb, self.gen, self.epoch);

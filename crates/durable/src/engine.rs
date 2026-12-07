@@ -437,10 +437,13 @@ impl Engine {
         ensures
             ({
                 let ct = self.checkpointer().trace();
+                let co = self.committer();
                 forall|i: int|
                     0 <= i < ct.len() && #[trigger] ct[i] is Request ==> {
                         &&& ct[i]->Request_0 != 0
-                        &&& cut_ok(self.committer().trace(), ct[i]->Request_2, ct[i]->Request_1)
+                        &&& cut_ok(co.trace(), ct[i]->Request_2, ct[i]->Request_1)
+                        &&& co.g0() < ct[i]->Request_2
+                        &&& co.e0() <= ct[i]->Request_1 <= co.e0() + subs(co.trace()).len()
                     }
             }),
             ({
@@ -460,10 +463,13 @@ impl Engine {
         assert forall|i: int| 0 <= i < ct.len() && #[trigger] ct[i] is Request implies {
             &&& ct[i]->Request_0 != 0
             &&& cut_ok(t, ct[i]->Request_2, ct[i]->Request_1)
+            &&& g0 < ct[i]->Request_2
+            &&& e0 <= ct[i]->Request_1 <= e0 + subs(t).len()
         } by {
             lemma_req_id(sb0, d0, ct, i);
             let j = choose|j: int| 0 <= j < t.len() && t[j] == CoFact::Rotate(ct[i]->Request_2, ct[i]->Request_1);
             lemma_rot_cut(e0, g0, t, j);
+            lemma_rot_bounds(e0, g0, t, j);
         }
         let cur = cur_sb(sb0, ct);
         if cur != sb0 {
@@ -488,6 +494,8 @@ impl Engine {
             ),
         ensures
             lifted(self.writer().d0(), self.checkpointer().sb0(), it),
+            every(side(it, true), wq(self.writer().d0(), self.writer().g0(), self.writer().e0())),
+            every(side(it, false), cq(self.checkpointer().sb0(), self.checkpointer().d0())),
     {
         let wq0 = wq(self.w.d0(), self.w.g0(), self.w.e0());
         let cq0 = cq(self.ck.sb0(), self.ck.d0());
@@ -511,7 +519,8 @@ impl Engine {
     /// first and the current superblock's up to the current one survives,
     /// and wal's crash model admits it with at least its acknowledged
     /// payloads durable: `recover` returns a prefix of its payloads that
-    /// holds them.
+    /// holds them. Each one before the current one has all its payloads
+    /// durable.
     pub proof fn lemma_crash(&self, it: Seq<(bool, Fact)>, rw: ResV, rc: ResV, c: DiskM)
         requires
             self.inv(),
@@ -526,12 +535,19 @@ impl Engine {
                 let wt = side(it, true);
                 let g0 = self.writer().g0();
                 let lg = cur_sb(self.checkpointer().sb0(), side(it, false)).log_gen;
-                forall|h: u64|
+                &&& forall|h: u64|
                     g0 <= h && lg <= h && h <= cur_gen(g0, wt) ==> #[trigger] log_survives(
                         c,
                         h,
                         pays(wt, h),
                         acked_n(wt, h),
+                    )
+                &&& forall|h: u64|
+                    g0 <= h && lg <= h && h < cur_gen(g0, wt) ==> #[trigger] log_survives(
+                        c,
+                        h,
+                        pays(wt, h),
+                        pays(wt, h).len(),
                     )
             }),
     {
@@ -559,6 +575,20 @@ impl Engine {
             assert(sim_file(rd, wd, FileId::Log(h)));
             lemma_log_same(wd, rd, h, pays(wt, h), acked_n(wt, h));
             lemma_log_crash(rd, c, h, pays(wt, h), acked_n(wt, h));
+        }
+        assert forall|h: u64| g0 <= h && lg <= h && h < cur_gen(g0, wt) implies #[trigger] log_survives(
+            c,
+            h,
+            pays(wt, h),
+            pays(wt, h).len(),
+        ) by {
+            let p = pays(wt, h);
+            assert(log_ok(wd, h, p, acked_n(wt, h)));
+            assert(log_durable(wd, wt, h));
+            lemma_log_acked(wd, h, p, acked_n(wt, h));
+            assert(sim_file(rd, wd, FileId::Log(h)));
+            lemma_log_same(wd, rd, h, p, p.len());
+            lemma_log_crash(rd, c, h, p, p.len());
         }
     }
 

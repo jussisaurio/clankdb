@@ -249,6 +249,56 @@ pub open spec fn stop_ok(gen: u64, d: Seq<Seq<u8>>, rs: Seq<RecordV>) -> bool {
     forall|recs: Seq<RecordV>, synced: nat| #[trigger] crash_ok(gen, recs, synced, d) ==> synced <= rs.len()
 }
 
+/// Blocks `i..j` form a complete group: each valid for its position, FIRST
+/// only on block `i`, LAST only on block `j - 1`.
+pub open spec fn grp(gen: u64, d: Seq<Seq<u8>>, i: int, j: int) -> bool {
+    &&& 0 <= i < j <= d.len()
+    &&& run_ok(gen, d, i, j - 1)
+    &&& blk_ok_at(gen, d, i, j - 1)
+    &&& has_last(blk_flags(d[j - 1]))
+}
+
+/// The record that payload `b` encodes, if any.
+pub open spec fn dec(b: Seq<u8>) -> Option<RecordV> {
+    if exists|rv: RecordV| record_encodable(rv) && #[trigger] enc_record(rv) == b {
+        Some(choose|rv: RecordV| record_encodable(rv) && #[trigger] enc_record(rv) == b)
+    } else {
+        None
+    }
+}
+
+/// RECOVERY, FUNCTIONALLY. The records `recover` finds from block `i` on,
+/// after `rs`, and the block it stops at: it reads complete groups until a
+/// gap or a payload that decodes to no record.
+pub open spec fn scan(gen: u64, d: Seq<Seq<u8>>, i: int, rs: Seq<RecordV>) -> (Seq<RecordV>, int)
+    decreases d.len() - i,
+{
+    if exists|j: int| grp(gen, d, i, j) {
+        let j = choose|j: int| grp(gen, d, i, j);
+        match dec(group_payload(d, i, (j - i) as nat)) {
+            Some(r) => scan(gen, d, j, rs.push(r)),
+            None => (rs, i),
+        }
+    } else {
+        (rs, i)
+    }
+}
+
+/// A group has one end.
+proof fn lemma_grp_unique(gen: u64, d: Seq<Seq<u8>>, i: int, j: int, k: int)
+    requires
+        grp(gen, d, i, j),
+        grp(gen, d, i, k),
+    ensures
+        j == k,
+{
+    if j < k {
+        assert(blk_ok_at(gen, d, i, j - 1));
+    } else if k < j {
+        assert(blk_ok_at(gen, d, i, k - 1));
+    }
+}
+
 // ------------------------------------------------------------ arithmetic
 
 proof fn lemma_nblocks(n: nat)
@@ -672,6 +722,99 @@ proof fn lemma_stop(
     }
 }
 
+/// Decoding a record's encoding gives the record back.
+pub proof fn lemma_dec_enc(r: RecordV)
+    requires
+        record_encodable(r),
+    ensures
+        dec(enc_record(r)) == Some(r),
+{
+    assert(record_encodable(r) && enc_record(r) == enc_record(r));
+    let w = choose|w: RecordV| record_encodable(w) && #[trigger] enc_record(w) == enc_record(r);
+    lemma_record_inj(w, r);
+}
+
+/// With no complete group at block `i`, the run from `i` ends at a block
+/// that is missing or not acceptable, so `lemma_stop` applies.
+proof fn lemma_no_grp(gen: u64, recs: Seq<RecordV>, synced: nat, d: Seq<Seq<u8>>, m: int, t: int)
+    requires
+        crash_ok(gen, recs, synced, d),
+        0 <= m <= recs.len(),
+        log_blocks(gen, recs.take(m)).len() <= t <= d.len(),
+        run_ok(gen, d, log_blocks(gen, recs.take(m)).len() as int, t),
+        !exists|j: int| grp(gen, d, log_blocks(gen, recs.take(m)).len() as int, j),
+    ensures
+        synced <= m,
+    decreases d.len() - t,
+{
+    let i = log_blocks(gen, recs.take(m)).len() as int;
+    if t == d.len() || !blk_ok_at(gen, d, i, t) {
+        lemma_stop(gen, recs, synced, d, m, i, t);
+    } else if has_last(blk_flags(d[t])) {
+        assert(grp(gen, d, i, t + 1));
+    } else {
+        assert(run_ok(gen, d, i, t + 1)) by {
+            assert forall|u: int| i <= u < t + 1 implies #[trigger] blk_ok_at(gen, d, i, u) && !has_last(
+                blk_flags(d[u]),
+            ) by {
+                if u < t {
+                    assert(blk_ok_at(gen, d, i, u));
+                }
+            }
+        }
+        lemma_no_grp(gen, recs, synced, d, m, t + 1);
+    }
+}
+
+/// `scan` from where record `k` starts, having found the first `k`.
+proof fn lemma_scan_from(gen: u64, recs: Seq<RecordV>, synced: nat, d: Seq<Seq<u8>>, k: int)
+    requires
+        crash_ok(gen, recs, synced, d),
+        0 <= k <= recs.len(),
+        log_blocks(gen, recs.take(k)).len() <= d.len(),
+    ensures
+        exists|m: int|
+            #![trigger recs.take(m)]
+            k <= m <= recs.len() && synced <= m && scan(
+                gen,
+                d,
+                log_blocks(gen, recs.take(k)).len() as int,
+                recs.take(k),
+            ) == (recs.take(m), log_blocks(gen, recs.take(m)).len() as int),
+    decreases recs.len() - k,
+{
+    let i = log_blocks(gen, recs.take(k)).len() as int;
+    if exists|j: int| grp(gen, d, i, j) {
+        let j = choose|j: int| grp(gen, d, i, j);
+        lemma_group(gen, recs, synced, d, k, i, j);
+        lemma_dec_enc(recs[k]);
+        assert(recs.take(k).push(recs[k]) =~= recs.take(k + 1));
+        assert(scan(gen, d, i, recs.take(k)) == scan(gen, d, j, recs.take(k + 1)));
+        lemma_scan_from(gen, recs, synced, d, k + 1);
+    } else {
+        lemma_no_grp(gen, recs, synced, d, k, i);
+        assert(scan(gen, d, i, recs.take(k)) == (recs.take(k), i));
+    }
+}
+
+/// RECOVERY ON A CRASH IMAGE, AS A SPEC: under the crash model, `scan`
+/// finds a prefix of the logged records that holds every durable one.
+pub proof fn lemma_scan_crash(gen: u64, recs: Seq<RecordV>, synced: nat, d: Seq<Seq<u8>>)
+    requires
+        crash_ok(gen, recs, synced, d),
+    ensures
+        exists|m: int|
+            #![trigger recs.take(m)]
+            synced <= m <= recs.len() && scan(gen, d, 0, Seq::empty()) == (
+                recs.take(m),
+                log_blocks(gen, recs.take(m)).len() as int,
+            ),
+{
+    assert(recs.take(0) =~= Seq::<RecordV>::empty());
+    assert(log_blocks(gen, recs.take(0)).len() == 0);
+    lemma_scan_from(gen, recs, synced, d, 0);
+}
+
 // ------------------------------------------------------------ exec helpers
 
 /// Appends the canonical block `no` carrying `chunk`.
@@ -968,6 +1111,7 @@ pub fn frame_record_checked(gen: u64, first_block: u64, payload: &[u8], out: &mu
 pub fn recover(gen: u64, disk: &[u8]) -> (r: (Vec<EpochRecord>, u64))
     ensures
         r.1 <= disk_blocks(disk@).len(),
+        (records_view(r.0@), r.1 as int) == scan(gen, disk_blocks(disk@), 0, Seq::empty()),
         forall|recs: Seq<RecordV>, synced: nat|
             #[trigger] crash_ok(gen, recs, synced, disk_blocks(disk@)) ==> exists|m: nat| #![trigger recs.take(m as int)]
                 synced <= m <= recs.len() && records_view(r.0@) == recs.take(m as int) && r.1
@@ -994,10 +1138,12 @@ pub fn recover(gen: u64, disk: &[u8]) -> (r: (Vec<EpochRecord>, u64))
             nb == d.len(),
             i <= nb,
             rec_inv(gen, d, records_view(recs@), i as int),
+            scan(gen, d, i as int, records_view(recs@)) == scan(gen, d, 0, Seq::empty()),
         ensures
             i <= nb,
             rec_inv(gen, d, records_view(recs@), i as int),
             stop_ok(gen, d, records_view(recs@)),
+            scan(gen, d, 0, Seq::empty()) == (records_view(recs@), i as int),
         decreases nb - i,
     {
         let ghost rv = records_view(recs@);
@@ -1007,6 +1153,7 @@ pub fn recover(gen: u64, disk: &[u8]) -> (r: (Vec<EpochRecord>, u64))
                     crash_ok(gen, rs, synced, d) implies synced <= rv.len() by {
                     lemma_stop(gen, rs, synced, d, rv.len() as int, i as int, i as int);
                 }
+                assert(!exists|j: int| grp(gen, d, i as int, j));
             }
             break;
         }
@@ -1017,12 +1164,27 @@ pub fn recover(gen: u64, disk: &[u8]) -> (r: (Vec<EpochRecord>, u64))
                     crash_ok(gen, rs, synced, d) implies synced <= rv.len() by {
                     lemma_stop(gen, rs, synced, d, rv.len() as int, i as int, j as int);
                 }
+                assert forall|k: int| !grp(gen, d, i as int, k) by {
+                    if grp(gen, d, i as int, k) {
+                        if k - 1 < j {
+                            assert(blk_ok_at(gen, d, i as int, k - 1));
+                        } else if j < k - 1 {
+                            assert(blk_ok_at(gen, d, i as int, j as int));
+                        }
+                    }
+                }
             }
             break;
+        }
+        proof {
+            assert(grp(gen, d, i as int, j as int));
+            let k = choose|k: int| grp(gen, d, i as int, k);
+            lemma_grp_unique(gen, d, i as int, j as int, k);
         }
         match decode_record(payload.as_slice()) {
             None => {
                 proof {
+                    assert(dec(payload@) is None);
                     assert forall|rs: Seq<RecordV>, synced: nat| #[trigger]
                         crash_ok(gen, rs, synced, d) implies synced <= rv.len() by {
                         let m = rv.len() as int;
@@ -1049,6 +1211,9 @@ pub fn recover(gen: u64, disk: &[u8]) -> (r: (Vec<EpochRecord>, u64))
                         assert(rec_v == rs[m]);
                         assert(rs.take(m + 1) =~= rv.push(rec_v));
                     }
+                    let w = choose|w: RecordV| record_encodable(w) && #[trigger] enc_record(w) == payload@;
+                    assert(record_encodable(rec_v) && enc_record(rec_v) == payload@);
+                    assert(dec(payload@) == Some(rec_v));
                 }
                 i = j;
             },

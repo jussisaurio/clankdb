@@ -133,17 +133,9 @@ impl | crates/clank/src/pages.rs | PageCache | Pages::load | check PageCache::lo
 # with what covers it. Call the lemma from the code whose proof needs it, or
 # delete it, and its lines go.
 requires | clank_durable::compose::lemma_ckpt_keeps_writer | ckpt_ok(sb0, d0, t, Fact::Issue(io)), h >= cur_sb(sb0, t).log_gen
-lemma | clank_durable::compose::lemma_ckpt_keeps_writer | design Durability (P6: composed in prose, and the end-to-end theorem is the open BACKLOG item)
+lemma | clank_durable::compose::lemma_ckpt_keeps_writer | design Durability (the Composition bullet: `compose::lemma_lift` proves the lift without it, and `theorem_durable` does not use it)
 requires | clank_durable::compose::lemma_writer_keeps_ckpt | writer_ok(d0, g0, e0, t, Fact::Issue(io))
-lemma | clank_durable::compose::lemma_writer_keeps_ckpt | design Durability (P6: composed in prose, and the end-to-end theorem is the open BACKLOG item)
-requires | clank_durable::engine::Engine::lemma_crash | self.inv(), self.fresh_start(), side(it, true).is_prefix_of(with_owed(self.writer().trace(), self.writer().owed(), rw)), side(it, false).is_prefix_of(with_owed(self.checkpointer().trace(), self.checkpointer().owed(), rc),), crash_disk(disk_of(self.writer().d0(), crate::compose::real(it)), c)
-lemma | clank_durable::engine::Engine::lemma_crash | design Durability (P6: composed in prose, and the end-to-end theorem is the open BACKLOG item)
-requires | clank_durable::engine::Engine::lemma_crash_ck | self.inv(), self.fresh_start(), side(it, true).is_prefix_of(with_owed(self.writer().trace(), self.writer().owed(), rw)), side(it, false).is_prefix_of(with_owed(self.checkpointer().trace(), self.checkpointer().owed(), rc),), crash_disk(disk_of(self.writer().d0(), crate::compose::real(it)), c)
-lemma | clank_durable::engine::Engine::lemma_crash_ck | design Durability (P6: composed in prose, and the end-to-end theorem is the open BACKLOG item)
-requires | clank_durable::engine::Engine::lemma_gc | self.inv()
-lemma | clank_durable::engine::Engine::lemma_gc | design Durability (P6: composed in prose, and the end-to-end theorem is the open BACKLOG item)
-requires | clank_durable::model::lemma_pl_crash_ok | pl_crash_ok(gen, enc_records(recs), s, disk), forall|i: int| 0 <= i < recs.len() ==> record_encodable(#[trigger] recs[i]), log_blocks(gen, recs).len() <= u64::MAX
-lemma | clank_durable::model::lemma_pl_crash_ok | design Durability (P6: composed in prose, and the end-to-end theorem is the open BACKLOG item)
+lemma | clank_durable::compose::lemma_writer_keeps_ckpt | design Durability (the Composition bullet: `compose::lemma_lift` proves the lift without it, and `theorem_durable` does not use it)
 requires | clank_exec::agg::lemma_fold_ext | is_ext(f), agg_fold(f, vs) is Ok
 lemma | clank_exec::agg::lemma_fold_ext | design Query execution (Aggregation: a check of the MIN/MAX spec, which no code relies on)
 requires | clank_exec::agg::lemma_fold_merge | agg_fold(f, a) is Ok, a.len() + b.len() <= i64::MAX
@@ -174,16 +166,18 @@ lemma | clank_wal::codec::lemma_into_parts_inv | check parts_valid (the committe
 # DESIGN.md's top-level theorems: the Verus function that states each one
 # (or what is missing; the lint checks DESIGN.md's status table and
 # README.md against these lines), then its hypotheses, open ones marked.
-statement | Durability | open | lemmas per machine, composed in prose; recovery on a crash image is open
+statement | Durability | clank_durable::restart::theorem_durable | every(t1, rq(a)), every(t1, tq(a)), t1.len() > 0, t1.last() == Fact::Recovered(en.checkpointer().sb0(), en.writer().g0(), en.writer().e0()), en.writer().d0() == disk_of(a, t1), en.checkpointer().d0() == disk_of(a, t1), en.inv(), pays_rec(en.writer().e0(), subs(en.committer().trace()), hr), imgs_ok(en.checkpointer().trace()), side(it, true).is_prefix_of(with_owed(en.writer().trace(), en.writer().owed(), rw)), side(it, false).is_prefix_of(with_owed(en.checkpointer().trace(), en.checkpointer().owed(), rc)), crash_disk(disk_of(disk_of(a, t1), crate::compose::real(it)), c), every(t2, rq(c)), every(t2, tq(c))
 statement | Serializability | clank_txn::theory::theorem_serializable | history_explains(h, states, ws), progs.len() == reqs.len(), forall|i: int| 0 <= i < reqs.len() ==> program_wf(#[trigger] progs[i]) && reqs[i].1 == progs[i].reads && reqs[i].2 == progs[i].writes
 statement | Query results | open | a theorem per kernel; binding, planning and their composition are glue
 statement | Resources | open | a theorem per kernel (the spec result or `OutOfMemory`); the bound itself is open
 theorem | Durability | the disk and the OS behave as `crash_ok` and `DiskM` say: synced blocks read back, fsync and directory fsync are honoured, a failed operation has no effect, a power loss leaves a disk that `crash_disk` allows | design Trust ledger (Environment assumptions); test crash_recovery_matches_model
-theorem | Durability | the drivers execute each `Io` command as issued, once, and report its result truthfully, with a complete directory listing | design Trust ledger (the durability drivers bullet); test crash_recovery_matches_model
+theorem | Durability | the drivers execute each `Io` command as issued, once, and report its result truthfully (`truthful`), with a complete directory listing | design Trust ledger (the durability drivers bullet); test crash_recovery_matches_model
 theorem | Durability | the glue keeps the invariants of the engine and recovery machines between calls | invariant Engine::inv; invariant Recovery::inv
 theorem | Durability | the engine starts from what recovery leaves | ensures Recovery::finish
 theorem | Durability | each acknowledged epoch's replies are the ones submitted with it | design Trust ledger (the commit drivers bullet); test crash_recovery_matches_model
-theorem | Durability | recovery run on a crash image (open) | test crash_recovery_matches_model
+theorem | Durability | the payloads the commit lane submits are the encodings of records, the i-th with epoch e0 + i + 1 (`pays_rec`) | design Trust ledger (the hypotheses of `theorem_durable`); test crash_recovery_matches_model
+theorem | Durability | each checkpoint image is framed as its request says (`imgs_ok`) | design Trust ledger (the hypotheses of `theorem_durable`); test crash_recovery_matches_model
+theorem | Durability | replaying the records recovery hands out rebuilds the committed state, and a checkpoint image holds the state at its epoch | design Trust ledger (`checkpoint_image` and `apply_parts`); test crash_recovery_matches_model
 theorem | Durability | under `SyncMode::Barrier`: one device, and a barrier orders every earlier write and directory operation before it | design Trust ledger (the `SyncMode::Barrier` paragraph); test bank_transfers_preserve_total_barrier
 theorem | Serializability | every key a transaction's writes depend on lies in a range it recorded as read (the well-formedness hypothesis of `theorem_serializable`), including the catalog key, with each key that an INSERT allocates taken as an input of the transaction | design Trust ledger (read-set recording in `Txn`); test writes_depend_only_on_recorded_reads; test no_write_skew; test bank_transfers_preserve_total
 theorem | Serializability | the committer validates the transactions in arrival order and applies exactly the committed ones' writes, in that order | design Trust ledger (the commit drivers bullet); test bank_transfers_preserve_total; test concurrent_inserts

@@ -398,6 +398,26 @@ pub proof fn lemma_sent_gen(e0: u64, g0: u64, t: Seq<CoFact>, j: int)
     assert(t.take(0) =~= Seq::<CoFact>::empty());
 }
 
+/// A rotation goes past the start generation, at a boundary between `e0`
+/// and the newest epoch submitted.
+pub proof fn lemma_rot_bounds(e0: u64, g0: u64, t: Seq<CoFact>, i: int)
+    requires
+        co_all(e0, g0, t),
+        0 <= i < t.len(),
+        t[i] is Rotate,
+    ensures
+        g0 < t[i]->Rotate_0,
+        e0 <= t[i]->Rotate_1 <= e0 + subs(t).len(),
+{
+    assert(co_ok(e0, g0, t.take(i), t[i]));
+    lemma_mono(e0, g0, t, 0, i);
+    assert(t.take(0) =~= Seq::<CoFact>::empty());
+    lemma_mono(e0, g0, t, i, t.len() as int);
+    assert(t.take(t.len() as int) =~= t);
+    lemma_co_all_prefix(e0, g0, t, i);
+    lemma_co_frs(e0, g0, t.take(i));
+}
+
 /// The `i`-th epoch sent is `e0 + i + 1`, with the `i`-th payload
 /// submitted.
 pub proof fn lemma_co_frs(e0: u64, g0: u64, t: Seq<CoFact>)

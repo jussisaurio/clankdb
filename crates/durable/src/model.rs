@@ -19,8 +19,9 @@
 //! A completed read teaches the model the file's data (reads return the
 //! page-cache contents by definition).
 use clank_wal::*;
-// Used only by proofs, which rustc builds erase.
-#[allow(unused_imports)]
+// Used only by proofs, which rustc builds erase: import it only when
+// Verus keeps the ghost code.
+#[cfg(verus_keep_ghost)]
 use vstd::bytes::*;
 use vstd::prelude::*;
 
@@ -285,22 +286,26 @@ pub open spec fn disk_of(d0: DiskM, t: Seq<Fact>) -> DiskM
     }
 }
 
-/// THE LISTING. The model leaves a listing's result free; `lists` ties it
-/// to the directory: a completed listing names every file present on the
-/// disk it ran on. The driver lists the whole directory, so every listing
-/// of a trace from `d0` is such a listing (`every(t, lq(d0))`): an
-/// environment assumption (DESIGN.md), which a theorem that needs it takes
-/// as a hypothesis.
-pub open spec fn lists(d: DiskM, x: Fact) -> bool {
+/// TRUTHFUL RESULTS. The model leaves the results of a listing and of a
+/// read free; `truthful` ties them to the disk they ran on: a completed
+/// listing names exactly the files present, and a completed read returns
+/// the file's contents. The driver lists the whole directory and reads
+/// whole files, so every result of a trace from `d0` is truthful
+/// (`every(t, tq(d0))`): an environment assumption (DESIGN.md), which a
+/// theorem that needs it takes as a hypothesis.
+pub open spec fn truthful(d: DiskM, x: Fact) -> bool {
     match x {
         Fact::Done(IoV::List, ResV::Names(n, _)) => forall|f: FileId|
-            #[trigger] d.files.contains_key(f) ==> n.contains(f),
+            #![trigger n.contains(f)]
+            #![trigger d.files.contains_key(f)]
+            n.contains(f) <==> d.files.contains_key(f),
+        Fact::Done(IoV::Read(f), ResV::Data(b)) => d.files.contains_key(f) && b == d.files[f].data,
         _ => true,
     }
 }
 
-pub open spec fn lq(d0: DiskM) -> spec_fn(Seq<Fact>, Fact) -> bool {
-    |t: Seq<Fact>, x: Fact| lists(disk_of(d0, t), x)
+pub open spec fn tq(d0: DiskM) -> spec_fn(Seq<Fact>, Fact) -> bool {
+    |t: Seq<Fact>, x: Fact| truthful(disk_of(d0, t), x)
 }
 
 /// File `f` was never made on `d`: no entry, no durable name.
@@ -880,9 +885,13 @@ pub open spec fn crash_page(f: FileId, m: FileM, i: int, p: Seq<u8>) -> bool {
 }
 
 /// `c` is a crash image of file `f` in state `m`: no shorter than its
-/// durable contents, and every whole page a crash page.
+/// durable contents, no longer than them or the end of one of its pending
+/// writes, and every whole page a crash page.
 pub open spec fn crash_file(f: FileId, m: FileM, c: Seq<u8>) -> bool {
     &&& c.len() >= m.durable.len()
+    &&& c.len() <= m.durable.len() || exists|k: int|
+        #![trigger m.pending[k]]
+        0 <= k < m.pending.len() && c.len() <= m.pending[k].0 + m.pending[k].1.len()
     &&& forall|i: int|
         0 <= i && (i + 1) * BLOCK_SIZE <= c.len() ==> #[trigger] crash_page(
             f,
@@ -1075,6 +1084,36 @@ pub proof fn lemma_pl_mono(gen: u64, ps: Seq<Seq<u8>>, k: int)
     lemma_pl_prefix(gen, ps.drop_last(), k);
     assert(ps.drop_last().take(k) =~= ps.take(k));
     lemma_frame_blocks(gen, pl_blocks(gen, ps.drop_last()).len(), ps.last());
+}
+
+/// A log or checkpoint file with nothing pending crashes to its own blocks.
+pub proof fn lemma_crash_clean(f: FileId, m: FileM, c: Seq<u8>)
+    requires
+        f is Log || f is Ckpt,
+        m.pending.len() == 0,
+        crash_file(f, m, c),
+    ensures
+        disk_blocks(c) == disk_blocks(m.durable),
+{
+    let d = m.durable;
+    assert(c.len() == d.len());
+    assert forall|i: int| 0 <= i < disk_blocks(c).len() implies #[trigger] disk_blocks(c)[i] == disk_blocks(
+        d,
+    )[i] by {
+        let page = c.subrange(i * BLOCK_SIZE, (i + 1) * BLOCK_SIZE);
+        assert((i + 1) * BLOCK_SIZE <= c.len()) by (nonlinear_arith)
+            requires
+                0 <= i < c.len() / (BLOCK_SIZE as nat),
+        ;
+        assert(crash_page(f, m, i, page));
+        let keep = choose|keep: Set<int>|
+            #![trigger applied(m.durable, m.pending, keep)]
+            key(f, page) == key(f, pg(applied(m.durable, m.pending, keep), i));
+        assert(applied(d, m.pending, keep) == d);
+        assert(page =~= pg(d, i));
+        assert(pg(d, i) =~= d.subrange(i * BLOCK_SIZE, (i + 1) * BLOCK_SIZE));
+    }
+    assert(disk_blocks(c) =~= disk_blocks(d));
 }
 
 /// THE LOG CRASH LEMMA. A log file whose durable contents are the frames

@@ -18,8 +18,10 @@ unverified; this file lists what to do about it.
 
 - **End-to-end durability theorem (P6).** Over `DiskM`: in every crash
   image of every trace of `engine::Engine`, recovery returns a prefix of
-  the commit history that holds every acknowledged epoch. Open: recovery
-  run on a crash image (the proven parts are in the trust ledger).
+  the commit history that holds every acknowledged epoch. Stated and
+  proven to the records replayed (`theorem_durable`). Open: its
+  hypotheses on what the glue hands the engine, `pays_rec` and `imgs_ok`
+  (verified `Payload` and `CkptImage` types will discharge them).
   Owner: durability agent.
   Done when: Theorem 1 in DESIGN.md has no open part except the stated
   environment assumptions.

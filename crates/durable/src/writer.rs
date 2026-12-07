@@ -207,7 +207,8 @@ pub open spec fn w_write(d: DiskM, g: u64, p: Seq<Seq<u8>>, io: IoV) -> bool {
 ///   `g0` or one created and directory-synced by the writer is written.
 ///   Only the next generation is created; nothing is removed, read or
 ///   listed. `Rotated(g)` only when `g` is the next generation, created,
-///   directory-synced and durably empty. A completion is of a command of
+///   directory-synced and durably empty, and the current one is durable
+///   with exactly the frames of all its payloads. A completion is of a command of
 ///   that shape for the current generation (`w_io`).
 /// P3 (fail-stop): no IO is issued, nothing framed, published, acked or
 ///   rotated after a failure (`failed`).
@@ -227,10 +228,11 @@ pub open spec fn writer_ok(d0: DiskM, g0: u64, e0: u64, t: Seq<Fact>, x: Fact) -
             IoV::SyncDir => true,
             _ => false,
         },
-        Fact::Framed(e, g2, b, _) => {
+        Fact::Framed(e, g2, b, pl) => {
             &&& !failed(t)
             &&& g2 == g
             &&& b == pl_blocks(g, p).len()
+            &&& pl_blocks(g, p.push(pl)).len() <= u64::MAX
             &&& e == last_epoch(e0, t) + 1
         },
         Fact::Publish(e) => {
@@ -248,6 +250,7 @@ pub open spec fn writer_ok(d0: DiskM, g0: u64, e0: u64, t: Seq<Fact>, x: Fact) -
             &&& g < u64::MAX
             &&& g2 == g + 1
             &&& created_synced(t, FileId::Log(g2))
+            &&& log_durable(d, t, g)
             &&& log_durable(d, t, g2)
             &&& d.files[FileId::Log(g2)].data == Seq::<u8>::empty()
             &&& d.files[FileId::Log(g2)].pending.len() == 0
@@ -352,6 +355,278 @@ pub proof fn lemma_pays_frs(t: Seq<Fact>, g: u64)
                 assert(frs(t).drop_last() =~= frs(t0));
             },
             _ => {},
+        }
+    }
+}
+
+/// The number of frames of `s` in generations below `x`.
+pub open spec fn below(s: Seq<(u64, u64, Seq<u8>)>, x: int) -> nat
+    decreases s.len(),
+{
+    if s.len() == 0 {
+        0
+    } else {
+        below(s.drop_last(), x) + if s.last().1 < x {
+            1nat
+        } else {
+            0nat
+        }
+    }
+}
+
+/// The frames of `s` are in generation order.
+pub open spec fn sorted_g(s: Seq<(u64, u64, Seq<u8>)>) -> bool {
+    forall|a: int, b: int| 0 <= a <= b < s.len() ==> #[trigger] s[a].1 <= #[trigger] s[b].1
+}
+
+proof fn lemma_sorted_pop(s: Seq<(u64, u64, Seq<u8>)>)
+    requires
+        sorted_g(s),
+        s.len() > 0,
+    ensures
+        sorted_g(s.drop_last()),
+        forall|k: int| 0 <= k < s.len() ==> #[trigger] s[k].1 <= s.last().1,
+{
+    let s0 = s.drop_last();
+    assert forall|a: int, b: int| 0 <= a <= b < s0.len() implies #[trigger] s0[a].1 <= #[trigger] s0[b].1 by {
+        assert(s[a].1 <= s[b].1);
+    }
+    assert forall|k: int| 0 <= k < s.len() implies #[trigger] s[k].1 <= s.last().1 by {
+        assert(s[k].1 <= s[s.len() - 1].1);
+    }
+}
+
+/// In generation order, the frames below `x` are the first `below(s, x)`.
+pub proof fn lemma_below(s: Seq<(u64, u64, Seq<u8>)>, x: int)
+    requires
+        sorted_g(s),
+    ensures
+        below(s, x) <= s.len(),
+        forall|k: int| 0 <= k < s.len() ==> (#[trigger] s[k].1 < x <==> k < below(s, x)),
+    decreases s.len(),
+{
+    if s.len() > 0 {
+        let s0 = s.drop_last();
+        let n = s0.len() as int;
+        lemma_sorted_pop(s);
+        lemma_below(s0, x);
+        if s.last().1 < x && n > 0 {
+            assert(s0[n - 1].1 <= s.last().1);
+            assert(n - 1 < below(s0, x));
+        }
+        assert forall|k: int| 0 <= k < s.len() implies (#[trigger] s[k].1 < x <==> k < below(s, x)) by {
+            if k < n {
+                assert(s[k] == s0[k]);
+            }
+        }
+    }
+}
+
+/// `below` of frames in generation order that are below `x` exactly when
+/// they are before `b`.
+pub proof fn lemma_below_eq(s: Seq<(u64, u64, Seq<u8>)>, x: int, b: int)
+    requires
+        sorted_g(s),
+        b >= 0,
+        forall|k: int| 0 <= k < s.len() ==> (#[trigger] s[k].1 < x <==> k < b),
+    ensures
+        below(s, x) == if b < s.len() {
+            b
+        } else {
+            s.len() as int
+        },
+{
+    lemma_below(s, x);
+    let a = below(s, x) as int;
+    if a < s.len() {
+        assert(s[a].1 < x <==> a < b);
+        if b < a {
+            assert(s[b].1 < x <==> b < b);
+        }
+    } else if b < s.len() {
+        assert(s[b].1 < x <==> b < b);
+    }
+}
+
+/// In generation order, the payloads of generation `h` are those of the
+/// frames from `below(s, h)` to `below(s, h + 1)`.
+pub proof fn lemma_gen_pays(s: Seq<(u64, u64, Seq<u8>)>, h: u64)
+    requires
+        sorted_g(s),
+    ensures
+        below(s, h as int) <= below(s, h + 1) <= s.len(),
+        gen_pays(s, h).len() == below(s, h + 1) - below(s, h as int),
+        forall|i: int|
+            0 <= i < gen_pays(s, h).len() ==> #[trigger] gen_pays(s, h)[i] == s[below(s, h as int) + i].2,
+    decreases s.len(),
+{
+    if s.len() > 0 {
+        let s0 = s.drop_last();
+        let n = s0.len() as int;
+        lemma_sorted_pop(s);
+        lemma_gen_pays(s0, h);
+        lemma_below(s0, h as int);
+        lemma_below(s0, h + 1);
+        let l = s.last();
+        if l.1 <= h && n > 0 {
+            assert(s0[n - 1].1 <= l.1);
+            assert(n - 1 < below(s0, h + 1));
+            if l.1 < h {
+                assert(n - 1 < below(s0, h as int));
+            }
+        }
+        assert forall|i: int| 0 <= i < gen_pays(s, h).len() implies #[trigger] gen_pays(s, h)[i] == s[below(
+            s,
+            h as int,
+        ) + i].2 by {
+            if i < gen_pays(s0, h).len() {
+                assert(s0[below(s0, h as int) + i] == s[below(s, h as int) + i]);
+            }
+        }
+    }
+}
+
+/// The number of frames when the newest `Publish` or `Ack` was produced
+/// (0 if none).
+pub open spec fn nack(t: Seq<Fact>) -> nat
+    decreases t.len(),
+{
+    if t.len() == 0 {
+        0
+    } else {
+        match t.last() {
+            Fact::Publish(_) => frs(t.drop_last()).len(),
+            Fact::Ack(_) => frs(t.drop_last()).len(),
+            _ => nack(t.drop_last()),
+        }
+    }
+}
+
+/// `x` publishes or acknowledges no epoch past `e`.
+pub open spec fn ack_le(x: Fact, e: int) -> bool {
+    match x {
+        Fact::Publish(a) => a <= e,
+        Fact::Ack(a) => a <= e,
+        _ => true,
+    }
+}
+
+/// A writer trace from generation `g0` after epoch `e0`: the frames are in
+/// generation order, from `g0` to the current one; each generation's
+/// frames fit wal's block numbers; every epoch published or acknowledged is
+/// at most `e0` plus the frames when the newest one was (`nack`), and those
+/// of them in the current generation are acknowledged there.
+pub open spec fn w_trace(g0: u64, e0: u64, t: Seq<Fact>) -> bool {
+    let f = frs(t);
+    let g = cur_gen(g0, t);
+    &&& g0 <= g
+    &&& sorted_g(f)
+    &&& forall|k: int| 0 <= k < f.len() ==> g0 <= #[trigger] f[k].1 <= g
+    &&& forall|h: u64| #[trigger] pl_blocks(h, pays(t, h)).len() <= u64::MAX
+    &&& nack(t) <= f.len()
+    &&& nack(t) <= below(f, g as int) + acked_n(t, g)
+    &&& forall|k: int| 0 <= k < t.len() ==> ack_le(#[trigger] t[k], e0 + nack(t))
+}
+
+/// Every trace of the writer is a `w_trace`.
+pub proof fn lemma_w_trace(d0: DiskM, g0: u64, e0: u64, t: Seq<Fact>)
+    requires
+        every(t, wq(d0, g0, e0)),
+    ensures
+        w_trace(g0, e0, t),
+    decreases t.len(),
+{
+    if t.len() > 0 {
+        let t0 = t.drop_last();
+        let x = t.last();
+        assert(t0.push(x) =~= t);
+        crate::compose::lemma_every_pop(t0, x, wq(d0, g0, e0));
+        lemma_w_trace(d0, g0, e0, t0);
+        lemma_push(d0, g0, e0, t0, x);
+        lemma_acked_push(t0, x);
+        lemma_frs_len(d0, g0, e0, t0);
+        let f0 = frs(t0);
+        let f = frs(t);
+        let g = cur_gen(g0, t0);
+        lemma_below(f0, g as int);
+        lemma_below(f0, g + 1);
+        if f0.len() > 0 {
+            assert(f0[f0.len() - 1].1 <= g);
+        }
+        assert forall|k: int| 0 <= k < t.len() implies ack_le(#[trigger] t[k], e0 + nack(t)) by {
+            if k < t0.len() {
+                assert(t[k] == t0[k]);
+                assert(ack_le(t0[k], e0 + nack(t0)));
+            }
+        }
+        match x {
+            Fact::Framed(e, g2, b, pl) => {
+                assert(f == f0.push((e, g2, pl)));
+                assert(f.drop_last() =~= f0);
+                assert forall|a: int, c: int| 0 <= a <= c < f.len() implies #[trigger] f[a].1 <= #[trigger] f[c].1 by {
+                    if c < f0.len() {
+                        assert(f0[a].1 <= f0[c].1);
+                    } else if a < f0.len() {
+                        assert(g0 <= f0[a].1 <= g);
+                    }
+                }
+                assert forall|k: int| 0 <= k < f.len() implies g0 <= #[trigger] f[k].1 <= cur_gen(g0, t) by {
+                    if k < f0.len() {
+                        assert(f[k] == f0[k]);
+                    }
+                }
+                assert forall|h: u64| #[trigger] pl_blocks(h, pays(t, h)).len() <= u64::MAX by {
+                    assert(pl_blocks(h, pays(t0, h)).len() <= u64::MAX);
+                }
+                assert(below(f, g as int) == below(f0, g as int));
+            },
+            Fact::Publish(_) | Fact::Ack(_) => {
+                lemma_pays_frs(t0, g);
+                lemma_gen_pays(f0, g);
+                assert(below(f0, g + 1) == f0.len());
+                assert forall|h: u64| #[trigger] pl_blocks(h, pays(t, h)).len() <= u64::MAX by {
+                    assert(pl_blocks(h, pays(t0, h)).len() <= u64::MAX);
+                }
+            },
+            Fact::Rotated(g2) => {
+                assert(below(f0, g + 1) == f0.len());
+                assert forall|h: u64| #[trigger] pl_blocks(h, pays(t, h)).len() <= u64::MAX by {
+                    assert(pl_blocks(h, pays(t0, h)).len() <= u64::MAX);
+                }
+            },
+            _ => {
+                assert forall|h: u64| #[trigger] pl_blocks(h, pays(t, h)).len() <= u64::MAX by {
+                    assert(pl_blocks(h, pays(t0, h)).len() <= u64::MAX);
+                }
+            },
+        }
+    }
+}
+
+/// The writer leaves each generation below its first alone.
+pub proof fn lemma_w_below(d0: DiskM, g0: u64, e0: u64, t: Seq<Fact>, h: u64)
+    requires
+        every(t, wq(d0, g0, e0)),
+        h < g0,
+        d0.files.contains_key(FileId::Log(h)),
+        d0.dnames.contains(FileId::Log(h)),
+    ensures
+        disk_of(d0, t).files.contains_key(FileId::Log(h)),
+        disk_of(d0, t).files[FileId::Log(h)] == d0.files[FileId::Log(h)],
+        disk_of(d0, t).dnames.contains(FileId::Log(h)),
+    decreases t.len(),
+{
+    if t.len() > 0 {
+        let t0 = t.drop_last();
+        let x = t.last();
+        assert(t0.push(x) =~= t);
+        crate::compose::lemma_every_pop(t0, x, wq(d0, g0, e0));
+        lemma_w_below(d0, g0, e0, t0, h);
+        lemma_w_trace(d0, g0, e0, t0);
+        lemma_push(d0, g0, e0, t0, x);
+        if let Fact::Done(io, r) = x {
+            assert(w_io(cur_gen(g0, t0), io));
+            lemma_keep(disk_of(d0, t0), io, r, FileId::Log(h));
         }
     }
 }
@@ -822,6 +1097,8 @@ impl LogWriter {
         let ghost old_buf = self.buf@;
         proof {
             lemma_nblocks_le(payload@.len());
+            lemma_pl_push(g, p, payload@);
+            lemma_frame_blocks(g, pl_blocks(g, p).len(), payload@);
             assert(writer_ok(self.d0@, self.g0@, self.e0@, t, x));
             lemma_push(self.d0@, self.g0@, self.e0@, t, x);
             lemma_every_push(t, x, wq(self.d0@, self.g0@, self.e0@));
@@ -1199,6 +1476,7 @@ impl LogWriter {
                     }
                     assert(pays(t1, tg) == Seq::<Seq<u8>>::empty());
                     assert(pl_blocks(tg, Seq::<Seq<u8>>::empty()) == Seq::<Seq<u8>>::empty());
+                    assert(log_durable(d1, t1, g));
                     assert(writer_ok(self.d0@, self.g0@, self.e0@, t1, x2));
                     lemma_push(self.d0@, self.g0@, self.e0@, t1, x2);
                     lemma_every_push(t1, x2, wq(self.d0@, self.g0@, self.e0@));
@@ -1285,12 +1563,14 @@ pub open spec fn log_ok(d: DiskM, h: u64, p: Seq<Seq<u8>>, n: nat) -> bool {
 /// THE WRITER'S CRASH INVARIANT, for trace `t` from disk `d0` and
 /// generation `g0`: each generation written is a log file with a durable
 /// name, whose durable frames hold every acknowledged payload and whose
-/// unsynced writes are whole frames of later payloads.
+/// unsynced writes are whole frames of later payloads; each before the
+/// current one holds durably the frames of all its payloads.
 pub open spec fn w_crash_inv(d0: DiskM, g0: u64, t: Seq<Fact>) -> bool {
     let g = cur_gen(g0, t);
     &&& g0 <= g
     &&& forall|h: u64| h > g ==> #[trigger] pays(t, h) == Seq::<Seq<u8>>::empty() && acked_n(t, h) == 0
     &&& forall|h: u64| g0 <= h <= g ==> #[trigger] log_ok(disk_of(d0, t), h, pays(t, h), acked_n(t, h))
+    &&& forall|h: u64| g0 <= h < g ==> #[trigger] log_durable(disk_of(d0, t), t, h)
 }
 
 pub proof fn lemma_log_same(d: DiskM, d2: DiskM, h: u64, p: Seq<Seq<u8>>, n: nat)
@@ -1308,7 +1588,7 @@ pub proof fn lemma_log_same(d: DiskM, d2: DiskM, h: u64, p: Seq<Seq<u8>>, n: nat
 
 /// A log whose durable frames are those of all its payloads has them all
 /// acknowledged.
-proof fn lemma_log_acked(d: DiskM, h: u64, p: Seq<Seq<u8>>, n: nat)
+pub proof fn lemma_log_acked(d: DiskM, h: u64, p: Seq<Seq<u8>>, n: nat)
     requires
         log_ok(d, h, p, n),
         d.files[FileId::Log(h)].durable == flatten(pl_blocks(h, p)),
@@ -1334,6 +1614,32 @@ proof fn lemma_acked_push(t: Seq<Fact>, x: Fact)
             }),
 {
     assert(t.push(x).drop_last() =~= t);
+}
+
+/// The crash invariant below the current generation, after `x`: only the
+/// current generation and the next are written or framed.
+proof fn lemma_crash_below(d0: DiskM, g0: u64, e0: u64, t: Seq<Fact>, x: Fact)
+    requires
+        w_crash_inv(d0, g0, t),
+        writer_ok(d0, g0, e0, t, x),
+    ensures
+        forall|h: u64|
+            g0 <= h < cur_gen(g0, t.push(x)) ==> #[trigger] log_durable(disk_of(d0, t.push(x)), t.push(x), h),
+{
+    let t2 = t.push(x);
+    let d = disk_of(d0, t);
+    let g = cur_gen(g0, t);
+    lemma_push(d0, g0, e0, t, x);
+    assert forall|h: u64| g0 <= h < cur_gen(g0, t2) implies #[trigger] log_durable(disk_of(d0, t2), t2, h) by {
+        if h < g {
+            assert(log_durable(d, t, h));
+        }
+        assert(log_durable(d, t, h));
+        assert(pays(t2, h) == pays(t, h));
+        if let Fact::Done(io, r) = x {
+            lemma_keep(d, io, r, FileId::Log(h));
+        }
+    }
 }
 
 /// The crash invariant above the current generation, after `x`.
@@ -1372,6 +1678,7 @@ proof fn lemma_crash_framed(d0: DiskM, g0: u64, e0: u64, t: Seq<Fact>, x: Fact)
     lemma_push(d0, g0, e0, t, x);
     lemma_acked_push(t, x);
     lemma_crash_above(d0, g0, e0, t, x);
+    lemma_crash_below(d0, g0, e0, t, x);
     assert forall|h: u64| g0 <= h <= cur_gen(g0, t2) implies #[trigger] log_ok(
         disk_of(d0, t2),
         h,
@@ -1415,6 +1722,7 @@ proof fn lemma_crash_acked(d0: DiskM, g0: u64, e0: u64, t: Seq<Fact>, x: Fact)
     lemma_push(d0, g0, e0, t, x);
     lemma_acked_push(t, x);
     lemma_crash_above(d0, g0, e0, t, x);
+    lemma_crash_below(d0, g0, e0, t, x);
     assert forall|h: u64| g0 <= h <= cur_gen(g0, t2) implies #[trigger] log_ok(
         disk_of(d0, t2),
         h,
@@ -1441,6 +1749,7 @@ proof fn lemma_crash_rotated(d0: DiskM, g0: u64, e0: u64, t: Seq<Fact>, x: Fact)
     lemma_push(d0, g0, e0, t, x);
     lemma_acked_push(t, x);
     lemma_crash_above(d0, g0, e0, t, x);
+    lemma_crash_below(d0, g0, e0, t, x);
     assert forall|h: u64| g0 <= h <= cur_gen(g0, t2) implies #[trigger] log_ok(
         disk_of(d0, t2),
         h,
@@ -1519,6 +1828,7 @@ proof fn lemma_crash_done(d0: DiskM, g0: u64, e0: u64, t: Seq<Fact>, x: Fact)
     lemma_push(d0, g0, e0, t, x);
     lemma_acked_push(t, x);
     lemma_crash_above(d0, g0, e0, t, x);
+    lemma_crash_below(d0, g0, e0, t, x);
     assert forall|h: u64| g0 <= h <= cur_gen(g0, t2) implies #[trigger] log_ok(d2, h, pays(t2, h), acked_n(t2, h)) by {
         let p = pays(t, h);
         let n = acked_n(t, h);
@@ -1554,6 +1864,7 @@ proof fn lemma_w_crash_step(d0: DiskM, g0: u64, e0: u64, t: Seq<Fact>, x: Fact)
             lemma_push(d0, g0, e0, t, x);
             lemma_acked_push(t, x);
             lemma_crash_above(d0, g0, e0, t, x);
+            lemma_crash_below(d0, g0, e0, t, x);
             assert forall|h: u64| g0 <= h <= cur_gen(g0, t.push(x)) implies #[trigger] log_ok(
                 disk_of(d0, t.push(x)),
                 h,

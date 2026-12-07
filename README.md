@@ -34,7 +34,7 @@ fails when it differs.
 <!-- theorems: generated from checks/hypotheses.txt; `cargo xtask lint` prints it -->
 | Top-level theorem | Stated in Verus as | Hypotheses proven | checked at run time | argued or tested | open |
 |---|---|---|---|---|---|
-| Durability | not yet: lemmas per machine, composed in prose; recovery on a crash image is open | 2 | 0 | 4 | 1 |
+| Durability | `theorem_durable` | 2 | 0 | 7 | 0 |
 | Serializability | `theorem_serializable` | 2 | 0 | 2 | 0 |
 | Query results | not yet: a theorem per kernel; binding, planning and their composition are glue | 2 | 1 | 4 | 0 |
 | Resources | not yet: a theorem per kernel (the spec result or `OutOfMemory`); the bound itself is open | 0 | 0 | 3 | 1 |

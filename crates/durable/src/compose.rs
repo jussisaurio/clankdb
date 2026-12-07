@@ -26,9 +26,10 @@
 //! A machine only (re)makes a file that is fresh on its ghost disk
 //! (`lemma_w_fresh`, `lemma_c_fresh`), given a start disk with no newer
 //! log generation or checkpoint (`logs_fresh`, `ckpts_fresh`).
-// Used only by proofs, which rustc builds erase.
 use vstd::prelude::*;
-#[allow(unused_imports)]
+// Used only by proofs, which rustc builds erase: import them only when
+// Verus keeps the ghost code.
+#[cfg(verus_keep_ghost)]
 use {crate::ckpt::*, crate::model::*, crate::writer::*, clank_wal::*};
 
 verus! {
@@ -231,13 +232,14 @@ pub proof fn lemma_every_pop(t: Seq<Fact>, x: Fact, q: spec_fn(Seq<Fact>, Fact) 
 
 /// What the log writer may still create while it writes generation `g`:
 /// no generation above the next was made, and the next is unborn or
-/// present and empty, also durably.
+/// present and empty, also durably, with no write pending.
 pub open spec fn w_fresh(d: DiskM, g: u64) -> bool {
     &&& forall|h: u64| h > g + 1 ==> #[trigger] unborn(d, FileId::Log(h))
     &&& g < u64::MAX ==> {
         let f = FileId::Log((g + 1) as u64);
         ||| unborn(d, f)
         ||| d.files.contains_key(f) && d.files[f].data.len() == 0 && d.files[f].durable.len() == 0
+            && d.files[f].pending.len() == 0
     }
 }
 
@@ -465,6 +467,61 @@ pub proof fn lemma_lift(d0: DiskM, g0: u64, e0: u64, sb0: Superblock, it: Seq<(b
                 },
                 Fact::Switched(s) => {
                     assert forall|h: u64| h >= s.log_gen implies #[trigger] sim_file(rd1, wd1, FileId::Log(h)) by {
+                        assert(h >= lg);
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+/// No log generation the checkpointer's current superblock names is in the
+/// real disk's grave: only the checkpointer removes a log generation, and
+/// only one below that superblock's.
+pub proof fn lemma_no_grave(d0: DiskM, g0: u64, e0: u64, sb0: Superblock, it: Seq<(bool, Fact)>)
+    requires
+        every(side(it, true), wq(d0, g0, e0)),
+        every(side(it, false), cq(sb0, d0)),
+        ckpts_fresh(d0, sb0.ckpt_id),
+        forall|h: u64| h >= sb0.log_gen ==> !#[trigger] d0.grave.contains_key(FileId::Log(h)),
+    ensures
+        forall|h: u64|
+            h >= cur_sb(sb0, side(it, false)).log_gen ==> !#[trigger] disk_of(d0, real(it)).grave.contains_key(
+                FileId::Log(h),
+            ),
+    decreases it.len(),
+{
+    if it.len() > 0 {
+        let it1 = it.drop_last();
+        let (b, x) = it.last();
+        let wt1 = side(it1, true);
+        let ct1 = side(it1, false);
+        if b {
+            lemma_every_pop(wt1, x, wq(d0, g0, e0));
+        } else {
+            lemma_every_pop(ct1, x, cq(sb0, d0));
+        }
+        lemma_no_grave(d0, g0, e0, sb0, it1);
+        lemma_disk_push(d0, real(it1), x);
+        let rd1 = disk_of(d0, real(it1));
+        let lg = cur_sb(sb0, ct1).log_gen;
+        if b {
+            if let Fact::Done(io, r) = x {
+                assert(w_io(cur_gen(g0, wt1), io));
+            }
+        } else {
+            lemma_c_fresh(sb0, d0, ct1);
+            let ct = ct1.push(x);
+            assert(ct.drop_last() =~= ct1);
+            match x {
+                Fact::Done(io, r) => {
+                    assert(c_issue(disk_of(d0, ct1), max_id(sb0, ct1), cur_sb(sb0, ct1), io));
+                },
+                Fact::Switched(s) => {
+                    assert forall|h: u64| h >= s.log_gen implies !#[trigger] rd1.grave.contains_key(
+                        FileId::Log(h),
+                    ) by {
                         assert(h >= lg);
                     }
                 },

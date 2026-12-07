@@ -1094,6 +1094,26 @@ impl Checkpointer {
 
 // ------------------------------------------------------------- crash
 
+/// Checkpoint image `img` of id `id` holds what a superblock with epoch `e`
+/// and block count `blocks` needs: `recover` reads exactly `blocks` blocks
+/// of it, and every record it finds carries epoch `e` (`ck_ok`).
+pub open spec fn img_ok(id: u64, e: u64, blocks: u64, img: Seq<u8>) -> bool {
+    let r = scan(id, disk_blocks(img), 0, Seq::empty());
+    &&& r.1 == blocks
+    &&& forall|j: int| 0 <= j < r.0.len() ==> (#[trigger] r.0[j]).0 == e
+}
+
+/// Every request of trace `t` has an `img_ok` image.
+pub open spec fn imgs_ok(t: Seq<Fact>) -> bool {
+    forall|i: int|
+        0 <= i < t.len() && #[trigger] t[i] is Request ==> img_ok(
+            t[i]->Request_0,
+            t[i]->Request_1,
+            t[i]->Request_4,
+            t[i]->Request_3,
+        )
+}
+
 /// Request `i` of trace `t` is the one superblock `s` comes from: its
 /// checkpoint id, epoch, log generation and block count.
 pub open spec fn from_req(t: Seq<Fact>, i: int, s: Superblock) -> bool {

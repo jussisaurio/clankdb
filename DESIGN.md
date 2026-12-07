@@ -71,17 +71,20 @@ None of the four is one Verus statement about the running engine yet:
 
 | Theorem | Stated in Verus | Connected to the running code |
 |---|---|---|
-| 1. Durability | no: lemmas over each machine and their composition; recovery on a crash image is open (P6) | the drivers that run the machines and `checkpoint_image`/`apply_parts` are glue |
+| 1. Durability | yes, to the records recovery hands out for replay: `theorem_durable`, over `DiskM`, every run of the engine machine and every crash image | the drivers that run the machines and `checkpoint_image`/`apply_parts` are glue; the payloads and checkpoint images the glue hands the engine are hypotheses (`pays_rec`, `imgs_ok`) |
 | 2. Serializability | yes, for the kernel: `theorem_serializable` over `decisions` | its hypothesis (read-set recording) is an argument in the trust ledger |
 | 3. Query results | no: per kernel: `select`, aggregation, join, DISTINCT, the comparators | binding, planning and the composition of kernels are glue |
 | 4. Resources | no: per kernel: the spec result or `OutOfMemory` | partial (Memory limits) |
 
 Most contracts are partial: they say what holds if the call succeeds.
-`Storage` methods may return any error, and recovery may fail on any
-disk, so a backend that fails every call meets them. The exception is the
-exec kernels, which return the spec result or `OutOfMemory` and nothing
-else. Proofs that the engine makes progress (recovery succeeds on a crash
-image, a waiting caller is answered) are open items in BACKLOG.md.
+`Storage` methods may return any error, so a backend that fails every
+call meets them. Recovery's contracts are partial too, but on a crash
+image `theorem_durable` allows only the failures the disk does not cause
+(`env_fail`: an I/O error or a missing file the driver reports, an epoch
+past `u64::MAX`, a driver protocol error). The exec kernels return the
+spec result or `OutOfMemory` and nothing else. That the engine makes
+progress (a recovery run ends, a waiting caller is answered) is not
+proven (liveness, in the trust ledger).
 
 1. **Durability.** After any crash that `crash_ok` allows, recovery yields
    a prefix of the commit history that contains every acknowledged commit.
@@ -110,7 +113,22 @@ image, a waiting caller is answered) are open items in BACKLOG.md.
    names is the start superblock or a requested one, with log generations
    from the current superblock's on, and its checkpoint survives as a
    crash image of a file that durably held exactly its image
-   (`Engine::lemma_crash_ck`). Open: recovery run on a crash image.]
+   (`Engine::lemma_crash_ck`). Proven as one statement, to the records
+   recovery hands out for replay (`theorem_durable`): take a recovery run
+   on any disk, the engine machine started from what it left, any run of
+   the engine and any interleaving of its two lanes' IO, and a crash image
+   of the real disk after it; then a recovery run on that image fails only
+   with `env_fail`, and if it recovers, to epoch `e`, every epoch the
+   engine published or acknowledged is at most `e`, and the records it
+   handed out are those of the first recovery followed by the submitted
+   records through `e`, or the image of a checkpoint the engine requested
+   followed by the submitted records from its epoch through `e`. Its
+   hypotheses: the environment assumptions and the driver obligations in
+   the trust ledger (the results are `truthful`), the payloads submitted
+   are the encodings of records (`pays_rec`), and each requested image is
+   framed as its superblock says (`imgs_ok`). It stops at the records:
+   that replaying them (`apply_parts`) rebuilds the committed state, and
+   that `checkpoint_image` holds the state at its epoch, are glue.]
 2. **Serializability.** The committed history equals `decisions` over the
    arrival order, and `theorem_serializable` holds for it. [Proven for the
    kernel. The read-set hypothesis is established by the glue.]
@@ -423,13 +441,18 @@ can bring back):
   entry or a durable name, was there at the start and is not in the
   listing (`clean`, in `Recovered`), because recovery removes every listed
   file the superblock does not name and syncs the directory. Given that
-  the listing names every file present (`lists`, `lq`: the model leaves a
+  the listing names every file present (`truthful`, `tq`: the model leaves a
   listing's result free), there is none (`Recovery::finish`), and an
   engine of the machines it hands out has `fresh_start` (`Engine::new`).
 * **P6, crash** (`model.rs`, `writer.rs`, `Engine::lemma_crash`). A crash
   image of a disk (`crash_disk`, as `SimVfs::crash_image` makes one) keeps
   every file with a durable name, may keep others or bring back removed
-  ones, and has nothing pending. Each whole page of a kept file is what its
+  ones, and has nothing pending. A kept file is no longer than its durable
+  contents or the end of one of its pending writes. This is needed for a
+  second crash: a file left with a partial trailing page by the first
+  crash and synced by recovery must not come back one page longer, where
+  the zero-padded page could be a whole valid block that the first
+  recovery did not read. Each whole page of a kept file is what its
   durable contents and some subset of its pending writes leave there, as
   far as its reader looks (`key`: a manifest slot's superblock bytes); or
   the page is past the durable contents or under a pending write, and its
@@ -458,6 +481,25 @@ can bring back):
   checkpoint holds exactly its image as far as its reader looks
   (`lemma_ckpt_crash`, `ckpt_survives`). With the lift, this holds on the
   real disk (`compose::lemma_ck_lift`, `Engine::lemma_crash_ck`).
+* **P6, restart** (`restart.rs`). `recover` has a functional spec too:
+  `scan` reads block groups from block 0 to the first gap or group that
+  does not decode, and on a crash image that `crash_ok` allows it returns
+  a prefix of the records written with at least the synced ones
+  (`lemma_scan_crash`; an encoding has one record, `lemma_record_inj`). A
+  plan disk (`plan_ok`) is clean, its manifest names a superblock whose
+  checkpoint agrees with it, and its log generations from the
+  superblock's on are present up to some `T` and contiguous in epochs. On
+  one, a recovery run with `truthful` results fails only with `env_fail`
+  and, if it recovers, hands out the checkpoint's records and then each
+  generation's (`theorem_restart`). A first recovery leaves its
+  checkpoint and the generations it replayed settled, with the records it
+  handed out (`tinv`). After a crash of the engine started there, the
+  manifest names the start superblock or a requested one (P6, crash); for
+  each, the crash image is a plan disk: the replayed generations and the
+  checkpoint are unchanged, the writer's generations hold the submitted
+  records from the superblock's epoch on, through every acknowledged
+  epoch (`lemma_logs`), and no later generation holds a record
+  (`lemma_above`). `theorem_durable` puts these together.
 
 **The epoch record.** The commit lane keeps a batch's record in parts
 (`RecordPart`): a DDL operation, or one table's writes as one sorted batch
@@ -765,10 +807,10 @@ evaluating it as a residual on all pairs.
 | `clank-spec`  |  39 | value model, `apply_ops`, catalog and key lemmas, `apply_ops` keeps `pk_consistent` (`lemma_apply_pk`) and its check `ops_pk_ok`, fallible growth (`try_push`, `try_filled`) |
 | `clank-store` | 212 | `Storage` interface; `Keyed` (type invariant `pk_consistent`, kept by `Keyed::apply_checked`); PAX leaf and COW B+tree over a page store refine `entries`/`apply_ops`/`entries_in_range`; leaf codec (`decode` accepts exactly the encodings); buffer pool (capacity, no pinned or dirty eviction, refines a map from page to bytes) |
 | `clank-txn`   |  96 | `validate_batch` (its union of committed writes is a `WriteSet`, whose type invariant is the key order `History::push` needs), `coalesce` and `coalesce_checked`, `OpRuns` (`into_ops` = right-biased union of the batches pushed), `theorem_serializable` |
-| `clank-wal`   | 151 | codec round-trip, `encode_parts` = `enc_record` of the parts' operations, `into_parts` makes well-formed parts with the given operations and well-formed parts are the grouping of their operations (`lemma_into_parts_inv`), block framing, `recover` under `crash_ok`, superblock codec |
-| `clank-durable` | 249 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model; committer (P7, `lemma_seals`); engine machine (P8, `Engine::lemma_safe`, `cut_ok`; log GC through checkpoint plus recovery, `Engine::lemma_gc`); writer/checkpointer IO disjointness (`lemma_ckpt_keeps_writer`, `lemma_writer_keeps_ckpt`); the lift to one disk over every interleaving of their IO (P6, `Engine::lemma_lift`); recovery leaves no newer log generation or checkpoint (`Recovery::finish`); crash images of the log generations meet wal's `crash_ok` with every acknowledged payload durable (`Engine::lemma_crash`); crash images of the manifest name the start or a requested superblock, whose checkpoint survives with exactly its image (`Engine::lemma_crash_ck`); the frames carry the submitted payloads in epoch order (`Engine::lemma_safe`, `frs`, `co_frs`) |
+| `clank-wal`   | 172 | codec round-trip, an encoding has one record (`lemma_record_inj`), `encode_parts` = `enc_record` of the parts' operations, `into_parts` makes well-formed parts with the given operations and well-formed parts are the grouping of their operations (`lemma_into_parts_inv`), block framing, `recover` under `crash_ok` and as a function (`scan`, `lemma_scan_crash`), superblock codec |
+| `clank-durable` | 287 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model; committer (P7, `lemma_seals`); engine machine (P8, `Engine::lemma_safe`, `cut_ok`; log GC through checkpoint plus recovery, `Engine::lemma_gc`); writer/checkpointer IO disjointness (`lemma_ckpt_keeps_writer`, `lemma_writer_keeps_ckpt`); the lift to one disk over every interleaving of their IO (P6, `Engine::lemma_lift`); recovery leaves no newer log generation or checkpoint (`Recovery::finish`); crash images of the log generations meet wal's `crash_ok` with every acknowledged payload durable (`Engine::lemma_crash`); crash images of the manifest name the start or a requested superblock, whose checkpoint survives with exactly its image (`Engine::lemma_crash_ck`); the frames carry the submitted payloads in epoch order (`Engine::lemma_safe`, `frs`, `co_frs`); recovery on a plan disk (`theorem_restart`) and on every crash image of every engine run, to the records it hands out (Theorem 1, `theorem_durable`) |
 | `clank-exec`  | 393 | `eval`, `select`, `pred_exec`, `split_key_range`, `scan_where` (the restricted scan selects and aggregates as the whole table), aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), morsel-parallel SELECT: `select_morsels` = `select_spec`, `project_morsels` = `sel_rows`, `filter_morsels` = `filter_spec`, `join_morsels` = `join_spec`, errors included (`lemma_chunks`, `concat_rows`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound`, the comparators `val_order`/`row_order`/`sort_order` match `val_lt`/`row_lt`/`sort_lt`, each a strict total order, and `keys_fit` checks `sort_order`'s precondition |
-| **total**     | **1140** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
+| **total**     | **1199** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
 
 Run `cargo verus verify` in a crate directory (Verus at
 `~/.local/verus/verus-arm64-macos`, vstd pinned in the workspace manifest).
@@ -1101,7 +1143,9 @@ real file system behaves as the `DiskM` model says (including: a failed
 operation has no effect), and after a power loss leaves a disk that
 `crash_disk` allows (as `SimVfs::crash_image` simulates: durable contents
 plus a subset of the pending writes, in order, some torn; a name that is
-not durable may vanish, and a removed file may come back).
+not durable may vanish, and a removed file may come back; and a file is
+no longer than its durable contents or the end of one of its pending
+writes).
 
 Under `SyncMode::Barrier` (macOS F_BARRIERFSYNC), a sync only orders
 writes: what it covers reaches the device before anything written after
@@ -1187,7 +1231,8 @@ system call, `vfs::barrier_fsync`, the only
   that the state kept at a rotation is the state at the boundary (checked
   at run time), and the explicit-request bookkeeping (which run serves a
   request);
-* liveness: no theorem says that a waiting caller is answered.
+* liveness: no theorem says that a waiting caller is answered, or that a
+  recovery run ends (`theorem_durable` says how it ends, if it does).
   `checks/waits.txt` lists every blocking call with what answers it and
   what answers it on failure (the lint keeps the list equal to the code).
   The lanes poison the database when the engine refuses an epoch and when
@@ -1202,20 +1247,23 @@ system call, `vfs::barrier_fsync`, the only
 * the durability drivers: the `FileId` ↔ file name mapping, and that each
   `Io` command is executed as issued, takes effect once and atomically
   between the call that hands it out and the report of its result, one at
-  a time per lane, and its result is reported truthfully (a complete
-  listing; a read returns the page-cache contents);
+  a time per lane, and its result is reported truthfully (`truthful`: a
+  complete listing; a read returns the page-cache contents);
 * `checkpoint_image` and `apply_parts` (the glue that applies a part's
-  batches);
-* the end-to-end theorem over the disk model (P6). Proven: the lift from
-  the machines' ghost disks to the one real disk over every interleaving
-  of the two lanes' IO (`Engine::lemma_lift`), from the disk recovery
-  leaves (`fresh_start`, `Recovery::finish`), given the complete listing
-  above (`lq`), and garbage collection of old logs through checkpoint plus
-  recovery (`Engine::lemma_gc`), crash images of the log generations
-  (`Engine::lemma_crash`), crash images of the manifest and the
-  checkpoints (`Engine::lemma_crash_ck`), and that the frames the writer
-  writes carry the payloads the committer sent (`Engine::lemma_safe`).
-  Open: recovery run on a crash image;
+  batches): that the image holds the state at its epoch, and that
+  replaying the records recovery hands out rebuilds the committed state;
+* the hypotheses of `theorem_durable` on what the glue hands the engine:
+  each payload submitted is the encoding of a record, for the epochs in
+  order (`pays_rec`: the commit lane submits what `encode_parts` made),
+  and each checkpoint image is framed as its request says (`imgs_ok`:
+  `checkpoint_image` frames the records from block 0, in the checkpoint's
+  generation, at its epoch, in as many blocks as the request names). The
+  rest of `theorem_durable` is proven over `DiskM`: the lift from the
+  machines' ghost disks to the one real disk (`Engine::lemma_lift`),
+  garbage collection (`Engine::lemma_gc`), crash images of the logs, the
+  manifest and the checkpoints (`Engine::lemma_crash`,
+  `Engine::lemma_crash_ck`), the frames (`Engine::lemma_safe`) and
+  recovery on the crash image (`theorem_restart`);
 * the page cache (`pages.rs`): that `load` returns a leaf with the rows
   and schema of the leaf `store` was given for that page (the `Pages::load`
   contract the tree's proofs use), that it fills a frame only with the

@@ -19,6 +19,8 @@
 //!   checkpoint trigger and the rotation boundary.
 //! * [`compose`]: the log writer's and the checkpointer's IO touch disjoint
 //!   files, so each keeps the other's start condition on one disk.
+//! * [`restart`]: recovery on a disk a crash left (Theorem 1,
+//!   `restart::theorem_durable`).
 //!
 //! Every machine keeps a ghost trace of what it emitted and what it was told
 //! (`model::Fact`). The safety properties are stated over that trace and
@@ -31,6 +33,7 @@ pub mod compose;
 pub mod engine;
 pub mod model;
 pub mod recovery;
+pub mod restart;
 pub mod writer;
 
 pub use model::{FileId, Io};

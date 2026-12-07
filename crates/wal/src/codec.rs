@@ -912,6 +912,316 @@ pub proof fn lemma_record_split(b: Seq<u8>, w: RecordV)
     lemma_prefix_cat3(b, 0, enc_u64(w.0), enc_len(w.1.len()), enc_ops(w.1));
 }
 
+// ------------------------------------------------------------ injectivity
+//
+// Two encodable values whose encodings occur at the same offset are equal.
+// `decode_record` proves this for the bytes it reads; these lemmas state it
+// for ghost code (`lemma_record_inj`).
+
+proof fn lemma_u64_at(b: Seq<u8>, p: int, x: u64, y: u64)
+    requires
+        prefix_at(b, p, enc_u64(x)),
+        prefix_at(b, p, enc_u64(y)),
+    ensures
+        x == y,
+{
+    lemma_prefix_eq(b, p, enc_u64(x), enc_u64(y));
+}
+
+proof fn lemma_u32_at(b: Seq<u8>, p: int, x: u32, y: u32)
+    requires
+        prefix_at(b, p, enc_u32(x)),
+        prefix_at(b, p, enc_u32(y)),
+    ensures
+        x == y,
+{
+    lemma_prefix_eq(b, p, enc_u32(x), enc_u32(y));
+}
+
+proof fn lemma_i64_at(b: Seq<u8>, p: int, x: i64, y: i64)
+    requires
+        prefix_at(b, p, enc_i64(x)),
+        prefix_at(b, p, enc_i64(y)),
+    ensures
+        x == y,
+{
+    lemma_u64_at(b, p, i64_bits(x), i64_bits(y));
+    lemma_i64_bits_inj(x, y);
+}
+
+proof fn lemma_len_at(b: Seq<u8>, p: int, x: nat, y: nat)
+    requires
+        prefix_at(b, p, enc_len(x)),
+        prefix_at(b, p, enc_len(y)),
+        len_ok(x),
+        len_ok(y),
+    ensures
+        x == y,
+{
+    lemma_u64_at(b, p, x as u64, y as u64);
+}
+
+proof fn lemma_bytes_at(b: Seq<u8>, p: int, x: Seq<u8>, y: Seq<u8>)
+    requires
+        prefix_at(b, p, enc_bytes(x)),
+        prefix_at(b, p, enc_bytes(y)),
+        len_ok(x.len()),
+        len_ok(y.len()),
+    ensures
+        x == y,
+{
+    lemma_prefix_cat(b, p, enc_len(x.len()), x);
+    lemma_prefix_cat(b, p, enc_len(y.len()), y);
+    lemma_len_at(b, p, x.len(), y.len());
+    lemma_prefix_eq(b, p + 8, x, y);
+}
+
+proof fn lemma_val_at(b: Seq<u8>, p: int, v: Val, w: Val)
+    requires
+        prefix_at(b, p, enc_val(v)),
+        prefix_at(b, p, enc_val(w)),
+        val_encodable(v),
+        val_encodable(w),
+    ensures
+        v == w,
+{
+    lemma_val_split(b, p, v);
+    lemma_val_split(b, p, w);
+    match v {
+        Val::Int(x) => if let Val::Int(y) = w {
+            lemma_i64_at(b, p + 1, x, y);
+        },
+        Val::Text(x) => if let Val::Text(y) = w {
+            lemma_bytes_at(b, p + 1, x, y);
+        },
+        _ => {},
+    }
+}
+
+proof fn lemma_vals_at(b: Seq<u8>, p: int, s: Seq<Val>, t: Seq<Val>)
+    requires
+        prefix_at(b, p, enc_vals(s)),
+        prefix_at(b, p, enc_vals(t)),
+        s.len() == t.len(),
+        vals_ok(s),
+        vals_ok(t),
+    ensures
+        s == t,
+    decreases s.len(),
+{
+    if s.len() == 0 {
+        assert(s =~= t);
+    } else {
+        let n = s.len() - 1;
+        lemma_prefix_cat(b, p, enc_vals(s.drop_last()), enc_val(s.last()));
+        lemma_prefix_cat(b, p, enc_vals(t.drop_last()), enc_val(t.last()));
+        assert(vals_ok(s.drop_last())) by {
+            assert forall|i: int| 0 <= i < n implies val_encodable(#[trigger] s.drop_last()[i]) by {
+                assert(s.drop_last()[i] == s[i]);
+            }
+        }
+        assert(vals_ok(t.drop_last())) by {
+            assert forall|i: int| 0 <= i < n implies val_encodable(#[trigger] t.drop_last()[i]) by {
+                assert(t.drop_last()[i] == t[i]);
+            }
+        }
+        lemma_vals_at(b, p, s.drop_last(), t.drop_last());
+        assert(val_encodable(s[n]) && val_encodable(t[n]));
+        lemma_val_at(b, p + enc_vals(s.drop_last()).len(), s.last(), t.last());
+        assert(s =~= s.drop_last().push(s.last()));
+        assert(t =~= t.drop_last().push(t.last()));
+    }
+}
+
+proof fn lemma_coldef_at(b: Seq<u8>, p: int, x: ColDefV, y: ColDefV)
+    requires
+        prefix_at(b, p, enc_coldef(x)),
+        prefix_at(b, p, enc_coldef(y)),
+        len_ok(x.0.len()),
+        len_ok(y.0.len()),
+    ensures
+        x == y,
+{
+    lemma_coldef_split(b, p, x);
+    lemma_coldef_split(b, p, y);
+    lemma_bytes_at(b, p, x.0, y.0);
+    let q = p + enc_bytes(x.0).len();
+    lemma_prefix_eq(b, q, enc_coltype(x.1), enc_coltype(y.1));
+    assert(enc_coltype(x.1)[0] == enc_coltype(y.1)[0]);
+    lemma_prefix_byte(b, q + 1, flag_byte(x.2));
+    lemma_prefix_byte(b, q + 1, flag_byte(y.2));
+}
+
+proof fn lemma_coldefs_at(b: Seq<u8>, p: int, s: Seq<ColDefV>, t: Seq<ColDefV>)
+    requires
+        prefix_at(b, p, enc_coldefs(s)),
+        prefix_at(b, p, enc_coldefs(t)),
+        s.len() == t.len(),
+        coldefs_ok(s),
+        coldefs_ok(t),
+    ensures
+        s == t,
+    decreases s.len(),
+{
+    if s.len() == 0 {
+        assert(s =~= t);
+    } else {
+        let n = s.len() - 1;
+        lemma_prefix_cat(b, p, enc_coldefs(s.drop_last()), enc_coldef(s.last()));
+        lemma_prefix_cat(b, p, enc_coldefs(t.drop_last()), enc_coldef(t.last()));
+        assert(coldefs_ok(s.drop_last())) by {
+            assert forall|i: int| 0 <= i < n implies len_ok((#[trigger] s.drop_last()[i]).0.len()) by {
+                assert(s.drop_last()[i] == s[i]);
+            }
+        }
+        assert(coldefs_ok(t.drop_last())) by {
+            assert forall|i: int| 0 <= i < n implies len_ok((#[trigger] t.drop_last()[i]).0.len()) by {
+                assert(t.drop_last()[i] == t[i]);
+            }
+        }
+        lemma_coldefs_at(b, p, s.drop_last(), t.drop_last());
+        assert(len_ok(s[n].0.len()) && len_ok(t[n].0.len()));
+        lemma_coldef_at(b, p + enc_coldefs(s.drop_last()).len(), s.last(), t.last());
+        assert(s =~= s.drop_last().push(s.last()));
+        assert(t =~= t.drop_last().push(t.last()));
+    }
+}
+
+proof fn lemma_pk_at(b: Seq<u8>, p: int, x: Option<u32>, y: Option<u32>)
+    requires
+        prefix_at(b, p, enc_pk(x)),
+        prefix_at(b, p, enc_pk(y)),
+    ensures
+        x == y,
+{
+    lemma_pk_split(b, p, x);
+    lemma_pk_split(b, p, y);
+    if let Some(u) = x {
+        if let Some(v) = y {
+            lemma_u32_at(b, p + 1, u, v);
+        }
+    }
+}
+
+proof fn lemma_tabledef_at(b: Seq<u8>, p: int, x: TableDefV, y: TableDefV)
+    requires
+        prefix_at(b, p, enc_tabledef(x)),
+        prefix_at(b, p, enc_tabledef(y)),
+        tabledef_encodable(x),
+        tabledef_encodable(y),
+    ensures
+        x == y,
+{
+    lemma_tabledef_split(b, p, x);
+    lemma_tabledef_split(b, p, y);
+    lemma_u32_at(b, p, x.0, y.0);
+    lemma_bytes_at(b, p + 4, x.1, y.1);
+    let q = p + 4 + enc_bytes(x.1).len();
+    lemma_len_at(b, q, x.2.len(), y.2.len());
+    lemma_coldefs_at(b, q + 8, x.2, y.2);
+    lemma_pk_at(b, q + 8 + enc_coldefs(x.2).len(), x.3, y.3);
+}
+
+proof fn lemma_row_at(b: Seq<u8>, p: int, x: Seq<Val>, y: Seq<Val>)
+    requires
+        prefix_at(b, p, enc_row(x)),
+        prefix_at(b, p, enc_row(y)),
+        row_encodable(x),
+        row_encodable(y),
+    ensures
+        x == y,
+{
+    lemma_prefix_cat(b, p, enc_len(x.len()), enc_vals(x));
+    lemma_prefix_cat(b, p, enc_len(y.len()), enc_vals(y));
+    lemma_len_at(b, p, x.len(), y.len());
+    lemma_vals_at(b, p + 8, x, y);
+}
+
+proof fn lemma_op_at(b: Seq<u8>, p: int, x: LogOpV, y: LogOpV)
+    requires
+        prefix_at(b, p, enc_op(x)),
+        prefix_at(b, p, enc_op(y)),
+        op_encodable(x),
+        op_encodable(y),
+    ensures
+        x == y,
+{
+    lemma_op_split(b, p, x);
+    lemma_op_split(b, p, y);
+    match x {
+        LogOpV::CreateTable(s) => if let LogOpV::CreateTable(t) = y {
+            lemma_tabledef_at(b, p + 1, s, t);
+        },
+        LogOpV::DropTable(s) => if let LogOpV::DropTable(t) = y {
+            lemma_u32_at(b, p + 1, s, t);
+        },
+        LogOpV::Put(s, k, r) => if let LogOpV::Put(t, l, q) = y {
+            lemma_u32_at(b, p + 1, s, t);
+            lemma_i64_at(b, p + 5, k, l);
+            lemma_row_at(b, p + 13, r, q);
+        },
+        LogOpV::Del(s, k) => if let LogOpV::Del(t, l) = y {
+            lemma_u32_at(b, p + 1, s, t);
+            lemma_i64_at(b, p + 5, k, l);
+        },
+    }
+}
+
+proof fn lemma_ops_at(b: Seq<u8>, p: int, s: Seq<LogOpV>, t: Seq<LogOpV>)
+    requires
+        prefix_at(b, p, enc_ops(s)),
+        prefix_at(b, p, enc_ops(t)),
+        s.len() == t.len(),
+        ops_ok(s),
+        ops_ok(t),
+    ensures
+        s == t,
+    decreases s.len(),
+{
+    if s.len() == 0 {
+        assert(s =~= t);
+    } else {
+        let n = s.len() - 1;
+        lemma_prefix_cat(b, p, enc_ops(s.drop_last()), enc_op(s.last()));
+        lemma_prefix_cat(b, p, enc_ops(t.drop_last()), enc_op(t.last()));
+        assert(ops_ok(s.drop_last())) by {
+            assert forall|i: int| 0 <= i < n implies op_encodable(#[trigger] s.drop_last()[i]) by {
+                assert(s.drop_last()[i] == s[i]);
+            }
+        }
+        assert(ops_ok(t.drop_last())) by {
+            assert forall|i: int| 0 <= i < n implies op_encodable(#[trigger] t.drop_last()[i]) by {
+                assert(t.drop_last()[i] == t[i]);
+            }
+        }
+        lemma_ops_at(b, p, s.drop_last(), t.drop_last());
+        assert(op_encodable(s[n]) && op_encodable(t[n]));
+        lemma_op_at(b, p + enc_ops(s.drop_last()).len(), s.last(), t.last());
+        assert(s =~= s.drop_last().push(s.last()));
+        assert(t =~= t.drop_last().push(t.last()));
+    }
+}
+
+/// THE ENCODING IS INJECTIVE: two encodable records with one encoding are
+/// the same record.
+pub proof fn lemma_record_inj(x: RecordV, y: RecordV)
+    requires
+        record_encodable(x),
+        record_encodable(y),
+        enc_record(x) == enc_record(y),
+    ensures
+        x == y,
+{
+    let b = enc_record(x);
+    lemma_prefix_whole(b);
+    lemma_record_split(b, x);
+    lemma_record_split(b, y);
+    lemma_u64_at(b, 0, x.0, y.0);
+    lemma_len_at(b, 8, x.1.len(), y.1.len());
+    assert(ops_ok(x.1) && ops_ok(y.1));
+    lemma_ops_at(b, 16, x.1, y.1);
+}
+
 // ---------------------------------------------------------------- encoder
 
 fn encode_val(v: &Value, out: &mut Vec<u8>)
