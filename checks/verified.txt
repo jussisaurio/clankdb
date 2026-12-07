@@ -7,4 +7,4 @@ crates/store | clank-store | 201
 crates/txn   | clank-txn   | 73
 crates/wal   | clank-wal   | 125
 crates/exec  | clank-exec  | 387
-crates/durable | clank-durable | 238
+crates/durable | clank-durable | 250

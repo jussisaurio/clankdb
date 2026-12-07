@@ -499,4 +499,61 @@ pub proof fn lemma_every_prefix(s: Seq<Fact>, t: Seq<Fact>, q: spec_fn(Seq<Fact>
     }
 }
 
+/// THE CHECKPOINT CRASH LIFT. The checkpointer keeps its safety
+/// properties over trace `t`, from a start disk `d0` recovery left with no
+/// checkpoint above `sb0`'s; the real disk `rd` simulates its ghost disk
+/// on the manifest and every checkpoint, and crashes to `c`. Then `c` keeps
+/// the manifest, which names a superblock; each superblock it names has
+/// log generations from at least the current one's, and is `sb0` or that
+/// of a request of `t`, with its checkpoint surviving with exactly the
+/// start checkpoint or the request's image (`ckpt_survives`).
+pub proof fn lemma_ck_lift(sb0: Superblock, d0: DiskM, t: Seq<Fact>, rd: DiskM, c: DiskM)
+    requires
+        ck_start(d0, sb0),
+        ckpts_fresh(d0, sb0.ckpt_id),
+        every(t, cq(sb0, d0)),
+        sim_file(rd, disk_of(d0, t), FileId::Manifest),
+        forall|i: u64| #[trigger] sim_file(rd, disk_of(d0, t), FileId::Ckpt(i)),
+        crash_disk(rd, c),
+    ensures
+        ({
+            let img0 = d0.files[FileId::Ckpt(sb0.ckpt_id)].durable;
+            let m = c.files[FileId::Manifest].data;
+            &&& c.files.contains_key(FileId::Manifest)
+            &&& exists|s: Superblock| #[trigger] names_sb(m, s)
+            &&& forall|s: Superblock| #[trigger]
+                names_sb(m, s) ==> s.log_gen >= cur_sb(sb0, t).log_gen && {
+                    ||| s == sb0 && ckpt_survives(c, s, img0)
+                    ||| exists|i: int| #[trigger] from_req(t, i, s) && ckpt_survives(c, s, t[i]->Request_3)
+                }
+        }),
+{
+    lemma_ck_crash(sb0, d0, t);
+    let cd = disk_of(d0, t);
+    let cur = cur_sb(sb0, t);
+    let mf = FileId::Manifest;
+    let img0 = d0.files[FileId::Ckpt(sb0.ckpt_id)].durable;
+    assert(c.files.contains_key(mf));
+    assert(crash_file(mf, cd.files[mf], c.files[mf].data));
+    lemma_mf_crash(cd.files[mf], cur, c.files[mf].data);
+    assert forall|s: Superblock| #[trigger] names_sb(c.files[mf].data, s) implies s.log_gen >= cur.log_gen
+        && {
+        ||| s == sb0 && ckpt_survives(c, s, img0)
+        ||| exists|i: int| #[trigger] from_req(t, i, s) && ckpt_survives(c, s, t[i]->Request_3)
+    } by {
+        assert(sim_file(rd, cd, FileId::Ckpt(s.ckpt_id)));
+        if s == cur && cur == sb0 && ck_clean(cd, cur, img0) {
+            assert(ck_clean(rd, s, img0));
+            lemma_ckpt_crash(rd, c, s, img0);
+        } else {
+            if s != cur {
+                assert(staged(cd, t, cur, s));
+            }
+            let i = choose|i: int| #[trigger] from_req(t, i, s) && ck_clean(cd, s, t[i]->Request_3);
+            assert(ck_clean(rd, s, t[i]->Request_3));
+            lemma_ckpt_crash(rd, c, s, t[i]->Request_3);
+        }
+    }
+}
+
 } // verus!

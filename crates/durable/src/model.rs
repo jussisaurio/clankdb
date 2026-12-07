@@ -726,9 +726,11 @@ pub open spec fn slot_sb(m: Seq<u8>, k: int, s: Superblock) -> bool {
     &&& m.subrange(k * SB_SLOT, k * SB_SLOT + SB_SIZE) == enc_superblock(s)
 }
 
-/// Manifest image `m` names `s`: recovery picks `s` from it (`s` is valid in
-/// its slot and the other slot holds nothing newer).
+/// Manifest image `m` names `s`: recovery picks `s` from it (both slots
+/// are whole, `s` is valid in its slot and the other slot holds nothing
+/// newer).
 pub open spec fn names_sb(m: Seq<u8>, s: Superblock) -> bool {
+    &&& m.len() >= 2 * SB_SLOT
     &&& slot_sb(m, (s.seq % 2) as int, s)
     &&& forall|o: Superblock| #[trigger] slot_sb(m, 1 - (s.seq % 2) as int, o) ==> o.seq < s.seq
 }

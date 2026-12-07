@@ -561,6 +561,68 @@ impl Engine {
         }
     }
 
+    /// THE CHECKPOINT CRASH THEOREM. In any crash image `c` of the real
+    /// disk after `it` (as in `lemma_lift`), the manifest survives and
+    /// names a superblock. Each superblock it names has log generations
+    /// from at least the current superblock's, and is the start one, or
+    /// that of a checkpoint request; its checkpoint survives as a crash
+    /// image of a file that held exactly the start checkpoint or the
+    /// request's image, durably (`ckpt_survives`).
+    pub proof fn lemma_crash_ck(&self, it: Seq<(bool, Fact)>, rw: ResV, rc: ResV, c: DiskM)
+        requires
+            self.inv(),
+            self.fresh_start(),
+            side(it, true).is_prefix_of(with_owed(self.writer().trace(), self.writer().owed(), rw)),
+            side(it, false).is_prefix_of(
+                with_owed(self.checkpointer().trace(), self.checkpointer().owed(), rc),
+            ),
+            crash_disk(disk_of(self.writer().d0(), crate::compose::real(it)), c),
+        ensures
+            ({
+                let sb0 = self.checkpointer().sb0();
+                let ct = self.checkpointer().trace();
+                let img0 = self.checkpointer().d0().files[FileId::Ckpt(sb0.ckpt_id)].durable;
+                let lg = cur_sb(sb0, side(it, false)).log_gen;
+                let m = c.files[FileId::Manifest].data;
+                &&& c.files.contains_key(FileId::Manifest)
+                &&& exists|s: Superblock| #[trigger] names_sb(m, s)
+                &&& forall|s: Superblock| #[trigger]
+                    names_sb(m, s) ==> s.log_gen >= lg && {
+                        ||| s == sb0 && ckpt_survives(c, s, img0)
+                        ||| exists|i: int| #[trigger] from_req(ct, i, s) && ckpt_survives(c, s, ct[i]->Request_3)
+                    }
+            }),
+    {
+        let sb0 = self.ck.sb0();
+        let d0 = self.ck.d0();
+        let ct = self.ck.trace();
+        let st = side(it, false);
+        let full = with_owed(ct, self.ck.owed(), rc);
+        self.lemma_lift(it, rw, rc);
+        self.ck.lemma_safe();
+        self.ck.lemma_start();
+        if self.ck.owed() is Some {
+            self.ck.lemma_owed(rc);
+        }
+        lemma_every_prefix(st, full, cq(sb0, d0));
+        lemma_ck_lift(sb0, d0, st, disk_of(d0, crate::compose::real(it)), c);
+        let m = c.files[FileId::Manifest].data;
+        let img0 = d0.files[FileId::Ckpt(sb0.ckpt_id)].durable;
+        assert forall|s: Superblock| #[trigger] names_sb(m, s) implies s == sb0 && ckpt_survives(c, s, img0)
+            || exists|i: int| #[trigger] from_req(ct, i, s) && ckpt_survives(c, s, ct[i]->Request_3) by {
+            if !(s == sb0 && ckpt_survives(c, s, img0)) {
+                let i = choose|i: int| #[trigger] from_req(st, i, s) && ckpt_survives(c, s, st[i]->Request_3);
+                assert(st[i] == full.subrange(0, st.len() as int)[i]);
+                if self.ck.owed() is Some && i == ct.len() {
+                    assert(full[i] is Done);
+                } else {
+                    assert(full[i] == ct[i]);
+                }
+                assert(from_req(ct, i, s));
+            }
+        }
+    }
+
     /// Start on a fresh writer (nothing done yet) and a checkpointer.
     /// Checkpoint runs start after `ckpt_bytes` of log.
     pub fn new(w: LogWriter, ck: Checkpointer, ckpt_bytes: u64) -> (e: Self)

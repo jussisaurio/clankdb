@@ -24,9 +24,10 @@ unverified; this file lists what to do about it.
   `fresh_start`), and recovery leaves `fresh_start`, given a listing of
   the whole directory (`Recovery::finish`, `lq`). Log GC through
   checkpoint plus recovery is proven (`Engine::lemma_gc`), crash images
-  of the log generations (`Engine::lemma_crash`), and that frames carry
-  the committer's payloads (`Engine::lemma_safe`). Open: crash images of
-  the manifest and the checkpoints, and recovery run on a crash image.
+  of the log generations (`Engine::lemma_crash`), crash images of the
+  manifest and the checkpoints (`Engine::lemma_crash_ck`), and that frames
+  carry the committer's payloads (`Engine::lemma_safe`). Open: recovery
+  run on a crash image.
   Owner: durability agent.
   Done when: Theorem 1 in DESIGN.md has no open part except the stated
   environment assumptions.

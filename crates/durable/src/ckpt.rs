@@ -10,6 +10,9 @@
 //! The first failed IO ends the run (`Fail`); the machine stays usable and
 //! the next run starts over with a fresh checkpoint id. Checkpoint ids must
 //! increase from run to run.
+//!
+//! A crash leaves the manifest naming the current superblock or the next
+//! one, each with its checkpoint durable (`ck_crash_inv`, `lemma_ck_crash`).
 use crate::model::*;
 use clank_wal::*;
 use vstd::prelude::*;
@@ -119,11 +122,13 @@ pub open spec fn next_sb(cur: Superblock, r: ReqV) -> Superblock {
 }
 
 /// The checkpoint file of `r` is durable: its directory entry and its
-/// contents (exactly the image).
+/// contents (exactly the image, with no write pending).
 pub open spec fn ckpt_ready(d: DiskM, r: ReqV) -> bool {
     &&& d.files.contains_key(FileId::Ckpt(r.id))
     &&& d.dnames.contains(FileId::Ckpt(r.id))
     &&& d.files[FileId::Ckpt(r.id)].durable == r.image
+    &&& d.files[FileId::Ckpt(r.id)].data == r.image
+    &&& d.files[FileId::Ckpt(r.id)].pending.len() == 0
 }
 
 /// The manifest durably names `s`, with no write pending, so it names `s`
@@ -145,19 +150,42 @@ pub open spec fn ckpt_start(d: DiskM, s: Superblock) -> bool {
     &&& names_sb(d.files[FileId::Manifest].durable, s)
 }
 
+/// The checkpoint file `s` names (if any) is durable with contents `img`
+/// and no write pending.
+pub open spec fn ck_clean(d: DiskM, s: Superblock, img: Seq<u8>) -> bool {
+    let f = FileId::Ckpt(s.ckpt_id);
+    s.ckpt_id != 0 ==> {
+        &&& d.files.contains_key(f)
+        &&& d.dnames.contains(f)
+        &&& d.files[f].data == img
+        &&& d.files[f].durable == img
+        &&& d.files[f].pending.len() == 0
+    }
+}
+
+/// The start disk for superblock `s` (what recovery leaves): the manifest
+/// durably names `s` with nothing pending, and `s`'s checkpoint is durable
+/// with nothing pending. It implies `ckpt_start`.
+pub open spec fn ck_start(d: DiskM, s: Superblock) -> bool {
+    &&& mf_names(d, s)
+    &&& d.files[FileId::Manifest].data == d.files[FileId::Manifest].durable
+    &&& ck_clean(d, s, d.files[FileId::Ckpt(s.ckpt_id)].durable)
+}
+
 /// THE CHECKPOINTER'S SAFETY PROPERTIES (P4). Fact `x` may follow trace
 /// `t`, for a checkpointer that started on disk `d0` with superblock `sb0`
 /// current (`cur` below: the newest superblock switched to).
 ///
 /// * A request names an id newer than every earlier one (and than `sb0`'s
 ///   checkpoint), log generations from at least `cur.log_gen`, an epoch of
-///   at least `cur.ckpt_epoch`.
+///   at least `cur.ckpt_epoch`, and a non-empty image.
 /// * IO happens only during a run in which nothing failed yet.
 /// * Only the request's checkpoint file is created (never the current
 ///   one), right after the request, and written once, whole, at offset 0,
 ///   while empty. Only it and the manifest are synced.
 /// * The manifest is written only when the checkpoint file is durable with
-///   exactly the image (its write, sync and directory sync completed) and
+///   exactly the image and nothing pending (its write, sync and directory
+///   sync completed) and
 ///   the manifest durably names `cur`; the write is the slot image of the
 ///   next superblock (`seq = cur.seq + 1`) at slot `seq % 2`.
 /// * `Switched(s)` only when `s` is that superblock and the manifest
@@ -173,11 +201,12 @@ pub open spec fn ckpt_ok(sb0: Superblock, d0: DiskM, t: Seq<Fact>, x: Fact) -> b
     let cur = cur_sb(sb0, t);
     let r = last_req(t)->Some_0;
     match x {
-        Fact::Request(id, e, lg, _, _) => {
+        Fact::Request(id, e, lg, img, _) => {
             &&& id > max_id(sb0, t)
             &&& cur.seq < u64::MAX
             &&& lg >= cur.log_gen
             &&& e >= cur.ckpt_epoch
+            &&& img.len() > 0
         },
         Fact::Issue(io) => run_ok(t) && last_req(t) is Some && match io {
             IoV::Create(f) => {
@@ -294,7 +323,7 @@ pub proof fn lemma_last_req(t: Seq<Fact>) -> (i: int)
     }
 }
 
-/// A requested checkpoint id is never 0.
+/// A requested checkpoint id is never 0, and its image is not empty.
 pub proof fn lemma_req_id(sb0: Superblock, d0: DiskM, t: Seq<Fact>, i: int)
     requires
         every(t, cq(sb0, d0)),
@@ -302,6 +331,7 @@ pub proof fn lemma_req_id(sb0: Superblock, d0: DiskM, t: Seq<Fact>, i: int)
         t[i] is Request,
     ensures
         t[i]->Request_0 != 0,
+        t[i]->Request_3.len() > 0,
 {
     assert(cq(sb0, d0)(t.take(i), t[i]));
 }
@@ -487,6 +517,7 @@ impl Checkpointer {
         &&& self.max_id == max_id(self.sb0@, t)
         &&& self.max_id >= self.cur.ckpt_id
         &&& ckpt_start(d, self.cur)
+        &&& ck_start(self.d0@, self.sb0@)
     }
 
     closed spec fn pre_switch(&self) -> bool {
@@ -539,6 +570,7 @@ impl Checkpointer {
                 &&& d.files.contains_key(ck)
                 &&& d.files[ck].data == r.image
                 &&& d.files[ck].durable == r.image
+                &&& d.files[ck].pending.len() == 0
             },
             CPhase::MfWrite => {
                 &&& self.io@ == IoV::WriteAt(
@@ -578,12 +610,22 @@ impl Checkpointer {
         }
     }
 
-    /// The checkpointer's safety properties hold for everything it has done.
+    /// The checkpointer's safety properties hold for everything it has
+    /// done.
     pub proof fn lemma_safe(&self)
         requires
             self.inv(),
         ensures
             every(self.trace(), cq(self.sb0(), self.d0())),
+    {
+    }
+
+    /// It started from a disk recovery left.
+    pub proof fn lemma_start(&self)
+        requires
+            self.inv(),
+        ensures
+            ck_start(self.d0(), self.sb0()),
     {
     }
 
@@ -604,7 +646,7 @@ impl Checkpointer {
     /// Start with superblock `cur` current.
     pub fn new(cur: Superblock, d0: Ghost<DiskM>) -> (c: Self)
         requires
-            ckpt_start(d0@, cur),
+            ck_start(d0@, cur),
         ensures
             c.inv(),
             c.idle(),
@@ -612,7 +654,7 @@ impl Checkpointer {
             c.d0() == d0@,
             c.sb0() == cur,
     {
-        Checkpointer {
+        let c = Checkpointer {
             cur,
             max_id: cur.ckpt_id,
             phase: CPhase::Idle,
@@ -624,7 +666,11 @@ impl Checkpointer {
             d0,
             sb0: Ghost(cur),
             io: Ghost(IoV::List),
+        };
+        proof {
+            assert(ckpt_start(d0@, cur));
         }
+        c
     }
 
     /// The current superblock.
@@ -703,7 +749,8 @@ impl Checkpointer {
 
     /// Start a run: write checkpoint `id` (`image`, `blocks` blocks, the
     /// state at `epoch`, with log generations `log_gen..` holding what
-    /// follows) and switch the manifest to it.
+    /// follows) and switch the manifest to it. An empty image is out of
+    /// protocol.
     pub fn start(&mut self, id: u64, epoch: u64, log_gen: u64, image: Vec<u8>, blocks: u64) -> (c: CCmd)
         requires
             old(self).inv(),
@@ -726,7 +773,7 @@ impl Checkpointer {
     {
         let idle = matches!(self.phase, CPhase::Idle);
         if !idle || id <= self.max_id || self.cur.seq == u64::MAX || log_gen < self.cur.log_gen || epoch
-            < self.cur.ckpt_epoch {
+            < self.cur.ckpt_epoch || image.is_empty() {
             return self.fail(CFail::Protocol);
         }
         let ghost t0 = self.trace@;
@@ -1042,6 +1089,474 @@ impl Checkpointer {
             assert(self.trace@.take(t00.len() as int) =~= t00);
         }
         c
+    }
+}
+
+// ------------------------------------------------------------- crash
+
+/// Request `i` of trace `t` is the one superblock `s` comes from: its
+/// checkpoint id, epoch, log generation and block count.
+pub open spec fn from_req(t: Seq<Fact>, i: int, s: Superblock) -> bool {
+    &&& 0 <= i < t.len()
+    &&& t[i] is Request
+    &&& t[i]->Request_0 == s.ckpt_id
+    &&& t[i]->Request_1 == s.ckpt_epoch
+    &&& t[i]->Request_2 == s.log_gen
+    &&& t[i]->Request_4 == s.ckpt_blocks
+}
+
+/// Superblock `s` comes from a request of `t`, and its checkpoint is
+/// durable on `d` with exactly the request's image and nothing pending.
+pub open spec fn req_sb(d: DiskM, t: Seq<Fact>, s: Superblock) -> bool {
+    exists|i: int| #[trigger] from_req(t, i, s) && ck_clean(d, s, t[i]->Request_3)
+}
+
+/// Superblock `o` may be in the manifest's other slot while `cur` is
+/// current: the next one, from a request, with log generations from
+/// `cur`'s on.
+pub open spec fn staged(d: DiskM, t: Seq<Fact>, cur: Superblock, o: Superblock) -> bool {
+    &&& o.seq == cur.seq + 1
+    &&& o.log_gen >= cur.log_gen
+    &&& req_sb(d, t, o)
+}
+
+/// Superblock `o` is in slot `q` of manifest file `m`: durably, currently,
+/// or at the start of a pending write.
+pub open spec fn in_slot(m: FileM, q: int, o: Superblock) -> bool {
+    ||| slot_sb(m.durable, q, o)
+    ||| slot_sb(m.data, q, o)
+    ||| exists|j: int|
+        0 <= j < m.pending.len() && (#[trigger] m.pending[j]).1.subrange(0, SB_SIZE as int) == enc_superblock(o)
+}
+
+/// Manifest file `m` holds `cur` in `cur`'s slot, durably and currently,
+/// both slots are whole, and each pending write is the whole other slot.
+pub open spec fn mf_file(m: FileM, cur: Superblock) -> bool {
+    let k = (cur.seq % 2) as int;
+    &&& m.durable.len() >= 2 * SB_SLOT
+    &&& m.data.len() >= 2 * SB_SLOT
+    &&& slot_sb(m.durable, k, cur)
+    &&& slot_sb(m.data, k, cur)
+    &&& forall|j: int|
+        0 <= j < m.pending.len() ==> (#[trigger] m.pending[j]).0 == (1 - k) * SB_SLOT && m.pending[j].1.len()
+            == SB_SLOT
+    &&& m.pending.len() == 0 ==> m.data == m.durable
+}
+
+/// THE CHECKPOINTER'S CRASH INVARIANT, for trace `t` from disk `d0` with
+/// superblock `sb0`: the manifest has a durable name and holds the current
+/// superblock `cur` in its slot (`mf_file`); what its other slot holds, in
+/// any form, is older than `cur` or `staged`; and `cur` is `sb0` with its
+/// checkpoint as on `d0`, or comes from a request with its checkpoint
+/// durable (`req_sb`).
+pub open spec fn ck_crash_inv(sb0: Superblock, d0: DiskM, t: Seq<Fact>) -> bool {
+    let d = disk_of(d0, t);
+    let cur = cur_sb(sb0, t);
+    let m = d.files[FileId::Manifest];
+    &&& d.files.contains_key(FileId::Manifest)
+    &&& d.dnames.contains(FileId::Manifest)
+    &&& mf_file(m, cur)
+    &&& forall|o: Superblock| #[trigger]
+        in_slot(m, 1 - (cur.seq % 2) as int, o) ==> o.seq < cur.seq || staged(d, t, cur, o)
+    &&& (cur == sb0 && ck_clean(d, cur, d0.files[FileId::Ckpt(sb0.ckpt_id)].durable)) || req_sb(d, t, cur)
+}
+
+proof fn lemma_req_push(d: DiskM, t: Seq<Fact>, x: Fact, s: Superblock)
+    requires
+        req_sb(d, t, s),
+    ensures
+        req_sb(d, t.push(x), s),
+{
+    let i = choose|i: int| #[trigger] from_req(t, i, s) && ck_clean(d, s, t[i]->Request_3);
+    assert(t.push(x)[i] == t[i]);
+    assert(from_req(t.push(x), i, s));
+}
+
+/// A completion keeps a checkpoint durable with image `img`: the current
+/// superblock's, or one with a non-empty image unless it is a removal.
+proof fn lemma_clean_step(
+    sb0: Superblock,
+    d0: DiskM,
+    t: Seq<Fact>,
+    io: IoV,
+    r: ResV,
+    s: Superblock,
+    img: Seq<u8>,
+)
+    requires
+        t.len() > 0,
+        t.last() == Fact::Issue(io),
+        ckpt_ok(sb0, d0, t.drop_last(), Fact::Issue(io)),
+        crate::compose::ck_fresh(sb0, d0, t),
+        ck_clean(disk_of(d0, t), s, img),
+        s.ckpt_id == cur_sb(sb0, t).ckpt_id || (img.len() > 0 && !(io is Remove)) || r is Err,
+    ensures
+        ck_clean(io_effect(disk_of(d0, t), io, r), s, img),
+{
+    let t1 = t.drop_last();
+    assert(t1.push(Fact::Issue(io)) =~= t);
+    lemma_cpush(sb0, d0, t1, Fact::Issue(io));
+    let d = disk_of(d0, t);
+    let f = FileId::Ckpt(s.ckpt_id);
+    if s.ckpt_id != 0 && !(r is Err) {
+        if io_file(io) != Some(f) {
+            lemma_keep(d, io, r, f);
+        } else if io is Sync {
+            assert(d.files[f].pending =~= Seq::<(int, Seq<u8>)>::empty());
+        }
+    }
+}
+
+/// The slot image of `s` is one slot, with `s` at its start.
+proof fn lemma_slot_head(s: Superblock)
+    ensures
+        slot_bytes(s).len() == SB_SLOT,
+        slot_bytes(s).subrange(0, SB_SIZE as int) == enc_superblock(s),
+{
+    lemma_sb_layout(s);
+    assert(slot_bytes(s).subrange(0, SB_SIZE as int) =~= enc_superblock(s));
+}
+
+/// A completion keeps the crash invariant.
+proof fn lemma_ck_crash_done(sb0: Superblock, d0: DiskM, t: Seq<Fact>, x: Fact)
+    requires
+        ck_crash_inv(sb0, d0, t),
+        every(t, cq(sb0, d0)),
+        ckpt_ok(sb0, d0, t, x),
+        ckpts_fresh(d0, sb0.ckpt_id),
+        x is Done,
+    ensures
+        ck_crash_inv(sb0, d0, t.push(x)),
+{
+    let io = x->Done_0;
+    let r = x->Done_1;
+    let t2 = t.push(x);
+    let t1 = t.drop_last();
+    let d = disk_of(d0, t);
+    let d2 = io_effect(d, io, r);
+    let cur = cur_sb(sb0, t);
+    let k = (cur.seq % 2) as int;
+    let mf = FileId::Manifest;
+    let m = d.files[mf];
+    let m2 = d2.files[mf];
+    lemma_cpush(sb0, d0, t, x);
+    assert(t1.push(Fact::Issue(io)) =~= t);
+    crate::compose::lemma_every_pop(t1, Fact::Issue(io), cq(sb0, d0));
+    assert(ckpt_ok(sb0, d0, t1, Fact::Issue(io)));
+    lemma_cpush(sb0, d0, t1, Fact::Issue(io));
+    crate::compose::lemma_c_fresh(sb0, d0, t);
+    let img0 = d0.files[FileId::Ckpt(sb0.ckpt_id)].durable;
+    // The current superblock's checkpoint.
+    if cur == sb0 && ck_clean(d, cur, img0) {
+        lemma_clean_step(sb0, d0, t, io, r, cur, img0);
+    } else {
+        let i = choose|i: int| #[trigger] from_req(t, i, cur) && ck_clean(d, cur, t[i]->Request_3);
+        lemma_clean_step(sb0, d0, t, io, r, cur, t[i]->Request_3);
+        assert(t2[i] == t[i]);
+        assert(from_req(t2, i, cur));
+    }
+    // The manifest.
+    let rq = last_req(t)->Some_0;
+    let nx = next_sb(cur, rq);
+    let mw = !(r is Err) && io is WriteAt && io->WriteAt_0 == mf;
+    lemma_slot_head(nx);
+    if r is Err {
+        assert(d2 == d);
+    } else if io_file(io) != Some(mf) {
+        lemma_keep(d, io, r, mf);
+    } else if io is WriteAt {
+        let off = io->WriteAt_1 as int;
+        let b = io->WriteAt_2;
+        assert(off == (1 - k) * SB_SLOT);
+        lemma_write_outside(m.data, off, b, k * SB_SLOT, SB_SIZE as int);
+        assert forall|j: int| 0 <= j < m2.pending.len() implies (#[trigger] m2.pending[j]).0 == (1 - k)
+            * SB_SLOT && m2.pending[j].1.len() == SB_SLOT by {
+            if j < m.pending.len() {
+                assert(m2.pending[j] == m.pending[j]);
+            } else {
+                assert(m2.pending[j] == (off, b));
+            }
+        }
+        assert(mf_file(m2, cur));
+    } else {
+        assert(io is Sync);
+        assert(mf_file(m2, cur));
+    }
+    // What the manifest's other slot holds.
+    assert forall|o: Superblock| #[trigger] in_slot(m2, 1 - k, o) implies o.seq < cur.seq || staged(
+        d2,
+        t2,
+        cur,
+        o,
+    ) by {
+        if mw && o == nx {
+            let i = lemma_last_req(t);
+            assert(t2[i] == t[i]);
+            assert(from_req(t2, i, nx));
+            lemma_keep(d, io, r, FileId::Ckpt(rq.id));
+            assert(ck_clean(d2, nx, t2[i]->Request_3));
+            assert(staged(d2, t2, cur, nx));
+        } else if !(r is Err) && io is Remove {
+            assert(m2 == m);
+            assert(slot_sb(m.durable, 1 - k, o));
+        } else {
+            if mw {
+                let off = io->WriteAt_1 as int;
+                let b = io->WriteAt_2;
+                lemma_write_within(m.data, off, b, off, SB_SIZE as int);
+                if slot_sb(m2.data, 1 - k, o) {
+                    lemma_sb_inj(o, nx);
+                }
+                if exists|j: int|
+                    0 <= j < m2.pending.len() && (#[trigger] m2.pending[j]).1.subrange(0, SB_SIZE as int)
+                        == enc_superblock(o) {
+                    let j = choose|j: int|
+                        0 <= j < m2.pending.len() && (#[trigger] m2.pending[j]).1.subrange(0, SB_SIZE as int)
+                            == enc_superblock(o);
+                    if j == m.pending.len() {
+                        assert(m2.pending[j] == (off, b));
+                        lemma_sb_inj(o, nx);
+                    } else {
+                        assert(m2.pending[j] == m.pending[j]);
+                    }
+                }
+            }
+            assert(in_slot(m, 1 - k, o));
+            if !(o.seq < cur.seq) {
+                let i = choose|i: int| #[trigger] from_req(t, i, o) && ck_clean(d, o, t[i]->Request_3);
+                lemma_req_id(sb0, d0, t, i);
+                lemma_clean_step(sb0, d0, t, io, r, o, t[i]->Request_3);
+                assert(t2[i] == t[i]);
+                assert(from_req(t2, i, o));
+            }
+        }
+    }
+}
+
+/// Any step keeps the crash invariant.
+proof fn lemma_ck_crash_step(sb0: Superblock, d0: DiskM, t: Seq<Fact>, x: Fact)
+    requires
+        ck_crash_inv(sb0, d0, t),
+        every(t, cq(sb0, d0)),
+        ckpt_ok(sb0, d0, t, x),
+        ckpts_fresh(d0, sb0.ckpt_id),
+    ensures
+        ck_crash_inv(sb0, d0, t.push(x)),
+{
+    let t2 = t.push(x);
+    let d = disk_of(d0, t);
+    let cur = cur_sb(sb0, t);
+    let k = (cur.seq % 2) as int;
+    let m = d.files[FileId::Manifest];
+    lemma_cpush(sb0, d0, t, x);
+    if x is Done {
+        lemma_ck_crash_done(sb0, d0, t, x);
+    } else if x is Switched {
+        let s = x->Switched_0;
+        let i = lemma_last_req(t);
+        assert(t2[i] == t[i]);
+        assert(from_req(t2, i, s));
+        assert(ck_clean(d, s, t2[i]->Request_3));
+        assert(m.data == m.durable);
+        assert forall|o: Superblock| #[trigger] in_slot(m, 1 - (s.seq % 2) as int, o) implies o.seq < s.seq
+            || staged(d, t2, s, o) by {
+            assert(slot_sb(m.durable, 1 - (s.seq % 2) as int, o));
+        }
+    } else {
+        if !(cur == sb0 && ck_clean(d, cur, d0.files[FileId::Ckpt(sb0.ckpt_id)].durable)) {
+            lemma_req_push(d, t, x, cur);
+        }
+        assert forall|o: Superblock| #[trigger] in_slot(m, 1 - k, o) implies o.seq < cur.seq || staged(
+            d,
+            t2,
+            cur,
+            o,
+        ) by {
+            if !(o.seq < cur.seq) {
+                lemma_req_push(d, t, x, o);
+            }
+        }
+    }
+}
+
+/// THE CHECKPOINTER'S CRASH INVARIANT holds for every trace its safety
+/// properties allow, from a start disk recovery left with no checkpoint
+/// above `sb0`'s.
+pub proof fn lemma_ck_crash(sb0: Superblock, d0: DiskM, t: Seq<Fact>)
+    requires
+        ck_start(d0, sb0),
+        ckpts_fresh(d0, sb0.ckpt_id),
+        every(t, cq(sb0, d0)),
+    ensures
+        ck_crash_inv(sb0, d0, t),
+    decreases t.len(),
+{
+    if t.len() == 0 {
+        let m = d0.files[FileId::Manifest];
+        assert forall|o: Superblock| #[trigger] in_slot(m, 1 - (sb0.seq % 2) as int, o) implies o.seq < sb0.seq
+            || staged(d0, t, sb0, o) by {
+            assert(slot_sb(m.durable, 1 - (sb0.seq % 2) as int, o));
+        }
+    } else {
+        let t1 = t.drop_last();
+        assert(t1.push(t.last()) =~= t);
+        crate::compose::lemma_every_pop(t1, t.last(), cq(sb0, d0));
+        lemma_ck_crash(sb0, d0, t1);
+        lemma_ck_crash_step(sb0, d0, t1, t.last());
+    }
+}
+
+/// When every write of `ws` is the whole page `q`, applying any subset of
+/// them leaves the other pages of `d`, and page `q` is `d`'s or one of the
+/// writes.
+pub proof fn lemma_applied_page(d: Seq<u8>, ws: Seq<(int, Seq<u8>)>, keep: Set<int>, q: int)
+    requires
+        0 <= q,
+        (q + 1) * BLOCK_SIZE <= d.len(),
+        forall|j: int|
+            0 <= j < ws.len() ==> (#[trigger] ws[j]).0 == q * BLOCK_SIZE && ws[j].1.len() == BLOCK_SIZE,
+    ensures
+        applied(d, ws, keep).len() == d.len(),
+        forall|i: int|
+            0 <= i < d.len() && !(q * BLOCK_SIZE <= i < (q + 1) * BLOCK_SIZE) ==> #[trigger] applied(
+                d,
+                ws,
+                keep,
+            )[i] == d[i],
+        pg(applied(d, ws, keep), q) == pg(d, q) || exists|j: int|
+            0 <= j < ws.len() && pg(applied(d, ws, keep), q) == (#[trigger] ws[j]).1,
+    decreases ws.len(),
+{
+    if ws.len() > 0 {
+        let w0 = ws.drop_last();
+        assert forall|j: int| 0 <= j < w0.len() implies (#[trigger] w0[j]).0 == q * BLOCK_SIZE && w0[j].1.len()
+            == BLOCK_SIZE by {
+            assert(w0[j] == ws[j]);
+        }
+        lemma_applied_page(d, w0, keep, q);
+        let v = applied(d, w0, keep);
+        let n = ws.len() - 1;
+        if keep.contains(n) {
+            let w = ws[n];
+            assert(ws.last() == w);
+            lemma_write_inside(v, w.0, w.1);
+            let v2 = write_into(v, w.0, w.1);
+            assert(applied(d, ws, keep) == v2);
+            assert(pg(v2, q) =~= w.1) by {
+                assert forall|j: int| 0 <= j < BLOCK_SIZE implies #[trigger] pg(v2, q)[j] == w.1[j] by {
+                    assert(v2.subrange(w.0, w.0 + w.1.len())[j] == v2[w.0 + j]);
+                }
+            }
+        } else {
+            assert(applied(d, ws, keep) == v);
+            if pg(v, q) != pg(d, q) {
+                let j = choose|j: int| 0 <= j < w0.len() && pg(v, q) == (#[trigger] w0[j]).1;
+                assert(w0[j] == ws[j]);
+            }
+        }
+    }
+}
+
+/// THE MANIFEST CRASH LEMMA. A crash image `c` of a manifest file `m` that
+/// holds `cur` in its slot names a superblock, and each superblock it
+/// names is `cur`, or newer and in `m`'s other slot.
+pub proof fn lemma_mf_crash(m: FileM, cur: Superblock, c: Seq<u8>)
+    requires
+        mf_file(m, cur),
+        crash_file(FileId::Manifest, m, c),
+    ensures
+        exists|s: Superblock| #[trigger] names_sb(c, s),
+        forall|s: Superblock| #[trigger]
+            names_sb(c, s) ==> s == cur || (s.seq > cur.seq && in_slot(m, 1 - (cur.seq % 2) as int, s)),
+{
+    let f = FileId::Manifest;
+    let k = (cur.seq % 2) as int;
+    let q = 1 - k;
+    let bs = BLOCK_SIZE as int;
+    let n = SB_SIZE as int;
+    // Slot `k` holds `cur`: no pending write touches it.
+    let pk = c.subrange(k * bs, (k + 1) * bs);
+    assert(crash_page(f, m, k, pk));
+    assert forall|j: int| 0 <= j < m.pending.len() implies !#[trigger] touches(m.pending[j], k) by {
+        assert(m.pending[j].0 == q * SB_SLOT);
+    }
+    let keep = choose|keep: Set<int>|
+        #![trigger applied(m.durable, m.pending, keep)]
+        key(f, pk) == key(f, pg(applied(m.durable, m.pending, keep), k));
+    lemma_applied_page(m.durable, m.pending, keep, q);
+    let v = applied(m.durable, m.pending, keep);
+    assert(c.subrange(k * bs, k * bs + n) =~= key(f, pk));
+    assert(key(f, pg(v, k)) =~= m.durable.subrange(k * bs, k * bs + n));
+    assert(slot_sb(c, k, cur));
+    assert forall|o: Superblock| #[trigger] slot_sb(c, k, o) implies o == cur by {
+        lemma_sb_inj(o, cur);
+    }
+    // Slot `q` holds what `m`'s other slot holds, or nothing.
+    assert forall|o: Superblock| #[trigger] slot_sb(c, q, o) implies in_slot(m, q, o) by {
+        let pq = c.subrange(q * bs, (q + 1) * bs);
+        assert(crash_page(f, m, q, pq));
+        assert(key(f, pq) =~= c.subrange(q * bs, q * bs + n));
+        if exists|keep: Set<int>|
+            #![trigger applied(m.durable, m.pending, keep)]
+            key(f, pq) == key(f, pg(applied(m.durable, m.pending, keep), q)) {
+            let keep = choose|keep: Set<int>|
+                #![trigger applied(m.durable, m.pending, keep)]
+                key(f, pq) == key(f, pg(applied(m.durable, m.pending, keep), q));
+            lemma_applied_page(m.durable, m.pending, keep, q);
+            let v = applied(m.durable, m.pending, keep);
+            if pg(v, q) == pg(m.durable, q) {
+                assert(key(f, pg(m.durable, q)) =~= m.durable.subrange(q * bs, q * bs + n));
+                assert(slot_sb(m.durable, q, o));
+            } else {
+                let j = choose|j: int| 0 <= j < m.pending.len() && pg(v, q) == (#[trigger] m.pending[j]).1;
+                assert(m.pending[j].1.subrange(0, n) == enc_superblock(o));
+            }
+        } else {
+            assert(pq.subrange(0, n) == enc_superblock(o));
+        }
+    }
+    if exists|o: Superblock| #[trigger] slot_sb(c, q, o) && o.seq > cur.seq {
+        let o = choose|o: Superblock| #[trigger] slot_sb(c, q, o) && o.seq > cur.seq;
+        assert(names_sb(c, o));
+    } else {
+        assert(names_sb(c, cur));
+    }
+    assert forall|s: Superblock| #[trigger] names_sb(c, s) implies s == cur || (s.seq > cur.seq && in_slot(
+        m,
+        q,
+        s,
+    )) by {
+        if s.seq % 2 != k {
+            assert(slot_sb(c, q, s));
+            assert(slot_sb(c, 1 - (s.seq % 2) as int, cur));
+        }
+    }
+}
+
+/// The checkpoint `s` names (if any) is a file of crash image `c`, and a
+/// crash image of a file that held exactly `img`, durably, with nothing
+/// pending.
+pub open spec fn ckpt_survives(c: DiskM, s: Superblock, img: Seq<u8>) -> bool {
+    let f = FileId::Ckpt(s.ckpt_id);
+    s.ckpt_id != 0 ==> {
+        &&& c.files.contains_key(f)
+        &&& crash_file(f, FileM { data: img, durable: img, pending: Seq::empty() }, c.files[f].data)
+    }
+}
+
+/// THE CHECKPOINT CRASH LEMMA. A checkpoint durable with `img` and nothing
+/// pending survives a crash as a crash image of exactly `img`.
+pub proof fn lemma_ckpt_crash(d: DiskM, c: DiskM, s: Superblock, img: Seq<u8>)
+    requires
+        ck_clean(d, s, img),
+        crash_disk(d, c),
+    ensures
+        ckpt_survives(c, s, img),
+{
+    let f = FileId::Ckpt(s.ckpt_id);
+    if s.ckpt_id != 0 {
+        assert(c.files.contains_key(f));
+        assert(d.files[f].pending =~= Seq::<(int, Seq<u8>)>::empty());
     }
 }
 

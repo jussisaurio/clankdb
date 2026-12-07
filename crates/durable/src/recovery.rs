@@ -540,12 +540,16 @@ fn slot_of(m: &[u8], k: usize) -> (r: Option<Superblock>)
     None
 }
 
-/// The superblock manifest image `m` names, if any.
+/// The superblock manifest image `m` names, if any (none unless both
+/// slots are whole).
 pub fn pick(m: &[u8]) -> (r: Option<Superblock>)
     ensures
         r matches Some(s) ==> names_sb(m@, s),
         r is None ==> forall|s: Superblock| !#[trigger] names_sb(m@, s),
 {
+    if m.len() < 2 * SB_SLOT {
+        return None;
+    }
     let a = slot_of(m, 0);
     let b = slot_of(m, 1);
     // The higher sequence number wins. (`clank_wal::pick_superblock` makes
@@ -846,6 +850,7 @@ impl Recovery {
         &&& no_logs_from(rs(self.trace@), self.gen)
         &&& writer_start(d, self.gen)
         &&& d.dnames.contains(FileId::Manifest)
+        &&& self.sb.ckpt_id != 0 ==> d.dnames.contains(FileId::Ckpt(self.sb.ckpt_id))
     }
 
     closed spec fn live_inv(&self) -> bool {
@@ -878,6 +883,11 @@ impl Recovery {
             &&& mf_ok(d, sb)
             &&& (self.ck_pending() ==> sb.ckpt_id != 0 && !s.ckpt)
             &&& (!self.ck_pending() ==> (sb.ckpt_id != 0 ==> s.ckpt))
+            &&& (!self.ck_pending() && sb.ckpt_id != 0 ==> {
+                &&& d.files.contains_key(ck)
+                &&& d.files[ck].data == d.files[ck].durable
+                &&& d.files[ck].pending.len() == 0
+            })
         })
         &&& match self.phase {
             RPhase::MfOpen => listed(s, mf),
