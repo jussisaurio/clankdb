@@ -575,8 +575,33 @@ fn scan_node<R, P: Pages<Page = R>, A: Allocator>(
                 < #[trigger] ks@[j] by {
                 assert(e[i].0 < e[j].0);
             }
-            let s = lower_bound(ks, 0, ks.len(), lo);
-            let t = upper_bound(ks, s, ks.len(), hi);
+            // A side of the leaf already in range (by the first and last
+            // keys the tree holds) needs no search, so a scan reads the keys
+            // of at most the two leaves at the ends of its range.
+            let nk = ks.len();
+            let first_in = lr.first() >= lo;
+            let last_in = lr.last() <= hi;
+            let s = if first_in {
+                0
+            } else {
+                lower_bound(ks, 0, nk, lo)
+            };
+            let t = if last_in {
+                nk
+            } else {
+                upper_bound(ks, s, nk, hi)
+            };
+            proof {
+                assert forall|i: int| s <= i < t implies #[trigger] ks@[i] >= lo && ks@[i] <= hi by {
+                    assert(e[i].0 == ks@[i]);
+                    if first_in && i > 0 {
+                        assert(e[0].0 < e[i].0);
+                    }
+                    if last_in && i < nk - 1 {
+                        assert(e[i].0 < e[nk - 1].0);
+                    }
+                }
+            }
             proof {
                 assert forall|i: int| 0 <= i < s implies (#[trigger] e[i]).0 < lo by {
                     assert(e[i].0 == ks@[i]);
