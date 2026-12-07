@@ -71,7 +71,7 @@ assert_eq!(r.rows[0][0], "one".into());
 ## Building and testing
 
 ```sh
-git config core.hooksPath .githooks   # once per clone: lint before commit, all before push
+git config core.hooksPath .githooks   # once per clone: lint before commit; all, then perf, before push
 cargo xtask lint      # formatting, clippy, and the rules in checks/
 cargo xtask verify    # Verus on each verified crate
 cargo xtask test      # release tests: unit, crash, concurrency, differential

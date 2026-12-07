@@ -18,7 +18,8 @@ to win it back.
   `checks/verified.txt`.
 * `cargo xtask test`: the release test suite. Deep runs:
   `CLANK_CRASH_SEEDS=2000 CLANK_DIFF_SEEDS=2000 cargo xtask test`.
-* `cargo xtask all`: lint, verify, test (the pre-push hook and CI).
+* `cargo xtask all`: lint, verify, test (CI). The pre-push hook runs it,
+  then `cargo xtask perf`.
 * `cargo xtask scan`: print what the code has (trust markers,
   suppressions, blocking calls, partial contracts, glue calls to verified
   functions), in the format of the lists in `checks/`.

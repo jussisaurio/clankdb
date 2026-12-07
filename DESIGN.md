@@ -842,6 +842,9 @@ each list is exact and every addition is a reviewed line:
 
 Also: rustfmt, and clippy with warnings as errors. CI
 (`.github/workflows/ci.yml`) and the git hooks in `.githooks` run them.
+The pre-push hook also runs the performance gate, so a `perf.txt`
+measured on other code (a branch merged after main moved) fails before
+the push, not in CI after it.
 
 ## Benchmarks
 

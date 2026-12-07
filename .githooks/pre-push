@@ -1,4 +1,10 @@
 #!/bin/sh
-# Lint, verify every verified crate, and run the tests before a push.
+# Before a push: lint, verify every verified crate, run the tests, then the
+# performance gate (Docker). The gate runs here too, not only in CI, so a
+# baseline in checks/perf.txt that was measured on other code (a branch
+# merged after main moved) fails before it reaches main. Without Docker the
+# push fails; it does not skip the gate.
 # Enable once per clone: git config core.hooksPath .githooks
-exec cargo xtask all
+set -e
+cargo xtask all
+cargo xtask perf
