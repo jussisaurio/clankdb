@@ -30,13 +30,6 @@ unverified; this file lists what to do about it.
   Done when: Theorem 1 in DESIGN.md has no open part except the stated
   environment assumptions.
 
-- **Parallel SELECT proof.** Prove `project`'s morsel split and the join's
-  morsel-parallel probe with `par_map`, as `group` does (`concat_ordered`
-  is prose today; `lemma_join_split` is the spec side for joins).
-  Owner: parallel agent.
-  Done when: the trust ledger does not list morsel-parallel equivalence
-  for parallel SELECT.
-
 ## Next
 
 - **Shadow-paging checkpoints.** A checkpoint writes the paged tree's

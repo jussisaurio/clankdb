@@ -28,13 +28,11 @@
 //! (the hash join keeps nested-loop order). The plan can succeed where the
 //! reference fails, but not the reverse.
 use super::bind::*;
-use super::query::{concat_ordered, object_name, project, scan_source, Rows, MORSEL_ROWS, PAR_MIN_ROWS};
+use super::query::{morsel_size, object_name, project, scan_source, Rows, MORSEL_ROWS};
 use crate::error::{Error, Result};
-use crate::mem::{push, reserve};
 use crate::txn::Txn;
-use clank_exec::{pred_exec, pred_total, probe, BinOp, Expr, JoinPlan, JoinTable, ValuesRow};
+use clank_exec::{filter_morsels, join_morsels, pred_total, BinOp, Expr, JoinPlan};
 use clank_spec::{ColType, Metered, TableDef, Value};
-use rayon::prelude::*;
 use sqlparser::ast;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -111,34 +109,11 @@ pub fn parse_from<'a>(txn: &Txn, from: &'a [ast::TableWithJoins]) -> Result<Vec<
 }
 
 /// Keep the rows satisfying `pred`, in order; the first error (in row
-/// order) wins. The flags are allocated with `alloc`.
-pub fn filter_rows<'q>(mut rows: Rows<'q>, pred: &Option<Expr>, alloc: Metered<'q>) -> Result<Rows<'q>> {
-    if pred.is_none() {
-        return Ok(rows);
-    }
-    let flags = |c: &[Vec<Value>]| -> Result<Vec<bool, Metered<'q>>> {
-        let mut k = Vec::new_in(alloc);
-        reserve(&mut k, c.len())?;
-        for r in c {
-            push(&mut k, pred_exec(pred, &ValuesRow { vals: r })?)?;
-        }
-        Ok(k)
-    };
-    let keep = if rows.len() < PAR_MIN_ROWS {
-        flags(&rows)?
-    } else {
-        let parts: Vec<_> = rows.par_chunks(MORSEL_ROWS).map(flags).collect();
-        let mut k = Vec::new_in(alloc);
-        reserve(&mut k, rows.len())?;
-        for p in parts {
-            k.extend(p?);
-        }
-        k
-    };
-    // `retain` visits every row once, in order.
-    let mut keep = keep.into_iter();
-    rows.retain(|_| keep.next() == Some(true));
-    Ok(rows)
+/// order) wins. The verified `filter_morsels` evaluates `pred` on morsels on
+/// all cores. The flags are allocated with `alloc`.
+pub fn filter_rows<'q>(rows: Rows<'q>, pred: &Option<Expr>, alloc: Metered<'q>) -> Result<Rows<'q>> {
+    let morsel = morsel_size(rows.len(), rows.len(), MORSEL_ROWS);
+    Ok(filter_morsels(rows, pred, morsel, alloc)?)
 }
 
 /// Where the conjuncts of one join step go.
@@ -215,12 +190,11 @@ fn materialize<'q>(txn: &mut Txn, def: &TableDef, pred: Option<Expr>, alloc: Met
     project(scan_source(txn, def, pred, alloc)?, all, None, alloc)
 }
 
+/// One hash join step: the verified `join_morsels` builds the table on
+/// `right` and probes it with morsels of `left` on all cores.
 fn join<'q>(left: Rows<'q>, right: &[Vec<Value>], plan: &JoinPlan, alloc: Metered<'q>) -> Result<Rows<'q>> {
-    let t = JoinTable::build(right, &plan.right_keys, alloc)?;
-    if left.len() < PAR_MIN_ROWS {
-        return Ok(probe(&t, &left, plan, alloc)?);
-    }
-    concat_ordered(left.par_chunks(MORSEL_ROWS).map(|c| probe(&t, c, plan, alloc)).collect(), alloc)
+    let morsel = morsel_size(left.len(), left.len(), MORSEL_ROWS);
+    Ok(join_morsels(&left, right, plan, morsel, alloc)?)
 }
 
 /// Evaluate FROM (two or more tables) with the ON conditions `ons` (one per

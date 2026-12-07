@@ -29,7 +29,7 @@ use crate::error::{Error, Result};
 use crate::mem::{push, reserve};
 use crate::txn::Txn;
 use clank_exec::{
-    distinct_rows, eval_list_exec, eval_row, group_agg_leaves, group_agg_rows, pred_exec, row_order, select,
+    distinct_rows, eval_row, group_agg_leaves, group_agg_rows, pred_exec, project_morsels, row_order, select_morsels,
     sort_order, split_key_range, AggCall, Expr, GroupAgg, SelectPlan, SortKey, ValuesRow,
 };
 use clank_spec::{ColDef, Metered, TableDef, Value};
@@ -64,23 +64,6 @@ pub enum Source<'q> {
     Rows(Rows<'q>),
 }
 
-/// Combine per-morsel results in scan order: the first error wins. The
-/// output is allocated with `alloc`.
-pub(crate) fn concat_ordered<A: Allocator, E>(
-    parts: Vec<std::result::Result<Vec<Vec<Value>, A>, E>>,
-    alloc: A,
-) -> Result<Vec<Vec<Value>, A>>
-where
-    Error: From<E>,
-{
-    let mut out = Vec::new_in(alloc);
-    reserve(&mut out, parts.iter().map(|p| p.as_ref().map_or(0, |v| v.len())).sum())?;
-    for p in parts {
-        out.extend(p?);
-    }
-    Ok(out)
-}
-
 /// Move rows built outside the budget into a vector allocated with `alloc`.
 fn adopt<A: Allocator>(rows: Vec<Vec<Value>>, alloc: A) -> Result<Vec<Vec<Value>, A>> {
     let mut out = Vec::new_in(alloc);
@@ -89,33 +72,33 @@ fn adopt<A: Allocator>(rows: Vec<Vec<Value>>, alloc: A) -> Result<Vec<Vec<Value>
     Ok(out)
 }
 
+/// The morsel size for `n` input items: one morsel below `PAR_MIN_ROWS`
+/// rows, else `m`.
+pub(crate) fn morsel_size(n: usize, rows: usize, m: usize) -> usize {
+    if rows < PAR_MIN_ROWS {
+        n.max(1)
+    } else {
+        m
+    }
+}
+
 /// Filter + project (+ limit) a source. The output is allocated with
-/// `alloc`.
+/// `alloc`. The verified kernels split the input into morsels, run them on
+/// all cores and concatenate the results in input order (`clank_exec::morsel`:
+/// proven equal to the sequential spec, errors included). With a limit, a
+/// scan runs sequentially and stops early.
 pub fn project<'q>(src: Source<'q>, proj: Vec<Expr>, limit: Option<u64>, alloc: Metered<'q>) -> Result<Rows<'q>> {
     match src {
         Source::Leaves { slices, pred, rows } => {
             let plan = SelectPlan { pred, proj, limit };
-            // With a limit the sequential scan stops early; run it as is.
-            if limit.is_some() || rows < PAR_MIN_ROWS || slices.len() <= MORSEL_SLICES {
-                return Ok(select(&slices, &plan, alloc)?);
-            }
-            concat_ordered(slices.par_chunks(MORSEL_SLICES).map(|m| select(m, &plan, alloc)).collect(), alloc)
+            let morsel = morsel_size(slices.len(), rows, MORSEL_SLICES);
+            Ok(select_morsels(&slices, &plan, morsel, alloc)?)
         },
         Source::Rows(rows) => {
-            let n = limit.map_or(rows.len(), |l| (l.min(rows.len() as u64)) as usize);
-            let rows = &rows[..n];
-            let eval = |chunk: &[Vec<Value>]| -> Result<Rows<'q>> {
-                let mut out = Vec::new_in(alloc);
-                reserve(&mut out, chunk.len())?;
-                for r in chunk {
-                    push(&mut out, eval_list_exec(&proj, &ValuesRow { vals: r })?)?;
-                }
-                Ok(out)
-            };
-            if n < PAR_MIN_ROWS {
-                return eval(rows);
-            }
-            concat_ordered(rows.par_chunks(MORSEL_ROWS).map(eval).collect(), alloc)
+            // The rows that the limit keeps decide the parallelism.
+            let n = limit.and_then(|l| usize::try_from(l).ok()).map_or(rows.len(), |l| l.min(rows.len()));
+            let morsel = morsel_size(n, n, MORSEL_ROWS);
+            Ok(project_morsels(&rows, &proj, limit, morsel, alloc)?)
         },
     }
 }

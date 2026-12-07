@@ -23,11 +23,13 @@ stated argument) that they preserve results.
    state through `apply_log_ops`. The in-memory state is by construction the
    replay of the log.
 4. **Determinism.** Commit order is a pure function of arrival order
-   (epoch-batched OCC). Parallel scans and aggregations combine morsel results
-   in scan order, and aggregates are order-independent (exact SUM that errors
-   only if the final value is out of range; merging per-morsel group tables,
-   DISTINCT included, is proven equal to the sequential fold), so results —
-   including which error is reported — do not depend on scheduling.
+   (epoch-batched OCC). Parallel scans, filters, projections and join probes
+   concatenate morsel results in input order, and each is proven equal to
+   its sequential evaluation. Aggregates are order-independent (exact SUM
+   that errors only if the final value is out of range; merging per-morsel
+   group tables, DISTINCT included, is proven equal to the sequential fold).
+   So results, including which error is reported, do not depend on
+   scheduling.
 5. **Optimizations carry theorems.** Restricting a scan to the extracted key
    range is proven not to change a successful result
    (`lemma_range_restrict`), and dropping the conjuncts that the range
@@ -408,8 +410,9 @@ Not under a budget yet (BACKLOG.md, Later):
   blocks: rows are reserved fallibly but on the global allocator;
 * aggregation (`clank_exec::group`): its group table, DISTINCT value sets
   and output come from the global allocator and grow infallibly (the
-  output is moved into the budget after it is built), and the list of
-  per-morsel results of a parallel scan (each result is in the budget);
+  output is moved into the budget after it is built);
+* the list of per-morsel results that `par_map` returns (each result is in
+  the budget);
 * the UPDATE change list, the transaction write buffer, the commit pipeline
   and checkpoints;
 * an ORDER BY that key order does not satisfy sorts all rows, also with
@@ -442,8 +445,20 @@ Not under a budget yet (BACKLOG.md, Later):
   decide, in order; for `id BETWEEN ? AND ?` nothing is left); `select`
   (verified: equal to a left-to-right fold over the scanned rows) does
   filter, projection and limit directly over leaf slices. Scans and
-  aggregations run as morsels (8 leaves) on all cores when the input has
-  ≥ 32K rows; results are concatenated or merged in scan order.
+  aggregations run as morsels (8 leaves, or 4096 materialized rows) on all
+  cores when the input has ≥ 32K rows; results are concatenated or merged
+  in scan order. A scan with a LIMIT runs sequentially and stops at the
+  limit.
+* **Parallel SELECT** (`clank_exec::morsel`): `select_morsels` cuts the
+  scan into morsels, runs `select` on each through `par_map`, and
+  concatenates the results in scan order (`concat_rows`). It is proven
+  equal to `select_spec`. When several morsels fail, it returns the error
+  of the first one in scan order, the error the sequential scan returns.
+  `project_morsels` (projection over materialized rows, with LIMIT) and
+  `filter_morsels` (WHERE over materialized rows; the kept rows move to the
+  front in place) work the same way. `lemma_chunks` is the common step: a
+  spec that splits over `a ++ b` (`lemma_sel_split`, `lemma_keep_split`,
+  `lemma_join_split`) equals the concatenation of its morsel results.
 * **Aggregation**: COUNT/SUM/MIN/MAX (± DISTINCT), GROUP BY, HAVING (a
   predicate over the aggregation output row). Groups are emitted in key order.
   Each aggregate is a verified accumulator (`clank_exec::Acc`): `update`
@@ -498,8 +513,10 @@ Not under a budget yet (BACKLOG.md, Later):
   (`bytes_cmp_exec`, proven equal to the bytewise `bytes_cmp`).
 * **Joins**: left-deep chains of inner, LEFT and comma/CROSS joins. Each step
   is a hash join (key columns from `l.x = r.y` conjuncts; build side = the new
-  table) with a residual predicate, and LEFT JOIN padding. Probes run in
-  parallel morsels and keep nested-loop output order.
+  table) with a residual predicate, and LEFT JOIN padding. `join_morsels`
+  builds the table once and probes it with morsels of left rows on all
+  cores. It is proven equal to `join_spec`, so it keeps nested-loop output
+  order and reports the first error in left-row order.
 
 **Join planning rule.** The reference semantics is the nested loop that
 evaluates each step's full ON on every pair and then WHERE on every row. A
@@ -652,9 +669,10 @@ Two `external_body` items:
   contract is purely functional: the output has one element per input, and
   element `i` satisfies the closure's postcondition for input `i`. It runs
   on rayon's indexed `collect`, which keeps input order; inputs of length
-  ≤ 1 run inline. `group_agg_morsels_agree` tests every morsel split
-  against the single-morsel result and a reference implementation, error
-  cases included.
+  ≤ 1 run inline. `group_agg_morsels_agree` and the `*_morsels_agree`
+  tests of parallel SELECT test every morsel split against the
+  single-morsel result and a reference implementation, error cases
+  included.
 
 One allocator shim: `clank_spec::Metered` (`Allocator` is an unsafe trait;
 four lines in `checks/trust.txt`). It charges a `Meter`, then forwards the
@@ -666,9 +684,11 @@ sweep and checks each result equals the unlimited one or is
 
 **Library behavior the memory proofs rely on.** vstd does not model `Vec`
 capacity. `try_push` relies on the documented `Vec` behavior that `push`
-after a successful `try_reserve(1)` does not allocate; without it, a
-refused allocation inside `push` would abort instead of returning `Err`
-(the contracts would still hold, the process would not).
+after a successful `try_reserve(1)` does not allocate. `concat_rows`
+relies on the same behavior for `append` after a successful
+`try_reserve_exact` of the total length. Without it, a refused allocation inside `push` or `append` would
+abort instead of returning `Err` (the contracts would still hold, the
+process would not).
 
 **Environment assumptions** (the `crash_ok` predicate):
 1. blocks written before a completed fsync read back exactly;
@@ -690,8 +710,6 @@ operation has no effect).
   aggregation output;
 * that each ORDER BY key names a column of the sorted rows
   (`sort_order`'s precondition; it holds by construction);
-* morsel-parallel equivalence for parallel SELECT (`concat_ordered`).
-  Aggregation is proven end to end (`group_agg_*`; see Query execution);
 * read-set recording in `Txn` — the well-formedness hypothesis of
   `theorem_serializable` (every key a transaction's writes depend on lies in
   a recorded read range);
@@ -729,11 +747,11 @@ operation has no effect).
   included), `distinct_rows` equals `distinct_spec`, `pred_total` is sound
   (`theorem_pred_total_sound`), and `theorem_planner_join_refines` proves
   that hash keys plus the planner's residual return the reference join's
-  rows whenever the reference succeeds. `lemma_join_split` states how
-  left-row morsels compose. Open: that the planner's conjunct split, key
-  selection and column types meet the theorem's hypotheses, pushdown of
-  total conjuncts into scans and between join steps (prose, above), and
-  `concat_ordered` itself.
+  rows whenever the reference succeeds. The parallel probe is proven:
+  `join_morsels` equals `join_spec` (with `lemma_join_split`). Open: that
+  the planner's conjunct split, key selection and column types meet the
+  theorem's hypotheses, and pushdown of total conjuncts into scans and
+  between join steps (prose, above).
 * `split_key_range` is sound for *successful* results only: a predicate
   that would fail on a row outside the extracted range may succeed when the
   scan is restricted (the same direction as join pushdown).
