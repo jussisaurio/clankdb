@@ -75,7 +75,7 @@ assert_eq!(r.rows[0][0], "one".into());
 ```sh
 git config core.hooksPath .githooks   # once per clone: lint before commit; all, then perf, before push
 cargo xtask lint      # formatting, clippy, and the rules in checks/
-cargo xtask verify    # Verus on each verified crate
+cargo xtask verify    # Verus on each verified crate (Docker)
 cargo xtask test      # release tests: unit, crash, concurrency, differential
 CLANK_CRASH_SEEDS=2000 CLANK_DIFF_SEEDS=2000 cargo xtask test
 cargo xtask all       # lint, verify, test
@@ -83,4 +83,7 @@ cargo xtask bench     # ClankDB, SQLite and DuckDB; writes crates/bench/results.
 cargo xtask perf      # instruction and allocation gate (Docker), checks/perf.txt
 ```
 
-Verus is found through `$VERUS_HOME`, or else `~/.local/verus/verus-*`.
+`cargo xtask verify` and `cargo xtask perf` run in a pinned linux/arm64
+Docker image (`crates/bench/Dockerfile`), so they need Docker. For a quick
+check of one crate, run `cargo verus verify -- -V spinoff-all` in its
+directory with Verus 0.2026.11.29.f823b28 on PATH.

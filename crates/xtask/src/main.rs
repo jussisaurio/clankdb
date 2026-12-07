@@ -8,8 +8,9 @@
 //!   `requires` (`checks/hypotheses.txt`); the code DESIGN.md cites; the
 //!   workloads in `checks/perf.txt`; the DESIGN.md benchmark table.
 //!   `--bless` writes lower ratchet counts back to `checks/ratchet.txt`.
-//! * `verify`: `cargo verus verify` in each verified crate; the counts must
-//!   equal `checks/verified.txt`.
+//! * `verify`: `cargo verus verify` in each verified crate, in the pinned
+//!   linux/arm64 image (`verify.rs`, `gate.rs`); the counts must equal
+//!   `checks/verified.txt`.
 //! * `test`: `cargo test --release --workspace`.
 //! * `all`: lint, then verify, then test; stops at the first failing stage.
 //! * `scan`: print every trust marker, lint suppression, blocking call and
@@ -25,9 +26,11 @@
 
 mod bench;
 mod counters;
+mod gate;
 mod hyp;
 mod perf;
 mod scan;
+mod verify;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -69,7 +72,7 @@ fn main() -> ExitCode {
     let bless = args.iter().any(|a| a == "--bless");
     match args.first().map(String::as_str) {
         Some("lint") => cx.lint(bless),
-        Some("verify") => cx.verify(),
+        Some("verify") => verify::run(&mut cx),
         Some("test") => cx.test(),
         Some("perf") => perf::run(&mut cx, bless),
         Some("bench") => bench::run(&mut cx, &args[1..]),
@@ -101,7 +104,7 @@ fn main() -> ExitCode {
         Some("all") => {
             cx.lint(false);
             if cx.errors.is_empty() {
-                cx.verify();
+                verify::run(&mut cx);
             }
             if cx.errors.is_empty() {
                 cx.test();
@@ -738,54 +741,6 @@ impl Cx {
                 eprintln!("xtask: ratchet lowered");
             } else {
                 self.fail("ratchet: counts went down; run `cargo xtask lint --bless` to lock that in".into());
-            }
-        }
-    }
-
-    fn verify(&mut self) {
-        let mut path = std::env::var_os("PATH").unwrap_or_default();
-        let home = std::env::var_os("VERUS_HOME").map(PathBuf::from).or_else(|| {
-            let base = PathBuf::from(std::env::var_os("HOME")?).join(".local/verus");
-            let mut dirs: Vec<PathBuf> =
-                std::fs::read_dir(base).ok()?.filter_map(|e| e.ok().map(|e| e.path())).collect();
-            dirs.sort();
-            dirs.into_iter().find(|d| d.join("cargo-verus").exists())
-        });
-        if let Some(h) = home {
-            let mut p = std::env::split_paths(&path).collect::<Vec<_>>();
-            p.insert(0, h);
-            path = std::env::join_paths(p).expect("PATH");
-        }
-        for v in self.verified() {
-            eprintln!("xtask: verify {} ...", v.name);
-            let out =
-                self.cargo().current_dir(self.root.join(&v.dir)).env("PATH", &path).args(["verus", "verify"]).output();
-            let out = match out {
-                Ok(o) => o,
-                Err(e) => return self.fail(format!("verify: could not run cargo verus: {e}")),
-            };
-            // Verus prints one results line on stdout per crate it verifies,
-            // in dependency order (vstd first), so the crate itself is last.
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let text = format!("{stdout}{}", String::from_utf8_lossy(&out.stderr));
-            let result =
-                stdout.lines().filter_map(|l| l.trim_start().strip_prefix("verification results:: ")).next_back().map(
-                    |rest| {
-                        let nums: Vec<u64> =
-                            rest.split(|c: char| !c.is_ascii_digit()).filter_map(|s| s.parse().ok()).collect();
-                        (nums.first().copied(), nums.get(1).copied())
-                    },
-                );
-            match result {
-                Some((Some(n), Some(0))) if out.status.success() && n == v.count => eprintln!("xtask:   {n} verified"),
-                Some((Some(n), Some(0))) if out.status.success() => self.fail(format!(
-                    "verify: {} has {n} verified items, checks/verified.txt says {}; update it and DESIGN.md",
-                    v.name, v.count
-                )),
-                _ => {
-                    eprintln!("{text}");
-                    self.fail(format!("verify: {} failed (output above)", v.name));
-                },
             }
         }
     }

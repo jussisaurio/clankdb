@@ -1,13 +1,33 @@
-# The one image the performance gate counts instructions in: `cargo xtask
-# perf` builds it locally and the CI perf job builds the same file. Every
-# input that changes a count is pinned: the base image (and its glibc, whose
-# malloc the counts include) by digest; Valgrind and libc6-dev by exact
-# version, so apt cannot upgrade glibc (a version that leaves the archive
-# fails the build instead of changing the counts); and the Rust toolchain by
+# The one image both gates run in: `cargo xtask perf` counts instructions
+# here and `cargo xtask verify` runs Verus here, locally (Docker on Apple
+# silicon is linux/arm64) and in CI on arm64 runners. Every input that
+# changes a result is pinned: the base image (and its glibc, whose malloc
+# the counts include) by digest; Valgrind and libc6-dev by exact version, so
+# apt cannot upgrade glibc (a version that leaves the archive fails the
+# build instead of changing the counts); the Rust toolchain by
 # `rust-toolchain.toml`, whose channel the xtask passes in as TOOLCHAIN and
-# installs here, so a run never downloads a compiler. CI uses an arm64
-# runner, the architecture of Docker on Apple silicon. fixed-random.c makes
-# the hash seeds of the measured program fixed (see that file).
+# installs here, so a run never downloads a compiler; and the Verus release
+# (with its Z3) by version and checksum. The platform is pinned too, because
+# Z3's resource counts differ between architectures: the same proof can
+# count four times as much on x86-64 as on arm64 (DESIGN.md, "Verification").
+# fixed-random.c makes the hash seeds of the measured program fixed (see that
+# file).
+
+# Verus, unpacked in a stage of its own and copied in last, so the layers
+# the perf counts depend on stay as they are.
+FROM ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391 AS verus
+ARG VERUS=0.2026.11.29.f823b28
+ARG VERUS_SHA256=04d4734090552428266cf1b15435f0b604603c4b9ec02dbb1dd1120e62bc3e09
+RUN test "$(uname -m)" = aarch64 \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl unzip \
+ && curl -sSfL -o /tmp/verus.zip \
+      "https://github.com/verus-lang/verus/releases/download/release/$VERUS/verus-$VERUS-arm64-linux.zip" \
+ && echo "$VERUS_SHA256 /tmp/verus.zip" | sha256sum -c - \
+ && unzip -q /tmp/verus.zip -d /opt \
+ && mv /opt/verus-arm64-linux /opt/verus \
+ && chmod -R a+rX /opt/verus
+
 FROM ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 
 RUN apt-get update \
@@ -37,3 +57,5 @@ RUN test -n "$TOOLCHAIN" \
 
 COPY fixed-random.c /opt/clank-perf/fixed-random.c
 RUN gcc -O2 -shared -fPIC -o /opt/clank-perf/fixed-random.so /opt/clank-perf/fixed-random.c
+
+COPY --from=verus /opt/verus /opt/verus

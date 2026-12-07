@@ -819,8 +819,24 @@ evaluating it as a residual on all pairs.
 | `clank-exec`  | 393 | `eval`, `select`, `pred_exec`, `split_key_range`, `scan_where` (the restricted scan selects and aggregates as the whole table), aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), morsel-parallel SELECT: `select_morsels` = `select_spec`, `project_morsels` = `sel_rows`, `filter_morsels` = `filter_spec`, `join_morsels` = `join_spec`, errors included (`lemma_chunks`, `concat_rows`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound`, the comparators `val_order`/`row_order`/`sort_order` match `val_lt`/`row_lt`/`sort_lt`, each a strict total order, and `keys_fit` checks `sort_order`'s precondition |
 | **total**     | **1249** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
 
-Run `cargo verus verify` in a crate directory (Verus at
-`~/.local/verus/verus-arm64-macos`, vstd pinned in the workspace manifest).
+`cargo xtask verify` runs Verus on each crate in the image that
+`crates/bench/Dockerfile` defines (linux/arm64 on every machine; the
+Verus release, with its Z3, pinned by version and checksum; vstd pinned
+in the workspace manifest). That run decides, before a push and in CI.
+Z3 stops a function's proof at a resource count (30M units by default).
+One Z3 binary counts the same for one input on every machine, but the
+builds for other architectures do not: on x86-64, `lemma_logs` counted
+more than 30M where arm64 counted 7.6M, so a tree that passed on a Mac
+failed in CI. The run uses `-V spinoff-all`, one Z3 process per
+function: in a shared process, a function's count depends on the proofs
+before it, and an edit to one body moved later counts in its module by
+up to 98%. With it, a count depends only on the function's body and its
+module's definitions; a new definition still moves the counts in its
+module (one rose 2.2x). The xtask prints each crate's heaviest
+functions as a share of the limit and writes every count to
+`target/verify/rlimit.txt` (a CI artifact). For a quick check, run
+`cargo verus verify -- -V spinoff-all` in a crate directory; macOS on
+arm64 counts the same as the image.
 
 ## Testing
 
@@ -897,7 +913,8 @@ each list is exact and every addition is a reviewed line:
 * `deps.txt`: the direct dependencies of every crate. A verified crate
   depends (outside dev-dependencies) only on verified crates.
 * `verified.txt`: the Verus item counts, which must also equal the table
-  under Verification status.
+  under Verification status. `cargo xtask verify` checks them in the
+  pinned image (Verification status).
 * `hypotheses.txt`: each call from the glue (the `clank` library and its
   bins) to a verified function with a `requires`, with the clause and what
   covers it; each glue `impl` of a verified trait's method with an
@@ -1071,7 +1088,8 @@ What the numbers say (one run; each gap is a backlog item):
 Wall time on shared machines changes by more than the regressions the
 gate must find, so the gate counts instructions and allocations instead.
 `cargo xtask perf` builds the bench in the Docker image that
-`crates/bench/Dockerfile` defines, and runs each workload of the bench's
+`crates/bench/Dockerfile` defines (the one `cargo xtask verify` runs in),
+and runs each workload of the bench's
 `perf` module under Callgrind, at a small fixed size (20 000 rows, 2 000
 TPC-H orders, 5 000 YCSB records and 1 000 operations, 100 TPC-C
 transactions), on one thread, with fixed seeds. Both counts are of the

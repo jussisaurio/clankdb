@@ -14,8 +14,8 @@ to win it back.
 
 * `cargo xtask lint`: formatting, clippy with warnings as errors, and every
   rule in `checks/`. Run it before each commit (the pre-commit hook does).
-* `cargo xtask verify`: Verus on each verified crate. The counts must equal
-  `checks/verified.txt`.
+* `cargo xtask verify`: Verus on each verified crate, in Docker. The counts
+  must equal `checks/verified.txt`.
 * `cargo xtask test`: the release test suite. Deep runs:
   `CLANK_CRASH_SEEDS=2000 CLANK_DIFF_SEEDS=2000 cargo xtask test`.
 * `cargo xtask all`: lint, verify, test (CI). The pre-push hook runs it,
@@ -31,7 +31,11 @@ to win it back.
   `checks/perf.txt`. `--bless` records decreases; a rise is a hand edit.
 * Enable the hooks once per clone: `git config core.hooksPath .githooks`.
 
-Verus is found through `$VERUS_HOME`, or else `~/.local/verus/verus-*`.
+`cargo xtask verify` runs Verus in the pinned linux/arm64 image
+(`crates/bench/Dockerfile`), because Z3's counts, and so whether a proof
+fits its limit, differ between architectures. For a quick check, run
+`cargo verus verify -- -V spinoff-all` in a crate directory with Verus
+0.2026.11.29.f823b28 on PATH; on Apple silicon it counts the same.
 The Rust toolchain is pinned to the one Verus uses (`rust-toolchain.toml`).
 
 ## Rules

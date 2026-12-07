@@ -206,3 +206,10 @@ unverified; this file lists what to do about it.
   on an output alias (Q19, Q29, Q40) and REGEXP_REPLACE (Q29, which Turso
   also skips). Done when: all queries but Q29 run on the scoreboard, and
   their results equal SQLite's.
+- **Proof headroom.** In the gate image, `filter_morsels` uses 85% of
+  Z3's default resource limit, `lemma_apply_split` 57% and `lemma_logs`
+  52% (`target/verify/rlimit.txt`). A new definition in a module moved one
+  count there 2.2x, so an unrelated change to these modules can push them
+  over the limit. Split them into lemmas, as `lemma_tinv` was split
+  (21.2M to at most 6.5M). Done when: no function uses more than a third
+  of the limit.

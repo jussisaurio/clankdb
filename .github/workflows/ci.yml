@@ -6,22 +6,15 @@ on:
   pull_request:
 
 jobs:
+  # Lint (fmt, clippy, checks/*), then the release tests, on x86-64 (the
+  # arm64 jobs below and the Mac cover the other architecture's code).
   check:
     runs-on: ubuntu-latest
-    env:
-      VERUS_RELEASE: 0.2026.11.29.f823b28
     steps:
       - uses: actions/checkout@v4
 
       - name: Rust toolchain (rust-toolchain.toml)
         run: rustup toolchain install
-
-      - name: Verus
-        run: |
-          curl -sSfL -o "$RUNNER_TEMP/verus.zip" \
-            "https://github.com/verus-lang/verus/releases/download/release/${VERUS_RELEASE}/verus-${VERUS_RELEASE}-x86-linux.zip"
-          unzip -q "$RUNNER_TEMP/verus.zip" -d "$HOME/verus"
-          echo "VERUS_HOME=$(dirname "$(find "$HOME/verus" -name cargo-verus -type f | head -1)")" >> "$GITHUB_ENV"
 
       - uses: actions/cache@v4
         with:
@@ -31,8 +24,45 @@ jobs:
             target
           key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
 
-      # Lint (fmt, clippy, checks/*), verify, then the release tests.
-      - run: cargo xtask all
+      - run: cargo xtask lint
+      - run: cargo xtask test
+
+  # Verus on every verified crate, in the image crates/bench/Dockerfile
+  # defines (linux/arm64, the Verus release pinned by checksum), with each
+  # function's proof in a Z3 process of its own (crates/xtask/src/verify.rs).
+  # Z3 counts differently on x86-64, so this is the one run that decides.
+  verify:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain (rust-toolchain.toml), for the xtask
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl -sSfL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/debug
+            target/gate/cargo
+            target/verify
+          key: verify-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'crates/bench/Dockerfile') }}
+
+      - run: cargo xtask verify
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rlimit-counts
+          path: target/verify/rlimit.txt
+          if-no-files-found: warn
 
   # The performance gate: instruction and allocation counts of each
   # workload under Callgrind, in the image crates/bench/Dockerfile defines,
@@ -57,7 +87,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target/debug
-            target/perf/cargo
+            target/gate/cargo
             target/perf/build
           key: perf-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'crates/bench/Dockerfile') }}
 

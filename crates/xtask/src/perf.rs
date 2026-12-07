@@ -35,14 +35,10 @@
 //!
 //! `cargo xtask lint` checks only that `checks/perf.txt` names exactly the
 //! bench's workloads; it does not need Docker.
+use crate::gate::{self, output};
 use crate::Cx;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::Command;
-
-const IMAGE: &str = "clank-perf";
-const PLATFORM: &str = "linux/arm64";
-const DOCKERFILE: &str = "crates/bench/Dockerfile";
 /// The bench's source file that lists the workloads.
 const WORKLOADS_SRC: &str = "crates/bench/src/bin/clank-bench/perf.rs";
 /// Inside the container: the build directory and the Callgrind outputs.
@@ -163,57 +159,17 @@ pub fn lint(cx: &mut Cx) {
     }
 }
 
-fn output(cmd: &mut Command) -> Result<String, String> {
-    let o = cmd.output().map_err(|e| format!("could not run: {e}"))?;
-    if o.status.success() {
-        Ok(String::from_utf8_lossy(&o.stdout).into_owned())
-    } else {
-        Err(format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
-    }
-}
-
-/// `docker run` in the perf image with the workspace at `/work`, as the
-/// calling user. Only the build (`network`) reaches the network.
-fn docker_run(root: &Path, user: &str, network: bool) -> Command {
-    let mut c = Command::new("docker");
-    c.args(["run", "--rm", "--platform", PLATFORM, "--user", user]);
-    if !network {
-        c.args(["--network", "none"]);
-    }
-    c.arg("-v").arg(format!("{}:/work", root.display()));
-    c.args(["-w", "/work", "-e", "CARGO_HOME=/work/target/perf/cargo", IMAGE]);
-    c
-}
-
-fn toolchain(root: &Path) -> String {
-    let text = std::fs::read_to_string(root.join("rust-toolchain.toml")).expect("rust-toolchain.toml");
-    text.lines()
-        .find_map(|l| {
-            l.trim().strip_prefix("channel")?.trim().strip_prefix('=')?.trim().strip_prefix('"')?.split('"').next()
-        })
-        .expect("rust-toolchain.toml: no channel")
-        .to_string()
-}
-
 pub fn run(cx: &mut Cx, bless: bool) {
     let root = cx.root.clone();
-    let mut build = Command::new("docker");
-    build.args(["build", "--platform", PLATFORM, "-t", IMAGE, "--build-arg"]);
-    build.arg(format!("TOOLCHAIN={}", toolchain(&root))).args(["-f", DOCKERFILE, "crates/bench"]).current_dir(&root);
-    cx.run("docker build (the perf image)", build);
-    if !cx.errors.is_empty() {
-        return;
-    }
-    let id = |flag: &str| output(Command::new("id").arg(flag)).map(|s| s.trim().to_string()).unwrap_or("0".into());
-    let user = format!("{}:{}", id("-u"), id("-g"));
+    let Some(user) = gate::build(cx) else { return };
     // The build fetches crates; the measured runs have no network.
-    let mut build = docker_run(&root, &user, true);
+    let mut build = gate::run(&root, &user, true, "", &[]);
     build.args(["cargo", "build", "--release", "--locked", "-p", "clank-bench", "--target-dir", BUILD]);
-    cx.run("cargo build -p clank-bench (in the perf image)", build);
+    cx.run("cargo build -p clank-bench (in the gate image)", build);
     if !cx.errors.is_empty() {
         return;
     }
-    let list = match output(docker_run(&root, &user, false).args([BIN, "perf", "--list"])) {
+    let list = match output(gate::run(&root, &user, false, "", &[]).args([BIN, "perf", "--list"])) {
         Ok(s) => s,
         Err(e) => return cx.fail(format!("perf: clank-bench perf --list failed: {e}")),
     };
@@ -223,7 +179,7 @@ pub fn run(cx: &mut Cx, bless: bool) {
     let mut measured = Vec::new();
     for name in list.lines().map(str::trim).filter(|l| !l.is_empty()) {
         eprintln!("xtask: perf {name}");
-        let mut c = docker_run(&root, &user, false);
+        let mut c = gate::run(&root, &user, false, "", &[]);
         c.args(["env", "-i", "PATH=/usr/bin:/bin", "LD_PRELOAD=/opt/clank-perf/fixed-random.so"]);
         c.args(["GLIBC_TUNABLES=glibc.cpu.name=generic", "valgrind", "--tool=callgrind", "--collect-atstart=no"]);
         c.arg(format!("--callgrind-out-file=/work/{OUT}/{name}.cg"));
