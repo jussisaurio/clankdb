@@ -243,6 +243,12 @@ vector per column, up to 1024 rows) in a page store `P`. For each leaf the
 tree holds a `LeafRef`: the store's handle, the first and last key, the row
 count, and ghost copies of the rows and schema. The tree reads a leaf only
 through `Pages::load` and makes a leaf only through `Pages::store`.
+`scan` binary-searches the keys of a leaf only on a side where the
+`LeafRef`'s first or last key is outside the range, so it reads the keys
+of at most the two leaves at the ends of the range. Before, it searched
+every leaf, and those cold keys were most of the time of a full scan at
+20M rows: the scoreboard's scan + filter + aggregate took 31.5 ms, and
+now takes 11.5 ms against DuckDB's 12.4 ms (medians of 11 runs).
 `apply` stores only the leaves that it changes and shares all other leaf
 pages with the old version. It builds a changed leaf from a plan of pieces
 (row ranges of old leaves and new rows), one column at a time, with a

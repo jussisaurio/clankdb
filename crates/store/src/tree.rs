@@ -2485,6 +2485,25 @@ mod tests {
             cases.push((a, a + w));
             cases.push((a + w, a));
         }
+        // Ranges that start or end on a leaf's first or last key, or one
+        // past it: a scan searches a leaf's keys only on a side where the
+        // range cuts it.
+        let bounds: Vec<(i64, i64)> = t
+            .scan(i64::MIN, i64::MAX, std::alloc::Global)
+            .unwrap()
+            .iter()
+            .map(|s| (s.leaf.key(s.start), s.leaf.key(s.end - 1)))
+            .collect();
+        assert!(bounds.len() > 8, "too few leaves: {}", bounds.len());
+        for (i, &(f, l)) in bounds.iter().enumerate() {
+            let (pf, pl) = bounds[i.saturating_sub(1)];
+            let (nf, nl) = bounds[(i + 1).min(bounds.len() - 1)];
+            for lo in [f, f.saturating_add(1), f.saturating_sub(1), pl, pf] {
+                for hi in [l, l.saturating_sub(1), l.saturating_add(1), nf, nl] {
+                    cases.push((lo, hi));
+                }
+            }
+        }
         for (lo, hi) in cases {
             let got = scan_rows(&t, lo, hi);
             let want: Vec<(i64, Vec<Value>)> =

@@ -40,19 +40,6 @@ unverified; this file lists what to do about it.
   Done when: `manifest_rollback_keeps_the_newer_checkpoint` runs by
   default, and the simulator no longer accepts a database that cannot be
   opened after a rollback.
-- **Vector scan within 2× of DuckDB.** The vector path (`clank_exec::vector`)
-  brought GROUP BY over 1000 groups at 20M rows from 844 ms to 77.3 ms
-  (DuckDB 78.7 ms), but scan + filter + aggregate only from 60.2 ms to
-  30.7 ms (DuckDB 12.9 ms; medians of three runs on 2026-12-07). The
-  batch fold walks every lane and, for each lane the WHERE mask keeps,
-  finds the group and updates every aggregate (`tbl_lane_exec`). Fold
-  over a selection vector of the kept lanes instead, one aggregate at a
-  time, so a scalar SUM is a plain loop. Each
-  kernel also zero-fills and returns a new 2.5 KB lane array: write into
-  lane arrays that the scan reuses from batch to batch.
-  Owner: vector-scan agent.
-  Done when: at 20M rows on the scoreboard, scan + filter + aggregate is
-  within 2× of DuckDB, with every new kernel verified.
 
 ## Next
 
