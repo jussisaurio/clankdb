@@ -15,7 +15,6 @@ crates/exec/src/scalar.rs | count_rows | `None` when the row count exceeds `i64:
 crates/exec/src/vector.rs | vec_eval | `None`, and the batch runs per row, at depth 0, for a column the leaf does not have, an operator and operand types without a kernel (a literal operand of AND or OR), or an active lane that fails (overflow, division by zero)
 crates/exec/src/vector.rs | vec_keep | `None`, and the batch runs per row, when `vec_eval` returns `None` or the predicate is not boolean
 crates/spec/src/mem.rs | try_filled | `OutOfMemory`, when the allocator refuses `n` elements
-crates/store/src/keyed.rs | Keyed::apply_checked | `None` when an operation fails `ops_pk_ok` or `ops_valid`, then those of `Storage::apply`
 crates/store/src/keyed.rs | Keyed::get | those of `Storage::get`
 crates/store/src/keyed.rs | Keyed::max_key | those of `Storage::max_key`
 crates/store/src/keyed.rs | Keyed::new | those of `Storage::new` (`Tree::new` ensures `r is Ok`)
@@ -30,4 +29,3 @@ crates/store/src/storage.rs | Storage::get | those of `Pages::load` on the searc
 crates/store/src/storage.rs | Storage::max_key | those of `Pages::load` on the rightmost path
 crates/store/src/storage.rs | Storage::new | none for `Tree` (`Tree::new` ensures `r is Ok`); the trait allows any
 crates/store/src/storage.rs | Storage::scan | `OutOfMemory` (the slice list), and those of `Pages::load`
-crates/store/src/storage.rs | apply_checked | `None` when an operation fails `ops_valid`, then those of `Storage::apply`

@@ -146,11 +146,14 @@ impl<S: Storage> Keyed<S> {
         self.tree.scan(lo, hi, alloc)
     }
 
-    /// Apply a batch behind the certifying checks: `None` when `ops` is not
-    /// strictly sorted, does not fit the schema (`ops_valid`), or has an
-    /// upsert row whose key column does not hold its key (`ops_pk_ok`).
+    /// Apply a batch behind the certifying checks: `None` exactly when
+    /// `ops` is not strictly sorted, does not fit the schema (`ops_valid`),
+    /// or has an upsert row whose key column does not hold its key
+    /// (`ops_pk_ok`).
     pub fn apply_checked(&self, ops: &[KeyOp]) -> (r: Option<Result<Keyed<S>, StorageError>>)
         ensures
+            r is None <==> !(ops_sorted(ops_view(ops@)) && ops_fit(ops_view(ops@), self.schema())
+                && (self.pk_view() matches Some(k) ==> ops_pk_consistent(ops_view(ops@), k as nat))),
             r matches Some(Ok(n)) ==> n.inv(),
             r matches Some(Ok(n)) ==> {
                 &&& n.entries() == apply_ops(self.entries(), ops_view(ops@))

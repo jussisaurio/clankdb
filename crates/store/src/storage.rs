@@ -133,10 +133,12 @@ pub trait Storage: Sized {
 }
 
 /// `apply` behind the certifying check `ops_valid`, which establishes its
-/// precondition: `None` when `ops` is not strictly sorted or does not fit
-/// the schema. The glue calls this, so it has no precondition to meet.
+/// precondition: `None` exactly when `ops` is not strictly sorted or does
+/// not fit the schema. The glue calls this, so it has no precondition to
+/// meet.
 pub fn apply_checked<S: Storage>(t: &S, ops: &[KeyOp]) -> (r: Option<Result<S, StorageError>>)
     ensures
+        r is None <==> !(ops_sorted(ops_view(ops@)) && ops_fit(ops_view(ops@), t.schema())),
         r matches Some(Ok(n)) ==> {
             &&& n.entries() == apply_ops(t.entries(), ops_view(ops@))
             &&& n.schema() == t.schema()

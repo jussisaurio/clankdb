@@ -267,8 +267,7 @@ impl KeyOp {
 /// preconditions of verified storage operations.
 pub fn ops_valid(ops: &[KeyOp], schema: &[ColType]) -> (b: bool)
     ensures
-        b ==> ops_sorted(ops_view(ops@)),
-        b ==> ops_fit(ops_view(ops@), schema@),
+        b == (ops_sorted(ops_view(ops@)) && ops_fit(ops_view(ops@), schema@)),
 {
     let mut i: usize = 0;
     while i < ops.len()
@@ -285,19 +284,30 @@ pub fn ops_valid(ops: &[KeyOp], schema: &[ColType]) -> (b: bool)
                 },
         decreases ops.len() - i,
     {
+        proof {
+            assert(ops_view(ops@)[i as int] == ops@[i as int]@);
+            if i > 0 {
+                assert(ops_view(ops@)[i - 1] == ops@[i - 1]@);
+            }
+        }
         if i > 0 && ops[i - 1].key >= ops[i].key {
+            proof {
+                assert(ops_view(ops@)[i - 1].0 >= ops_view(ops@)[i as int].0);
+            }
             return false;
         }
         match &ops[i].row {
             Some(r) => {
                 if !row_fits_exec(r, schema) {
+                    proof {
+                        assert(ops_view(ops@)[i as int].1 == Some(r.deep_view()));
+                    }
                     return false;
                 }
             },
             None => {},
         }
         proof {
-            assert(ops_view(ops@)[i as int] == ops@[i as int]@);
             if i > 0 {
                 assert forall|a: int| #![trigger ops_view(ops@)[a]] 0 <= a < i implies ops_view(ops@)[a].0 < ops_view(
                     ops@,
