@@ -1294,6 +1294,544 @@ pub fn encode_parts(epoch: u64, parts: &[RecordPart], out: &mut Vec<u8>)
     assert(out@ =~= old(out)@ + enc_record((epoch, parts_ops(parts@))));
 }
 
+// ----------------------------------------------------- parts of a record
+//
+// The commit lane applies a record in parts; replay decodes the record's
+// operations and groups them into parts again (`into_parts`). Well-formed
+// parts (`parts_wf`) are exactly the grouping of their operations
+// (`lemma_into_parts_inv`), so replay gets back the parts that were applied.
+
+/// The view of a part: one operation, or the writes `(key, row)` to one
+/// table, in order.
+pub ghost enum PartV {
+    Op(LogOpV),
+    Writes(u32, Seq<OpV>),
+}
+
+/// The views of a sequence of writes.
+pub open spec fn kops_view(s: Seq<KeyOp>) -> Seq<OpV> {
+    s.map_values(|o: KeyOp| o@)
+}
+
+impl View for RecordPart {
+    type V = PartV;
+
+    open spec fn view(&self) -> PartV {
+        match self {
+            RecordPart::Op(op) => PartV::Op(op@),
+            RecordPart::Writes { table, ops } => PartV::Writes(*table, kops_view(ops@)),
+        }
+    }
+}
+
+pub open spec fn parts_view(ps: Seq<RecordPart>) -> Seq<PartV> {
+    ps.map_values(|p: RecordPart| p@)
+}
+
+/// The operations of one part's view.
+pub open spec fn pv_ops(p: PartV) -> Seq<LogOpV> {
+    match p {
+        PartV::Op(op) => seq![op],
+        PartV::Writes(t, ks) => ks.map_values(|k: OpV| write_op(t, k)),
+    }
+}
+
+/// The operations of a sequence of parts' views, in order.
+pub open spec fn pvs_ops(ps: Seq<PartV>) -> Seq<LogOpV>
+    decreases ps.len(),
+{
+    if ps.len() == 0 {
+        Seq::empty()
+    } else {
+        pvs_ops(ps.drop_last()) + pv_ops(ps.last())
+    }
+}
+
+/// The write `(table, (key, row))` that `op` is, if it is one.
+pub open spec fn as_write(op: LogOpV) -> Option<(u32, OpV)> {
+    match op {
+        LogOpV::Put(t, k, r) => Some((t, (k, Some(r)))),
+        LogOpV::Del(t, k) => Some((t, (k, None))),
+        _ => None,
+    }
+}
+
+/// `a` and `b` are writes parts of one table.
+pub open spec fn same_writes(a: PartV, b: PartV) -> bool {
+    match a {
+        PartV::Writes(s, _) => match b {
+            PartV::Writes(t, _) => s == t,
+            PartV::Op(_) => false,
+        },
+        PartV::Op(_) => false,
+    }
+}
+
+/// An `Op` part holds DDL, and a writes part is not empty.
+pub open spec fn part_wf(p: PartV) -> bool {
+    match p {
+        PartV::Op(op) => as_write(op) is None,
+        PartV::Writes(_, ks) => ks.len() > 0,
+    }
+}
+
+/// Every part is well-formed, and no two writes parts of one table are
+/// adjacent.
+pub open spec fn pvs_wf(ps: Seq<PartV>) -> bool
+    decreases ps.len(),
+{
+    ps.len() == 0 || (pvs_wf(ps.drop_last()) && part_wf(ps.last()) && !(ps.len() > 1
+        && same_writes(ps[ps.len() - 2], ps.last())))
+}
+
+/// Well-formed parts: the parts that `into_parts` makes.
+pub open spec fn parts_wf(ps: Seq<RecordPart>) -> bool {
+    pvs_wf(parts_view(ps))
+}
+
+/// Add the write `k` to `table` to parts: it extends a last part that
+/// writes `table`, and otherwise starts a part.
+pub open spec fn add_write(ps: Seq<PartV>, t: u32, k: OpV) -> Seq<PartV> {
+    match ps.last() {
+        PartV::Writes(s, ks) => if ps.len() > 0 && s == t {
+            ps.drop_last().push(PartV::Writes(t, ks.push(k)))
+        } else {
+            ps.push(PartV::Writes(t, seq![k]))
+        },
+        PartV::Op(_) => ps.push(PartV::Writes(t, seq![k])),
+    }
+}
+
+/// Add one logged operation to parts.
+pub open spec fn add_op(ps: Seq<PartV>, op: LogOpV) -> Seq<PartV> {
+    match as_write(op) {
+        Some((t, k)) => add_write(ps, t, k),
+        None => ps.push(PartV::Op(op)),
+    }
+}
+
+/// Add logged operations to parts, in order.
+pub open spec fn add_ops(ps: Seq<PartV>, ops: Seq<LogOpV>) -> Seq<PartV>
+    decreases ops.len(),
+{
+    if ops.len() == 0 {
+        ps
+    } else {
+        add_op(add_ops(ps, ops.drop_last()), ops.last())
+    }
+}
+
+/// The parts of logged operations: each maximal sequence of writes to one
+/// table is one writes part, and every other operation is its own part.
+pub open spec fn into_parts_spec(ops: Seq<LogOpV>) -> Seq<PartV> {
+    add_ops(Seq::empty(), ops)
+}
+
+proof fn lemma_as_write(t: u32, k: OpV)
+    ensures
+        as_write(write_op(t, k)) == Some((t, k)),
+{
+}
+
+proof fn lemma_write_op(op: LogOpV)
+    ensures
+        as_write(op) matches Some((t, k)) ==> write_op(t, k) == op,
+{
+}
+
+proof fn lemma_add_ops_cat(ps: Seq<PartV>, x: Seq<LogOpV>, y: Seq<LogOpV>)
+    ensures
+        add_ops(ps, x + y) == add_ops(add_ops(ps, x), y),
+    decreases y.len(),
+{
+    if y.len() == 0 {
+        assert(x + y =~= x);
+    } else {
+        lemma_add_ops_cat(ps, x, y.drop_last());
+        assert((x + y).drop_last() =~= x + y.drop_last());
+        assert((x + y).last() == y.last());
+    }
+}
+
+/// The writes of a nonempty part, added after a part that does not write
+/// the same table, make that part.
+proof fn lemma_add_writes(q: Seq<PartV>, t: u32, ks: Seq<OpV>)
+    requires
+        ks.len() > 0,
+        !(q.len() > 0 && same_writes(q.last(), PartV::Writes(t, ks))),
+    ensures
+        add_ops(q, pv_ops(PartV::Writes(t, ks))) == q.push(PartV::Writes(t, ks)),
+    decreases ks.len(),
+{
+    let m = pv_ops(PartV::Writes(t, ks));
+    let k = ks.last();
+    lemma_as_write(t, k);
+    assert(m.last() == write_op(t, k));
+    assert(add_ops(q, m) == add_op(add_ops(q, m.drop_last()), write_op(t, k)));
+    if ks.len() == 1 {
+        assert(m.drop_last() =~= Seq::<LogOpV>::empty());
+        assert(add_ops(q, Seq::<LogOpV>::empty()) == q);
+        assert(add_op(q, write_op(t, k)) == add_write(q, t, k));
+        assert(seq![k] =~= ks);
+        assert(add_write(q, t, k) == q.push(PartV::Writes(t, seq![k])));
+    } else {
+        let ks0 = ks.drop_last();
+        assert(m.drop_last() =~= pv_ops(PartV::Writes(t, ks0)));
+        lemma_add_writes(q, t, ks0);
+        let r = q.push(PartV::Writes(t, ks0));
+        assert(r.drop_last() =~= q);
+        assert(r.last() == PartV::Writes(t, ks0));
+        assert(add_op(r, write_op(t, k)) == add_write(r, t, k));
+        assert(ks0.push(k) =~= ks);
+        assert(add_write(r, t, k) == q.push(PartV::Writes(t, ks)));
+    }
+}
+
+proof fn lemma_into_parts_pvs(p: Seq<PartV>)
+    requires
+        pvs_wf(p),
+    ensures
+        into_parts_spec(pvs_ops(p)) == p,
+    decreases p.len(),
+{
+    if p.len() == 0 {
+        assert(p =~= Seq::<PartV>::empty());
+        assert(pvs_ops(p) == Seq::<LogOpV>::empty());
+        assert(add_ops(Seq::empty(), Seq::<LogOpV>::empty()) == Seq::<PartV>::empty());
+    } else {
+        let q = p.drop_last();
+        let l = p.last();
+        lemma_into_parts_pvs(q);
+        lemma_add_ops_cat(Seq::empty(), pvs_ops(q), pv_ops(l));
+        assert(pvs_ops(p) == pvs_ops(q) + pv_ops(l));
+        assert(q.push(l) =~= p);
+        match l {
+            PartV::Op(op) => {
+                let m = pv_ops(l);
+                assert(m.drop_last() =~= Seq::<LogOpV>::empty());
+                assert(add_ops(q, m) == add_op(add_ops(q, m.drop_last()), op));
+                assert(add_ops(q, Seq::<LogOpV>::empty()) == q);
+                assert(add_op(q, op) == q.push(l));
+            },
+            PartV::Writes(t, ks) => {
+                if q.len() > 0 {
+                    assert(q.last() == p[p.len() - 2]);
+                }
+                lemma_add_writes(q, t, ks);
+            },
+        }
+    }
+}
+
+proof fn lemma_add_op_ops(q: Seq<PartV>, op: LogOpV)
+    ensures
+        pvs_ops(add_op(q, op)) == pvs_ops(q).push(op),
+{
+    lemma_write_op(op);
+    match as_write(op) {
+        Some((t, k)) => {
+            let w = PartV::Writes(t, seq![k]);
+            assert(pv_ops(w) =~= seq![op]);
+            assert(q.push(w).drop_last() =~= q);
+            match q.last() {
+                PartV::Writes(s, ks) => {
+                    if q.len() > 0 && s == t {
+                        let q0 = q.drop_last();
+                        let e = PartV::Writes(t, ks.push(k));
+                        assert(q0.push(e).drop_last() =~= q0);
+                        assert(pv_ops(e) =~= pv_ops(q.last()).push(op));
+                        assert(pvs_ops(q0) + pv_ops(e) =~= (pvs_ops(q0) + pv_ops(q.last())).push(op));
+                    }
+                },
+                PartV::Op(_) => {},
+            }
+        },
+        None => {
+            assert(q.push(PartV::Op(op)).drop_last() =~= q);
+        },
+    }
+}
+
+proof fn lemma_add_ops_ops(q: Seq<PartV>, ops: Seq<LogOpV>)
+    ensures
+        pvs_ops(add_ops(q, ops)) == pvs_ops(q) + ops,
+    decreases ops.len(),
+{
+    if ops.len() == 0 {
+        assert(pvs_ops(q) + ops =~= pvs_ops(q));
+    } else {
+        lemma_add_ops_ops(q, ops.drop_last());
+        lemma_add_op_ops(add_ops(q, ops.drop_last()), ops.last());
+        assert((pvs_ops(q) + ops.drop_last()).push(ops.last()) =~= pvs_ops(q) + ops);
+    }
+}
+
+proof fn lemma_add_op_wf(q: Seq<PartV>, op: LogOpV)
+    requires
+        pvs_wf(q),
+    ensures
+        pvs_wf(add_op(q, op)),
+{
+    match as_write(op) {
+        Some((t, k)) => {
+            let w = PartV::Writes(t, seq![k]);
+            assert(q.push(w).drop_last() =~= q);
+            match q.last() {
+                PartV::Writes(s, ks) => {
+                    if q.len() > 0 && s == t {
+                        let q0 = q.drop_last();
+                        let r = q0.push(PartV::Writes(t, ks.push(k)));
+                        assert(r.drop_last() =~= q0);
+                        if q.len() > 1 {
+                            assert(r[r.len() - 2] == q[q.len() - 2]);
+                        }
+                    }
+                },
+                PartV::Op(_) => {},
+            }
+        },
+        None => {
+            assert(q.push(PartV::Op(op)).drop_last() =~= q);
+        },
+    }
+}
+
+proof fn lemma_add_ops_wf(q: Seq<PartV>, ops: Seq<LogOpV>)
+    requires
+        pvs_wf(q),
+    ensures
+        pvs_wf(add_ops(q, ops)),
+    decreases ops.len(),
+{
+    if ops.len() > 0 {
+        lemma_add_ops_wf(q, ops.drop_last());
+        lemma_add_op_wf(add_ops(q, ops.drop_last()), ops.last());
+    }
+}
+
+proof fn lemma_pvs_wf_take(ps: Seq<PartV>, n: int)
+    requires
+        pvs_wf(ps),
+        0 <= n <= ps.len(),
+    ensures
+        pvs_wf(ps.take(n)),
+    decreases ps.len(),
+{
+    if n == ps.len() {
+        assert(ps.take(n) =~= ps);
+    } else {
+        assert(ps.drop_last().take(n) =~= ps.take(n));
+        lemma_pvs_wf_take(ps.drop_last(), n);
+    }
+}
+
+/// The operations of parts are the operations of their views.
+pub proof fn lemma_parts_ops_view(ps: Seq<RecordPart>)
+    ensures
+        parts_ops(ps) == pvs_ops(parts_view(ps)),
+    decreases ps.len(),
+{
+    if ps.len() > 0 {
+        lemma_parts_ops_view(ps.drop_last());
+        assert(parts_view(ps).drop_last() =~= parts_view(ps.drop_last()));
+        assert(part_ops(ps.last()) =~= pv_ops(ps.last()@));
+    }
+}
+
+/// Well-formed parts are the grouping of their operations: `into_parts` of
+/// a decoded record gives back the parts that the commit lane applied.
+pub proof fn lemma_into_parts_inv(p: Seq<RecordPart>)
+    requires
+        parts_wf(p),
+    ensures
+        into_parts_spec(parts_ops(p)) == parts_view(p),
+{
+    lemma_parts_ops_view(p);
+    lemma_into_parts_pvs(parts_view(p));
+}
+
+/// Well-formed parts with the same operations are the same parts.
+pub proof fn lemma_parts_unique(p: Seq<RecordPart>, q: Seq<RecordPart>)
+    requires
+        parts_wf(p),
+        parts_wf(q),
+        parts_ops(p) == parts_ops(q),
+    ensures
+        parts_view(p) == parts_view(q),
+{
+    lemma_into_parts_inv(p);
+    lemma_into_parts_inv(q);
+}
+
+/// Whether `parts` are well-formed: O(number of parts).
+pub fn parts_valid(parts: &[RecordPart]) -> (b: bool)
+    ensures
+        b == parts_wf(parts@),
+{
+    let ghost v = parts_view(parts@);
+    let mut i: usize = 0;
+    assert(v.take(0) =~= Seq::<PartV>::empty());
+    while i < parts.len()
+        invariant
+            i <= parts@.len(),
+            v == parts_view(parts@),
+            pvs_wf(v.take(i as int)),
+        decreases parts@.len() - i,
+    {
+        let ghost w = v.take(i + 1);
+        assert(w.drop_last() =~= v.take(i as int));
+        assert(w.last() == parts@[i as int]@);
+        let ok = match &parts[i] {
+            RecordPart::Op(op) => match op {
+                LogOp::Put { .. } => false,
+                LogOp::Del { .. } => false,
+                _ => true,
+            },
+            RecordPart::Writes { table, ops } => {
+                if ops.is_empty() {
+                    false
+                } else if i == 0 {
+                    true
+                } else {
+                    assert(w[w.len() - 2] == parts@[i - 1]@);
+                    match &parts[i - 1] {
+                        RecordPart::Writes { table: s, .. } => *s != *table,
+                        RecordPart::Op(_) => true,
+                    }
+                }
+            },
+        };
+        if !ok {
+            proof {
+                if pvs_wf(v) {
+                    lemma_pvs_wf_take(v, i + 1);
+                }
+            }
+            return false;
+        }
+        i += 1;
+    }
+    assert(v.take(i as int) =~= v);
+    true
+}
+
+/// The write that `op` is, or `op` if it is not a write.
+fn split_write(op: LogOp) -> (r: Result<(u32, KeyOp), LogOp>)
+    ensures
+        match r {
+            Ok((t, k)) => as_write(op@) == Some((t, k@)),
+            Err(o) => o@ == op@ && as_write(op@) is None,
+        },
+{
+    match op {
+        LogOp::Put { table, key, row } => Ok((table, KeyOp { key, row: Some(row) })),
+        LogOp::Del { table, key } => Ok((table, KeyOp { key, row: None })),
+        op => Err(op),
+    }
+}
+
+/// The parts built so far, with the writes part being collected last.
+spec fn pending(ps: Seq<RecordPart>, t: u32, cur: Seq<KeyOp>) -> Seq<PartV> {
+    if cur.len() == 0 {
+        parts_view(ps)
+    } else {
+        parts_view(ps).push(PartV::Writes(t, kops_view(cur)))
+    }
+}
+
+/// Group logged operations into parts, moving the rows: each maximal
+/// sequence of writes to one table is one writes part. The parts are
+/// well-formed and have exactly the operations given, in order.
+pub fn into_parts(ops: Vec<LogOp>) -> (r: Vec<RecordPart>)
+    ensures
+        parts_view(r@) == into_parts_spec(ops.deep_view()),
+        parts_ops(r@) == ops.deep_view(),
+        parts_wf(r@),
+{
+    let ghost dv = ops.deep_view();
+    let mut ops = ops;
+    let n = ops.len();
+    let mut parts: Vec<RecordPart> = Vec::new();
+    let mut cur: Vec<KeyOp> = Vec::new();
+    let mut cur_t: u32 = 0;
+    let mut i: usize = 0;
+    assert(dv.take(0) =~= Seq::<LogOpV>::empty());
+    assert(parts_view(parts@) =~= Seq::<PartV>::empty());
+    while i < n
+        invariant
+            n == ops@.len(),
+            n == dv.len(),
+            i <= n,
+            forall|j: int| i <= j < n ==> (#[trigger] ops@[j])@ == dv[j],
+            pending(parts@, cur_t, cur@) == into_parts_spec(dv.take(i as int)),
+            cur@.len() == 0 ==> (parts@.len() == 0 || parts@.last() is Op),
+        decreases n - i,
+    {
+        let ghost p0 = parts@;
+        let ghost q = pending(parts@, cur_t, cur@);
+        proof {
+            let s = dv.take(i + 1);
+            assert(s.drop_last() =~= dv.take(i as int));
+            assert(s.last() == dv[i as int]);
+        }
+        let mut op = LogOp::DropTable { table: 0 };
+        std::mem::swap(&mut ops[i], &mut op);
+        assert(op@ == dv[i as int]);
+        match split_write(op) {
+            Ok((table, k)) => {
+                let ghost kv = k@;
+                if !cur.is_empty() && cur_t != table {
+                    let ghost c = PartV::Writes(cur_t, kops_view(cur@));
+                    parts.push(RecordPart::Writes { table: cur_t, ops: cur });
+                    cur = Vec::new();
+                    assert(parts_view(parts@) =~= parts_view(p0).push(c));
+                    assert(q.last() == c);
+                }
+                let ghost c0 = cur@;
+                cur_t = table;
+                cur.push(k);
+                proof {
+                    assert(kops_view(cur@) =~= kops_view(c0).push(kv));
+                    if c0.len() == 0 {
+                        assert(kops_view(cur@) =~= seq![kv]);
+                        if parts@.len() > 0 {
+                            assert(parts_view(parts@).last() == parts@.last()@);
+                        }
+                    } else {
+                        assert(q.drop_last() =~= parts_view(parts@));
+                    }
+                }
+            },
+            Err(o) => {
+                if !cur.is_empty() {
+                    let ghost c = PartV::Writes(cur_t, kops_view(cur@));
+                    parts.push(RecordPart::Writes { table: cur_t, ops: cur });
+                    cur = Vec::new();
+                    assert(parts_view(parts@) =~= parts_view(p0).push(c));
+                }
+                let ghost p1 = parts@;
+                parts.push(RecordPart::Op(o));
+                assert(parts_view(parts@) =~= parts_view(p1).push(PartV::Op(o@)));
+            },
+        }
+        i += 1;
+    }
+    if !cur.is_empty() {
+        let ghost p0 = parts@;
+        let ghost c = PartV::Writes(cur_t, kops_view(cur@));
+        parts.push(RecordPart::Writes { table: cur_t, ops: cur });
+        assert(parts_view(parts@) =~= parts_view(p0).push(c));
+    }
+    proof {
+        assert(dv.take(n as int) =~= dv);
+        lemma_add_ops_ops(Seq::empty(), dv);
+        assert(pvs_ops(Seq::<PartV>::empty()) + dv =~= dv);
+        lemma_add_ops_wf(Seq::empty(), dv);
+        lemma_parts_ops_view(parts@);
+    }
+    parts
+}
+
 // ---------------------------------------------------------------- decoder
 //
 // Every parser `parse_x(b, p)` reads one `x` starting at offset `p` and

@@ -4,10 +4,11 @@
 //! against the commit history. The committed transactions' writes become
 //! one epoch record (DML merged per table by the verified `coalesce`, DDL a
 //! barrier) and the next head state. The record is kept in parts, which the
-//! verified `encode_parts` encodes and `apply_parts` applies without
-//! copying the rows. Nothing here does I/O or blocks: the commit lane
-//! (`commit.rs`) submits the record to the engine machine and sends the
-//! replies.
+//! verified `parts_valid` checks (replay's `into_parts` gives back exactly
+//! these parts), the verified `encode_parts` encodes and `apply_parts`
+//! applies without copying the rows. Nothing here does I/O or blocks: the
+//! commit lane (`commit.rs`) submits the record to the engine machine and
+//! sends the replies.
 //!
 //! The builder is the only writer of the history and of the head state, so
 //! commit order is a pure function of the order in which requests arrive.
@@ -16,7 +17,7 @@ use crate::error::Error;
 use crate::state::{apply_parts, DbState};
 use clank_spec::KeyOp;
 use clank_txn::{coalesce, validate_batch, History};
-use clank_wal::{encode_parts, LogOp, RecordPart};
+use clank_wal::{encode_parts, parts_valid, LogOp, RecordPart};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
@@ -36,8 +37,9 @@ pub struct Built {
     pub epoch: Option<Epoch>,
     /// Replies owed `Error::Conflict`.
     pub conflicts: Vec<Ack>,
-    /// Applying the epoch failed: a page write failed (`Error::Io`), or the
-    /// batch does not apply (a bug if validation is sound). These replies
+    /// Applying the epoch failed: a page write failed (`Error::Io`), the
+    /// batch does not apply (a bug if validation is sound), or its record's
+    /// parts are not well-formed (a bug; nothing is logged). These replies
     /// are owed the error, and the database must stop.
     pub failed: Option<(Error, Vec<Ack>)>,
     /// The record's parts. The commit lane frees them after it submits the
@@ -120,6 +122,12 @@ impl EpochBuilder {
             return Built { epoch: None, conflicts, failed: None, spent: Vec::new() };
         }
 
+        // Verified check (`parts_wf`): replay's `into_parts` of the logged
+        // record gives back exactly these parts (`lemma_into_parts_inv`).
+        if !parts_valid(&parts) {
+            let e = Error::Corrupt("ill-formed epoch record parts".to_owned());
+            return Built { epoch: None, conflicts, failed: Some((e, acks)), spent: Vec::new() };
+        }
         let epoch = self.head.epoch.saturating_add(1);
         let n = parts.iter().fold(0usize, |n, p| {
             n.saturating_add(match p {
@@ -177,8 +185,9 @@ impl EpochBuilder {
     }
 }
 
-/// One writes part per table, in table order. (`apply_parts` relies on
-/// two writes parts of one table never being next to each other.)
+/// One nonempty writes part per table, in table order. The builder flushes
+/// only before a DDL part and at the end, so the parts are well-formed
+/// (`parts_valid`).
 fn flush(acc: &mut BTreeMap<u32, Vec<KeyOp>>, parts: &mut Vec<RecordPart>) {
     for (table, ops) in std::mem::take(acc) {
         if !ops.is_empty() {

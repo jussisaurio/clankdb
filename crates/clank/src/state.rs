@@ -4,18 +4,19 @@
 //! version per table. The committer, log replay and checkpoint load all
 //! advance state through exactly one function, [`apply_parts`], so the
 //! in-memory state is by construction the replay of the log. The committer
-//! applies the parts whose record it logs (the verified `encode_parts`);
-//! replay groups a decoded record into parts with [`into_parts`]. The two
-//! give the same batches, because the committer never puts two writes
-//! parts of one table next to each other. Every batch handed to the
-//! verified `Storage::apply` is first certified by the verified
-//! `ops_valid` check, which establishes its precondition.
+//! applies the parts whose record it logs (the verified `encode_parts`),
+//! after the verified `parts_valid` check; replay groups a decoded record
+//! into parts with the verified `into_parts`. Well-formed parts are the
+//! grouping of their operations (`lemma_into_parts_inv`), so replay applies
+//! the same parts. Every batch handed to the verified `Storage::apply` is
+//! first certified by the verified `ops_valid` check, which establishes its
+//! precondition.
 use crate::catalog::Catalog;
 use crate::error::{Error, Result};
 use crate::pages::PageCache;
 use clank_spec::{ops_valid, KeyOp, TableDef};
 use clank_store::Storage;
-use clank_wal::{LogOp, RecordPart};
+use clank_wal::{into_parts, LogOp, RecordPart};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -112,29 +113,8 @@ pub fn apply_parts(state: &mut DbState, parts: &[RecordPart]) -> Result<()> {
     Ok(())
 }
 
-/// Group logged operations into parts: each maximal sequence of writes to
-/// one table is one `Writes` part. The parts encode as the same record.
-pub fn into_parts(ops: Vec<LogOp>) -> Vec<RecordPart> {
-    let mut parts: Vec<RecordPart> = Vec::new();
-    for op in ops {
-        let (table, op) = match op {
-            LogOp::Put { table, key, row } => (table, KeyOp { key, row: Some(row) }),
-            LogOp::Del { table, key } => (table, KeyOp { key, row: None }),
-            op => {
-                parts.push(RecordPart::Op(op));
-                continue;
-            },
-        };
-        match parts.last_mut() {
-            Some(RecordPart::Writes { table: t, ops }) if *t == table => ops.push(op),
-            _ => parts.push(RecordPart::Writes { table, ops: vec![op] }),
-        }
-    }
-    parts
-}
-
-/// Apply a sequence of logged operations, in order: the parts that
-/// `into_parts` groups them into.
+/// Apply a sequence of logged operations, in order: the parts that the
+/// verified `into_parts` groups them into.
 pub fn apply_log_ops(state: &mut DbState, ops: Vec<LogOp>) -> Result<()> {
     apply_parts(state, &into_parts(ops))
 }

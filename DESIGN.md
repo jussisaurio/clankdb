@@ -21,9 +21,10 @@ stated argument) that they preserve results.
    establishes it at run time (`ops_valid` before `Storage::apply`).
 3. **One apply function.** Commit, log replay and checkpoint load all advance
    state through `apply_parts`. The commit lane applies the parts of the
-   record it logs; replay groups a decoded record into the same parts
-   (`apply_log_ops`). The in-memory state is by construction the replay of
-   the log.
+   record it logs. Replay groups a decoded record into parts with the
+   verified `into_parts`, which gives back the same parts
+   (`lemma_into_parts_inv`). The in-memory state is by construction the
+   replay of the log.
 4. **Determinism.** Commit order is a pure function of arrival order
    (epoch-batched OCC). Parallel scans, filters, projections and join probes
    concatenate morsel results in input order, and each is proven equal to
@@ -403,10 +404,16 @@ payload submitted. `apply_parts` applies each batch through
 `Storage::apply` without copying its rows. For a record of at least
 `PAR_OPS` (4096) operations the encoding runs on a rayon task while the
 batches apply; both only read the parts. The commit lane frees the parts
-after it submits the record, while the log lane writes it. Replay groups
-the decoded operations into parts (`into_parts`), which gives the same
-batches, because the commit lane never puts two writes parts of one table
-next to each other.
+after it submits the record, while the log lane writes it. Before the
+commit lane encodes the parts, the verified check `parts_valid` makes sure
+that they are well-formed (`parts_wf`): an operation part holds DDL, a
+writes part is not empty, and no two writes parts of one table are
+adjacent. If the check fails, the batch fails and nothing is logged. Replay
+groups the decoded operations with the verified `into_parts`, which makes
+well-formed parts with exactly those operations. Well-formed parts are the
+grouping of their operations (`lemma_into_parts_inv`:
+`into_parts_spec(parts_ops(p)) == p`), so replay applies the same parts
+that the commit lane applied.
 
 Writing these proofs found a crash bug in the old driver: a process crash
 during init or rotation, then a power loss after the restart, could leave a
@@ -625,10 +632,10 @@ evaluating it as a residual on all pairs.
 | `clank-spec`  |  35 | value model, `apply_ops`, catalog and key lemmas, fallible growth (`try_push`, `try_filled`) |
 | `clank-store` | 207 | `Storage` interface; PAX leaf and COW B+tree over a page store refine `entries`/`apply_ops`/`entries_in_range`; leaf codec (`decode` accepts exactly the encodings); buffer pool (capacity, no pinned or dirty eviction, refines a map from page to bytes) |
 | `clank-txn`   |  94 | `validate_batch`, `coalesce`, `OpRuns` (`into_ops` = right-biased union of the batches pushed), `theorem_serializable` |
-| `clank-wal`   | 131 | codec round-trip, `encode_parts` = `enc_record` of the parts' operations, block framing, `recover` under `crash_ok`, superblock codec |
+| `clank-wal`   | 152 | codec round-trip, `encode_parts` = `enc_record` of the parts' operations, `into_parts` makes well-formed parts with the given operations and well-formed parts are the grouping of their operations (`lemma_into_parts_inv`), block framing, `recover` under `crash_ok`, superblock codec |
 | `clank-durable` | 250 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model; committer (P7, `lemma_seals`); engine machine (P8, `Engine::lemma_safe`, `cut_ok`; log GC through checkpoint plus recovery, `Engine::lemma_gc`); writer/checkpointer IO disjointness (`lemma_ckpt_keeps_writer`, `lemma_writer_keeps_ckpt`); the lift to one disk over every interleaving of their IO (P6, `Engine::lemma_lift`); recovery leaves no newer log generation or checkpoint (`Recovery::finish`); crash images of the log generations meet wal's `crash_ok` with every acknowledged payload durable (`Engine::lemma_crash`); crash images of the manifest name the start or a requested superblock, whose checkpoint survives with exactly its image (`Engine::lemma_crash_ck`); the frames carry the submitted payloads in epoch order (`Engine::lemma_safe`, `frs`, `co_frs`) |
 | `clank-exec`  | 387 | `eval`, `select`, `pred_exec`, `split_key_range`, `lemma_split_restrict`, aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), morsel-parallel SELECT: `select_morsels` = `select_spec`, `project_morsels` = `sel_rows`, `filter_morsels` = `filter_spec`, `join_morsels` = `join_spec`, errors included (`lemma_chunks`, `concat_rows`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound`, the comparators `val_order`/`row_order`/`sort_order` match `val_lt`/`row_lt`/`sort_lt`, each a strict total order |
-| **total**     | **1104** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
+| **total**     | **1125** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
 
 Run `cargo verus verify` in a crate directory (Verus at
 `~/.local/verus/verus-arm64-macos`, vstd pinned in the workspace manifest).
@@ -811,10 +818,8 @@ not durable may vanish, and a removed file may come back).
   between the call that hands it out and the report of its result, one at
   a time per lane, and its result is reported truthfully (a complete
   listing; a read returns the page-cache contents);
-* `checkpoint_image`, `apply_parts` and `into_parts` (`apply_log_ops`):
-  that the commit lane's parts and replay's `into_parts` of the decoded
-  record give the same batches (no two writes parts of one table are
-  adjacent);
+* `checkpoint_image` and `apply_parts` (the glue that applies a part's
+  batches);
 * the end-to-end theorem over the disk model (P6). Proven: the lift from
   the machines' ghost disks to the one real disk over every interleaving
   of the two lanes' IO (`Engine::lemma_lift`), from the disk recovery
