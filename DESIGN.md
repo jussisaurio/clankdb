@@ -708,35 +708,40 @@ on an Apple M4 Pro (14 cores). Both databases fully durable: ClankDB uses
 F_FULLFSYNC per group commit; SQLite runs WAL with `synchronous=FULL`,
 `fullfsync=ON`. Both hold all data in memory: SQLite gets a 1 GB page
 cache, and ClankDB's buffer pool holds all leaves. Memory use is not
-measured. Two runs; the ratio column gives both (more than 1 means ClankDB
-is better), the other columns the first run.
+measured. Four runs; each column is the median over the runs, and the
+ratio column is the median of the per-run ratios with their range (more
+than 1 means ClankDB is better).
 
-| workload (1M rows)                 | ClankDB        | SQLite        | ratio         |
-|------------------------------------|----------------|---------------|---------------|
-| bulk load (one transaction)        | 1.75M rows/s   | 3.53M rows/s  | 0.50×, 0.54×  |
-| bulk load + checkpoint             | 1.31M rows/s   | 3.53M rows/s  | 0.37×, 0.41×  |
-| point lookup, 1 thread             | 1.25M q/s      | 988K q/s      | 1.27×, 1.81×  |
-| point lookup, 8 threads            | 8.00M q/s      | 774K q/s      | 10.34×, 8.58× |
-| range sum (100 rows)               | 471K q/s       | 340K q/s      | 1.38×, 1.33×  |
-| scan + filter + aggregate          | 378M rows/s    | 37.7M rows/s  | 10.03×, 8.14× |
-| GROUP BY (1000 groups)             | 24.4M rows/s   | 3.07M rows/s  | 7.94×, 8.12×  |
-| durable 1-row commits, 1 thread    | 210 commits/s  | 237 commits/s | 0.89×, 0.98×  |
-| durable 1-row commits, 8 threads   | 977 commits/s  | 232 commits/s | 4.20×, 4.09×  |
-| close, reopen, first query         | 259 ms         | 14.7 ms       | 0.06×, 0.09×  |
+| workload (1M rows)                 | ClankDB        | SQLite        | ratio              |
+|------------------------------------|----------------|---------------|--------------------|
+| bulk load (one transaction)        | 4.59M rows/s   | 3.69M rows/s  | 1.25× (1.23–1.40)  |
+| bulk load + checkpoint             | 2.73M rows/s   | 3.69M rows/s  | 0.75× (0.72–0.84)  |
+| point lookup, 1 thread             | 1.23M q/s      | 1.03M q/s     | 1.24× (0.82–1.27)  |
+| point lookup, 8 threads            | 7.45M q/s      | 828K q/s      | 8.90× (8.27–10.78) |
+| range sum (100 rows)               | 471K q/s       | 362K q/s      | 1.30× (1.27–1.36)  |
+| scan + filter + aggregate          | 370M rows/s    | 38.3M rows/s  | 9.68× (9.16–10.40) |
+| GROUP BY (1000 groups)             | 24.1M rows/s   | 2.92M rows/s  | 8.32× (7.56–9.35)  |
+| durable 1-row commits, 1 thread    | 239 commits/s  | 244 commits/s | 0.97× (0.88–1.02)  |
+| durable 1-row commits, 8 threads   | 965 commits/s  | 233 commits/s | 4.18× (4.12–4.21)  |
+| close, reopen, first query         | 228 ms         | 18.6 ms       | 0.08× (0.07–0.10)  |
 
 What the numbers say:
 * A single durable commit costs one fsync on both sides. ClankDB wins
   with concurrent writers only because group commit shares one fsync.
 * SQLite's checkpoint runs inside its commit (WAL auto-checkpoint), so
   its two load rows are the same. ClankDB's checkpoint writes a full image
-  of the database: about 0.2 s, a third of the load time.
-* Reopen is 11 to 17 times slower: ClankDB reads the whole checkpoint
-  into memory before the first query. Shadow-paging checkpoints (BACKLOG.md) open
-  without loading the data.
+  of the database: about 0.15 s, two thirds of the load time, whatever
+  changed. In a profile, about 70% of it builds the 68 MB image on one
+  thread (each row is copied out of its leaf, encoded and freed); the
+  rest writes and syncs the files.
+* Reopen is 10 to 14 times slower: ClankDB decodes the whole checkpoint
+  and rebuilds the tree before the first query. In a profile, decoding
+  rows and freeing them is about 60% of open, and its fsyncs about 20%.
+  Shadow-paging checkpoints (BACKLOG.md) open without loading the data.
 * Read-only analytics (scan, GROUP BY, parallel lookups) is where the
   morsel-parallel engine is far ahead. A repeated query reuses its cached
-  plan (see Plans), so a point lookup on one thread is ahead too. SQLite's
-  single-thread lookup rate varied by a third between the two runs.
+  plan (see Plans), so a point lookup on one thread is ahead too, except
+  in one of the four runs (862K q/s, 0.82×).
 
 ## Trust ledger
 
