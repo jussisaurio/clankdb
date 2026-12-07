@@ -636,14 +636,28 @@ pub open spec fn agg_ev(ag: Agg, rows: Seq<Row>) -> Ev {
     }
 }
 
+/// The errors of the argument of `ag` on `row`: those of its evaluation,
+/// and for SUM a value that is neither NULL nor an integer. COUNT(*) reads
+/// no argument.
+pub open spec fn agg_errs(ag: Agg, row: Row) -> ISet<Fault> {
+    if ag.f is CountStar {
+        ISet::empty()
+    } else {
+        match ev(ag.arg, row) {
+            Ev::Fail(s) => s,
+            Ev::Val(v) => if ag.f is Sum && !(v is Null) && !(v is Int) {
+                ISet::empty().insert(Fault::TypeMismatch)
+            } else {
+                ISet::empty()
+            },
+        }
+    }
+}
+
 /// The errors of the arguments of `aggs` on `row`.
 pub open spec fn arg_errs(aggs: Seq<Agg>, row: Row) -> ISet<Fault> {
     ISet::new(
-        |x: Fault|
-            exists|j: int|
-                0 <= j < aggs.len() && !(aggs[j].f is CountStar) && errs_of(
-                    ev(#[trigger] aggs[j].arg, row),
-                ).contains(x),
+        |x: Fault| exists|j: int| 0 <= j < aggs.len() && #[trigger] agg_errs(aggs[j], row).contains(x),
     )
 }
 

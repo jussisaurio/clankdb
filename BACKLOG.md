@@ -59,7 +59,6 @@ what to do about it.
 
 ### query
 
-- [Aggregation under the logical plan](backlog/plan-aggregate.md)
 - [Byte compare as fast as memcmp](backlog/byte-compare.md)
 - [ClickBench SQL](backlog/clickbench-sql.md)
 - [DECIMAL, DATE, TIMESTAMP and BLOB](backlog/column-types.md)

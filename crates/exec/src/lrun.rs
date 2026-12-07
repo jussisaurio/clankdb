@@ -385,7 +385,7 @@ fn filter_rows(e: &Expr, xs: Vec<Vec<Value>>, mark: bool) -> (r: Result<Vec<Vec<
 }
 
 /// What `eval_list` gives is what the spec's projection gives.
-proof fn lemma_eval_list_refines(es: Seq<Expr>, row: Seq<Val>)
+pub(crate) proof fn lemma_eval_list_refines(es: Seq<Expr>, row: Seq<Val>)
     ensures
         match eval_list(es, row) {
             Ok(vs) => sp::proj_ok(lowers(es))(row) && vs == sp::proj_row(lowers(es))(row),
@@ -667,6 +667,17 @@ pub fn run_plan(p: &LPlan, ts: &Vec<Vec<Vec<Value>>>, g: Global, Ghost(w): Ghost
                 lemma_distinct_dedup(wx.good);
                 lemma_distinct_congr(wx, m);
                 lemma_rel_ok_same(rows_view(r), sp::distinct(wx), sp::distinct(m));
+            }
+            r
+        },
+        LPlan::Aggregate(keys, aggs, q) => {
+            let xs = run_plan(q, ts, g, Ghost(w))?;
+            let ghost (wx, m) = (whole(xs.deep_view()), sp::meaning(q@, db));
+            let ghost (lk, la) = (lowers(keys@), crate::lplan::aggs_view(aggs@));
+            let r = crate::lagg::agg_rows(keys, aggs, &xs);
+            proof {
+                clank_spec::congr::lemma_aggregate_congr(lk, la, wx, m);
+                lemma_rel_ok_same(rows_view(r), sp::aggregate(lk, la, wx), sp::aggregate(lk, la, m));
             }
             r
         },

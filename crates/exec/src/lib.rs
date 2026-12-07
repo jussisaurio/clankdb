@@ -67,6 +67,7 @@ pub mod expr;
 pub mod group;
 pub mod join;
 pub mod keyrange;
+pub mod lagg;
 pub mod lhash;
 pub mod lplan;
 pub mod lrun;

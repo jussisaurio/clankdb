@@ -35,13 +35,15 @@ equal to the mark over the cross product: equal keys of one type hash,
 and a pair whose key fails or whose keys differ in type is checked one
 by one). `run_query` sorts by the ORDER BY keys with `sort_rows`
 (`crates/exec/src/lsort.rs`), a verified merge sort, so the theorem no
-longer takes sorted rows as a hypothesis. No glue calls the plan yet,
-and `execute` does not go through one.
+longer takes sorted rows as a hypothesis. `LPlan` has an aggregate
+node, which `run_plan` runs with the glue's morsel-parallel fold
+(`group_agg_rows`, through `agg_rows` in `crates/exec/src/lagg.rs`);
+`lemma_group_agg` proves that the fold refines the spec's `aggregate`,
+with SUM over a value that is not an integer an error of its row. No
+glue calls the plan yet, and `execute` does not go through one.
 
-Open, each in its own item: aggregation under `LPlan`
-(`backlog/plan-aggregate.md`), and the glue running the plan at the
-speed of the fixed pipeline (`backlog/plan-in-glue.md`), which finishes
-this item.
+Open, in its own item: the glue running the plan at the speed of the
+fixed pipeline (`backlog/plan-in-glue.md`), which finishes this item.
 
 Builds: DESIGN.md, The storage and query cores, Q1 (values and errors) and Q2 (plans and rewrites).
 Area: query

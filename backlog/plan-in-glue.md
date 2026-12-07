@@ -30,7 +30,6 @@ To run the plan without a loss of speed:
   through `run_query`.
 
 Area: query
-After: plan-aggregate
 Done when: every SELECT runs through `run_query`; the planner chooses the
 join order and build side and pushes any conjunct down; the lines of
 `theorem_planner_join_refines` and `lemma_sty_prefix` in

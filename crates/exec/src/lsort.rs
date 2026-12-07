@@ -82,7 +82,7 @@ proof fn lemma_bytes_cmp_lt(a: Seq<u8>, b: Seq<u8>)
 }
 
 /// The value order of `order` is the spec's ascending order.
-proof fn lemma_val_lt_asc(a: Val, b: Val)
+pub(crate) proof fn lemma_val_lt_asc(a: Val, b: Val)
     ensures
         val_lt(a, b) == clank_spec::keyenc::val_asc_lt(a, b),
 {

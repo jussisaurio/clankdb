@@ -710,7 +710,7 @@ proof fn lemma_grp_step_merge_all(cs: Seq<AggCall>, a: Seq<CallAbs>, b: Seq<Call
 // Lemmas: tables
 // ===================================================================
 
-proof fn lemma_tbl_init_wf(q: GroupQ)
+pub(crate) proof fn lemma_tbl_init_wf(q: GroupQ)
     ensures
         tbl_wf(q, tbl_init(q), 0),
 {
@@ -776,7 +776,7 @@ proof fn lemma_tbl_row_wf(q: GroupQ, t: TblAbs, row: Seq<Val>, m: int)
     }
 }
 
-proof fn lemma_tbl_rows_wf(q: GroupQ, t: TblAbs, rows: Seq<Seq<Val>>, m: int)
+pub(crate) proof fn lemma_tbl_rows_wf(q: GroupQ, t: TblAbs, rows: Seq<Seq<Val>>, m: int)
     requires
         tbl_wf(q, t, m),
         0 <= m,

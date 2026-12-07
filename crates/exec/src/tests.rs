@@ -1293,3 +1293,95 @@ fn run_query_orders_rows() {
     // A key beyond the rows is corrupt.
     assert!(run_query(&pl, &ts, Global, &[key(3, false, false)], 0, None, 3).is_err());
 }
+
+/// An aggregate node gives what the glue's fold (`group_agg_rows`) and the
+/// reference give over the same rows, error included: COUNT(*) (whose
+/// argument is not read, and which is never DISTINCT), DISTINCT, NULLs, no
+/// rows, SUM over text and a failing key.
+#[test]
+fn aggregate_node_matches_fold() {
+    use crate::lplan::{LAgg, LPlan, Planned};
+    use crate::lrun::run_query;
+    use clank_spec::plan::{Fault, QueryError};
+    use AggFn::*;
+    use BinOp::*;
+    let same_err = |e: &EvalError, q: &QueryError| match (e, q) {
+        (EvalError::Overflow, QueryError::Fault(Fault::Overflow))
+        | (EvalError::DivByZero, QueryError::Fault(Fault::DivByZero))
+        | (EvalError::TypeMismatch, QueryError::Fault(Fault::TypeMismatch))
+        | (EvalError::BadColumn, QueryError::Fault(Fault::BadColumn))
+        | (EvalError::OutOfMemory, QueryError::OutOfMemory) => true,
+        _ => false,
+    };
+    // Rows `[a, b, t]`: a = i % 4 (NULL when 7 divides i), b = i % 5 (NULL
+    // when 3 divides i), t = "r<i % 6>".
+    let rows: Vec<Vec<Value>> = (0..40i64)
+        .map(|i| {
+            let a = if i % 7 == 0 { Value::Null } else { Value::Int(i % 4) };
+            let b = if i % 3 == 0 { Value::Null } else { Value::Int(i % 5) };
+            vec![a, b, tv(&format!("r{}", i % 6))]
+        })
+        .collect();
+    let agg = |f: AggFn, arg: Expr, distinct: bool| LAgg { f, arg, distinct };
+    let all = || {
+        vec![
+            agg(CountStar, bin(Div, int(1), int(0)), true),
+            agg(Count, col(1), false),
+            agg(Count, col(1), true),
+            agg(Sum, col(1), false),
+            agg(Sum, col(1), true),
+            agg(Min, col(2), false),
+            agg(Max, col(1), false),
+            agg(Max, col(2), true),
+            agg(Min, col(0), true),
+        ]
+    };
+    // (keys, aggregates, rows, expected error)
+    type Case = (Vec<Expr>, Vec<LAgg>, Vec<Vec<Value>>, Option<EvalError>);
+    let cases: Vec<Case> = vec![
+        (vec![], all(), rows.clone(), None),
+        (vec![col(0)], all(), rows.clone(), None),
+        (vec![col(0), bin(Rem, col(1), int(2))], all(), rows.clone(), None),
+        (vec![], all(), vec![], None),
+        (vec![col(0)], all(), vec![], None),
+        // SUM over text.
+        (vec![col(0)], vec![agg(Sum, col(2), false)], rows.clone(), Some(EvalError::TypeMismatch)),
+        (vec![], vec![agg(Sum, col(2), true)], rows.clone(), Some(EvalError::TypeMismatch)),
+        // A key that divides by b = 0 (first at row 5) and SUM over text
+        // (row 0): the fold reports the first in row order.
+        (vec![bin(Div, int(10), col(1))], vec![agg(Count, col(1), false)], rows.clone(), Some(EvalError::DivByZero)),
+        (vec![bin(Div, int(10), col(1))], vec![agg(Sum, col(2), false)], rows.clone(), Some(EvalError::TypeMismatch)),
+    ];
+    for (keys, aggs, rows, err) in cases {
+        let nk = keys.len();
+        let mut args = keys.clone();
+        let mut calls = Vec::new();
+        for (j, a) in aggs.iter().enumerate() {
+            let star = a.f == CountStar;
+            args.push(if star { null() } else { a.arg.clone() });
+            calls.push(AggCall { f: a.f, arg: Some(nk + j), distinct: !star && a.distinct });
+        }
+        let q = GroupAgg { pred: None, args, nkeys: nk, calls };
+        let want = group_agg_rows(&rows, &q, 7);
+        assert_eq!(want.as_ref().err(), err.as_ref(), "{keys:?}");
+        assert_eq!(want, group_ref(&rows, &q), "reference {keys:?}");
+        let width = nk + aggs.len();
+        let pl = Planned::new(LPlan::Aggregate(keys.clone(), aggs, Box::new(LPlan::Scan(0))), vec![3]);
+        match (run_query(&pl, &vec![rows.clone()], Global, &[], 0, None, width), &want) {
+            (Ok(got), Ok(want)) => assert_eq!(&got, want, "{keys:?}"),
+            (Err(got), Err(want)) => assert!(same_err(want, &got), "{keys:?}: {want:?}"),
+            (got, _) => panic!("{keys:?}: the node gives {:?}", got.is_ok()),
+        }
+    }
+    // No rows and no key: one group, COUNT(*) 0 and SUM NULL.
+    let pl = Planned::new(
+        LPlan::Aggregate(
+            vec![],
+            vec![agg(CountStar, null(), false), agg(Sum, col(1), false)],
+            Box::new(LPlan::Scan(0)),
+        ),
+        vec![3],
+    );
+    let Ok(got) = run_query(&pl, &vec![vec![]], Global, &[], 0, None, 2) else { panic!("the query fails") };
+    assert_eq!(got, vec![vec![Value::Int(0), Value::Null]]);
+}

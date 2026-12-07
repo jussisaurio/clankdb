@@ -5,7 +5,10 @@
 //! path to the node to take it at, and a step that does not apply there
 //! leaves the plan as it is. So the optimizer is untrusted; binding SQL to
 //! the original plan is glue.
+use crate::agg::AggFn;
 use crate::expr::*;
+#[cfg(verus_keep_ghost)]
+use clank_spec::congr::*;
 use clank_spec::plan as sp;
 #[cfg(verus_keep_ghost)]
 use clank_spec::rewrite::*;
@@ -55,6 +58,32 @@ pub open spec fn lowers(es: Seq<Expr>) -> Seq<sp::Expr> {
     es.map_values(|e: Expr| lower(e))
 }
 
+/// One aggregate of an aggregate node: the function, its argument (which
+/// COUNT(*) does not read) and DISTINCT.
+pub struct LAgg {
+    pub f: AggFn,
+    pub arg: Expr,
+    pub distinct: bool,
+}
+
+pub open spec fn fn_view(f: AggFn) -> sp::AggFn {
+    match f {
+        AggFn::CountStar => sp::AggFn::CountStar,
+        AggFn::Count => sp::AggFn::Count,
+        AggFn::Sum => sp::AggFn::Sum,
+        AggFn::Min => sp::AggFn::Min,
+        AggFn::Max => sp::AggFn::Max,
+    }
+}
+
+pub open spec fn agg_view(a: LAgg) -> sp::Agg {
+    sp::Agg { f: fn_view(a.f), arg: lower(a.arg), distinct: a.distinct }
+}
+
+pub open spec fn aggs_view(s: Seq<LAgg>) -> Seq<sp::Agg> {
+    s.map_values(|a: LAgg| agg_view(a))
+}
+
 /// A plan the executor runs.
 pub enum LPlan {
     Scan(usize),
@@ -69,6 +98,9 @@ pub enum LPlan {
     Hash(Expr, Expr, usize, bool, Box<LPlan>, Box<LPlan>),
     /// The rows of the plan, each once.
     Distinct(Box<LPlan>),
+    /// GROUP BY the key expressions, then the aggregates: one row per
+    /// group, its key and then its aggregates.
+    Aggregate(Vec<Expr>, Vec<LAgg>, Box<LPlan>),
 }
 
 pub open spec fn view_of(p: LPlan) -> sp::Plan
@@ -85,6 +117,11 @@ pub open spec fn view_of(p: LPlan) -> sp::Plan
             cross_of(view_of(*l), view_of(*r)),
         ),
         LPlan::Distinct(q) => sp::Plan::Distinct(Box::new(view_of(*q))),
+        LPlan::Aggregate(keys, aggs, q) => sp::Plan::Aggregate(
+            lowers(keys@),
+            aggs_view(aggs@),
+            Box::new(view_of(*q)),
+        ),
     }
 }
 
@@ -259,6 +296,11 @@ fn width(p: &LPlan, ws: &Vec<usize>) -> (r: Option<usize>)
         LPlan::Mark(_, q) => width(q, ws),
         LPlan::Distinct(q) => width(q, ws),
         LPlan::Project(es, _) => Some(es.len()),
+        LPlan::Aggregate(keys, aggs, _) => if keys.len() <= usize::MAX - aggs.len() {
+            Some(keys.len() + aggs.len())
+        } else {
+            None
+        },
         LPlan::Cross(l, r) => match (width(l, ws), width(r, ws)) {
             (Some(a), Some(b)) => if a <= usize::MAX - b {
                 Some(a + b)
@@ -486,6 +528,24 @@ fn step_at(p: LPlan, path: &Vec<Dir>, i: usize, step: &Step, ws: &Vec<usize>) ->
             LPlan::Distinct(Box::new(y))
         } else {
             LPlan::Distinct(x)
+        },
+        LPlan::Aggregate(keys, aggs, x) => if d == Dir::Down {
+            let y = step_at(*x, path, i + 1, step, ws);
+            proof {
+                lemma_equiv_congr_agg(
+                    (*x)@,
+                    y@,
+                    y@,
+                    lowers(keys@),
+                    aggs_view(aggs@),
+                    sp::JoinKind::Semi,
+                    sp::Expr::Col(0),
+                    w,
+                );
+            }
+            LPlan::Aggregate(keys, aggs, Box::new(y))
+        } else {
+            LPlan::Aggregate(keys, aggs, x)
         },
         LPlan::Mark(e, x) => if d == Dir::Down {
             let y = step_at(*x, path, i + 1, step, ws);
