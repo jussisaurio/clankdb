@@ -23,9 +23,6 @@ unverified; this file lists what to do about it.
   Owner: durability agent.
   Done when: Theorem 1 in DESIGN.md has no open part except the stated
   environment assumptions.
-
-## Next
-
 - **Corrupt reads in the simulator.** The simulator's `Vfs` fails
   operations and loses unsynced writes, but a read always returns the
   bytes that were written. Make it also corrupt reads on every file the
@@ -35,6 +32,7 @@ unverified; this file lists what to do about it.
   file (a shadow-paging superblock) must reach one too. This also shows
   whether a bad record inside the synced log is reported, or taken for a
   torn tail and cut off.
+  Owner: corrupt-reads agent.
   Done when: no default seed gets a wrong answer under read corruption,
   the default seeds reach a detection counter for each kind of file, and
   DESIGN.md says what recovery does with a corrupt record inside the
@@ -48,10 +46,14 @@ unverified; this file lists what to do about it.
   code: the differential fuzzer re-runs each transaction on a snapshot
   that differs only outside the ranges it recorded, with the same
   allocated keys, and asserts the same writes.
+  Owner: read-sets agent.
   Done when: the SQL code cannot reach a table except through a `Txn`
   method that records the read, the fuzzer check runs on the default
   seeds, and the read-set line of Serializability in
   `checks/hypotheses.txt` names that test.
+
+## Next
+
 - **Shadow-paging checkpoints.** A checkpoint writes the paged tree's
   dirty pages, then a superblock that names the root. Open reads the root
   and does not load or replay the data. A page is reused only after a newer
