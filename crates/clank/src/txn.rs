@@ -72,7 +72,8 @@ impl StmtWrites {
 }
 
 /// The current version of table `id`: the transaction's own, else the
-/// snapshot's.
+/// snapshot's. Inlined, so that `Txn::tree_ref` costs one call, not two.
+#[inline]
 fn tree_of<'a>(snap: &'a DbState, tables: &'a BTreeMap<u32, TxnTable>, id: u32) -> &'a Table {
     match tables.get(&id) {
         Some(t) => &t.cur,
@@ -273,7 +274,10 @@ impl NewKeys<'_> {
         Ok(first)
     }
 
-    /// Whether the table holds `key`. Records the key as read.
+    /// Whether the table holds `key`. Records the key as read. It runs once
+    /// per inserted row; without the inlining, the call costs about 12
+    /// instructions a row (`cargo xtask perf`, load).
+    #[inline(always)]
     pub fn taken(&mut self, key: i64) -> Result<bool> {
         note_read(self.reads, self.table, key, key);
         // No key is above the largest: skip the lookup.
