@@ -1,4 +1,9 @@
-//! SELECT execution.
+//! SELECT planning and execution.
+//!
+//! A SELECT is bound once into a `QueryPlan` (see `plan_select`), which
+//! reads no parameter value. Each execution fills in the parameters
+//! (`bind::lower`) and runs the plan. The connection keeps the plan of each
+//! cached statement and runs it again while it is current.
 //!
 //! Single-table queries run directly on the verified kernels:
 //! * the WHERE clause is narrowed to a primary-key range with the verified
@@ -19,7 +24,7 @@
 //! statement fails with `Error::OutOfMemory`. The result rows are moved
 //! into a vector outside the budget when the statement returns them.
 use super::bind::*;
-use super::join::{filter_rows, parse_from, run_joins};
+use super::join::{filter_rows, parse_from, run_joins, BoundTable, FromTable};
 use crate::error::{Error, Result};
 use crate::mem::{push, reserve};
 use crate::txn::Txn;
@@ -27,7 +32,7 @@ use clank_exec::{
     distinct_rows, eval_list_exec, eval_row, group_agg_leaves, group_agg_rows, pred_exec, row_order, select,
     sort_order, split_key_range, AggCall, Expr, GroupAgg, SelectPlan, SortKey, ValuesRow,
 };
-use clank_spec::{Metered, TableDef, Value};
+use clank_spec::{ColDef, Metered, TableDef, Value};
 use clank_store::LeafSlice;
 use rayon::prelude::*;
 use sqlparser::ast;
@@ -126,21 +131,10 @@ pub fn project<'q>(src: Source<'q>, proj: Vec<Expr>, limit: Option<u64>, alloc: 
 /// `GroupAgg::wf` (argument indices in range) holds by construction. The
 /// driver returns the groups in first-occurrence order; std's sort puts
 /// them into key order with the verified comparator `row_order`.
-fn aggregate(src: &Source, ctx: &AggCtx) -> Result<Vec<Vec<Value>>> {
-    // Group-key expressions, then the aggregate arguments.
-    let mut args = ctx.groups.clone();
-    let calls: Vec<AggCall> = ctx
-        .aggs
-        .iter()
-        .map(|a| {
-            let arg = a.arg.as_ref().map(|e| {
-                args.push(e.clone());
-                args.len() - 1
-            });
-            AggCall { f: a.func, arg, distinct: a.distinct }
-        })
-        .collect();
-    let nkeys = ctx.groups.len();
+///
+/// `args` are the group-key expressions, then the aggregate arguments.
+fn aggregate(src: &Source, args: Vec<Expr>, nkeys: usize, calls: &[AggCall]) -> Result<Vec<Vec<Value>>> {
+    let calls = calls.to_vec();
     let out = match src {
         Source::Leaves { slices, pred, rows } => {
             let q = GroupAgg { pred: pred.clone(), args, nkeys, calls };
@@ -259,15 +253,8 @@ fn expand_projection<'a>(s: &'a ast::Select, scope: &Scope) -> Result<Vec<Item<'
     Ok(items)
 }
 
-fn limit_value(e: &ast::Expr, params: &[Value], what: &str) -> Result<i64> {
-    match eval_const(e, params)? {
-        Value::Int(i) => Ok(i),
-        _ => Err(Error::Bind(format!("{what} must be an integer"))),
-    }
-}
-
-/// (limit, offset); a negative limit means no limit.
-fn limits(q: &ast::Query, params: &[Value]) -> Result<(Option<u64>, u64)> {
+/// LIMIT and OFFSET, bound but not evaluated: they can hold parameters.
+fn limit_exprs(q: &ast::Query) -> Result<(Option<PExpr>, Option<PExpr>)> {
     let (l, o) = match &q.limit_clause {
         None => (None, None),
         Some(ast::LimitClause::LimitOffset { limit, offset, limit_by }) => {
@@ -278,22 +265,18 @@ fn limits(q: &ast::Query, params: &[Value]) -> Result<(Option<u64>, u64)> {
         },
         Some(ast::LimitClause::OffsetCommaLimit { offset, limit }) => (Some(limit), Some(offset)),
     };
-    let limit = match l {
-        Some(e) => {
-            let v = limit_value(e, params, "LIMIT")?;
-            if v < 0 {
-                None
-            } else {
-                Some(v as u64)
-            }
-        },
-        None => None,
-    };
-    let offset = match o {
-        Some(e) => limit_value(e, params, "OFFSET")?.max(0) as u64,
-        None => 0,
-    };
-    Ok((limit, offset))
+    let scope = Scope::default();
+    let b = Binder::new(&scope);
+    Ok((l.map(|e| b.expr(e)).transpose()?, o.map(|e| b.expr(e)).transpose()?))
+}
+
+/// The value of a LIMIT or OFFSET expression.
+fn limit_value(e: &Option<PExpr>, params: &[Value], what: &str) -> Result<Option<i64>> {
+    let Some(e) = e else { return Ok(None) };
+    match eval_row(&lower(e, params)?, &[])? {
+        Value::Int(i) => Ok(Some(i)),
+        _ => Err(Error::Bind(format!("{what} must be an integer"))),
+    }
 }
 
 fn reject_select_extras(s: &ast::Select) -> Result<()> {
@@ -315,29 +298,71 @@ fn reject_select_extras(s: &ast::Select) -> Result<()> {
     Ok(())
 }
 
-pub fn run_query(txn: &mut Txn, q: &ast::Query, params: &[Value]) -> Result<QueryResult> {
+/// What a query runs, inside any parentheses.
+enum Body<'a> {
+    Select(&'a ast::Select, &'a ast::Query),
+    Values(&'a ast::Values),
+}
+
+fn body(q: &ast::Query) -> Result<Body<'_>> {
     if q.with.is_some() || q.fetch.is_some() || !q.locks.is_empty() || !q.pipe_operators.is_empty() {
         return Err(Error::Unsupported(format!("query form: {q}")));
     }
     match &*q.body {
-        ast::SetExpr::Select(s) => run_select(txn, s, q, params),
+        ast::SetExpr::Select(s) => Ok(Body::Select(s, q)),
         ast::SetExpr::Values(v) => {
             if q.order_by.is_some() || q.limit_clause.is_some() {
                 return Err(Error::Unsupported("ORDER BY / LIMIT on VALUES".into()));
             }
-            let rows = values_rows(v, params)?;
-            let n = rows.first().map_or(0, |r| r.len());
-            Ok(QueryResult { columns: (1..=n).map(|i| format!("column{i}")).collect(), rows })
+            Ok(Body::Values(v))
         },
-        ast::SetExpr::Query(inner) if q.order_by.is_none() && q.limit_clause.is_none() => run_query(txn, inner, params),
+        ast::SetExpr::Query(inner) if q.order_by.is_none() && q.limit_clause.is_none() => body(inner),
         other => Err(Error::Unsupported(format!("query form: {other}"))),
+    }
+}
+
+fn values_result(v: &ast::Values, params: &[Value]) -> Result<QueryResult> {
+    let rows = values_rows(v, params)?;
+    let n = rows.first().map_or(0, |r| r.len());
+    Ok(QueryResult { columns: (1..=n).map(|i| format!("column{i}")).collect(), rows })
+}
+
+/// Run a query, bound afresh.
+pub fn run_query(txn: &mut Txn, q: &ast::Query, params: &[Value]) -> Result<QueryResult> {
+    match body(q)? {
+        Body::Select(s, q) => plan_select(txn, s, q)?.execute(txn, params),
+        Body::Values(v) => values_result(v, params),
+    }
+}
+
+/// Run a query with the plan kept in `slot`. The plan in `slot` runs if it
+/// is current. Else the query is bound afresh, and the new plan replaces
+/// it. `built` counts the plans built.
+pub fn run_cached(
+    txn: &mut Txn,
+    q: &ast::Query,
+    slot: &mut Option<QueryPlan>,
+    params: &[Value],
+    built: &mut u64,
+) -> Result<QueryResult> {
+    if let Some(p) = slot.as_ref().filter(|p| p.is_current(txn)) {
+        return p.execute(txn, params);
+    }
+    *slot = None;
+    match body(q)? {
+        Body::Select(s, q) => {
+            let p = slot.insert(plan_select(txn, s, q)?);
+            *built = built.saturating_add(1);
+            p.execute(txn, params)
+        },
+        Body::Values(v) => values_result(v, params),
     }
 }
 
 /// Evaluate a VALUES list of constant rows.
 pub fn values_rows(v: &ast::Values, params: &[Value]) -> Result<Vec<Vec<Value>>> {
     let scope = Scope::default();
-    let b = Binder::new(&scope, params);
+    let b = Binder::new(&scope);
     let mut out = Vec::with_capacity(v.rows.len());
     let mut width = None;
     for r in &v.rows {
@@ -347,8 +372,8 @@ pub fn values_rows(v: &ast::Values, params: &[Value]) -> Result<Vec<Vec<Value>>>
             .map(|e| match e {
                 // A literal or parameter binds to `Lit(v)`, which evaluates
                 // to `v`: take it directly.
-                ast::Expr::Value(v) => b.literal(&v.value),
-                e => Ok(eval_row(&b.expr(e)?, &[])?),
+                ast::Expr::Value(v) => literal_value(&v.value, params),
+                e => Ok(eval_row(&b.expr_with(e, params)?, &[])?),
             })
             .collect::<Result<Vec<Value>>>()?;
         if *width.get_or_insert(row.len()) != row.len() {
@@ -359,27 +384,110 @@ pub fn values_rows(v: &ast::Values, params: &[Value]) -> Result<Vec<Vec<Value>>>
     Ok(out)
 }
 
-fn run_select(txn: &mut Txn, s: &ast::Select, q: &ast::Query, params: &[Value]) -> Result<QueryResult> {
+/// A bound SELECT. It holds everything that binding decides, with each
+/// parameter left as `PExpr::Param`. Binding reads no parameter value, so
+/// one plan serves every execution of its statement. It stays valid while
+/// each table it bound has the same definition (`is_current`). `execute`
+/// fills in the parameters and runs it.
+pub struct QueryPlan {
+    from: Vec<BoundTable>,
+    pred: Option<PExpr>,
+    /// The aggregation (`None`: not an aggregate query).
+    agg: Option<AggPlan>,
+    having: Option<PExpr>,
+    /// Over the source rows, or over the aggregation output. The first
+    /// `columns.len()` are the output; the rest are hidden ORDER BY keys.
+    proj: Vec<PExpr>,
+    columns: Vec<String>,
+    keys: Vec<SortKey>,
+    /// ORDER BY is the primary key, ascending, of a single-table scan: the
+    /// scan is already in that order.
+    elide_sort: bool,
+    distinct: bool,
+    limit: Option<PExpr>,
+    offset: Option<PExpr>,
+}
+
+/// The aggregation operator: its argument expressions (the group keys,
+/// then the aggregate arguments) and its calls.
+struct AggPlan {
+    args: Vec<PExpr>,
+    nkeys: usize,
+    calls: Vec<AggCall>,
+}
+
+impl AggPlan {
+    fn new(ctx: AggCtx) -> AggPlan {
+        let nkeys = ctx.groups.len();
+        let mut args = ctx.groups;
+        let calls = ctx
+            .aggs
+            .into_iter()
+            .map(|a| {
+                let arg = a.arg.map(|e| {
+                    let i = args.len();
+                    args.push(e);
+                    i
+                });
+                AggCall { f: a.func, arg, distinct: a.distinct }
+            })
+            .collect();
+        AggPlan { args, nkeys, calls }
+    }
+}
+
+/// Equal definitions. A plan bound against one is the plan that binding
+/// against the other makes. The patterns name every field, so a new field
+/// does not compile until it is compared here.
+fn same_def(a: &Arc<TableDef>, b: &Arc<TableDef>) -> bool {
+    let TableDef { id, name, cols, pk } = &**a;
+    let same_col = |x: &ColDef, y: &ColDef| {
+        let ColDef { name, ty, not_null } = x;
+        *name == y.name && *ty == y.ty && *not_null == y.not_null
+    };
+    Arc::ptr_eq(a, b)
+        || (*id == b.id
+            && *name == b.name
+            && *pk == b.pk
+            && cols.len() == b.cols.len()
+            && cols.iter().zip(&b.cols).all(|(x, y)| same_col(x, y)))
+}
+
+/// Bind the FROM tables' ON conditions, each over the tables joined so far.
+/// Returns the tables and the scope of all their columns.
+fn bind_from(txn: &Txn, from: Vec<FromTable<'_>>) -> Result<(Vec<BoundTable>, Arc<Scope>)> {
+    let joined = from.len() > 1;
+    let mut all = Scope::default();
+    let mut one = None;
+    let mut out = Vec::with_capacity(from.len());
+    for t in from {
+        let s = scope_of(txn, &t.def, t.alias.as_deref());
+        if joined {
+            all = all.concat(&s);
+        } else {
+            one = Some(s);
+        }
+        let on = match t.on {
+            Some(on) if contains_agg(on) => return Err(Error::Bind("misuse of aggregate function in ON".into())),
+            Some(on) => Some(Binder::new(&all).expr(on)?),
+            None => None,
+        };
+        out.push(BoundTable { name: t.name, def: t.def, kind: t.kind, on });
+    }
+    Ok((out, one.unwrap_or_else(|| Arc::new(all))))
+}
+
+/// Bind a SELECT. Reads the definitions of the tables it names from `txn`,
+/// and no parameter value.
+fn plan_select(txn: &Txn, s: &ast::Select, q: &ast::Query) -> Result<QueryPlan> {
     reject_select_extras(s)?;
-    let budget = txn.query_budget();
-    let alloc = budget.alloc();
     let distinct = match &s.distinct {
         None | Some(ast::Distinct::All) => false,
         Some(ast::Distinct::Distinct) => true,
         Some(d) => return Err(Error::Unsupported(format!("{d}"))),
     };
-    let from = parse_from(txn, &s.from)?;
-    let scopes: Vec<Arc<Scope>> = from.iter().map(|t| scope_of(txn, &t.def, t.alias.as_deref())).collect();
-    let scope = match scopes.as_slice() {
-        [] => Arc::new(Scope::default()),
-        [one] => one.clone(),
-        [first, rest @ ..] => Arc::new(rest.iter().fold((**first).clone(), |acc, s| acc.concat(s))),
-    };
-    let table = match from.as_slice() {
-        [one] => Some(one),
-        _ => None,
-    };
-    let binder = Binder::new(&scope, params);
+    let (from, scope) = bind_from(txn, parse_from(txn, &s.from)?)?;
+    let binder = Binder::new(&scope);
     let items = expand_projection(s, &scope)?;
     let pred = match &s.selection {
         Some(w) => {
@@ -414,9 +522,9 @@ fn run_select(txn: &mut Txn, s: &ast::Select, q: &ast::Query, params: &[Value]) 
             let e = match g {
                 ast::Expr::Value(ast::ValueWithSpan { value: ast::Value::Number(n, _), .. }) => {
                     let i = parse_int(n)?;
-                    match items.get((i as usize).wrapping_sub(1)) {
+                    match ordinal(i).and_then(|c| items.get(c)) {
                         Some(Item::Ast(e, _, _)) if !contains_agg(e) => binder.expr(e)?,
-                        Some(Item::Col(c, _)) => Expr::Col(*c),
+                        Some(Item::Col(c, _)) => PExpr::Col(*c),
                         _ => return Err(Error::Bind(format!("GROUP BY term out of range or aggregate: {i}"))),
                     }
                 },
@@ -430,14 +538,14 @@ fn run_select(txn: &mut Txn, s: &ast::Select, q: &ast::Query, params: &[Value]) 
             ctx.groups.push(e);
         }
     }
-    let bind_out = |e: &ast::Expr, ctx: &mut AggCtx| -> Result<Expr> {
+    let bind_out = |e: &ast::Expr, ctx: &mut AggCtx| -> Result<PExpr> {
         if is_agg {
             binder.agg_expr(e, ctx)
         } else {
             binder.expr(e)
         }
     };
-    let mut proj: Vec<Expr> = Vec::with_capacity(items.len());
+    let mut proj: Vec<PExpr> = Vec::with_capacity(items.len());
     let mut columns = Vec::with_capacity(items.len());
     for it in &items {
         match it {
@@ -447,8 +555,8 @@ fn run_select(txn: &mut Txn, s: &ast::Select, q: &ast::Query, params: &[Value]) 
             },
             Item::Col(c, name) => {
                 let e = if is_agg {
-                    match ctx.groups.iter().position(|g| expr_eq(g, &Expr::Col(*c))) {
-                        Some(i) => Expr::Col(i),
+                    match ctx.groups.iter().position(|g| *g == PExpr::Col(*c)) {
+                        Some(i) => PExpr::Col(i),
                         None => {
                             return Err(Error::Bind(format!(
                                 "column {name} must appear in GROUP BY or be used in an aggregate function"
@@ -456,7 +564,7 @@ fn run_select(txn: &mut Txn, s: &ast::Select, q: &ast::Query, params: &[Value]) 
                         },
                     }
                 } else {
-                    Expr::Col(*c)
+                    PExpr::Col(*c)
                 };
                 proj.push(e);
                 columns.push(name.clone());
@@ -478,23 +586,24 @@ fn run_select(txn: &mut Txn, s: &ast::Select, q: &ast::Query, params: &[Value]) 
         let col = match &o.expr {
             ast::Expr::Value(ast::ValueWithSpan { value: ast::Value::Number(n, _), .. }) => {
                 let i = parse_int(n)?;
-                if i < 1 || i as usize > nout {
-                    return Err(Error::Bind(format!("ORDER BY term out of range: {i}")));
+                match ordinal(i).filter(|&c| c < nout) {
+                    Some(c) => c,
+                    None => return Err(Error::Bind(format!("ORDER BY term out of range: {i}"))),
                 }
-                i as usize - 1
             },
-            ast::Expr::Identifier(id) if alias_pos(&items, &id.value).is_some() => {
-                alias_pos(&items, &id.value).unwrap()
-            },
-            e => {
-                let b = bind_out(e, &mut ctx)?;
-                match proj.iter().position(|p| expr_eq(p, &b)) {
-                    Some(i) => i,
-                    None => {
-                        proj.push(b);
-                        proj.len() - 1
-                    },
-                }
+            e => match output_alias(&items, e) {
+                Some(c) => c,
+                None => {
+                    let b = bind_out(e, &mut ctx)?;
+                    match proj.iter().position(|p| *p == b) {
+                        Some(c) => c,
+                        None => {
+                            let c = proj.len();
+                            proj.push(b);
+                            c
+                        },
+                    }
+                },
             },
         };
         keys.push(SortKey { col, desc, nulls_first });
@@ -507,73 +616,116 @@ fn run_select(txn: &mut Txn, s: &ast::Select, q: &ast::Query, params: &[Value]) 
         Some(h) => Some(binder.agg_expr(h, &mut ctx)?),
         None => None,
     };
-    let (limit, offset) = limits(q, params)?;
-
-    // Source.
-    let src = match from.len() {
-        1 => scan_source(txn, &from[0].def, pred, alloc)?,
-        n if n > 1 => Source::Rows(run_joins(txn, &from, &scopes, pred, params, alloc)?),
-        _ => {
-            let keep = match &pred {
-                None => true,
-                Some(p) => pred_exec(&Some(p.clone()), &ValuesRow { vals: &[] })?,
-            };
-            let mut one = Vec::new_in(alloc);
-            if keep {
-                push(&mut one, Vec::new())?;
-            }
-            Source::Rows(one)
-        },
-    };
+    let (limit, offset) = limit_exprs(q)?;
 
     // ORDER BY <pk> ASC on a single-table scan is already in key order.
     let elide_sort = !is_agg
-        && keys.len() == 1
-        && !keys[0].desc
-        && table.is_some_and(|t| t.def.pk.is_some_and(|pk| expr_eq(&proj[keys[0].col], &Expr::Col(pk as usize))));
-    let sorted = keys.is_empty() || elide_sort;
-
-    let nproj = proj.len();
-    let mut rows = if is_agg {
-        let groups = filter_rows(adopt(aggregate(&src, &ctx)?, alloc)?, &having, alloc)?;
-        project(Source::Rows(groups), proj, None, alloc)?
-    } else {
-        let pushed = if sorted && !distinct { limit.map(|l| l.saturating_add(offset)) } else { None };
-        project(src, proj, pushed, alloc)?
-    };
-    if distinct {
-        rows = distinct_rows(rows, alloc)?;
-    }
-
-    if !sorted {
-        // The sort takes its scratch space (at most one row handle per row)
-        // from the global allocator: hold that much of the budget meanwhile.
-        let scratch = rows.len().checked_mul(size_of::<Vec<Value>>()).ok_or(Error::OutOfMemory)?;
-        let _held = budget.hold(scratch)?;
-        // Each key's column indexes `proj`, and each row holds one value per
-        // column of `proj`: `sort_order` asks for exactly that.
-        let cmp = |a: &Vec<Value>, b: &Vec<Value>| sort_order(&keys, a, b);
-        if rows.len() >= PAR_MIN_ROWS {
-            rows.par_sort_by(cmp);
-        } else {
-            rows.sort_by(cmp);
-        }
-    }
-    let start = (offset as usize).min(rows.len());
-    let end = limit.map_or(rows.len(), |l| start.saturating_add(l as usize).min(rows.len()));
-    // The result belongs to the caller: move it out of the budget.
-    let mut out: Vec<Vec<Value>> = Vec::new();
-    reserve(&mut out, end.saturating_sub(start))?;
-    out.extend(rows.into_iter().skip(start).take(end.saturating_sub(start)));
-    if nproj > nout {
-        for r in &mut out {
-            r.truncate(nout);
-        }
-    }
-    Ok(QueryResult { columns, rows: out })
+        && match (keys.as_slice(), from.as_slice()) {
+            ([k], [t]) => {
+                !k.desc
+                    && t.def
+                        .pk
+                        .and_then(|pk| usize::try_from(pk).ok())
+                        .is_some_and(|pk| proj.get(k.col) == Some(&PExpr::Col(pk)))
+            },
+            _ => false,
+        };
+    let agg = is_agg.then(|| AggPlan::new(ctx));
+    Ok(QueryPlan { from, pred, agg, having, proj, columns, keys, elide_sort, distinct, limit, offset })
 }
 
-/// Position of the output column with explicit alias `name`.
-fn alias_pos(items: &[Item<'_>], name: &str) -> Option<usize> {
-    items.iter().position(|it| matches!(it, Item::Ast(_, n, true) if n.eq_ignore_ascii_case(name)))
+impl QueryPlan {
+    /// Whether every table the plan bound has, in `txn`'s catalog, the
+    /// definition the plan was bound against. Binding reads nothing else
+    /// from the catalog, so binding afresh would make this same plan.
+    pub fn is_current(&self, txn: &Txn) -> bool {
+        self.from.iter().all(|t| txn.catalog.lookup(&t.name).is_some_and(|d| same_def(d, &t.def)))
+    }
+
+    /// Fill in `params` and run the plan.
+    pub fn execute(&self, txn: &mut Txn, params: &[Value]) -> Result<QueryResult> {
+        let budget = txn.query_budget();
+        let alloc = budget.alloc();
+        let pred = lower_opt(&self.pred, params)?;
+        let agg_args = match &self.agg {
+            Some(a) => lower_all(&a.args, params)?,
+            None => Vec::new(),
+        };
+        let proj = lower_all(&self.proj, params)?;
+        let having = lower_opt(&self.having, params)?;
+        // A negative limit means no limit; a negative offset means 0.
+        let limit = limit_value(&self.limit, params, "LIMIT")?.and_then(|v| u64::try_from(v).ok());
+        let offset = limit_value(&self.offset, params, "OFFSET")?.map_or(0, |v| u64::try_from(v).unwrap_or(0));
+        let ons = self.from.iter().map(|t| lower_opt(&t.on, params)).collect::<Result<Vec<_>>>()?;
+
+        // Source.
+        let src = match self.from.as_slice() {
+            [] => {
+                let mut one = Vec::new_in(alloc);
+                if pred_exec(&pred, &ValuesRow { vals: &[] })? {
+                    push(&mut one, Vec::new())?;
+                }
+                Source::Rows(one)
+            },
+            [t] => scan_source(txn, &t.def, pred, alloc)?,
+            from => Source::Rows(run_joins(txn, from, ons, pred, alloc)?),
+        };
+
+        let sorted = self.keys.is_empty() || self.elide_sort;
+        let nproj = proj.len();
+        let nout = self.columns.len();
+        let mut rows = match &self.agg {
+            Some(a) => {
+                let groups = aggregate(&src, agg_args, a.nkeys, &a.calls)?;
+                let groups = filter_rows(adopt(groups, alloc)?, &having, alloc)?;
+                project(Source::Rows(groups), proj, None, alloc)?
+            },
+            None => {
+                let pushed = if sorted && !self.distinct { limit.map(|l| l.saturating_add(offset)) } else { None };
+                project(src, proj, pushed, alloc)?
+            },
+        };
+        if self.distinct {
+            rows = distinct_rows(rows, alloc)?;
+        }
+
+        if !sorted {
+            // The sort takes its scratch space (at most one row handle per row)
+            // from the global allocator: hold that much of the budget meanwhile.
+            let scratch = rows.len().checked_mul(size_of::<Vec<Value>>()).ok_or(Error::OutOfMemory)?;
+            let _held = budget.hold(scratch)?;
+            // Each key's column indexes `proj`, and each row holds one value per
+            // column of `proj`: `sort_order` asks for exactly that.
+            let cmp = |a: &Vec<Value>, b: &Vec<Value>| sort_order(&self.keys, a, b);
+            if rows.len() >= PAR_MIN_ROWS {
+                rows.par_sort_by(cmp);
+            } else {
+                rows.sort_by(cmp);
+            }
+        }
+        let start = usize::try_from(offset).unwrap_or(usize::MAX).min(rows.len());
+        let end = limit
+            .map_or(rows.len(), |l| start.saturating_add(usize::try_from(l).unwrap_or(usize::MAX)).min(rows.len()));
+        // The result belongs to the caller: move it out of the budget.
+        let mut out: Vec<Vec<Value>> = Vec::new();
+        reserve(&mut out, end.saturating_sub(start))?;
+        out.extend(rows.into_iter().skip(start).take(end.saturating_sub(start)));
+        if nproj > nout {
+            for r in &mut out {
+                r.truncate(nout);
+            }
+        }
+        Ok(QueryResult { columns: self.columns.clone(), rows: out })
+    }
+}
+
+/// The 0-based column of a 1-based ordinal (`None` below 1).
+fn ordinal(i: i64) -> Option<usize> {
+    usize::try_from(i).ok().and_then(|i| i.checked_sub(1))
+}
+
+/// The output column that ORDER BY term `e` names by its explicit alias.
+fn output_alias(items: &[Item<'_>], e: &ast::Expr) -> Option<usize> {
+    let ast::Expr::Identifier(id) = e else { return None };
+    items.iter().position(|it| matches!(it, Item::Ast(_, n, true) if n.eq_ignore_ascii_case(&id.value)))
 }

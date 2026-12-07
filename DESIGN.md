@@ -425,6 +425,18 @@ Not under a budget yet (BACKLOG.md, Later):
 * **Expressions** bind to the verified expression language; constructs it
   cannot express exactly are rejected, never approximated (BETWEEN and IN
   lower to their textbook definitions).
+* **Plans**: a connection keeps the parsed statements of each SQL text and
+  the plan of each SELECT in it. Binding reads the definitions of the named
+  tables and no parameter value. A parameter stays a `Param` node until a
+  run fills it in, and it is equal only to itself. So the GROUP BY and
+  ORDER BY matches and the merging of equal aggregates are the same for
+  all values. Each run evaluates LIMIT and OFFSET, splits the key range and
+  places the join conjuncts again. Before a run reuses a plan, `is_current`
+  looks up each table by name in the transaction's catalog and compares
+  every field of its definition with the bound one. DDL in the same
+  transaction, in another connection or earlier in the same text makes the
+  next run bind again. There is no global version counter.
+  `Connection::plans_built` counts the plans built.
 * **Single-table SELECT**: `split_key_range` narrows the scan to a key
   range and returns the residual predicate (the conjuncts the range does not
   decide, in order; for `id BETWEEN ? AND ?` nothing is left); `select`
@@ -670,6 +682,9 @@ operation has no effect).
 **Unverified engine glue** (`crates/clank`):
 * SQL binding and planning, including the join planning rule above (a prose
   proof, tested differentially) and `pred_total`'s use for pushdown;
+* the plan cache: that binding reads no parameter value, and that a plan
+  bound against a definition equal to the current one is the plan that
+  binding afresh makes (tested in `tests/prepared.rs` and differentially);
 * LIMIT/OFFSET, DISTINCT placement, HAVING and the projection over the
   aggregation output;
 * that each ORDER BY key names a column of the sorted rows

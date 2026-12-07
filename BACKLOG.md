@@ -30,11 +30,6 @@ unverified; this file lists what to do about it.
   Done when: Theorem 1 in DESIGN.md has no open part except the stated
   environment assumptions.
 
-- **Prepared plans.** Cache the bound plan per SQL text and substitute
-  parameters. About 45% of range-sum time is allocation in bind and plan.
-  Owner: plans agent.
-  Done when: a repeated parameterized query does not bind or plan again.
-
 ## Next
 
 - **Shadow-paging checkpoints.** A checkpoint writes the paged tree's

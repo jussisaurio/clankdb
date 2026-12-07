@@ -190,11 +190,11 @@ fn single_table(twj: &ast::TableWithJoins) -> Result<(String, Option<String>)> {
     }
 }
 
-fn where_pred(b: &Binder, sel: &Option<ast::Expr>) -> Result<Option<Expr>> {
+fn where_pred(b: &Binder, sel: &Option<ast::Expr>, params: &[Value]) -> Result<Option<Expr>> {
     match sel {
         None => Ok(None),
         Some(e) if contains_agg(e) => Err(Error::Bind("misuse of aggregate function in WHERE".into())),
-        Some(e) => Ok(Some(b.expr(e)?)),
+        Some(e) => Ok(Some(b.expr_with(e, params)?)),
     }
 }
 
@@ -219,7 +219,7 @@ pub fn update(cx: &mut Ctx, u: &ast::Update) -> Result<u64> {
     let (name, alias) = single_table(&u.table)?;
     let def = cx.txn.table(&name)?;
     let scope = scope_of(cx.txn, &def, alias.as_deref());
-    let b = Binder::new(&scope, cx.params);
+    let b = Binder::new(&scope);
     let mut targets = Vec::with_capacity(u.assignments.len());
     let mut exprs = Vec::with_capacity(u.assignments.len());
     for a in &u.assignments {
@@ -240,9 +240,9 @@ pub fn update(cx: &mut Ctx, u: &ast::Update) -> Result<u64> {
             return Err(Error::Bind("misuse of aggregate function in UPDATE".into()));
         }
         targets.push(c);
-        exprs.push(b.expr(&a.value)?);
+        exprs.push(b.expr_with(&a.value, cx.params)?);
     }
-    let pred = where_pred(&b, &u.selection)?;
+    let pred = where_pred(&b, &u.selection, cx.params)?;
     let budget = cx.txn.query_budget();
     let src = scan_source(cx.txn, &def, pred, budget.alloc())?;
 
@@ -322,8 +322,8 @@ pub fn delete(cx: &mut Ctx, d: &ast::Delete) -> Result<u64> {
     let (name, alias) = single_table(twj)?;
     let def = cx.txn.table(&name)?;
     let scope = scope_of(cx.txn, &def, alias.as_deref());
-    let b = Binder::new(&scope, cx.params);
-    let pred = where_pred(&b, &d.selection)?;
+    let b = Binder::new(&scope);
+    let pred = where_pred(&b, &d.selection, cx.params)?;
     let budget = cx.txn.query_budget();
     let src = scan_source(cx.txn, &def, pred, budget.alloc())?;
     let mut w = StmtWrites::default();

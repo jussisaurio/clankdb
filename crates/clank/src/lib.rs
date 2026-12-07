@@ -36,7 +36,6 @@ pub use sql::{Output, QueryResult};
 
 use commit::{CMsg, Pipeline, Started, Tunables};
 use mem::Budget;
-use sqlparser::ast::Statement;
 use state::DbState;
 use std::collections::HashMap;
 use std::path::Path;
@@ -151,7 +150,10 @@ impl Database {
     }
 
     pub fn connect(&self) -> Connection {
-        Connection { inner: self.inner.clone(), txn: None, cache: HashMap::new(), min_epoch: 0, snap: None }
+        Connection {
+            sess: Session { inner: self.inner.clone(), txn: None, min_epoch: 0, snap: None, plans_built: 0 },
+            cache: HashMap::new(),
+        }
     }
 
     /// Write a checkpoint now and garbage-collect old log generations.
@@ -207,15 +209,23 @@ pub fn table_sql(def: &TableDef) -> String {
 
 /// A session. Not shared between threads; open one per thread.
 pub struct Connection {
+    sess: Session,
+    /// The statements of each SQL text run lately, with their plans.
+    cache: HashMap<String, Vec<sql::Prepared>>,
+}
+
+/// A connection's state apart from its statement cache.
+struct Session {
     inner: Arc<Inner>,
     txn: Option<Txn>,
-    cache: HashMap<String, Arc<Vec<Statement>>>,
     /// After a conflict: do not start from a snapshot older than this.
     min_epoch: u64,
     /// The last published state seen, and this connection's private copy of
     /// it. Statements reference-count the private copy, so connections on
     /// different cores never write to a shared cache line to read.
     snap: Option<(Arc<DbState>, Arc<DbState>)>,
+    /// SELECT plans built (see `Connection::plans_built`).
+    plans_built: u64,
 }
 
 const CACHE_MAX: usize = 256;
@@ -226,23 +236,19 @@ impl Connection {
         self.execute_with(sql, &[])
     }
 
+    /// Execute with parameters. The parsed statements of `sql` are cached,
+    /// and so is the plan of each SELECT: running the same text again binds
+    /// and plans nothing while the tables it reads keep their definitions.
     pub fn execute_with(&mut self, sql: &str, params: &[Value]) -> Result<Output> {
-        let stmts = match self.cache.get(sql) {
-            Some(s) => s.clone(),
-            None => {
-                let s = Arc::new(sql::parse(sql)?);
-                if self.cache.len() >= CACHE_MAX {
-                    self.cache.clear();
-                }
-                self.cache.insert(sql.to_string(), s.clone());
-                s
-            },
-        };
-        let mut out = Output::Ok;
-        for s in stmts.iter() {
-            out = self.run(s, params)?;
+        if let Some(stmts) = self.cache.get_mut(sql) {
+            return self.sess.run_all(stmts, params);
         }
-        Ok(out)
+        let stmts = sql::prepare(sql)?;
+        if self.cache.len() >= CACHE_MAX {
+            self.cache.clear();
+        }
+        let stmts = self.cache.entry(sql.to_string()).or_insert(stmts);
+        self.sess.run_all(stmts, params)
     }
 
     /// Run a query and return its rows.
@@ -254,7 +260,23 @@ impl Connection {
     }
 
     pub fn in_transaction(&self) -> bool {
-        self.txn.is_some()
+        self.sess.txn.is_some()
+    }
+
+    /// The number of SELECT plans this connection has built. A run that
+    /// reuses a cached plan does not build one.
+    pub fn plans_built(&self) -> u64 {
+        self.sess.plans_built
+    }
+}
+
+impl Session {
+    fn run_all(&mut self, stmts: &mut [sql::Prepared], params: &[Value]) -> Result<Output> {
+        let mut out = Output::Ok;
+        for p in stmts {
+            out = self.run(p, params)?;
+        }
+        Ok(out)
     }
 
     fn snapshot(&mut self) -> Arc<DbState> {
@@ -286,8 +308,8 @@ impl Connection {
         r
     }
 
-    fn run(&mut self, s: &Statement, params: &[Value]) -> Result<Output> {
-        if let Some(c) = sql::control(s)? {
+    fn run(&mut self, p: &mut sql::Prepared, params: &[Value]) -> Result<Output> {
+        if let Some(c) = sql::control(&p.ast)? {
             return match c {
                 sql::Control::Begin => {
                     if self.txn.is_some() {
@@ -308,7 +330,7 @@ impl Connection {
             };
         }
         if let Some(t) = &mut self.txn {
-            return sql::exec_stmt(t, &self.inner.rowids, s, params);
+            return sql::exec_stmt(t, &self.inner.rowids, p, params, &mut self.plans_built);
         }
         // Autocommit: a statement is its own transaction, retried on conflict
         // against a fresh snapshot.
@@ -316,7 +338,7 @@ impl Connection {
         loop {
             self.inner.pipe.check()?;
             let mut t = Txn::begin(self.snapshot(), self.inner.mem.as_ref(), self.inner.opts.memory);
-            let out = sql::exec_stmt(&mut t, &self.inner.rowids, s, params)?;
+            let out = sql::exec_stmt(&mut t, &self.inner.rowids, p, params, &mut self.plans_built)?;
             match self.commit(t) {
                 Ok(_) => return Ok(out),
                 Err(Error::Conflict) if attempt < self.inner.opts.autocommit_retries => {

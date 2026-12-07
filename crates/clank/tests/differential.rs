@@ -12,6 +12,9 @@
 //!   ORDER BY ends in columns that identify an output row;
 //! * key changes in UPDATE (SQLite checks uniqueness row by row, ClankDB on
 //!   the final state) and auto row ids after deletes.
+//!
+//! Some queries take their constants as `?N` parameters. Each runs a few
+//! times with new values: the later runs use the cached plan.
 #![expect(clippy::disallowed_methods, reason = "test driver")]
 use clank::vfs::{SimRng, SimVfs, Vfs};
 use clank::{Database, Options, Value};
@@ -111,9 +114,22 @@ const OTHER_JOINS: &[Cols] = &[
     },
 ];
 
+/// The kind of value a `?` parameter takes.
+#[derive(Clone, Copy)]
+enum P {
+    /// An integer in -50..=50 (as `int_lit`).
+    Small,
+    /// A text (as `text_lit`).
+    Text,
+    /// An integer in 0..k.
+    Below(u64),
+}
+
 struct G {
     rng: SimRng,
     cols: Cols,
+    /// When set, constants become `?` parameters, and their kinds go here.
+    params: Option<Vec<P>>,
 }
 
 impl G {
@@ -135,7 +151,21 @@ impl G {
     fn small(&mut self) -> i64 {
         self.n(101) as i64 - 50
     }
+    fn text(&mut self) -> &'static str {
+        self.pick(&["", "a", "ab", "abc", "b", "ba", "zz", "Q", "a b"])
+    }
+    /// A parameter of kind `p`, if constants are parameters. It is numbered
+    /// (`?N`): the clauses are not made in the order of the text.
+    fn param(&mut self, p: P) -> Option<String> {
+        self.params.as_mut().map(|ps| {
+            ps.push(p);
+            format!("?{}", ps.len())
+        })
+    }
     fn int_lit(&mut self) -> String {
+        if let Some(q) = self.param(P::Small) {
+            return q;
+        }
         let v = self.small();
         if v < 0 {
             format!("({v})")
@@ -144,7 +174,25 @@ impl G {
         }
     }
     fn text_lit(&mut self) -> String {
-        format!("'{}'", self.pick(&["", "a", "ab", "abc", "b", "ba", "zz", "Q", "a b"]))
+        if let Some(q) = self.param(P::Text) {
+            return q;
+        }
+        format!("'{}'", self.text())
+    }
+    /// An integer in 0..k.
+    fn below_lit(&mut self, k: u64) -> String {
+        match self.param(P::Below(k)) {
+            Some(q) => q,
+            None => self.n(k).to_string(),
+        }
+    }
+    /// A value for a parameter of kind `p`.
+    fn value(&mut self, p: P) -> Value {
+        match p {
+            P::Small => self.small().into(),
+            P::Text => self.text().into(),
+            P::Below(k) => (self.n(k) as i64).into(),
+        }
     }
 
     /// Integer-valued expression (may be NULL).
@@ -199,13 +247,17 @@ impl G {
                     let c = if g.n(3) == 0 { g.text_col() } else { g.int_col() };
                     format!("{c} IS {}NULL", g.pick(&["", "NOT "]))
                 },
+                5 if g.params.is_some() => {
+                    let k = g.col(g.cols.keys);
+                    format!("{k} BETWEEN {} AND {}", g.below_lit(80), g.below_lit(110))
+                },
                 5 => {
                     let lo = g.n(80) as i64;
                     format!("{} BETWEEN {lo} AND {}", g.col(g.cols.keys), lo + g.n(30) as i64)
                 },
-                6 => format!("{} {} {}", g.col(g.cols.keys), g.cmp(), g.n(80)),
+                6 => format!("{} {} {}", g.col(g.cols.keys), g.cmp(), g.below_lit(80)),
                 7 => format!("{} IN ({}, {}, {})", g.int_col(), g.int_lit(), g.int_lit(), g.int_lit()),
-                _ => format!("{} = {}", g.col(g.cols.keys), g.n(80)),
+                _ => format!("{} = {}", g.col(g.cols.keys), g.below_lit(80)),
             }
         };
         if depth == 0 {
@@ -310,9 +362,9 @@ impl G {
     fn limit(&mut self) -> String {
         let mut q = String::new();
         if self.n(2) == 0 {
-            q += &format!(" LIMIT {}", self.n(20));
+            q += &format!(" LIMIT {}", self.below_lit(20));
             if self.n(2) == 0 {
-                q += &format!(" OFFSET {}", self.n(10));
+                q += &format!(" OFFSET {}", self.below_lit(10));
             }
         }
         q
@@ -322,11 +374,11 @@ impl G {
     fn having(&mut self, g: Option<&str>) -> String {
         let leaf = |s: &mut G| -> String {
             match s.n(if g.is_some() { 6 } else { 5 }) {
-                0 => format!("count(*) > {}", s.n(4)),
+                0 => format!("count(*) > {}", s.below_lit(4)),
                 1 => format!("sum({}) {} {}", s.int_col(), s.cmp(), s.int_lit()),
                 2 => format!("max({}) {} {}", s.int_col(), s.cmp(), s.int_lit()),
                 3 => format!("min({}) {} {}", s.text_col(), s.cmp(), s.text_lit()),
-                4 => format!("count(DISTINCT {}) >= {}", s.int_col(), s.n(3)),
+                4 => format!("count(DISTINCT {}) >= {}", s.int_col(), s.below_lit(3)),
                 _ => format!("({}) IS NOT NULL", g.unwrap()),
             }
         };
@@ -408,9 +460,20 @@ fn norm_clank(v: &Value) -> Value {
 }
 
 fn sqlite_rows(c: &rusqlite::Connection, sql: &str) -> rusqlite::Result<Vec<Vec<Value>>> {
+    sqlite_rows_with(c, sql, &[])
+}
+
+fn sqlite_rows_with(c: &rusqlite::Connection, sql: &str, params: &[Value]) -> rusqlite::Result<Vec<Vec<Value>>> {
+    use rusqlite::types::Value as V;
+    let params = params.iter().map(|v| match v {
+        Value::Null => V::Null,
+        Value::Int(i) => V::Integer(*i),
+        Value::Text(t) => V::Text(String::from_utf8(t.clone()).unwrap()),
+        other => panic!("unexpected parameter {other:?}"),
+    });
     let mut st = c.prepare(sql)?;
     let n = st.column_count();
-    let mut rows = st.query([])?;
+    let mut rows = st.query(rusqlite::params_from_iter(params))?;
     let mut out = Vec::new();
     while let Some(r) = rows.next()? {
         let mut row = Vec::with_capacity(n);
@@ -437,8 +500,12 @@ fn agrees_with_sqlite() {
     let seeds: u64 = std::env::var("CLANK_DIFF_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(40);
     let (mut queries, mut errors_both, mut dmls, mut rows_seen) = (0u64, 0u64, 0u64, 0u64);
     let (mut join_queries, mut join_rows) = (0u64, 0u64);
+    let (mut param_runs, mut cached_runs) = (0u64, 0u64);
     for seed in 0..seeds {
-        let mut g = G { rng: SimRng::new(seed * 7919 + 17), cols: T };
+        let mut g = G { rng: SimRng::new(seed * 7919 + 17), cols: T, params: None };
+        // Parameterized queries come from their own generator, so `g` makes
+        // the same statements as without them.
+        let mut pg = G { rng: SimRng::new(seed * 7919 + 23), cols: T, params: None };
         // A buffer pool smaller than the data: leaves go through the page file.
         let opts = Options { pool_pages: (seed % 3) as usize, ..Options::default() };
         let db = Database::open_with(Arc::new(SimVfs::new()) as Arc<dyn Vfs>, opts).unwrap();
@@ -491,13 +558,44 @@ fn agrees_with_sqlite() {
                     (o, t) => panic!("seed {seed} step {step}: {sql}\nclank:  {o:?}\nsqlite: {t:?}"),
                 }
             }
+            // A parameterized query, run three times with new values. Binding
+            // reads no value, so only the first run may plan.
+            if step >= 25 && pg.n(4) == 0 {
+                pg.params = Some(Vec::new());
+                let (sql, ordered) = pg.query();
+                let kinds = pg.params.take().unwrap();
+                for run in 0..3 {
+                    let params: Vec<Value> = kinds.iter().map(|&p| pg.value(p)).collect();
+                    let built = c.plans_built();
+                    let ours = c.query(&sql, &params);
+                    if run > 0 {
+                        assert_eq!(c.plans_built(), built, "seed {seed} step {step} planned again: {sql}");
+                        cached_runs += u64::from(ours.is_ok());
+                    }
+                    param_runs += 1;
+                    match (ours, sqlite_rows_with(&lite, &sql, &params)) {
+                        (Ok(r), Ok(t)) => {
+                            let mine: Vec<Vec<Value>> =
+                                r.rows.iter().map(|row| row.iter().map(norm_clank).collect()).collect();
+                            let (mine, t) = if ordered { (mine, t) } else { (sort(mine), sort(t)) };
+                            assert_eq!(mine, t, "seed {seed} step {step} run {run}: {sql} {params:?}");
+                        },
+                        (Err(_), Err(_)) => errors_both += 1,
+                        (o, t) => {
+                            panic!("seed {seed} step {step} run {run}: {sql} {params:?}\nclank:  {o:?}\nsqlite: {t:?}")
+                        },
+                    }
+                }
+            }
         }
     }
     eprintln!(
         "differential: {queries} queries returning {rows_seen} rows ({errors_both} erroring in both), \
-         {join_queries} join queries returning {join_rows} rows, {dmls} DML statements"
+         {join_queries} join queries returning {join_rows} rows, {dmls} DML statements, \
+         {param_runs} parameterized runs ({cached_runs} on a cached plan)"
     );
     assert!(queries > 0);
+    assert!(cached_runs > 0);
 }
 
 /// Joins, filters and DISTINCT over inputs large enough to take the

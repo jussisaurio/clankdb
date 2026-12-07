@@ -49,32 +49,46 @@ pub enum JoinKind {
 
 /// One table of FROM, in join order.
 pub struct FromTable<'a> {
+    /// The name the query looks the table up by.
+    pub name: String,
     pub def: Arc<TableDef>,
     pub alias: Option<String>,
     pub kind: JoinKind,
     pub on: Option<&'a ast::Expr>,
 }
 
-fn table_factor(txn: &mut Txn, f: &ast::TableFactor) -> Result<(Arc<TableDef>, Option<String>)> {
+/// One table of FROM after binding: its ON condition is bound over the
+/// tables joined so far.
+pub struct BoundTable {
+    /// The name the query looks the table up by.
+    pub name: String,
+    /// The definition the query was bound against.
+    pub def: Arc<TableDef>,
+    pub kind: JoinKind,
+    pub on: Option<PExpr>,
+}
+
+fn table_factor(txn: &Txn, f: &ast::TableFactor) -> Result<(String, Arc<TableDef>, Option<String>)> {
     match f {
         ast::TableFactor::Table { name, alias, args: None, with_hints, .. }
             if with_hints.is_empty() && alias.as_ref().is_none_or(|a| a.columns.is_empty()) =>
         {
-            let def = txn.table(&object_name(name)?)?;
-            Ok((def, alias.as_ref().map(|a| a.name.value.clone())))
+            let name = object_name(name)?;
+            let def = txn.table(&name)?;
+            Ok((name, def, alias.as_ref().map(|a| a.name.value.clone())))
         },
         other => Err(Error::Unsupported(format!("FROM {other}"))),
     }
 }
 
-pub fn parse_from<'a>(txn: &mut Txn, from: &'a [ast::TableWithJoins]) -> Result<Vec<FromTable<'a>>> {
+pub fn parse_from<'a>(txn: &Txn, from: &'a [ast::TableWithJoins]) -> Result<Vec<FromTable<'a>>> {
     use ast::JoinConstraint as C;
     use ast::JoinOperator as J;
     let mut out: Vec<FromTable<'a>> = Vec::new();
     for twj in from {
-        let (def, alias) = table_factor(txn, &twj.relation)?;
+        let (name, def, alias) = table_factor(txn, &twj.relation)?;
         let kind = if out.is_empty() { JoinKind::First } else { JoinKind::Cross };
-        out.push(FromTable { def, alias, kind, on: None });
+        out.push(FromTable { name, def, alias, kind, on: None });
         for j in &twj.joins {
             let (kind, on) = match &j.join_operator {
                 J::Join(C::On(e)) | J::Inner(C::On(e)) => (JoinKind::Inner, Some(e)),
@@ -82,8 +96,8 @@ pub fn parse_from<'a>(txn: &mut Txn, from: &'a [ast::TableWithJoins]) -> Result<
                 J::Left(C::On(e)) | J::LeftOuter(C::On(e)) => (JoinKind::Left, Some(e)),
                 _ => return Err(Error::Unsupported(format!("join: {j}"))),
             };
-            let (def, alias) = table_factor(txn, &j.relation)?;
-            out.push(FromTable { def, alias, kind, on });
+            let (name, def, alias) = table_factor(txn, &j.relation)?;
+            out.push(FromTable { name, def, alias, kind, on });
         }
     }
     let mut seen = HashSet::new();
@@ -180,7 +194,7 @@ impl Layout {
     }
 }
 
-fn place_total(c: Expr, from: &[FromTable<'_>], lay: &Layout, steps: &mut [Step]) {
+fn place_total(c: Expr, from: &[BoundTable], lay: &Layout, steps: &mut [Step]) {
     let ts = lay.tables(&c);
     let m = ts.last().copied().unwrap_or(0);
     if from[m].kind == JoinKind::Left {
@@ -209,15 +223,14 @@ fn join<'q>(left: Rows<'q>, right: &[Vec<Value>], plan: &JoinPlan, alloc: Metere
     concat_ordered(left.par_chunks(MORSEL_ROWS).map(|c| probe(&t, c, plan, alloc)).collect(), alloc)
 }
 
-/// Evaluate FROM (two or more tables) with WHERE `pred` (bound over the
-/// combined scope `scopes[0] ++ .. ++ scopes[n-1]`). The rows are allocated
-/// with `alloc`.
+/// Evaluate FROM (two or more tables) with the ON conditions `ons` (one per
+/// table, with parameters filled in) and WHERE `pred` (bound over all the
+/// tables' columns in order). The rows are allocated with `alloc`.
 pub fn run_joins<'q>(
     txn: &mut Txn,
-    from: &[FromTable<'_>],
-    scopes: &[Arc<Scope>],
+    from: &[BoundTable],
+    ons: Vec<Option<Expr>>,
     pred: Option<Expr>,
-    params: &[Value],
     alloc: Metered<'q>,
 ) -> Result<Rows<'q>> {
     let n = from.len();
@@ -230,16 +243,11 @@ pub fn run_joins<'q>(
     let lay = Layout { offs, types };
     let mut steps: Vec<Step> = (0..n).map(|_| Step::default()).collect();
 
-    // ON clauses, bound over the tables joined so far.
-    let mut prefix = (*scopes[0]).clone();
-    for (i, t) in from.iter().enumerate().skip(1) {
-        prefix = prefix.concat(&scopes[i]);
-        let Some(on) = t.on else { continue };
-        if contains_agg(on) {
-            return Err(Error::Bind("misuse of aggregate function in ON".into()));
-        }
+    // ON clauses: the planner checked they hold no aggregate.
+    for (i, (t, on)) in from.iter().zip(ons).enumerate() {
+        let Some(on) = on else { continue };
         let mut cs = Vec::new();
-        conjuncts(Binder::new(&prefix, params).expr(on)?, &mut cs);
+        conjuncts(on, &mut cs);
         for c in cs {
             let total = pred_total(&c, &lay.types);
             match t.kind {

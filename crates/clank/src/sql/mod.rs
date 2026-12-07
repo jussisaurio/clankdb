@@ -42,6 +42,17 @@ pub fn parse(sql: &str) -> Result<Vec<Statement>> {
     Parser::new(&dialect).with_tokens_with_locations(tokens).parse_statements().map_err(|e| Error::Parse(e.to_string()))
 }
 
+/// A parsed statement and, once a SELECT ran, its plan.
+pub struct Prepared {
+    pub ast: Statement,
+    plan: Option<query::QueryPlan>,
+}
+
+/// Parse a SQL string into statements without plans.
+pub fn prepare(sql: &str) -> Result<Vec<Prepared>> {
+    Ok(parse(sql)?.into_iter().map(|ast| Prepared { ast, plan: None }).collect())
+}
+
 /// What a statement produced.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Output {
@@ -70,11 +81,19 @@ pub fn control(s: &Statement) -> Result<Option<Control>> {
     })
 }
 
-/// Execute one non-control statement inside `txn`.
-pub fn exec_stmt(txn: &mut Txn, rowids: &RowIds, s: &Statement, params: &[Value]) -> Result<Output> {
+/// Execute one non-control statement inside `txn`. A SELECT runs the plan
+/// kept in `p` while it is current, else binds afresh and keeps the new
+/// plan; `built` counts the plans built.
+pub fn exec_stmt(
+    txn: &mut Txn,
+    rowids: &RowIds,
+    p: &mut Prepared,
+    params: &[Value],
+    built: &mut u64,
+) -> Result<Output> {
     let mut cx = dml::Ctx { txn, params, rowids };
-    match s {
-        Statement::Query(q) => Ok(Output::Rows(query::run_query(cx.txn, q, params)?)),
+    match &p.ast {
+        Statement::Query(q) => Ok(Output::Rows(query::run_cached(cx.txn, q, &mut p.plan, params, built)?)),
         Statement::Insert(i) => Ok(Output::Affected(dml::insert(&mut cx, i)?)),
         Statement::Update(u) => Ok(Output::Affected(dml::update(&mut cx, u)?)),
         Statement::Delete(d) => Ok(Output::Affected(dml::delete(&mut cx, d)?)),
