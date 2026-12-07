@@ -29,6 +29,7 @@ status, benchmarks and the trust ledger.
 | `crates/wal`   | record codec, block framing, recovery, superblock       | yes      |
 | `crates/exec`  | expression evaluation, scans, key-range extraction      | yes      |
 | `crates/clank` | SQL front end, planner, commit pipeline, durability, VFS | no (glue) |
+| `crates/bench` | scoreboard against SQLite and DuckDB, performance gate | no (tool) |
 
 ## Usage
 
@@ -46,7 +47,8 @@ assert_eq!(r.rows[0][0], "one".into());
 ```sh
 cargo test --release --workspace                  # unit, crash, concurrency, differential
 CLANK_CRASH_SEEDS=2000 CLANK_DIFF_SEEDS=2000 cargo test --release --workspace
-cargo run --release --bin clank-bench -- --rows 1000000 --threads 8
+cargo xtask bench        # ClankDB, SQLite and DuckDB; writes crates/bench/results.json
+cargo xtask perf         # instruction and allocation gate (Docker), checks/perf.txt
 
 # Verification (per crate)
 export PATH="$HOME/.local/verus/verus-arm64-macos:$PATH"

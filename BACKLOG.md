@@ -40,27 +40,6 @@ unverified; this file lists what to do about it.
 
 ## Next
 
-- **Scoreboard and performance ratchet.** Today the bench compares with
-  SQLite only, and nothing stops a change from making a query slower. Move
-  `clank-bench` into its own crate and add DuckDB beside SQLite, with
-  TPC-H-style queries, a YCSB-style key-value mix and a TPC-C-style
-  transaction mix next to the current workloads. Add ClickBench as Turso
-  does in its CI: the first 1M rows of `hits.csv` (cached), loaded into
-  each engine, with the queries in SQLite's dialect; each query's result
-  must equal SQLite's. ClankDB runs 28 of the 43 queries today (the date
-  and timestamp columns as TEXT, no primary key); the others report as
-  unsupported. Wall time on shared CI
-  machines is too noisy to gate on, so the gate counts instructions:
-  CI runs each workload at a small size under Callgrind, whose counts
-  repeat exactly and whose per-function costs show where a rise is, and
-  compares them with `checks/perf.txt`, as the glue ratchet does
-  (`--bless` records decreases). Wall time and the ratios to DuckDB and
-  SQLite are a report, run on fixed hardware.
-  Done when: the bench runs every workload on ClankDB, SQLite and
-  DuckDB; CI fails when a workload's instruction count or a point
-  lookup's allocation count goes above `checks/perf.txt`; and the
-  benchmark table in DESIGN.md is generated from a committed results file
-  that the lint checks it against.
 - **Shadow-paging checkpoints.** A checkpoint writes the paged tree's
   dirty pages, then a superblock that names the root. Open reads the root
   and does not load or replay the data. A page is reused only after a newer
@@ -87,7 +66,6 @@ unverified; this file lists what to do about it.
   layout, so `Source::Leaves` and `Source::Rows` become one shape. One
   candidate trusted line: a slice read without a bounds check whose
   `requires` (index in range) Verus proves at every call.
-  After: Scoreboard and performance ratchet.
   Done when: at 20M rows on the scoreboard, scan + filter + aggregate and
   GROUP BY over 1000 groups are within 2× of DuckDB (17× and 55× behind
   on 2026-12-07), with every new kernel verified.
@@ -108,7 +86,6 @@ unverified; this file lists what to do about it.
   from 1.23M per second at 1M rows to 639K at 20M rows (one run on a
   loaded machine): cache misses probably dominate. Wider inner nodes, a faster search in a leaf, prefetching for
   batched lookups, and no allocation per lookup.
-  After: Scoreboard and performance ratchet.
   Done when: at least 2M lookups per second on one thread at 20M rows,
   with zero allocations per lookup (the ratchet gates both).
 - **Pipelined commits.** A connection waits for one sync per
@@ -207,6 +184,10 @@ unverified; this file lists what to do about it.
   DuckDB does: bit-packing and frame-of-reference for integers,
   dictionaries and FSST for text, ALP for floats. The vector kernels read
   the compressed form, so scans move fewer bytes.
+- **Faster joins.** TPC-H-style Q3, a join of three tables, takes 2.1
+  times as long on ClankDB as on SQLite and 23 times as long as on DuckDB
+  (the scoreboard, 2026-12-07). Find where the time goes (Callgrind on
+  the perf gate's `tpch_q3`) before choosing a fix.
 - **ClickBench SQL.** The 15 ClickBench queries that ClankDB rejects need
   AVG (Q3, Q4, Q10, Q28, Q31 to Q33), LIKE with a substring kernel (Q21
   to Q24), `length` (Q28), `strftime` (Q19, Q43), CASE (Q40), GROUP BY

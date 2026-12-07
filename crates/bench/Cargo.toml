@@ -1,0 +1,22 @@
+[package]
+name = "clank-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "ClankDB against SQLite and DuckDB: the scoreboard report and the instruction-count gate"
+
+[dependencies]
+clank = { path = "../clank" }
+rayon = "1.12.0"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde_json = "1"
+# DuckDB builds its C++ library from source (several minutes), so only the
+# report enables it: `cargo xtask bench` and the CI ClickBench job.
+duckdb = { version = "=1.20001.0", default-features = false, features = ["bundled"], optional = true }
+
+[features]
+duckdb = ["dep:duckdb"]
+
+[lints]
+workspace = true

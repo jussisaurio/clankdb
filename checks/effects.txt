@@ -12,6 +12,6 @@ crates/clank/src/commit.rs
 crates/clank/src/txn.rs
 crates/clank/src/pages.rs
 crates/clank/src/main.rs
-crates/clank/src/bin/bench.rs
+crates/bench/src/bin/clank-bench/main.rs
 crates/clank/tests/
 crates/xtask/src/main.rs

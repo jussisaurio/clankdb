@@ -4,7 +4,8 @@
 //!   lint ratchet; the trust allowlist; lint suppressions; effects; blocking
 //!   calls; direct dependencies; verified-item counts in DESIGN.md;
 //!   BACKLOG.md structure; the glue's calls to verified functions with a
-//!   `requires` (`checks/hypotheses.txt`); the code DESIGN.md cites.
+//!   `requires` (`checks/hypotheses.txt`); the code DESIGN.md cites; the
+//!   workloads in `checks/perf.txt`; the DESIGN.md benchmark table.
 //!   `--bless` writes lower ratchet counts back to `checks/ratchet.txt`.
 //! * `verify`: `cargo verus verify` in each verified crate; the counts must
 //!   equal `checks/verified.txt`.
@@ -13,12 +14,17 @@
 //! * `scan`: print every trust marker, lint suppression, blocking call and
 //!   glue call to a verified function with a `requires`, in the format of
 //!   the lists in `checks/`.
+//! * `perf [--bless]`: the instruction and allocation gate (`perf.rs`).
+//! * `bench [options]`: the scoreboard against SQLite and DuckDB
+//!   (`bench.rs`).
 //!
 //! Every rule reads its data from `checks/`. A rule fails when the code and
 //! its list differ in either direction, so the lists are always exact.
 #![expect(clippy::disallowed_methods, reason = "build tool: runs commands and reads files")]
 
+mod bench;
 mod hyp;
+mod perf;
 mod scan;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -63,6 +69,8 @@ fn main() -> ExitCode {
         Some("lint") => cx.lint(bless),
         Some("verify") => cx.verify(),
         Some("test") => cx.test(),
+        Some("perf") => perf::run(&mut cx, bless),
+        Some("bench") => bench::run(&mut cx, &args[1..]),
         Some("scan") => {
             let s = cx.collect();
             for ((f, k, i), lines) in &s.markers {
@@ -93,7 +101,9 @@ fn main() -> ExitCode {
             }
         },
         _ => {
-            eprintln!("usage: cargo xtask <lint [--bless] | verify | test | all | scan>");
+            eprintln!(
+                "usage: cargo xtask <lint [--bless] | verify | test | all | scan | perf [--bless] | bench [options]>"
+            );
             return ExitCode::from(2);
         },
     }
@@ -194,6 +204,8 @@ impl Cx {
         self.deps();
         self.design_counts();
         self.backlog();
+        perf::lint(self);
+        bench::lint(self);
         let mut fmt = self.cargo();
         fmt.args(["fmt", "--all", "--check"]);
         self.run("cargo fmt --all --check", fmt);

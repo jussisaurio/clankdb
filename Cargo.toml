@@ -8,6 +8,7 @@ members = [
     "crates/exec",
     "crates/durable",
     "crates/clank",
+    "crates/bench",
     "crates/xtask",
 ]
 
