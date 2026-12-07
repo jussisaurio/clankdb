@@ -487,6 +487,49 @@ pub fn statements(list: &str) -> Vec<Statement> {
     out
 }
 
+/// The errors of a `witness` line that names `witness` for the theorem
+/// stated by `target`. A witness is a function of a verified crate, outside
+/// the tests, with no `requires` and no trust marker, whose body calls the
+/// theorem's function. Verus proves the `requires` of each call, so the
+/// witness shows that the theorem's hypotheses hold together on the run it
+/// builds; without one, hypotheses that contradict each other would prove
+/// anything. Names are not resolved, so the theorem's name must be defined
+/// once. A call under a condition that never holds escapes the rule, since
+/// Verus proves anything there; the line says what run the witness builds,
+/// for review.
+fn witness_errors(sources: &[Source], witness: &str, target: &str) -> Vec<String> {
+    let short = target.rsplit("::").next().unwrap_or(target);
+    let mut errs = Vec::new();
+    let verified = || sources.iter().filter(|s| s.verified);
+    let defined = verified().flat_map(|s| s.scan.defs.iter()).filter(|d| d.kind == "fn" && d.name == short).count();
+    if defined != 1 {
+        errs.push(format!(
+            "`{short}` is defined {defined} times in the verified crates; a witness calls it by name, so give it a name of its own"
+        ));
+    }
+    let found = verified().find_map(|s| {
+        s.scan.defs.iter().filter(|d| d.kind == "fn" && !d.test).find_map(|d| {
+            let segs: Vec<String> = s.module.iter().chain(&d.path).cloned().collect();
+            (join(&s.krate, &segs, d.owner.as_ref(), &d.name) == witness).then_some((s, d))
+        })
+    });
+    let Some((s, d)) = found else {
+        errs.push(format!("`{witness}` is not a function of a verified crate outside the tests"));
+        return errs;
+    };
+    let at = format!("{}:{}", s.rel, d.line);
+    if s.scan.requires.iter().any(|r| r.line == d.line && r.name == d.name) {
+        errs.push(format!("`{witness}` ({at}) has a `requires`, which Verus assumes in its body; a witness has none"));
+    }
+    if let Some(m) = s.scan.markers.iter().find(|m| m.item == d.name) {
+        errs.push(format!("`{witness}` ({at}) is trusted ({}), so Verus does not check its call", m.kind));
+    }
+    if !d.uses.contains(short) {
+        errs.push(format!("`{witness}` ({at}) does not call `{short}`"));
+    }
+    errs
+}
+
 /// The public proof functions of the verified crates by path, with their
 /// `requires` (`none` if they have none) and `file:line`.
 fn proof_fns(sources: &[Source]) -> BTreeMap<String, (String, String)> {
@@ -644,6 +687,7 @@ pub fn check(sources: &[Source], callees: &[Callee], clippy: &Clippy, list: &str
     let mut listed: BTreeMap<(String, String, String), Vec<usize>> = BTreeMap::new();
     let mut requires: BTreeMap<String, usize> = BTreeMap::new();
     let mut stated: BTreeSet<String> = BTreeSet::new();
+    let mut witnesses: BTreeSet<String> = BTreeSet::new();
     let (impls, renames) = impl_obligations(sources);
     for r in renames {
         fail(r);
@@ -723,6 +767,32 @@ pub fn check(sources: &[Source], callees: &[Callee], clippy: &Clippy, list: &str
                 }
                 continue;
             },
+            "witness" => {
+                let f = fields(line, 4);
+                let [_, name, func, text] = f.as_slice() else {
+                    fail(format!("{LIST}:{n}: expected `witness | theorem | function | the run it builds`"));
+                    continue;
+                };
+                if f.iter().any(String::is_empty) {
+                    fail(format!("{LIST}:{n}: a field is empty"));
+                }
+                let _ = text;
+                match stmts.iter().find(|s| &s.theorem == name).map(|s| s.target.as_ref()) {
+                    None => fail(format!("{LIST}:{n}: `{name}` has no `statement` line")),
+                    Some(None) => fail(format!(
+                        "{LIST}:{n}: `{name}` is open; its witness comes with the function that states it"
+                    )),
+                    Some(Some(t)) => {
+                        for e in witness_errors(sources, func, t) {
+                            fail(format!("{LIST}:{n}: {e}"));
+                        }
+                    },
+                }
+                if !witnesses.insert(name.clone()) {
+                    fail(format!("{LIST}:{n}: `{name}` has more than one `witness` line"));
+                }
+                continue;
+            },
             "call" => {
                 let f = fields(line, 5);
                 let [_, file, func, callee, cover] = f.as_slice() else {
@@ -763,7 +833,7 @@ pub fn check(sources: &[Source], callees: &[Callee], clippy: &Clippy, list: &str
             },
             _ => {
                 fail(format!(
-                    "{LIST}:{n}: a line starts with `requires`, `call`, `impl`, `lemma`, `statement` or `theorem`"
+                    "{LIST}:{n}: a line starts with `requires`, `call`, `impl`, `lemma`, `statement`, `witness` or `theorem`"
                 ));
                 continue;
             },
@@ -847,6 +917,14 @@ pub fn check(sources: &[Source], callees: &[Callee], clippy: &Clippy, list: &str
                         st.line
                     )),
                     _ => {},
+                }
+                if let (Some(f), false) = (&short, witnesses.contains(t)) {
+                    fail(format!(
+                        "{LIST}:{}: `{t}` is stated as `{f}`, and no `witness` line names verified code that calls it. Verus proves \
+                         a `requires` only where it is called, so hypotheses that contradict each other would prove anything; \
+                         add `witness | {t} | <a function with no requires that calls {f}> | <the run it builds>`",
+                        st.line
+                    ));
                 }
             },
             _ => fail(format!("{LIST}: `{t}` has more than one `statement` line")),
@@ -1191,6 +1269,18 @@ theorem | Durability | the disk works | design Trust ledger (a comment); check l
         vec![source("crates/store/src/lemmas.rs", "clank_store", true, lemmas)]
     }
 
+    /// [`lemma_sources`] with a witness of `theorem_main` and a function
+    /// that does not call it.
+    fn witness_sources() -> Vec<Source> {
+        let w = r#"verus! {
+            pub proof fn witness_main() { theorem_main(4); }
+            pub proof fn witness_none() { lemma_used(1); }
+        }"#;
+        let mut s = lemma_sources();
+        s.push(source("crates/store/src/witness.rs", "clank_store", true, w));
+        s
+    }
+
     #[test]
     fn finds_lemmas_no_verified_code_reaches() {
         let s = lemma_sources();
@@ -1210,7 +1300,7 @@ theorem | Durability | the disk works | design Trust ledger (a comment); check l
 
     #[test]
     fn unreached_lemmas_and_statements_must_be_listed() {
-        let s = lemma_sources();
+        let s = witness_sources();
         let design = "## Top-level theorems\n\n1. **Durability.** a\n\n| T | S |\n|---|---|\n| 1. Durability | yes: `theorem_main` |\n\n## Trust ledger\n";
         let list = "requires | clank_store::lemmas::lemma_top | x > 1
 lemma | clank_store::lemmas::lemma_top | design Trust ledger
@@ -1219,6 +1309,7 @@ lemma | clank_store::lemmas::lemma_ping | design Trust ledger
 requires | clank_store::lemmas::lemma_pong | x > 2
 lemma | clank_store::lemmas::lemma_pong | design Trust ledger
 statement | Durability | clank_store::lemmas::theorem_main | x > 3
+witness | Durability | clank_store::witness::witness_main | x = 4
 theorem | Durability | x is large | design Trust ledger
 ";
         let mut c = clippy();
@@ -1237,9 +1328,52 @@ theorem | Durability | x is large | design Trust ledger
         assert!(e.len() == 1 && e[0].contains("starts with `yes` and cites `theorem_main`"), "{e:?}");
         let open = list.replace("clank_store::lemmas::theorem_main | x > 3", "open | the proof");
         let e = errs(&open, design);
-        // `theorem_main` is no longer a root, so it is an unreached lemma too.
         assert!(e.iter().any(|e| e.contains("says it is open, so the cell starts with `no`")), "{e:?}");
+        assert!(e.iter().any(|e| e.contains("`Durability` is open; its witness comes with")), "{e:?}");
+        // Without the witness, `theorem_main` is no longer a root, so it is
+        // an unreached lemma too.
+        let open = open.replace("witness | Durability | clank_store::witness::witness_main | x = 4\n", "");
+        let e = check(&lemma_sources(), &[], &c, &open, design);
         assert!(e.iter().any(|e| e.contains("add `lemma | clank_store::lemmas::theorem_main")), "{e:?}");
+    }
+
+    #[test]
+    fn a_stated_theorem_needs_a_witness() {
+        let s = witness_sources();
+        let design = "## Top-level theorems\n\n1. **Durability.** a\n\n| T | S |\n|---|---|\n| 1. Durability | yes: `theorem_main` |\n\n## Trust ledger\n";
+        let base = "requires | clank_store::lemmas::lemma_top | x > 1
+lemma | clank_store::lemmas::lemma_top | design Trust ledger
+requires | clank_store::lemmas::lemma_ping | x > 2
+lemma | clank_store::lemmas::lemma_ping | design Trust ledger
+requires | clank_store::lemmas::lemma_pong | x > 2
+lemma | clank_store::lemmas::lemma_pong | design Trust ledger
+statement | Durability | clank_store::lemmas::theorem_main | x > 3
+theorem | Durability | x is large | design Trust ledger
+";
+        let mut c = clippy();
+        c.hits.clear();
+        let errs = |w: &str| check(&s, &[], &c, &format!("{base}{w}"), design);
+        let e = errs("");
+        assert!(e.len() == 1 && e[0].contains("no `witness` line names verified code that calls it"), "{e:?}");
+        assert_eq!(errs("witness | Durability | clank_store::witness::witness_main | x = 4\n"), Vec::<String>::new());
+        // A witness with a `requires` is also a lemma that nothing reaches.
+        let mut bad = witness_sources();
+        let w = "verus! { pub proof fn witness_bad(x: u8) requires x > 3 { theorem_main(x); } }";
+        bad.push(source("crates/store/src/bad.rs", "clank_store", true, w));
+        let line = "witness | Durability | clank_store::bad::witness_bad | any x\n";
+        let e = check(&bad, &[], &c, &format!("{base}{line}"), design);
+        assert!(
+            e.iter()
+                .any(|e| e.contains("`clank_store::bad::witness_bad` (crates/store/src/bad.rs:1) has a `requires`")),
+            "{e:?}"
+        );
+        let e = errs("witness | Durability | clank_store::witness::witness_none | nothing\n");
+        assert!(e.len() == 1 && e[0].contains("does not call `theorem_main`"), "{e:?}");
+        let e = errs("witness | Durability | clank_store::witness::witness_gone | nothing\n");
+        assert!(e.len() == 1 && e[0].contains("is not a function of a verified crate"), "{e:?}");
+        let two = "witness | Durability | clank_store::witness::witness_main | x = 4\n";
+        let e = errs(&format!("{two}{two}"));
+        assert!(e.len() == 1 && e[0].contains("more than one `witness` line"), "{e:?}");
     }
 
     #[test]

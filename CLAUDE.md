@@ -52,7 +52,10 @@ the code exactly, so an addition is always a visible, reviewed line.
   hypotheses of each top-level theorem. Also each proof function with a
   `requires` that no verified code reaches (a `lemma` line: Verus checks a
   lemma's `requires` only where it is called), and one `statement` line
-  per top-level theorem that names its Verus function or says `open`. The
+  per top-level theorem that names its Verus function or says `open`,
+  with a `witness` line for each stated one: a verified function with no
+  `requires` that calls the theorem, so its hypotheses cannot contradict
+  each other. The
   status table in DESIGN.md and the block the lint generates in README.md
   must agree with the `statement` and `theorem` lines. Clippy finds the
   calls by type. Limits: a call in a

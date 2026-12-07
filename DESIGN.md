@@ -917,14 +917,21 @@ each list is exact and every addition is a reviewed line:
   derived `Default`, and that each public verified function that returns
   it or borrows it mutably ensures the invariant.
 
-  Two more kinds of line. A `lemma` line lists a proof function with a
+  Three more kinds of line. A `lemma` line lists a proof function with a
   `requires` that no verified code reaches: Verus checks a lemma's
   `requires` only at its calls, so an uncalled lemma's hypotheses are
   checked nowhere. Reachability starts at the verified exec functions and
   the functions the `statement` lines name, and follows calls by name; only
   the outermost unreached lemmas need a line. A `statement` line names the
   Verus function that states a top-level theorem, with its `requires`
-  clause for clause, or says `open` and what is missing. The status table
+  clause for clause, or says `open` and what is missing. A `witness` line
+  names, for each stated theorem, a function of a verified crate with no
+  `requires` and no trust marker that calls the theorem, and says what
+  run it builds. Verus proves the theorem's `requires` at that call, so
+  its hypotheses do not contradict each other; without a witness, a
+  theorem whose hypotheses contradict each other would verify and prove
+  nothing. A call under a condition that never holds escapes the lint,
+  so the line's description of the run is reviewed. The status table
   under Verification status and the block between the `theorems` markers
   in README.md must agree with these lines; the lint prints the README
   block, which counts each theorem's hypotheses by cover (proven, checked

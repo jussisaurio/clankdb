@@ -180,10 +180,6 @@ unverified; this file lists what to do about it.
 - **Barrier sync as a lemma.** Prove over `DiskM` the argument in DESIGN.md
   that a power loss under `SyncMode::Barrier` leaves a disk that a crash
   under `Full` could leave.
-- **Witnesses for the theorems.** For each top-level theorem, a lemma that
-  its hypotheses hold for some nontrivial input, so that no theorem is
-  vacuously true. Durability (`witness::witness_durable`) and
-  Serializability (`witness_serializable`) have one.
 - **One value order.** Prove that `val_cmp` and `val_lt` define the same
   order (today they are linked only for equality).
 - **Machine size bounds.** The engine machine buffers at most a configured
