@@ -220,24 +220,27 @@ A table is keyed by the encoding of its primary key; a table without one
 gets a hidden INTEGER row id. An index on the columns c is a tree keyed
 by the encoding of c followed by the primary key, with an empty row: the
 key finds the table row, and equal values of c need no special case. A
-UNIQUE index checks the prefix of c in the commit lane (S6).
+UNIQUE index is checked by the statement that writes: the range of the
+encoding of c in the index holds no other key, and the range joins the
+read set (S6).
 
 In the spec, an entry becomes (bytes, row), a global key becomes (tree,
 bytes), and a key range becomes a range of bytes.
 
-Built, except the indexes (S6): every layer keys by bytes (`Key`,
-`KeyDef`, `row_key`), composite and TEXT primary keys work, and a table
-without one has a hidden row id. Both obligations are proven
-(`proof_enc_keeps_order`, `proof_enc_injective`). A `Key` is a word
-(`Key::W`, a `u64` whose 8 big-endian bytes are the key) or bytes
-(`Key::B`). A tree keyed by one INTEGER NOT NULL ASC column holds only
-words (`word_key`), so its keys compare, and a leaf stores them, as one
-integer each, as before; the paths around them still cost more than
-with `i64` keys (`backlog/word-keys-cost.md`). A predicate on one INTEGER key gives a range
-with `split_key_range`, as before (`lemma_word_restricts`); equality on
-the leading columns of any other key gives a byte prefix
-(`lemma_prefix_restricts`). Indexes build in
-`backlog/keys-and-indexes.md`.
+Built: every layer keys by bytes (`Key`, `KeyDef`, `row_key`),
+composite and TEXT primary keys work, and a table without one has a
+hidden row id. Both obligations are proven (`proof_enc_keeps_order`,
+`proof_enc_injective`). A `Key` is a word (`Key::W`, a `u64` whose 8
+big-endian bytes are the key) or bytes (`Key::B`). A tree keyed by one
+INTEGER NOT NULL ASC column holds only words (`word_key`), so its keys
+compare, and a leaf stores them, as one integer each, as before; the
+paths around them still cost more than with `i64` keys
+(`backlog/word-keys-cost.md`). A leaf holds each byte key in its own
+allocation (`backlog/byte-key-leaves.md`). A predicate on one INTEGER
+key gives a range with `split_key_range`, as before
+(`lemma_word_restricts`); equality on the leading columns of any other
+key gives a byte prefix (`lemma_prefix_restricts`). Secondary indexes
+are built (S6).
 
 ### S2. Pages
 
@@ -316,19 +319,38 @@ replay and `Tables::replay` carry over. Builds:
 
 ### S6. Secondary indexes
 
-The commit lane writes a table and its indexes in the same epoch. For
-each write it finds the old row in the same descent, and derives the
-index changes: delete the old index key, put the new one. The type
-invariant of a database version is that each index holds exactly the
-index keys of its table's rows. The lane decides and applies the
-transactions of an epoch one at a time, in arrival order, so a UNIQUE
-check sees the earlier transactions of the same epoch. The derived index
-keys join the transaction's write set.
+Built. A table version is an `Indexed`: the rows and, for each index,
+its id, its key columns and its tree, keyed by the encoding of the index
+columns followed by the primary key, with an empty row. Its type
+invariant, `Indexed::ok` (`ix_ok`), is that each index holds exactly the
+index keys of the rows. `Indexed::add_index` (CREATE INDEX) builds an
+index from the rows in one pass. `Indexed::apply` writes a batch to the
+rows and its index changes to each index in the same version, so the
+commit lane writes a table and its indexes in the same epoch. For each
+write, the changes are the delete of the old row's index key and the put
+of the new one, from the old version's row (`index_ops_of`), and none
+when the two keys are equal. `lemma_index_ops` proves that the changed
+index is the index of the changed rows. The index changes join the
+transaction's write set.
 
-A read set is a set of ranges over any tree. A lookup through an index
-records the index range it read and the table keys it fetched, so two
-writers of different rows found through one index do not conflict.
-Builds: `backlog/keys-and-indexes.md`.
+A read set is a set of ranges over any tree. A predicate that fixes each
+column of an index to a value that is not NULL is looked up through the
+index (`pick_index`, `index_lookup`; a trust line): the index range of
+those values, then each row that the range names. The lookup records
+the index range and the key of each row, so two writers of different
+rows found through one index do not conflict
+(`writers_through_one_index_do_not_conflict`). A writer of a table with
+indexes records each key it writes as read, because the lane derives the
+index changes from the row that the write replaces. A statement that
+writes a row checks each UNIQUE index of the table: the index range of
+the row's index values holds no other key. The range joins the read set,
+so two transactions that add the same value do not both commit. NULLs
+are distinct.
+
+Not built: DROP INDEX, descending index columns, a lookup through a
+prefix of an index's columns or a range on them, and UNIQUE in CREATE
+TABLE (`backlog/index-scans.md`). The lookup is glue
+(`backlog/verified-index-lookup.md`).
 
 ### S7. Transaction overlay
 
@@ -438,13 +460,13 @@ on the order of the rows or the split into morsels. Builds:
 
 ### Q5. The order of the work
 
-Two tracks run in parallel. Storage: keys and indexes (S1, S6) first,
-because every layer's types change with the key; then pages, cursors and
-the checkpoint (S2, S4, S5); then deltas and the overlay (S3, S7). The
-index invariant is over the entries a tree means, so it carries over to
-pages. Query: the plan and its rewrites (Q1, Q2), then batches (Q3),
-then floating point (Q4). The tracks meet at the cursor, which gives
-batches.
+Two tracks run in parallel. Storage: keys and indexes (S1, S6) came
+first, because every layer's types change with the key; then pages,
+cursors and the checkpoint (S2, S4, S5); then deltas and the overlay
+(S3, S7). The index invariant is over the entries a tree means, so it
+carries over to pages. Query: the plan and its rewrites (Q1, Q2), then
+batches (Q3), then floating point (Q4). The tracks meet at the cursor,
+which gives batches.
 
 What goes: `checkpoint_image` and its image; results as ordered lists; the join
 spec's first error in (l, r) order; pushdown only of predicates that
@@ -1460,7 +1482,7 @@ that file, and `cargo xtask lint` fails if they differ.
 The workloads are in `crates/bench/src/bin/clank-bench/workloads.rs`.
 Each TPC-style workload says there how it differs from the real one. The
 SQL stays inside what ClankDB implements: INTEGER-family and TEXT
-columns, count, sum, min and max, and single-column primary keys.
+columns, and count, sum, min and max.
 
 * Micro, on one table of `rows` rows: bulk load, checkpoint, point
   lookups, 100-row range sums, a scan with a filter and an aggregate,
@@ -1477,10 +1499,13 @@ columns, count, sum, min and max, and single-column primary keys.
   keys are scrambled zipfian (constant 0.99), as integers instead of
   `user<hash>` strings.
 * TPC-C-style: New-Order and Payment, half each, one home warehouse per
-  thread. There are no other transactions, no remote warehouses or
-  customers, no customers by last name and no 1% rollback; there are 10
-  times fewer items and customers, no think time, and composite keys are
-  encoded in one integer.
+  thread, on TPC-C's composite primary keys. Payment finds its customer
+  by last name 60% of the time, through the index `customer_last` on
+  (c_w_id, c_d_id, c_last). There are no other transactions, no remote
+  warehouses or customers and no 1% rollback; there are 10 times fewer
+  items and customers, 100 last names in each district with 3 customers
+  each, Payment takes the middle one by id (TPC-C: by first name), and
+  there is no think time.
 * ClickBench, as Turso runs it in its CI: the first 1M lines of
   ClickBench's `hits.csv` (999 977 records), with ClickBench's SQLite
   schema and queries (DuckDB runs its own). ClankDB's schema stores the
@@ -1753,12 +1778,15 @@ system call, `vfs::barrier_fsync`, the only
   `pick_index` builds the looked-up prefix with `KeyDef::key_of` from the
   conjuncts `column = literal` of the predicate, and `index_lookup` takes
   the rest of each index key after the prefix as the row's key. That rest
-  is the row's key because the encoding of the index columns is
-  prefix-free, which is not proven (`proof_enc_injective` is about whole
-  keys). The rows found are filtered by the whole predicate, so a wrong
-  row is dropped; a missed row is not found. Tested differentially: the
-  odd seeds of `agrees_with_sqlite` index `t` and `u`, and
-  `index_lookups_match_a_scan` compares each lookup with a scan;
+  is the row's key because the encodings of two different tuples
+  diverge (`lemma_enc_key_order`): a key in the range of the looked-up
+  values has those values, and the primary key follows them. The split
+  itself is not verified. The rows found are filtered by the whole
+  predicate, so a wrong row is dropped; a missed row is not found.
+  Tested differentially: the odd seeds of `agrees_with_sqlite` index
+  `t` and `u`, and `index_lookups_match_a_scan` compares each lookup
+  with a scan. `backlog/verified-index-lookup.md` moves the lookup into
+  verified code;
 * the preconditions of verified functions that the glue calls, which
   Verus does not check at the call site. `checks/hypotheses.txt` lists
   each call with what covers it, and the lint keeps the list equal to the

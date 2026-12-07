@@ -27,7 +27,6 @@ page that a durable superblock reaches), and the reuse rule.
 
 Builds: DESIGN.md, The storage and query cores, S2 (pages), S4 (the cursor) and S5 (checkpoint and restart).
 Area: storage
-After: keys-and-indexes
 Done when: reopen time does not grow with the data (a test); a scan of a
 table four times the buffer pool holds a bounded number of leaves (a
 test counts them); a checkpoint writes only the pages changed since the

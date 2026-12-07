@@ -25,7 +25,6 @@ what to do about it.
 ## Now
 
 - [Capabilities a database must have](backlog/capabilities.md). Owner: capabilities agent.
-- [Keys of any type, and secondary indexes](backlog/keys-and-indexes.md). Owner: storage agent.
 - [A verified logical plan](backlog/logical-plan.md). Owner: query agent.
 
 ## Next
@@ -43,6 +42,7 @@ what to do about it.
 
 ### storage
 
+- [A verified lookup through an index](backlog/verified-index-lookup.md)
 - [Byte keys in a leaf as one buffer](backlog/byte-key-leaves.md)
 - [Point lookups at scale](backlog/point-lookups-at-scale.md)
 - [Word keys at the cost of integer keys](backlog/word-keys-cost.md)
@@ -62,6 +62,7 @@ what to do about it.
 - [Byte compare as fast as memcmp](backlog/byte-compare.md)
 - [ClickBench SQL](backlog/clickbench-sql.md)
 - [Faster joins](backlog/faster-joins.md)
+- [Index scans, and DROP INDEX](backlog/index-scans.md)
 - [Morsel parallelism](backlog/morsel-parallelism.md)
 - [Scans at DuckDB's speed](backlog/scans-at-duckdb-speed.md)
 - [Top-k for ORDER BY with LIMIT](backlog/top-k.md)

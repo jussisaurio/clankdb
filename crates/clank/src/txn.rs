@@ -553,7 +553,7 @@ fn check_unique_all(ix: &IndexTree<Backend>, rows: &Table, def: &TableDef) -> Re
 /// `p`, in key order: the range of `p` in the index, then a point lookup
 /// of each row. Records the range and each row's key in `reads`, if given.
 /// The rest of an index key after `p` is the row's key because the
-/// encoding of the index columns is prefix-free.
+/// encodings of two different tuples diverge (`lemma_enc_key_order`).
 fn index_lookup<A: Allocator>(
     mut reads: Option<&mut Vec<KeyRange>>,
     table: u32,

@@ -17,7 +17,7 @@ simulation), so a change to the memory layout that costs misses fails
 the gate.
 
 Area: storage
-After: keys-and-indexes, logical-plan
+After: logical-plan
 Done when: in the scoreboard, ClankDB is ahead of the faster engine (`vs
 best` above 1) on both 1-thread point-lookup rows, at 1M rows and at
 20M, the perf gate's `lookup` makes no allocation per lookup, and the
