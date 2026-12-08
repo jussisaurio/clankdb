@@ -55,7 +55,72 @@ fn be_vec(n: usize, u: u64) -> (r: Vec<u8>)
     }
 }
 
-/// `bytes_lt` on slices.
+/// One more byte of a big-endian number.
+proof fn lemma_be_step(w: Seq<u8>, k: nat, v: nat)
+    requires
+        k < w.len(),
+        be_bytes(k, v) == w.take(k as int),
+    ensures
+        be_bytes(k + 1, v * 256 + w[k as int] as nat) == w.take(k + 1 as int),
+{
+    let l = w[k as int] as nat;
+    assert((v * 256 + l) / 256 == v && (v * 256 + l) % 256 == l) by (nonlinear_arith)
+        requires
+            l < 256,
+    ;
+    assert(w.take(k + 1 as int) =~= w.take(k as int) + seq![w[k as int]]);
+}
+
+/// The word whose 8 big-endian bytes are `w`.
+#[inline]
+fn be_word(w: &[u8]) -> (r: u64)
+    requires
+        w@.len() == 8,
+    ensures
+        be_bytes(8, r as nat) == w@,
+{
+    proof {
+        assert(w@.take(0) =~= Seq::<u8>::empty());
+        lemma_be_step(w@, 0, 0);
+    }
+    let x0 = w[0] as u64;
+    proof {
+        lemma_be_step(w@, 1, x0 as nat);
+    }
+    let x1 = x0 * 256 + w[1] as u64;
+    proof {
+        lemma_be_step(w@, 2, x1 as nat);
+    }
+    let x2 = x1 * 256 + w[2] as u64;
+    proof {
+        lemma_be_step(w@, 3, x2 as nat);
+    }
+    let x3 = x2 * 256 + w[3] as u64;
+    proof {
+        lemma_be_step(w@, 4, x3 as nat);
+    }
+    let x4 = x3 * 256 + w[4] as u64;
+    proof {
+        lemma_be_step(w@, 5, x4 as nat);
+    }
+    let x5 = x4 * 256 + w[5] as u64;
+    proof {
+        lemma_be_step(w@, 6, x5 as nat);
+    }
+    let x6 = x5 * 256 + w[6] as u64;
+    proof {
+        lemma_be_step(w@, 7, x6 as nat);
+    }
+    let x7 = x6 * 256 + w[7] as u64;
+    proof {
+        assert(w@.take(8) =~= w@);
+    }
+    x7
+}
+
+/// `bytes_lt` on slices: past the common prefix eight bytes at a time,
+/// then byte by byte.
+#[inline]
 pub fn bytes_less(a: &[u8], b: &[u8]) -> (r: bool)
     ensures
         r == bytes_lt(a@, b@),
@@ -63,6 +128,44 @@ pub fn bytes_less(a: &[u8], b: &[u8]) -> (r: bool)
     let mut i: usize = 0;
     assert(a@.skip(0) =~= a@);
     assert(b@.skip(0) =~= b@);
+    while a.len() - i >= 8 && b.len() - i >= 8
+        invariant
+            i <= a.len(),
+            i <= b.len(),
+            bytes_lt(a@, b@) == bytes_lt(a@.skip(i as int), b@.skip(i as int)),
+        decreases a.len() - i,
+    {
+        let x = vstd::bytes::u64_from_le_bytes(vstd::slice::slice_subrange(a, i, i + 8));
+        let y = vstd::bytes::u64_from_le_bytes(vstd::slice::slice_subrange(b, i, i + 8));
+        let ghost ca = a@.subrange(i as int, i + 8);
+        let ghost cb = b@.subrange(i as int, i + 8);
+        if x != y {
+            // The first difference is in these eight bytes: their order as
+            // big-endian words is the order of the strings.
+            let u = be_word(vstd::slice::slice_subrange(a, i, i + 8));
+            let v = be_word(vstd::slice::slice_subrange(b, i, i + 8));
+            proof {
+                assert(u != v);
+                lemma_pow256_8();
+                lemma_be_order(8, u as nat, v as nat);
+                lemma_diverge_cat(ca, cb, a@.skip(i + 8), b@.skip(i + 8));
+                assert(a@.skip(i as int) =~= ca + a@.skip(i + 8));
+                assert(b@.skip(i as int) =~= cb + b@.skip(i + 8));
+            }
+            return u < v;
+        }
+        proof {
+            vstd::bytes::lemma_auto_spec_u64_to_from_le_bytes();
+            assert(vstd::bytes::spec_u64_to_le_bytes(vstd::bytes::spec_u64_from_le_bytes(ca))
+                == ca);
+            assert(vstd::bytes::spec_u64_to_le_bytes(vstd::bytes::spec_u64_from_le_bytes(cb))
+                == cb);
+            assert(a@.skip(i as int) =~= ca + a@.skip(i + 8));
+            assert(b@.skip(i as int) =~= ca + b@.skip(i + 8));
+            lemma_common_prefix(ca, a@.skip(i + 8), b@.skip(i + 8));
+        }
+        i += 8;
+    }
     while i < a.len() && i < b.len()
         invariant
             i <= a.len(),
@@ -698,10 +801,60 @@ impl KeyDef {
     {
         let ghost rv = row@.map_values(|v: Value| v@);
         let ghost d = self@;
+        let room = match self.fit_room(row) {
+            Some(n) => n,
+            None => {
+                return None;
+            },
+        };
+        if self.word() {
+            let x = self.idx[0];
+            proof {
+                assert(d.idx[0] == x as nat);
+                assert(d.idx[0] < rv.len());
+                assert(key_val_fits(d.cols[0], project(rv, d.idx)[0]));
+                assert(project(rv, d.idx)[0] == rv[x as int]);
+                assert(rv[x as int] == row@[x as int]@);
+            }
+            match &row[x] {
+                Value::Int(v) => {
+                    let k = Key::int(*v);
+                    proof {
+                        let p = project(rv, d.idx);
+                        assert(p[0] == Val::Int(*v));
+                        assert(d.cols.drop_first() =~= Seq::<KeyCol>::empty());
+                        assert(enc_key(d.cols.drop_first(), p.drop_first()) =~= Seq::<u8>::empty());
+                        assert(enc_val(d.cols[0], p[0]) == enc_int(*v));
+                        assert(enc_key(d.cols, p) =~= enc_int(*v));
+                    }
+                    return Some(k);
+                },
+                _ => {
+                    return None;
+                },
+            }
+        }
+        let mut out: Vec<u8> = Vec::with_capacity(room);
+        self.push_key(row, &mut out);
+        assert(out@ =~= enc_key(d.cols, project(rv, d.idx)));
+        Some(Key::B(out))
+    }
+
+    /// Whether the key values of `row` fit the key columns (`row_key` is
+    /// `Some`), and if so about the bytes of their encoding: the room to
+    /// reserve.
+    #[inline]
+    fn fit_room(&self, row: &[Value]) -> (r: Option<usize>)
+        ensures
+            r is Some <==> row_key(self@, row@.map_values(|v: Value| v@)) is Some,
+    {
+        let ghost rv = row@.map_values(|v: Value| v@);
+        let ghost d = self@;
         let n = self.cols.len();
         if self.idx.len() != n {
             return None;
         }
+        let mut room: usize = 0;
         let mut i: usize = 0;
         while i < n
             invariant
@@ -722,7 +875,6 @@ impl KeyDef {
             }
             if x >= row.len() || !key_val_fits_exec(self.cols[i], &row[x]) {
                 proof {
-                    assert(d.idx[i as int] == x as nat);
                     if x < row.len() {
                         assert(rv[x as int] == row@[x as int]@);
                         assert(project(rv, d.idx)[i as int] == rv[x as int]);
@@ -731,6 +883,13 @@ impl KeyDef {
                 }
                 return None;
             }
+            // The encoding of a value: a NULL byte, 8 bytes of an integer, or
+            // the text and its two-byte end, more if it holds zero bytes.
+            let w = match &row[x] {
+                Value::Text(t) => t.len().saturating_add(3),
+                _ => 9,
+            };
+            room = room.saturating_add(w);
             i += 1;
         }
         proof {
@@ -742,33 +901,28 @@ impl KeyDef {
                 assert(project(rv, d.idx)[j] == rv[d.idx[j] as int]);
             }
         }
-        if self.word() {
-            let x = self.idx[0];
-            match &row[x] {
-                Value::Int(v) => {
-                    let k = Key::int(*v);
-                    proof {
-                        let p = project(rv, d.idx);
-                        assert(d.idx[0] == x as nat);
-                        assert(rv[x as int] == row@[x as int]@);
-                        assert(p[0] == Val::Int(*v));
-                        assert(d.cols.drop_first() =~= Seq::<KeyCol>::empty());
-                        assert(enc_key(d.cols.drop_first(), p.drop_first()) =~= Seq::<u8>::empty());
-                        assert(enc_val(d.cols[0], p[0]) == enc_int(*v));
-                        assert(enc_key(d.cols, p) =~= enc_int(*v));
-                    }
-                    return Some(k);
-                },
-                _ => {
-                    return None;
-                },
-            }
-        }
-        let mut out: Vec<u8> = Vec::new();
+        Some(room)
+    }
+
+    /// Append the key of `row`, whose key values fit the key columns.
+    #[inline]
+    fn push_key(&self, row: &[Value], out: &mut Vec<u8>)
+        requires
+            row_key(self@, row@.map_values(|v: Value| v@)) is Some,
+        ensures
+            final(out)@ == old(out)@ + enc_key(
+                self@.cols,
+                project(row@.map_values(|v: Value| v@), self@.idx),
+            ),
+    {
+        let ghost rv = row@.map_values(|v: Value| v@);
+        let ghost d = self@;
+        let ghost o0 = out@;
+        let n = self.cols.len();
         let mut i: usize = 0;
         let ghost p = project(rv, d.idx);
         assert(d.cols.take(0) =~= Seq::<KeyCol>::empty());
-        assert(out@ =~= enc_key(d.cols.take(0), p.take(0)));
+        assert(out@ =~= o0 + enc_key(d.cols.take(0), p.take(0)));
         while i < n
             invariant
                 i <= n,
@@ -779,7 +933,7 @@ impl KeyDef {
                 rv == row@.map_values(|v: Value| v@),
                 key_fits(d.cols, p),
                 forall|j: int| 0 <= j < n ==> #[trigger] d.idx[j] < rv.len(),
-                out@ == enc_key(d.cols.take(i as int), p.take(i as int)),
+                out@ == o0 + enc_key(d.cols.take(i as int), p.take(i as int)),
             decreases n - i,
         {
             let x = self.idx[i];
@@ -790,12 +944,93 @@ impl KeyDef {
                 assert(key_val_fits(d.cols[i as int], p[i as int]));
                 lemma_enc_key_push(d.cols, p, i as int);
             }
-            push_val(&mut out, self.cols[i], &row[x]);
+            push_val(out, self.cols[i], &row[x]);
+            assert(out@ =~= o0 + enc_key(d.cols.take(i + 1), p.take(i + 1)));
             i += 1;
         }
         assert(d.cols.take(n as int) =~= d.cols);
         assert(p.take(n as int) =~= p);
-        Some(Key::B(out))
+    }
+
+    /// The row column of the key, when the keys are words.
+    #[inline]
+    pub fn word_col(&self) -> (r: Option<usize>)
+        ensures
+            r is Some <==> (word_key(self@) && self@.idx.len() == 1),
+            r matches Some(x) ==> self@.idx[0] == x,
+    {
+        if self.idx.len() == 1 && self.word() {
+            Some(self.idx[0])
+        } else {
+            None
+        }
+    }
+
+    /// [`KeyDef::row_has_key`] for keys that are words in row column `x`
+    /// ([`KeyDef::word_col`]): one compare.
+    #[inline]
+    pub fn row_has_word(&self, x: usize, row: &[Value], k: &Key) -> (r: bool)
+        requires
+            word_key(self@),
+            self@.idx.len() == 1,
+            self@.idx[0] == x,
+        ensures
+            r == (row_key(self@, row@.map_values(|v: Value| v@)) == Some(k@)),
+    {
+        let ghost rv = row@.map_values(|v: Value| v@);
+        let ghost d = self@;
+        if x < row.len() {
+            proof {
+                assert(rv[x as int] == row@[x as int]@);
+                assert(project(rv, d.idx)[0] == rv[x as int]);
+            }
+            if let Value::Int(v) = &row[x] {
+                let rk = Key::int(*v);
+                proof {
+                    let p = project(rv, d.idx);
+                    assert(p[0] == Val::Int(*v));
+                    assert(key_fits(d.cols, p));
+                    assert(d.cols.drop_first() =~= Seq::<KeyCol>::empty());
+                    assert(enc_key(d.cols.drop_first(), p.drop_first()) =~= Seq::<u8>::empty());
+                    assert(enc_val(d.cols[0], p[0]) == enc_int(*v));
+                    assert(enc_key(d.cols, p) =~= enc_int(*v));
+                }
+                return key_same(&rk, k);
+            }
+            proof {
+                assert(!key_val_fits(d.cols[0], project(rv, d.idx)[0]));
+            }
+        }
+        false
+    }
+
+    /// Whether `row` has key `k` (`row_key(row) == Some(k)`). `buf` is a
+    /// buffer for the encoding, so a caller that checks many rows allocates
+    /// it once; a word key takes no buffer.
+    pub fn row_has_key(&self, row: &[Value], k: &Key, buf: &mut Vec<u8>) -> (r: bool)
+        ensures
+            r == (row_key(self@, row@.map_values(|v: Value| v@)) == Some(k@)),
+    {
+        if let Some(x) = self.word_col() {
+            return self.row_has_word(x, row, k);
+        }
+        let room = match self.fit_room(row) {
+            Some(n) => n,
+            None => {
+                return false;
+            },
+        };
+        buf.clear();
+        buf.reserve(room);
+        self.push_key(row, buf);
+        assert(buf@ =~= enc_key(self@.cols, project(row@.map_values(|v: Value| v@), self@.idx)));
+        match k {
+            Key::B(v) => bytes_same(buf.as_slice(), v.as_slice()),
+            Key::W(w) => {
+                let u = be_vec(8, *w);
+                bytes_same(buf.as_slice(), u.as_slice())
+            },
+        }
     }
 }
 
@@ -846,7 +1081,8 @@ impl Key {
                 r
             },
             Key::B(v) => {
-                let mut c = v.clone();
+                let mut c: Vec<u8> = Vec::with_capacity(v.len().saturating_add(1));
+                c.extend_from_slice(v.as_slice());
                 assert(c@ =~= v@);
                 c.push(0);
                 proof {

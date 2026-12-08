@@ -333,15 +333,20 @@ pub fn ops_valid(ops: &[KeyOp], schema: &[ColType]) -> (b: bool)
 
 /// Verified runtime check: the key of every upsert row is the op's key
 /// (`ops_pk_consistent`). For a tree of word keys it costs one compare per
-/// row and does not allocate.
+/// row; for other keys it encodes each row into one buffer, so it allocates
+/// once.
 pub fn ops_pk_ok(ops: &[KeyOp], d: &KeyDef) -> (b: bool)
     ensures
         b == ops_pk_consistent(ops_view(ops@), d@),
 {
+    let wc = d.word_col();
+    let mut buf: Vec<u8> = Vec::new();
     let mut i: usize = 0;
     while i < ops.len()
         invariant
             0 <= i <= ops.len(),
+            wc is Some <==> (word_key(d@) && d@.idx.len() == 1),
+            wc matches Some(x) ==> d@.idx[0] == x,
             forall|a: int|
                 0 <= a < i ==> match (#[trigger] ops_view(ops@)[a]).1 {
                     Some(r) => row_key(d@, r) == Some(ops_view(ops@)[a].0),
@@ -358,15 +363,12 @@ pub fn ops_pk_ok(ops: &[KeyOp], d: &KeyDef) -> (b: bool)
                 proof {
                     assert(r.deep_view() =~= r@.map_values(|v: Value| v@));
                 }
-                match d.key_of(r.as_slice()) {
-                    Some(k) => {
-                        if !key_same(&k, &op.key) {
-                            return false;
-                        }
-                    },
-                    None => {
-                        return false;
-                    },
+                let ok = match wc {
+                    Some(x) => d.row_has_word(x, r.as_slice(), &op.key),
+                    None => d.row_has_key(r.as_slice(), &op.key, &mut buf),
+                };
+                if !ok {
+                    return false;
                 }
             },
             None => {},

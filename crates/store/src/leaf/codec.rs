@@ -4,13 +4,13 @@
 //! then each column: a tag byte (0 integer, 1 text), one flag byte per row (1
 //! for a value, 0 for null), then the values (i64 each), or the text offsets
 //! (u64 each, one more than the rows) and the text bytes. The keys start with
-//! a format byte: 0 when every key is a word ([`Key::W`], so every leaf of an
-//! integer-keyed tree), each key then a u64; 1 otherwise, each key then its
-//! length (u64) and its bytes. Format 1 is only for a leaf with rows. A
-//! decoded format-0 key is a word, a format-1 key is bytes ([`Key::B`]).
-//! Integers are little-endian. [`Leaf::encode`] appends [`Leaf::bytes`];
-//! [`Leaf::decode`] accepts exactly the encodings of leaves and returns a
-//! leaf with the rows and schema of the leaf that was encoded.
+//! a format byte: 0 for a leaf of words ([`Keys::W`], so every leaf of an
+//! integer-keyed tree) or with no keys, each key then a u64; 1 for a leaf of
+//! byte keys ([`Keys::B`]) with rows, each key then its length (u64) and its
+//! bytes. A decoded format-0 leaf holds words, a format-1 leaf byte keys in
+//! one buffer. Integers are little-endian. [`Leaf::encode`] appends
+//! [`Leaf::bytes`]; [`Leaf::decode`] accepts exactly the encodings of leaves
+//! and returns a leaf with the rows and schema of the leaf that was encoded.
 use super::*;
 use crate::storage::StorageError;
 use vstd::bytes::*;
@@ -142,49 +142,77 @@ pub open spec fn enc_col(c: ColV) -> Seq<u8> {
     }
 }
 
-/// Every key is a word.
-pub open spec fn all_w(k: Seq<Key>) -> bool {
-    forall|i: int| 0 <= i < k.len() ==> (#[trigger] k[i]) is W
+/// The keys of a leaf as the encoding sees them: words, or byte strings.
+pub enum KeysV {
+    W(Seq<u64>),
+    B(Seq<Seq<u8>>),
 }
 
-/// A word key as a u64 (format 0, whose keys are all words).
-pub open spec fn wkey_enc() -> spec_fn(Key) -> Seq<u8> {
-    |k: Key|
-        match k {
-            Key::W(w) => enc_u64(w),
-            Key::B(_) => enc_u64(0),
-        }
-}
-
-/// A key as its length and its bytes (format 1).
-pub open spec fn bkey_enc() -> spec_fn(Key) -> Seq<u8> {
-    |k: Key| enc_u64(k@.len() as u64) + k@
-}
-
-pub open spec fn enc_keys(k: Seq<Key>) -> Seq<u8> {
-    if all_w(k) {
-        seq![0u8] + bcat(k, wkey_enc())
-    } else {
-        seq![1u8] + bcat(k, bkey_enc())
+pub open spec fn kv_len(k: KeysV) -> nat {
+    match k {
+        KeysV::W(v) => v.len(),
+        KeysV::B(s) => s.len(),
     }
 }
 
-/// The byte strings of keys.
-pub open spec fn kviews(k: Seq<Key>) -> Seq<Seq<u8>> {
-    k.map_values(|x: Key| x@)
+/// The byte strings of the keys.
+pub open spec fn kvv(k: KeysV) -> Seq<Seq<u8>> {
+    match k {
+        KeysV::W(v) => wbytes(v),
+        KeysV::B(s) => s,
+    }
 }
 
-pub open spec fn enc_leaf(keys: Seq<Key>, cols: Seq<ColV>) -> Seq<u8> {
-    enc_u64(keys.len() as u64) + enc_u64(cols.len() as u64) + enc_keys(keys) + bcat(
+/// A word as a u64 (format 0).
+pub open spec fn word_enc() -> spec_fn(u64) -> Seq<u8> {
+    |w: u64| enc_u64(w)
+}
+
+/// A key as its length and its bytes (format 1).
+pub open spec fn bkey_enc() -> spec_fn(Seq<u8>) -> Seq<u8> {
+    |k: Seq<u8>| enc_u64(k.len() as u64) + k
+}
+
+/// Format 0 for words or no keys, format 1 for byte keys.
+pub open spec fn enc_keys(k: KeysV) -> Seq<u8> {
+    match k {
+        KeysV::W(v) => seq![0u8] + bcat(v, word_enc()),
+        KeysV::B(s) => if s.len() == 0 {
+            seq![0u8]
+        } else {
+            seq![1u8] + bcat(s, bkey_enc())
+        },
+    }
+}
+
+pub open spec fn enc_leaf(keys: KeysV, cols: Seq<ColV>) -> Seq<u8> {
+    enc_u64(kv_len(keys) as u64) + enc_u64(cols.len() as u64) + enc_keys(keys) + bcat(
         cols,
         col_enc(),
     )
 }
 
+impl Keys {
+    /// These keys as the encoding sees them.
+    pub open spec fn kv(&self) -> KeysV {
+        match self {
+            Keys::W(v) => KeysV::W(v@),
+            Keys::B(b) => KeysV::B(b@),
+        }
+    }
+}
+
+proof fn lemma_kv(k: Keys)
+    ensures
+        kvv(k.kv()) == k@,
+        kv_len(k.kv()) == k@.len(),
+{
+}
+
 impl Leaf {
     /// The encoding of this leaf.
     pub closed spec fn bytes(&self) -> Seq<u8> {
-        enc_leaf(self.keys@, colvs(self.cols@))
+        enc_leaf(self.keys.kv(), colvs(self.cols@))
     }
 }
 
@@ -355,73 +383,47 @@ proof fn lemma_bcat_min<A>(s: Seq<A>, f: spec_fn(A) -> Seq<u8>)
     }
 }
 
-proof fn lemma_wkey_len(k: Key)
+proof fn lemma_keys_min(k: KeysV)
     ensures
-        wkey_enc()(k).len() == 8,
+        enc_keys(k).len() >= 1 + kv_len(k),
 {
     match k {
-        Key::W(w) => assert(enc_u64(w).len() == 8),
-        Key::B(_) => assert(enc_u64(0).len() == 8),
-    }
-}
-
-proof fn lemma_bkey_len(k: Key)
-    ensures
-        bkey_enc()(k).len() == 8 + k@.len(),
-{
-    assert(enc_u64(k@.len() as u64).len() == 8);
-}
-
-proof fn lemma_keys_min(k: Seq<Key>)
-    ensures
-        enc_keys(k).len() >= 1 + k.len(),
-{
-    assert forall|x: Key| #[trigger] wkey_enc()(x).len() >= 1 by {
-        lemma_wkey_len(x);
-    }
-    assert forall|x: Key| #[trigger] bkey_enc()(x).len() >= 1 by {
-        lemma_bkey_len(x);
-    }
-    lemma_bcat_min(k, wkey_enc());
-    lemma_bcat_min(k, bkey_enc());
-}
-
-/// Keys with equal byte strings have equal format-1 encodings.
-proof fn lemma_bcat_kviews(a: Seq<Key>, c: Seq<Key>)
-    requires
-        kviews(a) == kviews(c),
-    ensures
-        bcat(a, bkey_enc()) == bcat(c, bkey_enc()),
-    decreases a.len(),
-{
-    assert(a.len() == kviews(a).len());
-    assert(c.len() == kviews(c).len());
-    if a.len() > 0 {
-        assert(kviews(a.drop_last()) =~= kviews(c.drop_last())) by {
-            assert forall|i: int| 0 <= i < a.len() - 1 implies #[trigger] kviews(a.drop_last())[i]
-                == kviews(c.drop_last())[i] by {
-                assert(kviews(a)[i] == kviews(c)[i]);
+        KeysV::W(v) => {
+            assert forall|x: u64| #[trigger] word_enc()(x).len() >= 1 by {
+                assert(enc_u64(x).len() == 8);
             }
-        }
-        lemma_bcat_kviews(a.drop_last(), c.drop_last());
-        assert(kviews(a)[a.len() - 1] == kviews(c)[a.len() - 1]);
+            lemma_bcat_min(v, word_enc());
+        },
+        KeysV::B(s) => {
+            assert forall|x: Seq<u8>| #[trigger] bkey_enc()(x).len() >= 1 by {
+                assert(enc_u64(x.len() as u64).len() == 8);
+            }
+            lemma_bcat_min(s, bkey_enc());
+        },
     }
 }
 
 /// The parts of encoded keys.
-proof fn lemma_keys_split(b: Seq<u8>, p: int, s: Seq<Key>)
+proof fn lemma_keys_split(b: Seq<u8>, p: int, k: KeysV)
     requires
         0 <= p,
     ensures
-        all_w(s) ==> (prefix_at(b, p, enc_keys(s)) <==> (p < b.len() && b[p] == 0
-            && prefix_at(b, p + 1, bcat(s, wkey_enc())))),
-        !all_w(s) ==> s.len() > 0 && (prefix_at(b, p, enc_keys(s)) <==> (p < b.len() && b[p]
-            == 1 && prefix_at(b, p + 1, bcat(s, bkey_enc())))),
+        k is W ==> (prefix_at(b, p, enc_keys(k)) <==> (p < b.len() && b[p] == 0 && prefix_at(
+            b,
+            p + 1,
+            bcat(k->W_0, word_enc()),
+        ))),
+        k is B && kv_len(k) == 0 ==> (prefix_at(b, p, enc_keys(k)) <==> (p < b.len() && b[p]
+            == 0)),
+        k is B && kv_len(k) > 0 ==> (prefix_at(b, p, enc_keys(k)) <==> (p < b.len() && b[p] == 1
+            && prefix_at(b, p + 1, bcat(k->B_0, bkey_enc())))),
 {
-    lemma_prefix_cat(b, p, seq![0u8], bcat(s, wkey_enc()));
-    lemma_prefix_cat(b, p, seq![1u8], bcat(s, bkey_enc()));
     lemma_prefix_byte(b, p, 0u8);
     lemma_prefix_byte(b, p, 1u8);
+    match k {
+        KeysV::W(v) => lemma_prefix_cat(b, p, seq![0u8], bcat(v, word_enc())),
+        KeysV::B(s) => lemma_prefix_cat(b, p, seq![1u8], bcat(s, bkey_enc())),
+    }
 }
 
 proof fn lemma_flag_width(s: Seq<bool>)
@@ -509,7 +511,7 @@ proof fn lemma_colv_same(a: Column, b: Column)
 /// Leaves with equal key and column views have equal rows and schemas.
 proof fn lemma_leaf_same(l: Leaf, x: Leaf)
     requires
-        kviews(l.keys@) == kviews(x.keys@),
+        l.keys@ == x.keys@,
         colvs(l.cols@) == colvs(x.cols@),
     ensures
         l.entries() == x.entries(),
@@ -525,18 +527,9 @@ proof fn lemma_leaf_same(l: Leaf, x: Leaf)
         assert(colvs(b)[c] == colv(b[c]));
         lemma_colv_same(a[c], b[c]);
     }
-    assert(l.keys@.len() == kviews(l.keys@).len());
-    assert(x.keys@.len() == kviews(x.keys@).len());
     assert forall|i: int| #![trigger row_at(a, i)] 0 <= i < l.keys@.len() implies row_at(a, i)
-        == row_at(b, i) && l.keys@[i]@ == x.keys@[i]@ by {
+        == row_at(b, i) by {
         assert(row_at(a, i) =~= row_at(b, i));
-        assert(kviews(l.keys@)[i] == kviews(x.keys@)[i]);
-    }
-    if keys_strict(l.keys@) {
-        lemma_kviews_strict(l.keys@, x.keys@);
-    }
-    if keys_strict(x.keys@) {
-        lemma_kviews_strict(x.keys@, l.keys@);
     }
     assert(raw_entries(l.keys@, a) =~= raw_entries(x.keys@, b));
     assert(l.schema() =~= x.schema());
@@ -658,96 +651,24 @@ fn push_flags(out: &mut Vec<u8>, v: &Vec<bool>)
     assert(v@.take(v@.len() as int) =~= v@);
 }
 
-/// Every key is a word.
-fn keys_all_w(k: &Keys) -> (r: bool)
-    ensures
-        r == all_w(k@),
-{
-    let v = match k {
-        Keys::W(_) => {
-            assert forall|j: int| 0 <= j < k@.len() implies (#[trigger] k@[j]) is W by {
-                assert(k@[j] == Key::W(k->W_0@[j]));
-            }
-            return true;
-        },
-        Keys::B(v) => v,
-    };
-    let mut i: usize = 0;
-    while i < v.len()
-        invariant
-            i <= v@.len(),
-            k@ == v@,
-            forall|j: int| 0 <= j < i ==> (#[trigger] v@[j]) is W,
-        decreases v@.len() - i,
-    {
-        if let Key::B(_) = &v[i] {
-            assert(!(k@[i as int] is W));
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
-fn push_wkeys(out: &mut Vec<u8>, k: &Keys)
-    ensures
-        final(out)@ == old(out)@ + bcat(k@, wkey_enc()),
-{
-    match k {
-        Keys::W(v) => push_words(out, v),
-        Keys::B(v) => push_wkey_vec(out, v),
-    }
-}
-
 fn push_words(out: &mut Vec<u8>, v: &Vec<u64>)
     ensures
-        final(out)@ == old(out)@ + bcat(wkeys(v@), wkey_enc()),
+        final(out)@ == old(out)@ + bcat(v@, word_enc()),
 {
-    let ghost k = wkeys(v@);
     let mut i: usize = 0;
-    assert(k.take(0) =~= Seq::<Key>::empty());
-    assert(out@ =~= old(out)@ + bcat(k.take(0), wkey_enc()));
+    assert(v@.take(0) =~= Seq::<u64>::empty());
+    assert(out@ =~= old(out)@ + bcat(v@.take(0), word_enc()));
     while i < v.len()
         invariant
             i <= v@.len(),
-            k == wkeys(v@),
-            out@ == old(out)@ + bcat(k.take(i as int), wkey_enc()),
+            out@ == old(out)@ + bcat(v@.take(i as int), word_enc()),
         decreases v@.len() - i,
     {
         push_u64(out, v[i]);
         proof {
-            lemma_bcat_snoc(k, wkey_enc(), i as int);
-            assert(k[i as int] == Key::W(v@[i as int]));
-            assert(wkey_enc()(k[i as int]) == enc_u64(v@[i as int]));
-            assert(out@ =~= old(out)@ + bcat(k.take(i + 1), wkey_enc()));
-        }
-        i += 1;
-    }
-    assert(k.take(k.len() as int) =~= k);
-}
-
-fn push_wkey_vec(out: &mut Vec<u8>, v: &Vec<Key>)
-    ensures
-        final(out)@ == old(out)@ + bcat(v@, wkey_enc()),
-{
-    let mut i: usize = 0;
-    assert(v@.take(0) =~= Seq::<Key>::empty());
-    assert(out@ =~= old(out)@ + bcat(v@.take(0), wkey_enc()));
-    while i < v.len()
-        invariant
-            i <= v@.len(),
-            out@ == old(out)@ + bcat(v@.take(i as int), wkey_enc()),
-        decreases v@.len() - i,
-    {
-        let w = match &v[i] {
-            Key::W(w) => *w,
-            Key::B(_) => 0,
-        };
-        push_u64(out, w);
-        proof {
-            lemma_bcat_snoc(v@, wkey_enc(), i as int);
-            assert(wkey_enc()(v@[i as int]) == enc_u64(w));
-            assert(out@ =~= old(out)@ + bcat(v@.take(i + 1), wkey_enc()));
+            lemma_bcat_snoc(v@, word_enc(), i as int);
+            assert(word_enc()(v@[i as int]) == enc_u64(v@[i as int]));
+            assert(out@ =~= old(out)@ + bcat(v@.take(i + 1), word_enc()));
         }
         i += 1;
     }
@@ -766,49 +687,29 @@ fn push_bytes(out: &mut Vec<u8>, b: &[u8])
     assert(out@ =~= old(out)@ + (enc_u64(b@.len() as u64) + b@));
 }
 
-fn push_bkeys(out: &mut Vec<u8>, k: &Keys)
-    requires
-        !all_w(k@),
+fn push_bkeys(out: &mut Vec<u8>, k: &BKeys)
     ensures
         final(out)@ == old(out)@ + bcat(k@, bkey_enc()),
 {
-    let v = match k {
-        Keys::W(_) => {
-            proof {
-                assert forall|j: int| 0 <= j < k@.len() implies (#[trigger] k@[j]) is W by {
-                    assert(k@[j] == Key::W(k->W_0@[j]));
-                }
-                assert(false);
-            }
-            return;
-        },
-        Keys::B(v) => v,
-    };
+    let n = k.len();
     let mut i: usize = 0;
-    assert(v@.take(0) =~= Seq::<Key>::empty());
-    assert(out@ =~= old(out)@ + bcat(v@.take(0), bkey_enc()));
-    while i < v.len()
+    assert(k@.take(0) =~= Seq::<Seq<u8>>::empty());
+    assert(out@ =~= old(out)@ + bcat(k@.take(0), bkey_enc()));
+    while i < n
         invariant
-            i <= v@.len(),
-            out@ == old(out)@ + bcat(v@.take(i as int), bkey_enc()),
-        decreases v@.len() - i,
+            n == k@.len(),
+            i <= n,
+            out@ == old(out)@ + bcat(k@.take(i as int), bkey_enc()),
+        decreases n - i,
     {
-        match &v[i] {
-            Key::B(b) => push_bytes(out, b.as_slice()),
-            Key::W(_) => {
-                // A word in a leaf that also holds byte keys (not in a tree
-                // of words): rare, so it may allocate.
-                let b = v[i].to_bytes();
-                push_bytes(out, b.as_slice());
-            },
-        }
+        push_bytes(out, k.at(i));
         proof {
-            lemma_bcat_snoc(v@, bkey_enc(), i as int);
-            assert(out@ =~= old(out)@ + bcat(v@.take(i + 1), bkey_enc()));
+            lemma_bcat_snoc(k@, bkey_enc(), i as int);
+            assert(out@ =~= old(out)@ + bcat(k@.take(i + 1), bkey_enc()));
         }
         i += 1;
     }
-    assert(v@.take(v@.len() as int) =~= v@);
+    assert(k@.take(n as int) =~= k@);
 }
 
 fn push_col(out: &mut Vec<u8>, c: &Column)
@@ -840,17 +741,27 @@ impl Leaf {
         ensures
             final(out)@ == old(out)@ + self.bytes(),
     {
+        proof {
+            lemma_kv(self.keys);
+        }
         push_u64(out, self.keys.len() as u64);
         push_u64(out, self.cols.len() as u64);
         let ghost pre = out@;
-        if keys_all_w(&self.keys) {
-            out.push(0u8);
-            push_wkeys(out, &self.keys);
-        } else {
-            out.push(1u8);
-            push_bkeys(out, &self.keys);
+        match &self.keys {
+            Keys::W(v) => {
+                out.push(0u8);
+                push_words(out, v);
+            },
+            Keys::B(b) => {
+                if b.len() == 0 {
+                    out.push(0u8);
+                } else {
+                    out.push(1u8);
+                    push_bkeys(out, b);
+                }
+            },
         }
-        assert(out@ =~= pre + enc_keys(self.keys@));
+        assert(out@ =~= pre + enc_keys(self.keys.kv()));
         let ghost head = out@;
         let ghost cv = colvs(self.cols@);
         let mut i: usize = 0;
@@ -977,68 +888,62 @@ fn parse_wkeys(b: &[u8], p: usize, n: usize) -> (r: Option<(Vec<u64>, usize)>)
     requires
         p <= b@.len(),
     ensures
-        r matches Some((v, q)) ==> wkeys(v@).len() == n && q == p + bcat(wkeys(v@), wkey_enc()).len()
-            && q <= b@.len() && prefix_at(b@, p as int, bcat(wkeys(v@), wkey_enc())),
-        forall|s: Seq<Key>|
-            s.len() == n && all_w(s) && #[trigger] prefix_at(b@, p as int, bcat(s, wkey_enc()))
-                ==> (r matches Some((v, q)) && wkeys(v@) == s),
+        r matches Some((v, q)) ==> v@.len() == n && q == p + bcat(v@, word_enc()).len() && q
+            <= b@.len() && prefix_at(b@, p as int, bcat(v@, word_enc())),
+        forall|s: Seq<u64>|
+            s.len() == n && #[trigger] prefix_at(b@, p as int, bcat(s, word_enc())) ==> (r matches Some(
+                (v, q),
+            ) && v@ == s),
 {
     let mut w: Vec<u64> = Vec::with_capacity(n);
-    let ghost mut v = wkeys(w@);
     let mut q = p;
     let mut i: usize = 0;
-    assert(v =~= Seq::<Key>::empty());
     assert(b@.subrange(p as int, p as int) =~= Seq::<u8>::empty());
     while i < n
         invariant
             i <= n,
             p <= q <= b@.len(),
-            v == wkeys(w@),
-            v.len() == i,
-            q == p + bcat(v, wkey_enc()).len(),
-            prefix_at(b@, p as int, bcat(v, wkey_enc())),
-            forall|s: Seq<Key>|
-                s.len() == n && all_w(s) && #[trigger] prefix_at(b@, p as int, bcat(s, wkey_enc()))
-                    ==> v == s.take(i as int),
+            w@.len() == i,
+            q == p + bcat(w@, word_enc()).len(),
+            prefix_at(b@, p as int, bcat(w@, word_enc())),
+            forall|s: Seq<u64>|
+                s.len() == n && #[trigger] prefix_at(b@, p as int, bcat(s, word_enc())) ==> w@
+                    == s.take(i as int),
         decreases n - i,
     {
         match read_u64(b, q) {
             None => {
                 proof {
-                    assert forall|s: Seq<Key>|
-                        s.len() == n && all_w(s) && #[trigger] prefix_at(
+                    assert forall|s: Seq<u64>|
+                        s.len() == n && #[trigger] prefix_at(
                             b@,
                             p as int,
-                            bcat(s, wkey_enc()),
+                            bcat(s, word_enc()),
                         ) implies false by {
-                        lemma_bcat_step(b@, p as int, s, wkey_enc(), i as int);
-                        lemma_wkey_len(s[i as int]);
+                        lemma_bcat_step(b@, p as int, s, word_enc(), i as int);
+                        assert(word_enc()(s[i as int]) == enc_u64(s[i as int]));
+                        assert(enc_u64(s[i as int]).len() == 8);
                     }
                 }
                 return None;
             },
             Some((x, q2)) => {
-                let ghost k = Key::W(x);
-                let ghost old_v = v;
+                let ghost old_w = w@;
                 w.push(x);
                 proof {
-                    v = wkeys(w@);
-                    assert(v =~= old_v.push(k));
-                    lemma_bcat_push(old_v, wkey_enc(), k);
-                    assert(wkey_enc()(k) == enc_u64(x));
-                    lemma_prefix_cat(b@, p as int, bcat(old_v, wkey_enc()), enc_u64(x));
-                    assert forall|s: Seq<Key>|
-                        s.len() == n && all_w(s) && #[trigger] prefix_at(
+                    lemma_bcat_push(old_w, word_enc(), x);
+                    assert(word_enc()(x) == enc_u64(x));
+                    assert(w@ == old_w.push(x));
+                    lemma_prefix_cat(b@, p as int, bcat(old_w, word_enc()), enc_u64(x));
+                    assert forall|s: Seq<u64>|
+                        s.len() == n && #[trigger] prefix_at(
                             b@,
                             p as int,
-                            bcat(s, wkey_enc()),
-                        ) implies v == s.take(i + 1) by {
-                        lemma_bcat_step(b@, p as int, s, wkey_enc(), i as int);
-                        assert(s[i as int] is W);
-                        let w = s[i as int]->W_0;
-                        assert(wkey_enc()(s[i as int]) == enc_u64(w));
-                        lemma_prefix_eq(b@, q as int, enc_u64(w), enc_u64(x));
-                        assert(w == x);
+                            bcat(s, word_enc()),
+                        ) implies w@ == s.take(i + 1) by {
+                        lemma_bcat_step(b@, p as int, s, word_enc(), i as int);
+                        assert(word_enc()(s[i as int]) == enc_u64(s[i as int]));
+                        lemma_prefix_eq(b@, q as int, enc_u64(s[i as int]), enc_u64(x));
                         assert(s.take(i + 1) =~= s.take(i as int).push(s[i as int]));
                     }
                 }
@@ -1048,71 +953,73 @@ fn parse_wkeys(b: &[u8], p: usize, n: usize) -> (r: Option<(Vec<u64>, usize)>)
         }
     }
     proof {
-        assert forall|s: Seq<Key>|
-            s.len() == n && all_w(s) && #[trigger] prefix_at(b@, p as int, bcat(s, wkey_enc()))
-                implies v == s by {
+        assert forall|s: Seq<u64>|
+            s.len() == n && #[trigger] prefix_at(b@, p as int, bcat(s, word_enc())) implies w@
+            == s by {
             assert(s.take(n as int) =~= s);
         }
     }
     Some((w, q))
 }
 
-/// Reads `n` format-1 keys at `p`.
-fn parse_bkeys(b: &[u8], p: usize, n: usize) -> (r: Option<(Vec<Key>, usize)>)
+/// Reads `n` format-1 keys at `p`, into one buffer.
+fn parse_bkeys(b: &[u8], p: usize, n: usize) -> (r: Option<(BKeys, usize)>)
     requires
         p <= b@.len(),
     ensures
-        r matches Some((v, q)) ==> v@.len() == n && (forall|i: int|
-            0 <= i < n ==> (#[trigger] v@[i]) is B) && q == p + bcat(v@, bkey_enc()).len() && q
-            <= b@.len() && prefix_at(b@, p as int, bcat(v@, bkey_enc())),
-        forall|s: Seq<Key>|
+        r matches Some((k, q)) ==> k@.len() == n && q == p + bcat(k@, bkey_enc()).len() && q
+            <= b@.len() && prefix_at(b@, p as int, bcat(k@, bkey_enc())),
+        forall|s: Seq<Seq<u8>>|
             s.len() == n && #[trigger] prefix_at(b@, p as int, bcat(s, bkey_enc())) ==> (r matches Some(
-                (v, q),
-            ) && kviews(v@) == kviews(s)),
+                (k, q),
+            ) && k@ == s),
 {
     let len = b.len();
-    let mut v: Vec<Key> = Vec::with_capacity(n);
+    let mut offsets: Vec<usize> = Vec::with_capacity(n.saturating_add(1));
+    offsets.push(0);
+    let mut data: Vec<u8> = Vec::new();
+    let ghost mut v: Seq<Seq<u8>> = cuts(offsets@, data@);
     let mut q = p;
     let mut i: usize = 0;
+    assert(v =~= Seq::<Seq<u8>>::empty());
     assert(b@.subrange(p as int, p as int) =~= Seq::<u8>::empty());
-    assert(kviews(v@) =~= kviews(Seq::<Key>::empty()));
     while i < n
         invariant
             i <= n,
             len == b@.len(),
             p <= q <= b@.len(),
-            v@.len() == i,
-            forall|j: int| 0 <= j < i ==> (#[trigger] v@[j]) is B,
-            q == p + bcat(v@, bkey_enc()).len(),
-            prefix_at(b@, p as int, bcat(v@, bkey_enc())),
-            forall|s: Seq<Key>|
-                s.len() == n && #[trigger] prefix_at(b@, p as int, bcat(s, bkey_enc())) ==> kviews(
-                    v@,
-                ) == kviews(s.take(i as int)),
+            offs_ok(offsets@, data@.len()),
+            v == cuts(offsets@, data@),
+            v.len() == i,
+            q == p + bcat(v, bkey_enc()).len(),
+            prefix_at(b@, p as int, bcat(v, bkey_enc())),
+            forall|s: Seq<Seq<u8>>|
+                s.len() == n && #[trigger] prefix_at(b@, p as int, bcat(s, bkey_enc())) ==> v
+                    == s.take(i as int),
         decreases n - i,
     {
-        let ghost old_v = v@;
+        let ghost old_v = v;
         // Where key `i` of an encoding of `s` sits.
-        assert forall|s: Seq<Key>|
+        assert forall|s: Seq<Seq<u8>>|
             s.len() == n && #[trigger] prefix_at(b@, p as int, bcat(s, bkey_enc())) implies prefix_at(
             b@,
             q as int,
-            enc_u64(s[i as int]@.len() as u64),
-        ) && prefix_at(b@, q + 8, s[i as int]@) && q + 8 + s[i as int]@.len() <= b@.len() by {
+            enc_u64(s[i as int].len() as u64),
+        ) && prefix_at(b@, q + 8, s[i as int]) && q + 8 + s[i as int].len() <= b@.len() by {
             lemma_bcat_step(b@, p as int, s, bkey_enc(), i as int);
-            lemma_bcat_kviews(old_v, s.take(i as int));
-            lemma_prefix_cat(b@, q as int, enc_u64(s[i as int]@.len() as u64), s[i as int]@);
+            assert(bkey_enc()(s[i as int]) == enc_u64(s[i as int].len() as u64) + s[i as int]);
+            lemma_prefix_cat(b@, q as int, enc_u64(s[i as int].len() as u64), s[i as int]);
         }
         let (l, q1) = match read_u64(b, q) {
             None => {
                 proof {
-                    assert forall|s: Seq<Key>|
+                    assert forall|s: Seq<Seq<u8>>|
                         s.len() == n && #[trigger] prefix_at(
                             b@,
                             p as int,
                             bcat(s, bkey_enc()),
                         ) implies false by {
-                        assert(enc_u64(s[i as int]@.len() as u64).len() == 8);
+                        assert(enc_u64(s[i as int].len() as u64).len() == 8);
                     }
                 }
                 return None;
@@ -1121,63 +1028,51 @@ fn parse_bkeys(b: &[u8], p: usize, n: usize) -> (r: Option<(Vec<Key>, usize)>)
         };
         if l > (len - q1) as u64 {
             proof {
-                assert forall|s: Seq<Key>|
+                assert forall|s: Seq<Seq<u8>>|
                     s.len() == n && #[trigger] prefix_at(
                         b@,
                         p as int,
                         bcat(s, bkey_enc()),
                     ) implies false by {
-                    lemma_prefix_eq(b@, q as int, enc_u64(s[i as int]@.len() as u64), enc_u64(l));
+                    lemma_prefix_eq(b@, q as int, enc_u64(s[i as int].len() as u64), enc_u64(l));
                 }
             }
             return None;
         }
         let e = q1 + l as usize;
-        let mut kb: Vec<u8> = Vec::with_capacity(l as usize);
-        kb.extend_from_slice(slice_subrange(b, q1, e));
-        assert(kb@ =~= b@.subrange(q1 as int, e as int));
-        let k = Key::B(kb);
-        v.push(k);
+        push_key(&mut offsets, &mut data, slice_subrange(b, q1, e));
         proof {
-            assert(k@ == b@.subrange(q1 as int, e as int));
-            assert(prefix_at(b@, q1 as int, k@));
-            assert(k@.len() as u64 == l);
-            lemma_prefix_cat(b@, q as int, enc_u64(l), k@);
-            assert(bkey_enc()(k) == enc_u64(l) + k@);
+            let k = b@.subrange(q1 as int, e as int);
+            v = cuts(offsets@, data@);
+            assert(v == old_v.push(k));
+            assert(prefix_at(b@, q1 as int, k));
+            assert(k.len() as u64 == l);
+            lemma_prefix_cat(b@, q as int, enc_u64(l), k);
+            assert(bkey_enc()(k) == enc_u64(l) + k);
             lemma_bcat_push(old_v, bkey_enc(), k);
-            assert(v@ == old_v.push(k));
             lemma_prefix_cat(b@, p as int, bcat(old_v, bkey_enc()), bkey_enc()(k));
-            assert forall|s: Seq<Key>|
+            assert forall|s: Seq<Seq<u8>>|
                 s.len() == n && #[trigger] prefix_at(
                     b@,
                     p as int,
                     bcat(s, bkey_enc()),
-                ) implies kviews(v@) == kviews(s.take(i + 1)) by {
-                lemma_prefix_eq(b@, q as int, enc_u64(s[i as int]@.len() as u64), enc_u64(l));
-                lemma_prefix_eq(b@, q1 as int, s[i as int]@, k@);
-                assert(kviews(old_v) == kviews(s.take(i as int)));
-                assert forall|j: int| 0 <= j < i + 1 implies #[trigger] kviews(v@)[j] == kviews(
-                    s.take(i + 1),
-                )[j] by {
-                    if j < i {
-                        assert(kviews(old_v)[j] == kviews(s.take(i as int))[j]);
-                    }
-                }
-                assert(kviews(v@) =~= kviews(s.take(i + 1)));
+                ) implies v == s.take(i + 1) by {
+                lemma_prefix_eq(b@, q as int, enc_u64(s[i as int].len() as u64), enc_u64(l));
+                lemma_prefix_eq(b@, q1 as int, s[i as int], k);
+                assert(s.take(i + 1) =~= s.take(i as int).push(s[i as int]));
             }
         }
         q = e;
         i += 1;
     }
     proof {
-        assert forall|s: Seq<Key>|
-            s.len() == n && #[trigger] prefix_at(b@, p as int, bcat(s, bkey_enc())) implies kviews(
-            v@,
-        ) == kviews(s) by {
+        assert forall|s: Seq<Seq<u8>>|
+            s.len() == n && #[trigger] prefix_at(b@, p as int, bcat(s, bkey_enc())) implies v
+            == s by {
             assert(s.take(n as int) =~= s);
         }
     }
-    Some((v, q))
+    Some((BKeys { offsets, data }, q))
 }
 
 /// Reads the keys of a leaf of `n` rows at `p`.
@@ -1185,20 +1080,24 @@ fn parse_keys(b: &[u8], p: usize, n: usize) -> (r: Option<(Keys, usize)>)
     requires
         p <= b@.len(),
     ensures
-        r matches Some((v, q)) ==> v@.len() == n && q == p + enc_keys(v@).len() && q <= b@.len()
-            && prefix_at(b@, p as int, enc_keys(v@)),
-        forall|s: Seq<Key>|
-            s.len() == n && #[trigger] prefix_at(b@, p as int, enc_keys(s)) ==> (r matches Some(
+        r matches Some((v, q)) ==> v@.len() == n && q == p + enc_keys(v.kv()).len() && q
+            <= b@.len() && prefix_at(b@, p as int, enc_keys(v.kv())),
+        forall|s: KeysV|
+            kv_len(s) == n && #[trigger] prefix_at(b@, p as int, enc_keys(s)) ==> (r matches Some(
                 (v, q),
-            ) && enc_keys(v@) == enc_keys(s) && kviews(v@) == kviews(s)),
+            ) && enc_keys(v.kv()) == enc_keys(s) && v@ == kvv(s)),
 {
     proof {
-        assert forall|s: Seq<Key>| #[trigger] prefix_at(b@, p as int, enc_keys(s)) implies (all_w(s)
-            ==> (p < b@.len() && b@[p as int] == 0 && prefix_at(b@, p + 1, bcat(s, wkey_enc()))))
-            && (!all_w(s) ==> (s.len() > 0 && p < b@.len() && b@[p as int] == 1 && prefix_at(
+        assert forall|s: KeysV| #[trigger] prefix_at(b@, p as int, enc_keys(s)) implies (s is W
+            ==> (p < b@.len() && b@[p as int] == 0 && prefix_at(
             b@,
             p + 1,
-            bcat(s, bkey_enc()),
+            bcat(s->W_0, word_enc()),
+        ))) && (s is B && kv_len(s) == 0 ==> (p < b@.len() && b@[p as int] == 0)) && (s is B
+            && kv_len(s) > 0 ==> (p < b@.len() && b@[p as int] == 1 && prefix_at(
+            b@,
+            p + 1,
+            bcat(s->B_0, bkey_enc()),
         ))) by {
             lemma_keys_split(b@, p as int, s);
         }
@@ -1209,40 +1108,90 @@ fn parse_keys(b: &[u8], p: usize, n: usize) -> (r: Option<(Keys, usize)>)
     let t = b[p];
     if t == 0 {
         match parse_wkeys(b, p + 1, n) {
-            None => None,
+            None => {
+                proof {
+                    assert forall|s: KeysV|
+                        kv_len(s) == n && #[trigger] prefix_at(
+                            b@,
+                            p as int,
+                            enc_keys(s),
+                        ) implies false by {
+                        if s is B {
+                            let e = Seq::<u64>::empty();
+                            assert(bcat(e, word_enc()) =~= Seq::<u8>::empty());
+                            assert(b@.subrange(p + 1, p + 1) =~= Seq::<u8>::empty());
+                            assert(prefix_at(b@, p + 1, bcat(e, word_enc())));
+                        }
+                    }
+                }
+                None
+            },
             Some((w, q)) => {
                 let v = Keys::W(w);
                 proof {
-                    assert forall|j: int| 0 <= j < v@.len() implies (#[trigger] v@[j]) is W by {
-                        assert(v@[j] == Key::W(w@[j]));
+                    lemma_kv(v);
+                    lemma_keys_split(b@, p as int, v.kv());
+                    assert(enc_keys(v.kv()).len() == 1 + bcat(w@, word_enc()).len());
+                    assert forall|s: KeysV|
+                        kv_len(s) == n && #[trigger] prefix_at(b@, p as int, enc_keys(s)) implies enc_keys(
+                        v.kv(),
+                    ) == enc_keys(s) && v@ == kvv(s) by {
+                        if s is B {
+                            assert(w@ =~= Seq::<u64>::empty());
+                            assert(enc_keys(v.kv()) =~= seq![0u8]);
+                            assert(v@ =~= kvv(s));
+                        } else {
+                            assert(w@ == s->W_0);
+                            assert(v.kv() == s);
+                        }
                     }
-                    lemma_keys_split(b@, p as int, v@);
-                    assert(enc_keys(v@).len() == 1 + bcat(v@, wkey_enc()).len());
                 }
                 Some((v, q))
             },
         }
     } else if t == 1 && n > 0 {
         match parse_bkeys(b, p + 1, n) {
-            None => None,
-            Some((bv, q)) => {
-                let v = Keys::B(bv);
+            None => {
                 proof {
-                    assert(v@[0] is B);
-                    assert(!all_w(v@));
-                    lemma_keys_split(b@, p as int, v@);
-                    assert(enc_keys(v@).len() == 1 + bcat(v@, bkey_enc()).len());
-                    assert forall|s: Seq<Key>|
-                        s.len() == n && #[trigger] prefix_at(b@, p as int, enc_keys(s)) implies enc_keys(
-                        v@,
-                    ) == enc_keys(s) by {
-                        lemma_bcat_kviews(v@, s);
+                    assert forall|s: KeysV|
+                        kv_len(s) == n && #[trigger] prefix_at(
+                            b@,
+                            p as int,
+                            enc_keys(s),
+                        ) implies false by {
+                        if s is B {
+                            assert(prefix_at(b@, p + 1, bcat(s->B_0, bkey_enc())));
+                        }
+                    }
+                }
+                None
+            },
+            Some((bk, q)) => {
+                let v = Keys::B(bk);
+                proof {
+                    lemma_kv(v);
+                    lemma_keys_split(b@, p as int, v.kv());
+                    assert(enc_keys(v.kv()).len() == 1 + bcat(bk@, bkey_enc()).len());
+                    assert forall|s: KeysV|
+                        kv_len(s) == n && #[trigger] prefix_at(b@, p as int, enc_keys(s)) implies enc_keys(
+                        v.kv(),
+                    ) == enc_keys(s) && v@ == kvv(s) by {
+                        if s is B {
+                            assert(prefix_at(b@, p + 1, bcat(s->B_0, bkey_enc())));
+                            assert(bk@ == s->B_0);
+                            assert(v.kv() == s);
+                        }
                     }
                 }
                 Some((v, q))
             },
         }
     } else {
+        proof {
+            assert forall|s: KeysV|
+                kv_len(s) == n && #[trigger] prefix_at(b@, p as int, enc_keys(s)) implies false by {
+            }
+        }
         None
     }
 }
@@ -1809,40 +1758,40 @@ fn keys_ok(k: &Keys) -> (r: bool)
 {
     match k {
         Keys::W(w) => words_ok(w),
-        Keys::B(v) => key_vec_ok(v),
+        Keys::B(b) => bkeys_ok(b),
     }
 }
 
 /// Strictly increasing words.
 fn words_ok(v: &Vec<u64>) -> (r: bool)
     ensures
-        r == keys_strict(wkeys(v@)),
+        r == keys_strict(wbytes(v@)),
 {
-    let ghost k = wkeys(v@);
+    let ghost k = wbytes(v@);
     let mut i: usize = 1;
     while i < v.len()
         invariant
             1 <= i,
-            k == wkeys(v@),
+            k == wbytes(v@),
             forall|a: int, c: int|
-                0 <= a < c < i && c < k.len() ==> bytes_lt((#[trigger] k[a])@, (#[trigger] k[c])@),
+                0 <= a < c < i && c < k.len() ==> bytes_lt(#[trigger] k[a], #[trigger] k[c]),
         decreases v@.len() - i,
     {
         proof {
             lemma_word_order(v@[i - 1], v@[i as int]);
-            assert(k[i - 1] == Key::W(v@[i - 1]));
-            assert(k[i as int] == Key::W(v@[i as int]));
+            assert(k[i - 1] == be_bytes(8, v@[i - 1] as nat));
+            assert(k[i as int] == be_bytes(8, v@[i as int] as nat));
         }
         if v[i - 1] >= v[i] {
             return false;
         }
         proof {
             assert forall|a: int, c: int| 0 <= a < c < i + 1 && c < k.len() implies bytes_lt(
-                (#[trigger] k[a])@,
-                (#[trigger] k[c])@,
+                #[trigger] k[a],
+                #[trigger] k[c],
             ) by {
                 if c == i && a < i - 1 {
-                    assert(bytes_lt(k[a]@, k[i - 1]@));
+                    assert(bytes_lt(k[a], k[i - 1]));
                 }
             }
         }
@@ -1851,29 +1800,31 @@ fn words_ok(v: &Vec<u64>) -> (r: bool)
     true
 }
 
-/// Strictly increasing keys.
-fn key_vec_ok(v: &Vec<Key>) -> (r: bool)
+/// Strictly increasing byte keys.
+fn bkeys_ok(k: &BKeys) -> (r: bool)
     ensures
-        r == keys_strict(v@),
+        r == keys_strict(k@),
 {
+    let n = k.len();
     let mut i: usize = 1;
-    while i < v.len()
+    while i < n
         invariant
             1 <= i,
+            n == k@.len(),
             forall|a: int, c: int|
-                0 <= a < c < i && c < v@.len() ==> bytes_lt((#[trigger] v@[a])@, (#[trigger] v@[c])@),
-        decreases v@.len() - i,
+                0 <= a < c < i && c < n ==> bytes_lt(#[trigger] k@[a], #[trigger] k@[c]),
+        decreases n - i,
     {
-        if !key_less(&v[i - 1], &v[i]) {
+        if !bytes_less(k.at(i - 1), k.at(i)) {
             return false;
         }
         proof {
-            assert forall|a: int, c: int| 0 <= a < c < i + 1 && c < v@.len() implies bytes_lt(
-                (#[trigger] v@[a])@,
-                (#[trigger] v@[c])@,
+            assert forall|a: int, c: int| 0 <= a < c < i + 1 && c < n implies bytes_lt(
+                #[trigger] k@[a],
+                #[trigger] k@[c],
             ) by {
                 if c == i && a < i - 1 {
-                    assert(bytes_lt(v@[a]@, v@[i - 1]@));
+                    assert(bytes_lt(k@[a], k@[i - 1]));
                 }
             }
         }
@@ -1882,38 +1833,17 @@ fn key_vec_ok(v: &Vec<Key>) -> (r: bool)
     true
 }
 
-/// Keys with the byte strings of strictly increasing keys are strictly
-/// increasing.
-proof fn lemma_kviews_strict(a: Seq<Key>, c: Seq<Key>)
-    requires
-        keys_strict(a),
-        kviews(a) == kviews(c),
-    ensures
-        keys_strict(c),
-{
-    assert(a.len() == kviews(a).len());
-    assert(c.len() == kviews(c).len());
-    assert forall|i: int, j: int| 0 <= i < j < c.len() implies bytes_lt(
-        (#[trigger] c[i])@,
-        (#[trigger] c[j])@,
-    ) by {
-        assert(kviews(a)[i] == kviews(c)[i]);
-        assert(kviews(a)[j] == kviews(c)[j]);
-        assert(bytes_lt(a[i]@, a[j]@));
-    }
-}
-
 /// The parts of an encoded leaf.
-proof fn lemma_leaf_split(b: Seq<u8>, k: Seq<Key>, c: Seq<ColV>)
+proof fn lemma_leaf_split(b: Seq<u8>, k: KeysV, c: Seq<ColV>)
     requires
         b == enc_leaf(k, c),
     ensures
-        prefix_at(b, 0, enc_u64(k.len() as u64)),
+        prefix_at(b, 0, enc_u64(kv_len(k) as u64)),
         prefix_at(b, 8, enc_u64(c.len() as u64)),
         prefix_at(b, 16, enc_keys(k)),
         prefix_at(b, 16 + enc_keys(k).len() as int, bcat(c, col_enc())),
         b.len() == 16 + enc_keys(k).len() + bcat(c, col_enc()).len(),
-        k.len() <= b.len(),
+        kv_len(k) <= b.len(),
         c.len() <= b.len(),
 {
     assert(b.subrange(0, b.len() as int) =~= b);
@@ -1922,7 +1852,7 @@ proof fn lemma_leaf_split(b: Seq<u8>, k: Seq<Key>, c: Seq<ColV>)
     lemma_prefix_cat4(
         b,
         0,
-        enc_u64(k.len() as u64),
+        enc_u64(kv_len(k) as u64),
         enc_u64(c.len() as u64),
         enc_keys(k),
         bcat(c, col_enc()),
@@ -1932,20 +1862,19 @@ proof fn lemma_leaf_split(b: Seq<u8>, k: Seq<Key>, c: Seq<ColV>)
 fn parse_leaf(b: &[u8]) -> (r: Option<(Keys, Vec<Column>)>)
     ensures
         r matches Some((k, c)) ==> keys_strict(k@) && cols_ok(c@, k@.len()) && enc_leaf(
-            k@,
+            k.kv(),
             colvs(c@),
         ) == b@,
-        forall|k: Seq<Key>, c: Seq<ColV>|
-            keys_strict(k) && colvs_ok(c, k.len()) && #[trigger] enc_leaf(k, c) == b@ ==> (r matches Some(
-                (k2, c2),
-            ) && kviews(k2@) == kviews(k) && colvs(c2@) == c),
+        forall|k: KeysV, c: Seq<ColV>|
+            keys_strict(kvv(k)) && colvs_ok(c, kv_len(k)) && #[trigger] enc_leaf(k, c) == b@
+                ==> (r matches Some((k2, c2)) && k2@ == kvv(k) && colvs(c2@) == c),
 {
     let len = b.len();
     let (n64, q0) = match read_u64(b, 0) {
         None => {
             proof {
-                assert forall|k: Seq<Key>, c: Seq<ColV>|
-                    keys_strict(k) && colvs_ok(c, k.len()) && #[trigger] enc_leaf(k, c)
+                assert forall|k: KeysV, c: Seq<ColV>|
+                    keys_strict(kvv(k)) && colvs_ok(c, kv_len(k)) && #[trigger] enc_leaf(k, c)
                         == b@ implies false by {
                     lemma_leaf_split(b@, k, c);
                 }
@@ -1957,8 +1886,8 @@ fn parse_leaf(b: &[u8]) -> (r: Option<(Keys, Vec<Column>)>)
     let (m64, q1) = match read_u64(b, q0) {
         None => {
             proof {
-                assert forall|k: Seq<Key>, c: Seq<ColV>|
-                    keys_strict(k) && colvs_ok(c, k.len()) && #[trigger] enc_leaf(k, c)
+                assert forall|k: KeysV, c: Seq<ColV>|
+                    keys_strict(kvv(k)) && colvs_ok(c, kv_len(k)) && #[trigger] enc_leaf(k, c)
                         == b@ implies false by {
                     lemma_leaf_split(b@, k, c);
                 }
@@ -1969,11 +1898,11 @@ fn parse_leaf(b: &[u8]) -> (r: Option<(Keys, Vec<Column>)>)
     };
     if n64 > len as u64 || m64 > len as u64 {
         proof {
-            assert forall|k: Seq<Key>, c: Seq<ColV>|
-                keys_strict(k) && colvs_ok(c, k.len()) && #[trigger] enc_leaf(k, c)
+            assert forall|k: KeysV, c: Seq<ColV>|
+                keys_strict(kvv(k)) && colvs_ok(c, kv_len(k)) && #[trigger] enc_leaf(k, c)
                     == b@ implies false by {
                 lemma_leaf_split(b@, k, c);
-                lemma_prefix_eq(b@, 0, enc_u64(k.len() as u64), enc_u64(n64));
+                lemma_prefix_eq(b@, 0, enc_u64(kv_len(k) as u64), enc_u64(n64));
                 lemma_prefix_eq(b@, 8, enc_u64(c.len() as u64), enc_u64(m64));
             }
         }
@@ -1984,11 +1913,11 @@ fn parse_leaf(b: &[u8]) -> (r: Option<(Keys, Vec<Column>)>)
     let (keys, q2) = match parse_keys(b, q1, n) {
         None => {
             proof {
-                assert forall|k: Seq<Key>, c: Seq<ColV>|
-                    keys_strict(k) && colvs_ok(c, k.len()) && #[trigger] enc_leaf(k, c)
+                assert forall|k: KeysV, c: Seq<ColV>|
+                    keys_strict(kvv(k)) && colvs_ok(c, kv_len(k)) && #[trigger] enc_leaf(k, c)
                         == b@ implies false by {
                     lemma_leaf_split(b@, k, c);
-                    lemma_prefix_eq(b@, 0, enc_u64(k.len() as u64), enc_u64(n64));
+                    lemma_prefix_eq(b@, 0, enc_u64(kv_len(k) as u64), enc_u64(n64));
                 }
             }
             return None;
@@ -1997,12 +1926,11 @@ fn parse_leaf(b: &[u8]) -> (r: Option<(Keys, Vec<Column>)>)
     };
     if !keys_ok(&keys) {
         proof {
-            assert forall|k: Seq<Key>, c: Seq<ColV>|
-                keys_strict(k) && colvs_ok(c, k.len()) && #[trigger] enc_leaf(k, c)
+            assert forall|k: KeysV, c: Seq<ColV>|
+                keys_strict(kvv(k)) && colvs_ok(c, kv_len(k)) && #[trigger] enc_leaf(k, c)
                     == b@ implies false by {
                 lemma_leaf_split(b@, k, c);
-                lemma_prefix_eq(b@, 0, enc_u64(k.len() as u64), enc_u64(n64));
-                lemma_kviews_strict(k, keys@);
+                lemma_prefix_eq(b@, 0, enc_u64(kv_len(k) as u64), enc_u64(n64));
             }
         }
         return None;
@@ -2010,11 +1938,11 @@ fn parse_leaf(b: &[u8]) -> (r: Option<(Keys, Vec<Column>)>)
     let (cols, q3) = match parse_cols(b, q2, m, n) {
         None => {
             proof {
-                assert forall|k: Seq<Key>, c: Seq<ColV>|
-                    keys_strict(k) && colvs_ok(c, k.len()) && #[trigger] enc_leaf(k, c)
+                assert forall|k: KeysV, c: Seq<ColV>|
+                    keys_strict(kvv(k)) && colvs_ok(c, kv_len(k)) && #[trigger] enc_leaf(k, c)
                         == b@ implies false by {
                     lemma_leaf_split(b@, k, c);
-                    lemma_prefix_eq(b@, 0, enc_u64(k.len() as u64), enc_u64(n64));
+                    lemma_prefix_eq(b@, 0, enc_u64(kv_len(k) as u64), enc_u64(n64));
                     lemma_prefix_eq(b@, 8, enc_u64(c.len() as u64), enc_u64(m64));
                 }
             }
@@ -2024,35 +1952,35 @@ fn parse_leaf(b: &[u8]) -> (r: Option<(Keys, Vec<Column>)>)
     };
     if q3 != len {
         proof {
-            assert forall|k: Seq<Key>, c: Seq<ColV>|
-                keys_strict(k) && colvs_ok(c, k.len()) && #[trigger] enc_leaf(k, c)
+            assert forall|k: KeysV, c: Seq<ColV>|
+                keys_strict(kvv(k)) && colvs_ok(c, kv_len(k)) && #[trigger] enc_leaf(k, c)
                     == b@ implies false by {
                 lemma_leaf_split(b@, k, c);
-                lemma_prefix_eq(b@, 0, enc_u64(k.len() as u64), enc_u64(n64));
+                lemma_prefix_eq(b@, 0, enc_u64(kv_len(k) as u64), enc_u64(n64));
                 lemma_prefix_eq(b@, 8, enc_u64(c.len() as u64), enc_u64(m64));
             }
         }
         return None;
     }
     proof {
-        let e = enc_leaf(keys@, colvs(cols@));
+        lemma_kv(keys);
+        let e = enc_leaf(keys.kv(), colvs(cols@));
         assert(colvs(cols@).len() == cols@.len());
         lemma_prefix_cat4(
             b@,
             0,
-            enc_u64(keys@.len() as u64),
+            enc_u64(kv_len(keys.kv()) as u64),
             enc_u64(colvs(cols@).len() as u64),
-            enc_keys(keys@),
+            enc_keys(keys.kv()),
             bcat(colvs(cols@), col_enc()),
         );
         assert(b@.subrange(0, b@.len() as int) =~= b@);
         assert(e == b@);
-        assert forall|k: Seq<Key>, c: Seq<ColV>|
-            keys_strict(k) && colvs_ok(c, k.len()) && #[trigger] enc_leaf(k, c) == b@ implies kviews(
-            keys@,
-        ) == kviews(k) && colvs(cols@) == c by {
+        assert forall|k: KeysV, c: Seq<ColV>|
+            keys_strict(kvv(k)) && colvs_ok(c, kv_len(k)) && #[trigger] enc_leaf(k, c)
+                == b@ implies keys@ == kvv(k) && colvs(cols@) == c by {
             lemma_leaf_split(b@, k, c);
-            lemma_prefix_eq(b@, 0, enc_u64(k.len() as u64), enc_u64(n64));
+            lemma_prefix_eq(b@, 0, enc_u64(kv_len(k) as u64), enc_u64(n64));
             lemma_prefix_eq(b@, 8, enc_u64(c.len() as u64), enc_u64(m64));
         }
     }
@@ -2073,8 +2001,9 @@ impl Leaf {
             None => {
                 proof {
                     assert forall|x: Leaf| x.inv() && #[trigger] x.bytes() == b@ implies false by {
+                        lemma_kv(x.keys);
                         lemma_colvs_ok(x.cols@, x.keys@.len());
-                        assert(enc_leaf(x.keys@, colvs(x.cols@)) == b@);
+                        assert(enc_leaf(x.keys.kv(), colvs(x.cols@)) == b@);
                     }
                 }
                 Err(StorageError::Corrupt)
@@ -2084,8 +2013,9 @@ impl Leaf {
                 proof {
                     assert forall|x: Leaf| x.inv() && #[trigger] x.bytes() == b@ implies l.entries()
                         == x.entries() && l.schema() == x.schema() by {
+                        lemma_kv(x.keys);
                         lemma_colvs_ok(x.cols@, x.keys@.len());
-                        assert(enc_leaf(x.keys@, colvs(x.cols@)) == b@);
+                        assert(enc_leaf(x.keys.kv(), colvs(x.cols@)) == b@);
                         lemma_leaf_same(l, x);
                     }
                 }

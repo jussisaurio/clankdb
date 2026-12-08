@@ -14,9 +14,29 @@ size holds a bounded number of pages. The meaning of a tree is a
 function of the pages it reaches (`interp(pages, root)`), with no ghost
 copy of the rows beside them.
 
+The leaf keys are already in the layout of a page: `BKeys` is one byte
+buffer and an array of ends, with no pointer into another allocation,
+and its view is the `Seq<Seq<u8>>` that the theorems use. A key leaves a
+leaf as a `KeyRef` (a word, or a slice of the buffer). These decisions
+are left for this item, so that they are made once:
+
+* The width of an end. `BKeys` keeps `usize` offsets; a page fixes u16
+  or u32 and proves that every end fits.
+* The format on disk. `Leaf::encode` still writes each byte key as its
+  length (u64) and its bytes, and `Leaf::decode` builds the buffer from
+  them. A page that is the leaf writes the buffer and the ends as they
+  are.
+* The first and last key of a leaf. `LeafRef` keeps them in `Ends`: two
+  words, or an `Arc` of two owned keys (three allocations for each
+  flushed leaf of byte keys). A page header can hold them as two slices
+  of the page, or the tree can read them from the page.
+* The keys of an inner node. `make_inner` builds its `mins` as one
+  `BKeys` from the first key of each child; a page of an inner node uses
+  the same layout.
+
 Builds: DESIGN.md, The storage and query cores, S2 (pages) and S4 (the cursor).
 Area: storage
-After: pages-checkpoint, byte-key-leaves
+After: pages-checkpoint
 Done when: reopen time does not grow with the data (a test); a scan of a
 table four times the buffer pool holds a bounded number of leaves (a
 test counts them); the crash tests pass with a buffer pool smaller than

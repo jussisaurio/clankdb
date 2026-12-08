@@ -142,6 +142,22 @@ impl<R> LeafRef<R> {
         }
     }
 
+    /// The smallest key, borrowed.
+    #[inline]
+    pub fn first_ref(&self) -> (k: KeyRef<'_>)
+        ensures
+            self.entries().len() > 0,
+            k@ == self.entries()[0].0,
+    {
+        proof {
+            use_type_invariant(self);
+        }
+        match &self.ends {
+            Ends::W(a, _) => KeyRef::W(*a),
+            Ends::B(p) => KeyRef::of(&p.0),
+        }
+    }
+
     /// The largest key.
     pub fn last(&self) -> (k: Key)
         ensures

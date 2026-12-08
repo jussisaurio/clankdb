@@ -27,31 +27,93 @@ pub struct Leaf {
 
 /// The keys of a leaf. A leaf whose keys are all words (every leaf of a tree
 /// keyed by one INTEGER) holds them as `u64`s, which copy, search and drop as
-/// a vector of integers does; any other leaf holds [`Key`]s.
+/// a vector of integers does; any other leaf holds their bytes in one buffer.
 pub enum Keys {
     W(Vec<u64>),
-    B(Vec<Key>),
+    B(BKeys),
 }
 
-/// Words as keys.
-pub open spec fn wkeys(v: Seq<u64>) -> Seq<Key> {
-    v.map_values(|w: u64| Key::W(w))
+/// Byte keys in one buffer: key `i` is `data[offsets[i]..offsets[i + 1]]`.
+/// The layout of a page: one byte buffer and an array of fixed-width ends,
+/// with no pointer into another allocation, so a copy is two allocations
+/// whatever the number of keys.
+pub struct BKeys {
+    offsets: Vec<usize>,
+    data: Vec<u8>,
+}
+
+/// `o` cuts a buffer of `len` bytes: it starts at 0, ends at `len` and never
+/// decreases.
+pub open spec fn offs_ok(o: Seq<usize>, len: nat) -> bool {
+    &&& o.len() >= 1
+    &&& o[0] == 0
+    &&& o[o.len() - 1] == len
+    &&& forall|i: int, j: int| 0 <= i <= j < o.len() ==> #[trigger] o[i] <= #[trigger] o[j]
+}
+
+/// The pieces of `d` between consecutive offsets of `o`.
+pub open spec fn cuts(o: Seq<usize>, d: Seq<u8>) -> Seq<Seq<u8>> {
+    Seq::new((o.len() - 1) as nat, |i: int| d.subrange(o[i] as int, o[i + 1] as int))
+}
+
+impl View for BKeys {
+    type V = Seq<Seq<u8>>;
+
+    closed spec fn view(&self) -> Seq<Seq<u8>> {
+        cuts(self.offsets@, self.data@)
+    }
+}
+
+/// A key borrowed from where it is kept: a word, or its bytes in place.
+pub enum KeyRef<'a> {
+    W(u64),
+    B(&'a [u8]),
+}
+
+impl<'a> View for KeyRef<'a> {
+    type V = Seq<u8>;
+
+    open spec fn view(&self) -> Seq<u8> {
+        match self {
+            KeyRef::W(w) => be_bytes(8, *w as nat),
+            KeyRef::B(s) => s@,
+        }
+    }
+}
+
+impl<'a> KeyRef<'a> {
+    /// `k`, borrowed.
+    #[inline]
+    pub fn of(k: &'a Key) -> (r: KeyRef<'a>)
+        ensures
+            r@ == k@,
+    {
+        match k {
+            Key::W(w) => KeyRef::W(*w),
+            Key::B(v) => KeyRef::B(v.as_slice()),
+        }
+    }
+}
+
+/// The bytes of words.
+pub open spec fn wbytes(v: Seq<u64>) -> Seq<Seq<u8>> {
+    v.map_values(|w: u64| be_bytes(8, w as nat))
 }
 
 impl View for Keys {
-    type V = Seq<Key>;
+    type V = Seq<Seq<u8>>;
 
-    closed spec fn view(&self) -> Seq<Key> {
+    closed spec fn view(&self) -> Seq<Seq<u8>> {
         match self {
-            Keys::W(v) => wkeys(v@),
-            Keys::B(v) => v@,
+            Keys::W(v) => wbytes(v@),
+            Keys::B(b) => b@,
         }
     }
 }
 
 /// Strictly increasing on `[lo, hi)`.
-pub open spec fn keys_strict_in(k: Seq<Key>, lo: int, hi: int) -> bool {
-    forall|i: int, j: int| lo <= i < j < hi ==> bytes_lt((#[trigger] k[i])@, (#[trigger] k[j])@)
+pub open spec fn keys_strict_in(k: Seq<Seq<u8>>, lo: int, hi: int) -> bool {
+    forall|i: int, j: int| lo <= i < j < hi ==> bytes_lt(#[trigger] k[i], #[trigger] k[j])
 }
 
 /// Words strictly increasing on `[lo, hi)`.
@@ -63,13 +125,13 @@ spec fn words_strict_in(v: Seq<u64>, lo: int, hi: int) -> bool {
 proof fn lemma_words_strict(v: Seq<u64>, lo: int, hi: int)
     requires
         0 <= lo <= hi <= v.len(),
-        keys_strict_in(wkeys(v), lo, hi),
+        keys_strict_in(wbytes(v), lo, hi),
     ensures
         words_strict_in(v, lo, hi),
 {
     assert forall|i: int, j: int| lo <= i < j < hi implies (#[trigger] v[i]) < (#[trigger] v[j]) by {
-        assert(wkeys(v)[i] == Key::W(v[i]));
-        assert(wkeys(v)[j] == Key::W(v[j]));
+        assert(wbytes(v)[i] == be_bytes(8, v[i] as nat));
+        assert(wbytes(v)[j] == be_bytes(8, v[j] as nat));
         lemma_word_order(v[i], v[j]);
     }
 }
@@ -156,66 +218,483 @@ fn words_upper(v: &[u64], lo: usize, hi: usize, y: u64) -> (r: usize)
     a
 }
 
+/// Append `k` to the buffer that `offsets` cuts.
+#[inline(always)]
+fn push_key(offsets: &mut Vec<usize>, data: &mut Vec<u8>, k: &[u8])
+    requires
+        offs_ok(old(offsets)@, old(data)@.len()),
+    ensures
+        offs_ok(final(offsets)@, final(data)@.len()),
+        cuts(final(offsets)@, final(data)@) == cuts(old(offsets)@, old(data)@).push(k@),
+{
+    let ghost od = data@;
+    let ghost oo = offsets@;
+    let ghost n = oo.len() - 1;
+    data.extend_from_slice(k);
+    assert(data@ =~= od + k@);
+    offsets.push(data.len());
+    proof {
+        assert forall|i: int, j: int|
+            0 <= i <= j < offsets@.len() implies #[trigger] offsets@[i] <= #[trigger] offsets@[j] by {
+            if j == n + 1 {
+                if i < n + 1 {
+                    assert(oo[i] <= oo[n]);
+                }
+            } else {
+                assert(oo[i] <= oo[j]);
+            }
+        }
+        let c = cuts(offsets@, data@);
+        let c0 = cuts(oo, od);
+        assert forall|i: int| 0 <= i < n implies #[trigger] c[i] == c0[i] by {
+            assert(oo[i] <= oo[i + 1]);
+            assert(oo[i + 1] <= oo[n]);
+            assert(data@.subrange(oo[i] as int, oo[i + 1] as int) =~= od.subrange(
+                oo[i] as int,
+                oo[i + 1] as int,
+            ));
+        }
+        assert(c[n] =~= k@);
+        assert(c =~= c0.push(k@));
+    }
+}
+
+/// Append the ends `so[s + 1..e + 1]` of a run of `so` whose bytes were
+/// copied to `base`, each moved by `base - so[s]`: one copy of the ends and,
+/// if the run moved, one pass that adds the same amount to each.
+#[inline(always)]
+fn push_ends(offsets: &mut Vec<usize>, so: &[usize], s: usize, e: usize, base: usize)
+    requires
+        s <= e < so@.len(),
+        forall|k: int| s <= k <= e ==> so@[s as int] <= #[trigger] so@[k] && so@[k] <= so@[e as int],
+        base + (so@[e as int] - so@[s as int]) <= usize::MAX,
+    ensures
+        final(offsets)@.len() == old(offsets)@.len() + (e - s),
+        forall|i: int| 0 <= i < old(offsets)@.len() ==> #[trigger] final(offsets)@[i] == old(offsets)@[i],
+        forall|k: int|
+            0 <= k < e - s ==> #[trigger] final(offsets)@[old(offsets)@.len() + k] == base + (so@[s + k + 1]
+                - so@[s as int]),
+{
+    let ghost oo = offsets@;
+    let n0 = offsets.len();
+    let ds = so[s];
+    offsets.extend_from_slice(&so[s + 1..e + 1]);
+    assert(forall|k: int| 0 <= k < e - s ==> #[trigger] offsets@[n0 + k] == so@[s + k + 1]);
+    if base != ds {
+        let len = offsets.len();
+        let mut i = n0;
+        while i < len
+            invariant
+                n0 <= i <= len,
+                len == offsets@.len(),
+                len == n0 + (e - s),
+                n0 == oo.len(),
+                ds == so@[s as int],
+                s <= e < so@.len(),
+                forall|k: int| s <= k <= e ==> so@[s as int] <= #[trigger] so@[k] && so@[k] <= so@[e as int],
+                base + (so@[e as int] - so@[s as int]) <= usize::MAX,
+                forall|j: int| 0 <= j < n0 ==> #[trigger] offsets@[j] == oo[j],
+                forall|k: int| 0 <= k < i - n0 ==> #[trigger] offsets@[n0 + k] == base + (so@[s + k + 1] - ds),
+                forall|k: int| i - n0 <= k < e - s ==> #[trigger] offsets@[n0 + k] == so@[s + k + 1],
+            decreases len - i,
+        {
+            let v = offsets[i];
+            proof {
+                let k = i - n0;
+                assert(offsets@[n0 + k] == so@[s + k + 1]);
+                assert(so@[s as int] <= so@[s + k + 1]);
+                assert(so@[s + k + 1] <= so@[e as int]);
+            }
+            offsets.set(i, base + (v - ds));
+            proof {
+                let k = i - n0;
+                assert(offsets@[n0 + k] == base + (so@[s + k + 1] - ds));
+            }
+            i += 1;
+        }
+    }
+}
+
+/// Append keys `[s, e)` of `src` to the buffer that `offsets` cuts: one copy
+/// of their bytes and the offsets rebased.
+#[inline(always)]
+fn bkeys_push_run(offsets: &mut Vec<usize>, data: &mut Vec<u8>, src: &BKeys, s: usize, e: usize)
+    requires
+        offs_ok(old(offsets)@, old(data)@.len()),
+        s <= e <= src@.len(),
+    ensures
+        offs_ok(final(offsets)@, final(data)@.len()),
+        cuts(final(offsets)@, final(data)@) == cuts(old(offsets)@, old(data)@) + src@.subrange(
+            s as int,
+            e as int,
+        ),
+{
+    proof {
+        use_type_invariant(src);
+    }
+    let so = &src.offsets;
+    let sd = &src.data;
+    let ghost n = offsets@.len() - 1;
+    let ghost od = data@;
+    let ghost oo = offsets@;
+    let base = data.len();
+    let ds = so[s];
+    let de = so[e];
+    assert(so@[s as int] <= so@[e as int]);
+    assert(so@[e as int] <= so@[so@.len() - 1]);
+    data.extend_from_slice(&sd.as_slice()[ds..de]);
+    assert(data@ =~= od + sd@.subrange(ds as int, de as int));
+    // Exec copy of the length: bounds `base + (de - ds)` by usize::MAX.
+    let _total = data.len();
+    assert forall|k: int| s <= k <= e implies so@[s as int] <= #[trigger] so@[k] && so@[k] <= so@[e as int] by {}
+    push_ends(offsets, so.as_slice(), s, e, base);
+    proof {
+        let m = e - s;
+        assert forall|k: int| 0 <= k <= m implies #[trigger] offsets@[n + k] == base + (so@[s + k] - ds) by {
+            if k > 0 {
+                assert(offsets@[(n + 1) + (k - 1)] == base + (so@[s + (k - 1) + 1] - ds));
+            } else {
+                assert(offsets@[n] == oo[n]);
+            }
+        }
+        assert forall|i: int, j: int|
+            0 <= i <= j < offsets@.len() implies #[trigger] offsets@[i] <= #[trigger] offsets@[j] by {
+            if j <= n {
+                assert(oo[i] <= oo[j]);
+            } else if i <= n {
+                assert(oo[i] <= oo[n]);
+                assert(offsets@[n + (j - n)] == base + (so@[s + (j - n)] - ds));
+                assert(so@[s as int] <= so@[s + (j - n)]);
+            } else {
+                assert(offsets@[n + (i - n)] == base + (so@[s + (i - n)] - ds));
+                assert(offsets@[n + (j - n)] == base + (so@[s + (j - n)] - ds));
+                assert(so@[s + (i - n)] <= so@[s + (j - n)]);
+            }
+        }
+        assert(offsets@[n + m] == base + (so@[s + m] - ds));
+        let c = cuts(offsets@, data@);
+        let c0 = cuts(oo, od);
+        let want = c0 + src@.subrange(s as int, e as int);
+        assert forall|i: int| 0 <= i < n implies #[trigger] c[i] == c0[i] by {
+            assert(oo[i] <= oo[i + 1]);
+            assert(oo[i + 1] <= oo[n]);
+            assert(data@.subrange(oo[i] as int, oo[i + 1] as int) =~= od.subrange(
+                oo[i] as int,
+                oo[i + 1] as int,
+            ));
+        }
+        assert forall|k: int| 0 <= k < m implies #[trigger] c[n + k] == src@[s + k] by {
+            assert(offsets@[n + k] == base + (so@[s + k] - ds));
+            assert(offsets@[n + (k + 1)] == base + (so@[s + (k + 1)] - ds));
+            assert(so@[s as int] <= so@[s + k]);
+            assert(so@[s + k] <= so@[s + k + 1]);
+            assert(so@[s + k + 1] <= so@[e as int]);
+            let a = so@[s + k] as int;
+            let b = so@[s + k + 1] as int;
+            assert(data@.subrange(base + (a - ds), base + (b - ds)) =~= sd@.subrange(a, b));
+        }
+        assert forall|i: int| 0 <= i < c.len() implies #[trigger] c[i] == want[i] by {
+            if i >= n {
+                assert(c[n + (i - n)] == src@[s + (i - n)]);
+            }
+        }
+        assert(c =~= want);
+    }
+}
+
+/// A new vector of the bytes of `s`.
+#[inline]
+fn bytes_vec(s: &[u8]) -> (r: Vec<u8>)
+    ensures
+        r@ == s@,
+{
+    let mut r: Vec<u8> = Vec::with_capacity(s.len());
+    r.extend_from_slice(s);
+    assert(r@ =~= s@);
+    r
+}
+
+impl BKeys {
+    #[verifier::type_invariant]
+    spec fn type_inv(&self) -> bool {
+        offs_ok(self.offsets@, self.data@.len())
+    }
+
+    /// No keys, with room for `n` keys of `nb` bytes in all.
+    pub fn with_capacity(n: usize, nb: usize) -> (r: BKeys)
+        ensures
+            r@ == Seq::<Seq<u8>>::empty(),
+    {
+        let mut offsets: Vec<usize> = Vec::with_capacity(n.saturating_add(1));
+        offsets.push(0);
+        let data: Vec<u8> = Vec::with_capacity(nb);
+        let r = BKeys { offsets, data };
+        assert(r@ =~= Seq::<Seq<u8>>::empty());
+        r
+    }
+
+    #[inline]
+    pub fn len(&self) -> (n: usize)
+        ensures
+            n == self@.len(),
+    {
+        proof {
+            use_type_invariant(self);
+        }
+        self.offsets.len() - 1
+    }
+
+    /// The bytes of key `i`.
+    #[inline]
+    pub fn at(&self, i: usize) -> (r: &[u8])
+        requires
+            i < self@.len(),
+        ensures
+            r@ == self@[i as int],
+    {
+        proof {
+            use_type_invariant(self);
+            assert(i + 1 < self.offsets.len());
+        }
+        let a = self.offsets[i];
+        let b = self.offsets[i + 1];
+        assert(self.offsets@[i as int] <= self.offsets@[i + 1]);
+        assert(self.offsets@[i + 1] <= self.offsets@[self.offsets@.len() - 1]);
+        &self.data.as_slice()[a..b]
+    }
+
+    /// The number of bytes of keys `[s, e)`.
+    #[inline]
+    fn span(&self, s: usize, e: usize) -> (r: usize)
+        requires
+            s <= e <= self@.len(),
+    {
+        proof {
+            use_type_invariant(self);
+        }
+        assert(self.offsets@[s as int] <= self.offsets@[e as int]);
+        self.offsets[e] - self.offsets[s]
+    }
+
+    /// These keys and then `k`.
+    pub fn pushed(self, k: &[u8]) -> (r: BKeys)
+        ensures
+            r@ == self@.push(k@),
+    {
+        proof {
+            use_type_invariant(&self);
+        }
+        let mut offsets = self.offsets;
+        let mut data = self.data;
+        push_key(&mut offsets, &mut data, k);
+        BKeys { offsets, data }
+    }
+
+    /// First index in `[lo, hi)` whose key is not before `k` (or `hi`).
+    pub fn lower(&self, lo: usize, hi: usize, k: &[u8]) -> (r: usize)
+        requires
+            lo <= hi <= self@.len(),
+            keys_strict_in(self@, lo as int, hi as int),
+        ensures
+            lo <= r <= hi,
+            forall|i: int| lo <= i < r ==> bytes_lt(#[trigger] self@[i], k@),
+            forall|i: int| r <= i < hi ==> !bytes_lt(#[trigger] self@[i], k@),
+    {
+        let mut a = lo;
+        let mut b = hi;
+        while a < b
+            invariant
+                lo <= a <= b <= hi <= self@.len(),
+                keys_strict_in(self@, lo as int, hi as int),
+                forall|i: int| lo <= i < a ==> bytes_lt(#[trigger] self@[i], k@),
+                forall|i: int| b <= i < hi ==> !bytes_lt(#[trigger] self@[i], k@),
+            decreases b - a,
+        {
+            let m = a + (b - a) / 2;
+            if bytes_less(self.at(m), k) {
+                assert forall|i: int| lo <= i < m + 1 implies bytes_lt(#[trigger] self@[i], k@) by {
+                    if i < m {
+                        assert(bytes_lt(self@[i], self@[m as int]));
+                    }
+                }
+                a = m + 1;
+            } else {
+                assert forall|i: int| m <= i < hi implies !bytes_lt(#[trigger] self@[i], k@) by {
+                    if i > m {
+                        assert(bytes_lt(self@[m as int], self@[i]));
+                    }
+                }
+                b = m;
+            }
+        }
+        a
+    }
+
+    /// First index in `[lo, hi)` whose key is after `k` (or `hi`).
+    pub fn upper(&self, lo: usize, hi: usize, k: &[u8]) -> (r: usize)
+        requires
+            lo <= hi <= self@.len(),
+            keys_strict_in(self@, lo as int, hi as int),
+        ensures
+            lo <= r <= hi,
+            forall|i: int| lo <= i < r ==> !bytes_lt(k@, #[trigger] self@[i]),
+            forall|i: int| r <= i < hi ==> bytes_lt(k@, #[trigger] self@[i]),
+    {
+        let mut a = lo;
+        let mut b = hi;
+        while a < b
+            invariant
+                lo <= a <= b <= hi <= self@.len(),
+                keys_strict_in(self@, lo as int, hi as int),
+                forall|i: int| lo <= i < a ==> !bytes_lt(k@, #[trigger] self@[i]),
+                forall|i: int| b <= i < hi ==> bytes_lt(k@, #[trigger] self@[i]),
+            decreases b - a,
+        {
+            let m = a + (b - a) / 2;
+            if !bytes_less(k, self.at(m)) {
+                assert forall|i: int| lo <= i < m + 1 implies !bytes_lt(k@, #[trigger] self@[i]) by {
+                    if i < m {
+                        assert(bytes_lt(self@[i], self@[m as int]));
+                    }
+                }
+                a = m + 1;
+            } else {
+                assert forall|i: int| m <= i < hi implies bytes_lt(k@, #[trigger] self@[i]) by {
+                    if i > m {
+                        assert(bytes_lt(self@[m as int], self@[i]));
+                    }
+                }
+                b = m;
+            }
+        }
+        a
+    }
+}
+
+/// The words of `v` as byte keys (off the fast path: a leaf of words that
+/// takes a key of bytes).
+#[inline(never)]
+fn words_bkeys(v: &[u64]) -> (r: BKeys)
+    ensures
+        r@ == wbytes(v@),
+{
+    let n = v.len();
+    let mut b = BKeys::with_capacity(n, 0);
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            i <= n == v@.len(),
+            b@ == wbytes(v@).take(i as int),
+        decreases n - i,
+    {
+        let kb = Key::W(v[i]).to_bytes();
+        b = b.pushed(kb.as_slice());
+        assert(wbytes(v@).take(i + 1) =~= wbytes(v@).take(i as int).push(be_bytes(8, v@[i as int] as nat)));
+        i += 1;
+    }
+    assert(wbytes(v@).take(n as int) =~= wbytes(v@));
+    b
+}
+
 impl Keys {
     /// No keys, with room for `n` words.
     pub fn with_capacity(n: usize) -> (r: Keys)
         ensures
-            r@ == Seq::<Key>::empty(),
+            r@ == Seq::<Seq<u8>>::empty(),
     {
         let r = Keys::W(Vec::with_capacity(n));
         proof {
-            assert(r@ =~= Seq::<Key>::empty());
+            assert(r@ =~= Seq::<Seq<u8>>::empty());
         }
         r
     }
 
-    /// These keys and then `k`: words while every key is one.
-    pub fn pushed(self, k: Key) -> (r: Keys)
+    /// No keys, with room for `n` keys: words when `w`, else `nb` bytes in
+    /// all.
+    pub fn with_room(n: usize, w: bool, nb: usize) -> (r: Keys)
         ensures
-            r@ == self@.push(k),
+            r@ == Seq::<Seq<u8>>::empty(),
+    {
+        if w {
+            Keys::with_capacity(n)
+        } else {
+            Keys::B(BKeys::with_capacity(n, nb))
+        }
+    }
+
+    /// These keys and then `k`: words while every key is one.
+    pub fn pushed(self, k: &Key) -> (r: Keys)
+        ensures
+            r@ == self@.push(k@),
+    {
+        self.pushed_ref(KeyRef::of(k))
+    }
+
+    /// These keys and then `k`: words while every key is one.
+    pub fn pushed_ref(self, k: KeyRef) -> (r: Keys)
+        ensures
+            r@ == self@.push(k@),
     {
         let ghost s = self@;
         match self {
             Keys::W(mut v) => {
-                assert(s == wkeys(v@));
+                assert(s == wbytes(v@));
                 match k {
-                    Key::W(w) => {
+                    KeyRef::W(w) => {
                         v.push(w);
                         let r = Keys::W(v);
                         proof {
-                            assert(r@ =~= s.push(k));
+                            assert(r@ =~= s.push(k@));
                         }
                         r
                     },
-                    Key::B(_) => {
-                        let n = v.len();
-                        let mut b: Vec<Key> = Vec::with_capacity(n);
-                        let mut i: usize = 0;
-                        while i < n
-                            invariant
-                                i <= n == v@.len(),
-                                s == wkeys(v@),
-                                b@ == s.take(i as int),
-                            decreases n - i,
-                        {
-                            b.push(Key::W(v[i]));
-                            proof {
-                                assert(b@ =~= s.take(i + 1));
-                            }
-                            i += 1;
-                        }
-                        b.push(k);
-                        let r = Keys::B(b);
-                        proof {
-                            assert(s.take(n as int) =~= s);
-                        }
-                        r
-                    },
+                    KeyRef::B(kb) => Keys::B(words_bkeys(v.as_slice()).pushed(kb)),
                 }
             },
-            Keys::B(mut v) => {
-                v.push(k);
-                Keys::B(v)
+            Keys::B(b) => match k {
+                KeyRef::B(kb) => Keys::B(b.pushed(kb)),
+                KeyRef::W(w) => {
+                    let kb = Key::W(w).to_bytes();
+                    Keys::B(b.pushed(kb.as_slice()))
+                },
+            },
+        }
+    }
+
+    /// Key `i`, borrowed.
+    #[inline]
+    pub fn at_ref(&self, i: usize) -> (r: KeyRef<'_>)
+        requires
+            i < self@.len(),
+        ensures
+            r@ == self@[i as int],
+    {
+        match self {
+            Keys::W(v) => KeyRef::W(v[i]),
+            Keys::B(b) => KeyRef::B(b.at(i)),
+        }
+    }
+
+    /// `k` is before key `i`.
+    #[inline]
+    pub fn before_at(&self, k: &Key, i: usize) -> (r: bool)
+        requires
+            i < self@.len(),
+        ensures
+            r == bytes_lt(k@, self@[i as int]),
+    {
+        match (self, k) {
+            (Keys::W(v), Key::W(x)) => {
+                proof {
+                    lemma_word_order(*x, v@[i as int]);
+                }
+                *x < v[i]
+            },
+            (Keys::B(b), Key::B(kb)) => bytes_less(kb.as_slice(), b.at(i)),
+            (Keys::W(v), _) => key_less(k, &Key::W(v[i])),
+            (Keys::B(b), Key::W(_)) => {
+                let kb = k.to_bytes();
+                bytes_less(kb.as_slice(), b.at(i))
             },
         }
     }
@@ -227,7 +706,7 @@ impl Keys {
     {
         match self {
             Keys::W(v) => v.len(),
-            Keys::B(v) => v.len(),
+            Keys::B(b) => b.len(),
         }
     }
 
@@ -237,11 +716,23 @@ impl Keys {
         requires
             i < self@.len(),
         ensures
-            k@ == self@[i as int]@,
+            k@ == self@[i as int],
     {
         match self {
             Keys::W(v) => Key::W(v[i]),
-            Keys::B(v) => v[i].clone_key(),
+            Keys::B(b) => Key::B(bytes_vec(b.at(i))),
+        }
+    }
+
+    /// The number of bytes of keys `[s, e)`, at most `usize::MAX`.
+    #[inline]
+    fn span(&self, s: usize, e: usize) -> (r: usize)
+        requires
+            s <= e <= self@.len(),
+    {
+        match self {
+            Keys::W(_) => (e - s).saturating_mul(8),
+            Keys::B(b) => b.span(s, e),
         }
     }
 
@@ -251,16 +742,20 @@ impl Keys {
         requires
             i < self@.len(),
         ensures
-            r == (self@[i as int]@ == k@),
+            r == (self@[i as int] == k@),
     {
-        match self {
-            Keys::W(v) => key_same(&Key::W(v[i]), k),
-            Keys::B(v) => key_same(&v[i], k),
+        match (self, k) {
+            (Keys::B(b), Key::B(kb)) => bytes_same(b.at(i), kb.as_slice()),
+            (Keys::W(v), _) => key_same(&Key::W(v[i]), k),
+            (Keys::B(b), Key::W(_)) => {
+                let kb = k.to_bytes();
+                bytes_same(b.at(i), kb.as_slice())
+            },
         }
     }
 
     /// First index in `[lo, hi)` whose key is not before `k` (or `hi`): a
-    /// binary search over words in place when both sides are words.
+    /// binary search over words or bytes in place when the shapes agree.
     #[inline]
     pub fn lower_bound(&self, lo: usize, hi: usize, k: &Key) -> (r: usize)
         requires
@@ -268,37 +763,8 @@ impl Keys {
             keys_strict_in(self@, lo as int, hi as int),
         ensures
             lo <= r <= hi,
-            forall|i: int| lo <= i < r ==> bytes_lt((#[trigger] self@[i])@, k@),
-            forall|i: int| r <= i < hi ==> !bytes_lt((#[trigger] self@[i])@, k@),
-    {
-        if let (Keys::W(v), Key::W(y)) = (self, k) {
-            proof {
-                lemma_words_strict(v@, lo as int, hi as int);
-            }
-            let r = words_lower(v.as_slice(), lo, hi, *y);
-            proof {
-                assert forall|i: int| lo <= i < hi implies bytes_lt((#[trigger] self@[i])@, k@) == (v@[i]
-                    < *y) by {
-                    assert(self@[i] == Key::W(v@[i]));
-                    lemma_word_order(v@[i], *y);
-                }
-            }
-            r
-        } else {
-            self.lower_bound_any(lo, hi, k)
-        }
-    }
-
-    /// [`Keys::lower_bound`] for any shapes.
-    #[inline(never)]
-    fn lower_bound_any(&self, lo: usize, hi: usize, k: &Key) -> (r: usize)
-        requires
-            lo <= hi <= self@.len(),
-            keys_strict_in(self@, lo as int, hi as int),
-        ensures
-            lo <= r <= hi,
-            forall|i: int| lo <= i < r ==> bytes_lt((#[trigger] self@[i])@, k@),
-            forall|i: int| r <= i < hi ==> !bytes_lt((#[trigger] self@[i])@, k@),
+            forall|i: int| lo <= i < r ==> bytes_lt(#[trigger] self@[i], k@),
+            forall|i: int| r <= i < hi ==> !bytes_lt(#[trigger] self@[i], k@),
     {
         match (self, k) {
             (Keys::W(v), Key::W(y)) => {
@@ -307,38 +773,55 @@ impl Keys {
                 }
                 let r = words_lower(v.as_slice(), lo, hi, *y);
                 proof {
-                    assert forall|i: int| lo <= i < hi implies bytes_lt((#[trigger] self@[i])@, k@) == (
-                    v@[i] < *y) by {
-                        assert(self@[i] == Key::W(v@[i]));
+                    assert forall|i: int| lo <= i < hi implies bytes_lt(#[trigger] self@[i], k@) == (v@[i]
+                        < *y) by {
+                        assert(self@[i] == be_bytes(8, v@[i] as nat));
                         lemma_word_order(v@[i], *y);
                     }
                 }
                 r
             },
-            (Keys::W(v), Key::B(_)) => {
+            (Keys::B(b), Key::B(kb)) => b.lower(lo, hi, kb.as_slice()),
+            _ => self.lower_bound_any(lo, hi, k),
+        }
+    }
+
+    /// [`Keys::lower_bound`] when the shapes differ.
+    #[inline(never)]
+    fn lower_bound_any(&self, lo: usize, hi: usize, k: &Key) -> (r: usize)
+        requires
+            lo <= hi <= self@.len(),
+            keys_strict_in(self@, lo as int, hi as int),
+        ensures
+            lo <= r <= hi,
+            forall|i: int| lo <= i < r ==> bytes_lt(#[trigger] self@[i], k@),
+            forall|i: int| r <= i < hi ==> !bytes_lt(#[trigger] self@[i], k@),
+    {
+        match self {
+            Keys::W(v) => {
                 let mut a = lo;
                 let mut b = hi;
                 while a < b
                     invariant
                         lo <= a <= b <= hi <= self@.len(),
-                        self@ == wkeys(v@),
+                        self@ == wbytes(v@),
                         keys_strict_in(self@, lo as int, hi as int),
-                        forall|i: int| lo <= i < a ==> bytes_lt((#[trigger] self@[i])@, k@),
-                        forall|i: int| b <= i < hi ==> !bytes_lt((#[trigger] self@[i])@, k@),
+                        forall|i: int| lo <= i < a ==> bytes_lt(#[trigger] self@[i], k@),
+                        forall|i: int| b <= i < hi ==> !bytes_lt(#[trigger] self@[i], k@),
                     decreases b - a,
                 {
                     let m = a + (b - a) / 2;
                     if key_less(&Key::W(v[m]), k) {
-                        assert forall|i: int| lo <= i < m + 1 implies bytes_lt((#[trigger] self@[i])@, k@) by {
+                        assert forall|i: int| lo <= i < m + 1 implies bytes_lt(#[trigger] self@[i], k@) by {
                             if i < m {
-                                assert(bytes_lt(self@[i]@, self@[m as int]@));
+                                assert(bytes_lt(self@[i], self@[m as int]));
                             }
                         }
                         a = m + 1;
                     } else {
-                        assert forall|i: int| m <= i < hi implies !bytes_lt((#[trigger] self@[i])@, k@) by {
+                        assert forall|i: int| m <= i < hi implies !bytes_lt(#[trigger] self@[i], k@) by {
                             if i > m {
-                                assert(bytes_lt(self@[m as int]@, self@[i]@));
+                                assert(bytes_lt(self@[m as int], self@[i]));
                             }
                         }
                         b = m;
@@ -346,12 +829,15 @@ impl Keys {
                 }
                 a
             },
-            (Keys::B(v), _) => lower_bound(v.as_slice(), lo, hi, k),
+            Keys::B(b) => {
+                let kb = k.to_bytes();
+                b.lower(lo, hi, kb.as_slice())
+            },
         }
     }
 
     /// First index in `[lo, hi)` whose key is after `k` (or `hi`): a binary
-    /// search over words in place when both sides are words.
+    /// search over words or bytes in place when the shapes agree.
     #[inline]
     pub fn upper_bound(&self, lo: usize, hi: usize, k: &Key) -> (r: usize)
         requires
@@ -359,37 +845,8 @@ impl Keys {
             keys_strict_in(self@, lo as int, hi as int),
         ensures
             lo <= r <= hi,
-            forall|i: int| lo <= i < r ==> !bytes_lt(k@, (#[trigger] self@[i])@),
-            forall|i: int| r <= i < hi ==> bytes_lt(k@, (#[trigger] self@[i])@),
-    {
-        if let (Keys::W(v), Key::W(y)) = (self, k) {
-            proof {
-                lemma_words_strict(v@, lo as int, hi as int);
-            }
-            let r = words_upper(v.as_slice(), lo, hi, *y);
-            proof {
-                assert forall|i: int| lo <= i < hi implies bytes_lt(k@, (#[trigger] self@[i])@) == (*y
-                    < v@[i]) by {
-                    assert(self@[i] == Key::W(v@[i]));
-                    lemma_word_order(*y, v@[i]);
-                }
-            }
-            r
-        } else {
-            self.upper_bound_any(lo, hi, k)
-        }
-    }
-
-    /// [`Keys::upper_bound`] for any shapes.
-    #[inline(never)]
-    fn upper_bound_any(&self, lo: usize, hi: usize, k: &Key) -> (r: usize)
-        requires
-            lo <= hi <= self@.len(),
-            keys_strict_in(self@, lo as int, hi as int),
-        ensures
-            lo <= r <= hi,
-            forall|i: int| lo <= i < r ==> !bytes_lt(k@, (#[trigger] self@[i])@),
-            forall|i: int| r <= i < hi ==> bytes_lt(k@, (#[trigger] self@[i])@),
+            forall|i: int| lo <= i < r ==> !bytes_lt(k@, #[trigger] self@[i]),
+            forall|i: int| r <= i < hi ==> bytes_lt(k@, #[trigger] self@[i]),
     {
         match (self, k) {
             (Keys::W(v), Key::W(y)) => {
@@ -398,38 +855,55 @@ impl Keys {
                 }
                 let r = words_upper(v.as_slice(), lo, hi, *y);
                 proof {
-                    assert forall|i: int| lo <= i < hi implies bytes_lt(k@, (#[trigger] self@[i])@) == (*y
+                    assert forall|i: int| lo <= i < hi implies bytes_lt(k@, #[trigger] self@[i]) == (*y
                         < v@[i]) by {
-                        assert(self@[i] == Key::W(v@[i]));
+                        assert(self@[i] == be_bytes(8, v@[i] as nat));
                         lemma_word_order(*y, v@[i]);
                     }
                 }
                 r
             },
-            (Keys::W(v), Key::B(_)) => {
+            (Keys::B(b), Key::B(kb)) => b.upper(lo, hi, kb.as_slice()),
+            _ => self.upper_bound_any(lo, hi, k),
+        }
+    }
+
+    /// [`Keys::upper_bound`] when the shapes differ.
+    #[inline(never)]
+    fn upper_bound_any(&self, lo: usize, hi: usize, k: &Key) -> (r: usize)
+        requires
+            lo <= hi <= self@.len(),
+            keys_strict_in(self@, lo as int, hi as int),
+        ensures
+            lo <= r <= hi,
+            forall|i: int| lo <= i < r ==> !bytes_lt(k@, #[trigger] self@[i]),
+            forall|i: int| r <= i < hi ==> bytes_lt(k@, #[trigger] self@[i]),
+    {
+        match self {
+            Keys::W(v) => {
                 let mut a = lo;
                 let mut b = hi;
                 while a < b
                     invariant
                         lo <= a <= b <= hi <= self@.len(),
-                        self@ == wkeys(v@),
+                        self@ == wbytes(v@),
                         keys_strict_in(self@, lo as int, hi as int),
-                        forall|i: int| lo <= i < a ==> !bytes_lt(k@, (#[trigger] self@[i])@),
-                        forall|i: int| b <= i < hi ==> bytes_lt(k@, (#[trigger] self@[i])@),
+                        forall|i: int| lo <= i < a ==> !bytes_lt(k@, #[trigger] self@[i]),
+                        forall|i: int| b <= i < hi ==> bytes_lt(k@, #[trigger] self@[i]),
                     decreases b - a,
                 {
                     let m = a + (b - a) / 2;
                     if !key_less(k, &Key::W(v[m])) {
-                        assert forall|i: int| lo <= i < m + 1 implies !bytes_lt(k@, (#[trigger] self@[i])@) by {
+                        assert forall|i: int| lo <= i < m + 1 implies !bytes_lt(k@, #[trigger] self@[i]) by {
                             if i < m {
-                                assert(bytes_lt(self@[i]@, self@[m as int]@));
+                                assert(bytes_lt(self@[i], self@[m as int]));
                             }
                         }
                         a = m + 1;
                     } else {
-                        assert forall|i: int| m <= i < hi implies bytes_lt(k@, (#[trigger] self@[i])@) by {
+                        assert forall|i: int| m <= i < hi implies bytes_lt(k@, #[trigger] self@[i]) by {
                             if i > m {
-                                assert(bytes_lt(self@[m as int]@, self@[i]@));
+                                assert(bytes_lt(self@[m as int], self@[i]));
                             }
                         }
                         b = m;
@@ -437,7 +911,10 @@ impl Keys {
                 }
                 a
             },
-            (Keys::B(v), _) => upper_bound(v.as_slice(), lo, hi, k),
+            Keys::B(b) => {
+                let kb = k.to_bytes();
+                b.upper(lo, hi, kb.as_slice())
+            },
         }
     }
 }
@@ -446,50 +923,27 @@ impl Keys {
 fn keys_from(src: &[Key]) -> (k: Keys)
     ensures
         k@.len() == src@.len(),
-        forall|i: int| 0 <= i < src@.len() ==> (#[trigger] k@[i])@ == src@[i]@,
+        forall|i: int| 0 <= i < src@.len() ==> #[trigger] k@[i] == src@[i]@,
 {
     let n = src.len();
+    let mut k = Keys::with_capacity(n);
     let mut i: usize = 0;
-    let mut w: Vec<u64> = Vec::with_capacity(n);
     while i < n
         invariant
             i <= n == src@.len(),
-            w@.len() == i,
-            forall|j: int| 0 <= j < i ==> src@[j] == Key::W(#[trigger] w@[j]),
+            k@.len() == i,
+            forall|j: int| 0 <= j < i ==> #[trigger] k@[j] == src@[j]@,
         decreases n - i,
     {
-        match &src[i] {
-            Key::W(x) => w.push(*x),
-            Key::B(_) => {
-                let mut v: Vec<Key> = Vec::with_capacity(n);
-                let mut j: usize = 0;
-                while j < n
-                    invariant
-                        j <= n == src@.len(),
-                        v@.len() == j,
-                        forall|t: int| 0 <= t < j ==> (#[trigger] v@[t])@ == src@[t]@,
-                    decreases n - j,
-                {
-                    v.push(src[j].clone_key());
-                    j += 1;
-                }
-                return Keys::B(v);
-            },
-        }
+        k = k.pushed(&src[i]);
         i += 1;
-    }
-    let k = Keys::W(w);
-    proof {
-        assert forall|i: int| 0 <= i < src@.len() implies (#[trigger] k@[i])@ == src@[i]@ by {
-            assert(k@[i] == Key::W(w@[i]));
-        }
     }
     k
 }
 
 /// Strictly increasing key vector (in the byte order of the keys).
-pub open spec fn keys_strict(k: Seq<Key>) -> bool {
-    forall|i: int, j: int| 0 <= i < j < k.len() ==> bytes_lt((#[trigger] k[i])@, (#[trigger] k[j])@)
+pub open spec fn keys_strict(k: Seq<Seq<u8>>) -> bool {
+    forall|i: int, j: int| 0 <= i < j < k.len() ==> bytes_lt(#[trigger] k[i], #[trigger] k[j])
 }
 
 /// Row `i` of a set of column vectors.
@@ -498,8 +952,8 @@ pub open spec fn row_at(cols: Seq<Column>, i: int) -> Seq<Val> {
 }
 
 /// The rows described by a key vector and column vectors.
-pub open spec fn raw_entries(keys: Seq<Key>, cols: Seq<Column>) -> Seq<Entry> {
-    Seq::new(keys.len(), |i: int| (keys[i]@, row_at(cols, i)))
+pub open spec fn raw_entries(keys: Seq<Seq<u8>>, cols: Seq<Column>) -> Seq<Entry> {
+    Seq::new(keys.len(), |i: int| (keys[i], row_at(cols, i)))
 }
 
 /// Every column is well formed and has one value per key.
@@ -549,7 +1003,7 @@ impl Leaf {
                 (#[trigger] e[i]).0,
                 (#[trigger] e[j]).0,
             ) by {
-                assert(bytes_lt(self.keys@[i]@, self.keys@[j]@));
+                assert(bytes_lt(self.keys@[i], self.keys@[j]));
             }
             assert forall|i: int| 0 <= i < e.len() implies #[trigger] row_fits(
                 e[i].1,
@@ -622,7 +1076,7 @@ impl Leaf {
     pub fn keys(&self) -> (r: &Keys)
         ensures
             r@.len() == self.entries().len(),
-            forall|i: int| 0 <= i < r@.len() ==> (#[trigger] r@[i])@ == self.entries()[i].0,
+            forall|i: int| 0 <= i < r@.len() ==> #[trigger] r@[i] == self.entries()[i].0,
             keys_strict(r@),
     {
         proof {
@@ -744,8 +1198,8 @@ impl Leaf {
             }
             assert(raw_entries(kq, cols@) =~= want);
             assert forall|i: int, j: int| 0 <= i < j < kq.len() implies bytes_lt(
-                (#[trigger] kq[i])@,
-                (#[trigger] kq[j])@,
+                #[trigger] kq[i],
+                #[trigger] kq[j],
             ) by {
                 assert(bytes_lt(keys@[i]@, keys@[j]@));
             }
@@ -767,7 +1221,8 @@ impl Leaf {
         let kv = if plan_w(ps) {
             Keys::W(plan_words(Ghost(schema@), ps))
         } else {
-            Keys::B(plan_keys(Ghost(schema@), ps))
+            let (rows, bytes) = plan_size(Ghost(schema@), ps);
+            Keys::B(plan_bkeys(Ghost(schema@), ps, rows, bytes))
         };
         let n = kv.len();
         proof {
@@ -809,8 +1264,8 @@ impl Leaf {
             }
             assert(raw_entries(kq, cols@) =~= pe);
             assert forall|i: int, j: int| 0 <= i < j < kq.len() implies bytes_lt(
-                (#[trigger] kq[i])@,
-                (#[trigger] kq[j])@,
+                #[trigger] kq[i],
+                #[trigger] kq[j],
             ) by {
                 assert(bytes_lt(pe[i].0, pe[j].0));
             }
@@ -820,9 +1275,9 @@ impl Leaf {
 }
 
 /// The keys of `k` are those of the entries `e`.
-pub open spec fn keys_of(k: Seq<Key>, e: Seq<Entry>) -> bool {
+pub open spec fn keys_of(k: Seq<Seq<u8>>, e: Seq<Entry>) -> bool {
     &&& k.len() == e.len()
-    &&& forall|i: int| 0 <= i < k.len() ==> (#[trigger] k[i])@ == e[i].0
+    &&& forall|i: int| 0 <= i < k.len() ==> #[trigger] k[i] == e[i].0
 }
 
 /// The piece holds words only: a run of a leaf of words, or a word.
@@ -863,13 +1318,52 @@ fn plan_w(ps: &[Piece]) -> (r: bool)
     true
 }
 
+/// The rows and the key bytes of the plan (each at most `usize::MAX`): the
+/// room to reserve.
+fn plan_size(Ghost(sch): Ghost<Seq<ColType>>, ps: &[Piece]) -> (r: (usize, usize))
+    requires
+        forall|i: int| 0 <= i < ps@.len() ==> piece_ok(#[trigger] ps@[i], sch),
+{
+    let mut n: usize = 0;
+    let mut nb: usize = 0;
+    let mut j: usize = 0;
+    while j < ps.len()
+        invariant
+            j <= ps@.len(),
+            forall|i: int| 0 <= i < ps@.len() ==> piece_ok(#[trigger] ps@[i], sch),
+        decreases ps@.len() - j,
+    {
+        assert(piece_ok(ps@[j as int], sch));
+        match &ps[j] {
+            Piece::Run(l, s, e) => {
+                proof {
+                    use_type_invariant(*l);
+                }
+                n = n.saturating_add(*e - *s);
+                nb = nb.saturating_add(l.keys.span(*s, *e));
+            },
+            Piece::Put(k, _) => {
+                n = n.saturating_add(1);
+                nb = nb.saturating_add(
+                    match **k {
+                        Key::W(_) => 8,
+                        Key::B(ref v) => v.len(),
+                    },
+                );
+            },
+        }
+        j += 1;
+    }
+    (n, nb)
+}
+
 /// The keys of a plan whose pieces hold words only, as words.
 fn plan_words(Ghost(sch): Ghost<Seq<ColType>>, ps: &[Piece]) -> (v: Vec<u64>)
     requires
         forall|i: int| 0 <= i < ps@.len() ==> piece_ok(#[trigger] ps@[i], sch),
         forall|i: int| 0 <= i < ps@.len() ==> piece_w(#[trigger] ps@[i]),
     ensures
-        keys_of(wkeys(v@), plan_ents(ps@)),
+        keys_of(wbytes(v@), plan_ents(ps@)),
 {
     let ghost f = piece_fn();
     let mut kv: Vec<u64> = Vec::with_capacity(ps.len());
@@ -905,7 +1399,7 @@ fn plan_words(Ghost(sch): Ghost<Seq<ColType>>, ps: &[Piece]) -> (v: Vec<u64>)
                                 if i >= old_kv.len() {
                                     let t = i - old_kv.len();
                                     assert(kv@[i] == lv@[*s + t]);
-                                    assert(l.keys@[*s + t] == Key::W(lv@[*s + t]));
+                                    assert(l.keys@[*s + t] == be_bytes(8, lv@[*s + t] as nat));
                                 } else {
                                     assert(kv@[i] == old_kv[i]);
                                 }
@@ -942,66 +1436,119 @@ fn plan_words(Ghost(sch): Ghost<Seq<ColType>>, ps: &[Piece]) -> (v: Vec<u64>)
         j += 1;
     }
     assert(ps@.subrange(0, ps@.len() as int) =~= ps@);
-    assert forall|i: int| 0 <= i < kv@.len() implies (#[trigger] wkeys(kv@)[i])@ == plan_ents(ps@)[i].0 by {
+    assert forall|i: int| 0 <= i < kv@.len() implies #[trigger] wbytes(kv@)[i] == plan_ents(ps@)[i].0 by {
         assert(Key::W(kv@[i])@ == plan_ents(ps@)[i].0);
     }
     kv
 }
 
-/// The keys of a plan.
-fn plan_keys(Ghost(sch): Ghost<Seq<ColType>>, ps: &[Piece]) -> (v: Vec<Key>)
+/// Append keys `[s, e)` of `src` to the buffer that `offsets` cuts.
+#[inline(always)]
+fn keys_push_run(offsets: &mut Vec<usize>, data: &mut Vec<u8>, src: &Keys, s: usize, e: usize)
+    requires
+        offs_ok(old(offsets)@, old(data)@.len()),
+        s <= e <= src@.len(),
+    ensures
+        offs_ok(final(offsets)@, final(data)@.len()),
+        cuts(final(offsets)@, final(data)@) == cuts(old(offsets)@, old(data)@) + src@.subrange(
+            s as int,
+            e as int,
+        ),
+{
+    match src {
+        Keys::B(b) => bkeys_push_run(offsets, data, b, s, e),
+        Keys::W(v) => {
+            // Off the fast path: a run of words in a leaf of bytes.
+            let ghost c0 = cuts(offsets@, data@);
+            let mut i = s;
+            while i < e
+                invariant
+                    s <= i <= e <= v@.len(),
+                    src@ == wbytes(v@),
+                    offs_ok(offsets@, data@.len()),
+                    cuts(offsets@, data@) == c0 + src@.subrange(s as int, i as int),
+                decreases e - i,
+            {
+                let kb = Key::W(v[i]).to_bytes();
+                push_key(offsets, data, kb.as_slice());
+                assert(src@.subrange(s as int, i + 1) =~= src@.subrange(s as int, i as int).push(
+                    src@[i as int],
+                ));
+                assert(c0 + src@.subrange(s as int, i + 1) =~= (c0 + src@.subrange(
+                    s as int,
+                    i as int,
+                )).push(src@[i as int]));
+                i += 1;
+            }
+        },
+    }
+}
+
+/// The keys of a plan, in one buffer with room for `n` keys of `nb` bytes.
+fn plan_bkeys(Ghost(sch): Ghost<Seq<ColType>>, ps: &[Piece], n: usize, nb: usize) -> (b: BKeys)
     requires
         forall|i: int| 0 <= i < ps@.len() ==> piece_ok(#[trigger] ps@[i], sch),
     ensures
-        keys_of(v@, plan_ents(ps@)),
+        keys_of(b@, plan_ents(ps@)),
 {
     let ghost f = piece_fn();
-    let mut kv: Vec<Key> = Vec::with_capacity(ps.len());
+    let mut offsets: Vec<usize> = Vec::with_capacity(n.saturating_add(1));
+    offsets.push(0);
+    let mut data: Vec<u8> = Vec::with_capacity(nb);
+    assert(cuts(offsets@, data@) =~= Seq::<Seq<u8>>::empty());
+    assert(ps@.subrange(0, 0) =~= Seq::<Piece>::empty());
     let mut j: usize = 0;
     while j < ps.len()
         invariant
             0 <= j <= ps@.len(),
             f == piece_fn(),
             forall|i: int| 0 <= i < ps@.len() ==> piece_ok(#[trigger] ps@[i], sch),
-            kv@.len() == cat(ps@.subrange(0, j as int), f).len(),
-            forall|i: int|
-                0 <= i < kv@.len() ==> (#[trigger] kv@[i])@ == cat(ps@.subrange(0, j as int), f)[i].0,
+            offs_ok(offsets@, data@.len()),
+            keys_of(cuts(offsets@, data@), cat(ps@.subrange(0, j as int), f)),
         decreases ps@.len() - j,
     {
+        let ghost before = cuts(offsets@, data@);
+        let ghost bents = cat(ps@.subrange(0, j as int), f);
         proof {
             lemma_cat_prefix_step(ps@, j as int, f);
         }
+        assert(piece_ok(ps@[j as int], sch));
         match &ps[j] {
             Piece::Run(l, s, e) => {
                 proof {
                     use_type_invariant(*l);
                 }
-                let ghost old_kv = kv@;
-                copy_keys(&mut kv, &l.keys, *s, *e);
+                keys_push_run(&mut offsets, &mut data, &l.keys, *s, *e);
                 proof {
-                    assert forall|i: int| 0 <= i < kv@.len() implies (#[trigger] kv@[i])@ == cat(
-                        ps@.subrange(0, j + 1),
-                        f,
-                    )[i].0 by {
-                        if i >= old_kv.len() {
-                            let t = i - old_kv.len();
-                            assert(kv@[old_kv.len() + t]@ == l.keys@[*s + t]@);
+                    let after = cat(ps@.subrange(0, j + 1), f);
+                    let c = cuts(offsets@, data@);
+                    assert forall|i: int| 0 <= i < c.len() implies #[trigger] c[i] == after[i].0 by {
+                        if i >= before.len() {
+                            let t = i - before.len();
+                            assert(c[i] == l.keys@[*s + t]);
+                            assert(after[i] == l.entries()[*s + t]);
                         } else {
-                            assert(kv@[i] == old_kv[i]);
+                            assert(c[i] == before[i]);
+                            assert(after[i] == bents[i]);
                         }
                     }
                 }
             },
             Piece::Put(k, _r) => {
-                let ghost old_kv = kv@;
-                kv.push(k.clone_key());
+                match &**k {
+                    Key::B(kb) => push_key(&mut offsets, &mut data, kb.as_slice()),
+                    Key::W(_) => {
+                        let kb = k.to_bytes();
+                        push_key(&mut offsets, &mut data, kb.as_slice());
+                    },
+                }
                 proof {
-                    assert forall|i: int| 0 <= i < kv@.len() implies (#[trigger] kv@[i])@ == cat(
-                        ps@.subrange(0, j + 1),
-                        f,
-                    )[i].0 by {
-                        if i < old_kv.len() {
-                            assert(kv@[i] == old_kv[i]);
+                    let after = cat(ps@.subrange(0, j + 1), f);
+                    let c = cuts(offsets@, data@);
+                    assert forall|i: int| 0 <= i < c.len() implies #[trigger] c[i] == after[i].0 by {
+                        if i < before.len() {
+                            assert(c[i] == before[i]);
+                            assert(after[i] == bents[i]);
                         }
                     }
                 }
@@ -1010,42 +1557,7 @@ fn plan_keys(Ghost(sch): Ghost<Seq<ColType>>, ps: &[Piece]) -> (v: Vec<Key>)
         j += 1;
     }
     assert(ps@.subrange(0, ps@.len() as int) =~= ps@);
-    kv
-}
-
-/// Append copies of the keys `src[s..e]` to `dst`.
-fn copy_keys(dst: &mut Vec<Key>, src: &Keys, s: usize, e: usize)
-    requires
-        s <= e <= src@.len(),
-    ensures
-        final(dst)@.len() == old(dst)@.len() + (e - s),
-        forall|i: int| 0 <= i < old(dst)@.len() ==> #[trigger] final(dst)@[i] == old(dst)@[i],
-        forall|t: int|
-            0 <= t < e - s ==> (#[trigger] final(dst)@[old(dst)@.len() + t])@ == src@[s + t]@,
-{
-    let ghost d0 = dst@;
-    let mut i = s;
-    while i < e
-        invariant
-            s <= i <= e <= src@.len(),
-            dst@.len() == d0.len() + (i - s),
-            forall|t: int| 0 <= t < d0.len() ==> #[trigger] dst@[t] == d0[t],
-            forall|t: int| 0 <= t < i - s ==> (#[trigger] dst@[d0.len() + t])@ == src@[s + t]@,
-        decreases e - i,
-    {
-        let k = src.get(i);
-        let ghost before = dst@;
-        dst.push(k);
-        proof {
-            assert forall|t: int| 0 <= t < i + 1 - s implies (#[trigger] dst@[d0.len() + t])@
-                == src@[s + t]@ by {
-                if t < i - s {
-                    assert(dst@[d0.len() + t] == before[d0.len() + t]);
-                }
-            }
-        }
-        i += 1;
-    }
+    BKeys { offsets, data }
 }
 
 // ---------------------------------------------------------------------------
@@ -1336,34 +1848,18 @@ fn text_push_run(
             assert(valid@ =~= ob + sb@.subrange(s as int, e as int));
             // Exec copy of the length: bounds `base + (de - ds)` by usize::MAX.
             let _total = data.len();
-            let mut r = s;
-            while r < e
-                invariant
-                    s <= r <= e,
-                    _total as int == base + (de - ds),
-                    e < so@.len(),
-                    src.wf(),
-                    *src == (Column::Text { offsets: *so, data: *sd, valid: *sb }),
-                    ds == so@[s as int],
-                    de == so@[e as int],
-                    ds <= de,
-                    data@.len() == base + (de - ds),
-                    offsets@.len() == n + 1 + (r - s),
-                    forall|i: int| 0 <= i <= n ==> #[trigger] offsets@[i] == oo[i],
-                    forall|k: int|
-                        0 <= k <= r - s ==> #[trigger] offsets@[n + k] == base + (so@[s + k] - ds),
-                    oo.len() == n + 1,
-                    oo[n as int] == base,
-                decreases e - r,
-            {
-                assert(so@[s as int] <= so@[r + 1]);
-                assert(so@[r + 1] <= so@[e as int]);
-                offsets.push(base + (so[r + 1] - ds));
-                r += 1;
-            }
+            assert forall|k: int| s <= k <= e implies so@[s as int] <= #[trigger] so@[k] && so@[k] <= so@[e as int] by {}
+            push_ends(offsets, so.as_slice(), s, e, base);
             proof {
                 let res = text_col(*offsets, *data, *valid);
                 let m = e - s;
+                assert forall|k: int| 0 <= k <= m implies #[trigger] offsets@[n + k] == base + (so@[s + k] - ds) by {
+                    if k > 0 {
+                        assert(offsets@[(n + 1) + (k - 1)] == base + (so@[s + (k - 1) + 1] - ds));
+                    } else {
+                        assert(offsets@[n as int] == oo[n as int]);
+                    }
+                }
                 assert forall|i: int, j: int|
                     0 <= i <= j < offsets@.len() implies #[trigger] offsets@[i]
                     <= #[trigger] offsets@[j] by {
@@ -1754,14 +2250,15 @@ mod tests {
             assert_eq!(m.key(i), keys[i]);
             assert_eq!(m.row(i).unwrap(), rs[i]);
         }
-        // A byte key among words: the leaf holds keys.
+        // A byte key among words: the leaf holds the bytes of every key.
         let byte_key = Key::B(Key::int(ints[40] + 2).to_bytes());
         let ps = vec![Piece::Run(&l, 0, 41), Piece::Put(&byte_key, &put_row), Piece::Run(&l, 41, 100)];
         let b = Leaf::from_pieces(&schema, &ps);
         assert!(matches!(b.keys(), Keys::B(_)));
         assert_eq!(b.len(), 101);
         assert_eq!(b.key(41), byte_key);
-        assert_eq!(b.key(42), keys[41]);
+        assert_eq!(b.key(42), Key::B(keys[41].to_bytes()));
+        assert_eq!(b.row(42).unwrap(), rs[41]);
     }
 
     #[test]

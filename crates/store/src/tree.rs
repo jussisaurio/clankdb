@@ -125,7 +125,7 @@ impl<R> Inner<R> {
         &&& self.ht@ >= 1
         &&& kids_ok(self.kids@, self.sch@, (self.ht@ - 1) as nat)
         &&& forall|i: int|
-            0 <= i < self.kids@.len() ==> (#[trigger] self.mins@[i])@ == node_first(self.kids@[i])
+            0 <= i < self.kids@.len() ==> #[trigger] self.mins@[i] == node_first(self.kids@[i])
         &&& self.ents@ == nodes_cat(self.kids@)
     }
 
@@ -144,8 +144,8 @@ impl<R> Inner<R> {
         let kids = self.kids@;
         let hk = (self.ht@ - 1) as nat;
         assert forall|i: int, j: int| 0 <= i < j < self.mins@.len() implies bytes_lt(
-            (#[trigger] self.mins@[i])@,
-            (#[trigger] self.mins@[j])@,
+            #[trigger] self.mins@[i],
+            #[trigger] self.mins@[j],
         ) by {
             lemma_kids_order(kids, self.sch@, hk, i, j);
             lemma_node(kids[i], self.sch@, hk);
@@ -390,21 +390,21 @@ fn clone_node<R>(n: &Node<R>) -> (r: Node<R>)
     }
 }
 
-/// O(1): the smallest key of a subtree.
-fn first_key<R>(n: &Node<R>, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<nat>) -> (k: Key)
+/// O(1): the smallest key of a subtree, borrowed.
+fn first_ref<'a, R>(n: &'a Node<R>, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<nat>) -> (k: KeyRef<'a>)
     requires
         node_good(*n, sch, h),
     ensures
         k@ == node_first(*n),
 {
     match n {
-        Node::Leaf(l) => l.first(),
+        Node::Leaf(l) => l.first_ref(),
         Node::Inner(x) => {
             proof {
                 use_type_invariant(&**x);
                 lemma_kids(x.kids@, x.sch@, (x.ht@ - 1) as nat);
             }
-            x.mins.get(0)
+            x.mins.at_ref(0)
         },
     }
 }
@@ -463,8 +463,8 @@ fn node_get<R, P: Pages<Page = R>>(
             }
             let ghost e = l.entries();
             assert forall|i: int, j: int| 0 <= i < j < ks@.len() implies bytes_lt(
-                (#[trigger] ks@[i])@,
-                (#[trigger] ks@[j])@,
+                #[trigger] ks@[i],
+                #[trigger] ks@[j],
             ) by {
                 assert(bytes_lt(e[i].0, e[j].0));
             }
@@ -480,15 +480,15 @@ fn node_get<R, P: Pages<Page = R>>(
             } else {
                 proof {
                     assert forall|t: int| 0 <= t < e.len() implies (#[trigger] e[t]).0 != key@ by {
-                        assert(e[t].0 == ks@[t]@);
+                        assert(e[t].0 == ks@[t]);
                         if t >= i {
-                            assert(!bytes_lt(ks@[t]@, key@));
+                            assert(!bytes_lt(ks@[t], key@));
                             if t > i {
-                                assert(bytes_lt(ks@[i as int]@, ks@[t]@));
+                                assert(bytes_lt(ks@[i as int], ks@[t]));
                             }
-                            assert(!bytes_lt(ks@[i as int]@, key@));
-                            assert(ks@[i as int]@ != key@);
-                            assert(bytes_lt(key@, ks@[i as int]@));
+                            assert(!bytes_lt(ks@[i as int], key@));
+                            assert(ks@[i as int] != key@);
+                            assert(bytes_lt(key@, ks@[i as int]));
                         }
                     }
                     lemma_lookup_none(e, key@);
@@ -510,7 +510,7 @@ fn node_get<R, P: Pages<Page = R>>(
             if u == 0 {
                 proof {
                     lemma_kids(kids, sch, hk);
-                    assert(bytes_lt(key@, mins@[0]@));
+                    assert(bytes_lt(key@, mins@[0]));
                     assert forall|t: int| 0 <= t < x.ents@.len() implies (#[trigger] x.ents@[t]).0
                         != key@ by {
                         assert(key_in(x.ents@[t].0, node_first(kids[0]), Some(node_last(kids.last()).push(0))));
@@ -522,8 +522,8 @@ fn node_get<R, P: Pages<Page = R>>(
             let c = u - 1;
             proof {
                 lemma_kids_around(kids, sch, hk, c as int);
-                assert(x.mins@[c as int]@ == node_first(kids[c as int]));
-                assert(!bytes_lt(key@, mins@[c as int]@));
+                assert(x.mins@[c as int] == node_first(kids[c as int]));
+                assert(!bytes_lt(key@, mins@[c as int]));
                 lemma_keys_in_weaken(
                     nodes_cat(kids.subrange(0, c as int)),
                     kmin(),
@@ -532,8 +532,8 @@ fn node_get<R, P: Pages<Page = R>>(
                     Some(key@),
                 );
                 if c + 1 < kids.len() {
-                    assert(x.mins@[c + 1]@ == node_first(kids[c + 1]));
-                    assert(bytes_lt(key@, mins@[c + 1]@));
+                    assert(x.mins@[c + 1] == node_first(kids[c + 1]));
+                    assert(bytes_lt(key@, mins@[c + 1]));
                     lemma_kids_range_in(
                         kids,
                         sch,
@@ -588,7 +588,7 @@ fn leaf_span<R>(lr: &LeafRef<R>, l: &Leaf, lo: &Key, hi: Option<&Key>) -> (r: (u
         l.lemma_wf();
     }
     let ghost e = l.entries();
-    let nk = ks.len();
+    let nk = lr.len();
     let first_in = !lr.first_less(lo);
     let last_in = lr.last_below(hi);
     let s = if first_in {
@@ -610,10 +610,10 @@ fn leaf_span<R>(lr: &LeafRef<R>, l: &Leaf, lo: &Key, hi: Option<&Key>) -> (r: (u
             None => None::<Seq<u8>>,
         }));
         assert forall|i: int| 0 <= i < s implies bytes_lt((#[trigger] e[i]).0, lo@) by {
-            assert(e[i].0 == ks@[i]@);
+            assert(e[i].0 == ks@[i]);
         }
         assert forall|i: int| s <= i < t implies in_range(#[trigger] e[i], lo@, hi_view(hi)) by {
-            assert(e[i].0 == ks@[i]@);
+            assert(e[i].0 == ks@[i]);
             if first_in && i > 0 {
                 assert(bytes_lt(e[0].0, e[i].0));
             }
@@ -622,7 +622,7 @@ fn leaf_span<R>(lr: &LeafRef<R>, l: &Leaf, lo: &Key, hi: Option<&Key>) -> (r: (u
             }
         }
         assert forall|i: int| t <= i < e.len() implies !below((#[trigger] e[i]).0, hi_view(hi)) by {
-            assert(e[i].0 == ks@[i]@);
+            assert(e[i].0 == ks@[i]);
         }
         lemma_range_sorted(e, s as int, t as int, lo@, hi_view(hi));
     }
@@ -649,7 +649,7 @@ fn kid_span<R>(x: &Inner<R>, lo: &Key, hi: Option<&Key>) -> (r: (usize, usize))
     let ghost sch = x.sch@;
     let ghost hk = (x.ht@ - 1) as nat;
     let mins = &x.mins;
-    let m = mins.len();
+    let m = x.kids.len();
     let u = mins.upper_bound(0, m, lo);
     let c0 = if u == 0 {
         0
@@ -665,16 +665,16 @@ fn kid_span<R>(x: &Inner<R>, lo: &Key, hi: Option<&Key>) -> (r: (usize, usize))
         lemma_cat_empty(node_fn::<R>());
         if c0 > 0 {
             lemma_kids_order(kids, sch, hk, c0 - 1, c0 as int);
-            assert(x.mins@[c0 as int]@ == node_first(kids[c0 as int]));
-            assert(!bytes_lt(lo@, mins@[c0 as int]@));
+            assert(x.mins@[c0 as int] == node_first(kids[c0 as int]));
+            assert(!bytes_lt(lo@, mins@[c0 as int]));
         }
         lemma_kids_range_in(kids, sch, hk, 0, c0 as int, kmin(), Some(lo@));
         let q = nodes_cat(kids.subrange(c1 as int, m as int));
         match hi {
             Some(hb) => {
                 if c1 < m {
-                    assert(x.mins@[c1 as int]@ == node_first(kids[c1 as int]));
-                    assert(!bytes_lt(mins@[c1 as int]@, hb@));
+                    assert(x.mins@[c1 as int] == node_first(kids[c1 as int]));
+                    assert(!bytes_lt(mins@[c1 as int], hb@));
                 }
                 lemma_kids_range_in(kids, sch, hk, c1 as int, m as int, hb@, kmax());
                 assert forall|i: int| 0 <= i < q.len() implies !below(
@@ -1084,8 +1084,8 @@ fn merge_plan<'a>(l: &'a Leaf, ops: &'a [KeyOp], a: usize, b: usize) -> (ps: Vec
         l.lemma_wf();
     }
     assert forall|x: int, y: int| 0 <= x < y < ks@.len() implies bytes_lt(
-        (#[trigger] ks@[x])@,
-        (#[trigger] ks@[y])@,
+        #[trigger] ks@[x],
+        #[trigger] ks@[y],
     ) by {
         assert(bytes_lt(le[x].0, le[y].0));
     }
@@ -1103,9 +1103,9 @@ fn merge_plan<'a>(l: &'a Leaf, ops: &'a [KeyOp], a: usize, b: usize) -> (ps: Vec
             i <= n,
             n == le.len(),
             ks@.len() == n,
-            forall|t: int| 0 <= t < n ==> (#[trigger] ks@[t])@ == le[t].0,
+            forall|t: int| 0 <= t < n ==> #[trigger] ks@[t] == le[t].0,
             forall|x: int, y: int|
-                0 <= x < y < ks@.len() ==> bytes_lt((#[trigger] ks@[x])@, (#[trigger] ks@[y])@),
+                0 <= x < y < ks@.len() ==> bytes_lt(#[trigger] ks@[x], #[trigger] ks@[y]),
             o == ops_view(ops@),
             ops_sorted(o),
             ops_fit(o, l.schema()),
@@ -1129,7 +1129,7 @@ fn merge_plan<'a>(l: &'a Leaf, ops: &'a [KeyOp], a: usize, b: usize) -> (ps: Vec
             assert(oo[0].0 == k@);
             assert forall|t: int| 0 <= t < i2 - i implies bytes_lt((#[trigger] base[t]).0, oo[0].0) by {
                 assert(base[t] == le[i + t]);
-                assert(bytes_lt(ks@[i + t]@, k@));
+                assert(bytes_lt(ks@[i + t], k@));
             }
             lemma_apply_run(base, oo, (i2 - i) as int);
             assert(base.subrange(0, (i2 - i) as int) =~= run);
@@ -1164,9 +1164,9 @@ fn merge_plan<'a>(l: &'a Leaf, ops: &'a [KeyOp], a: usize, b: usize) -> (ps: Vec
             } else {
                 if base2.len() > 0 {
                     assert(base2[0] == le[i2 as int]);
-                    assert(!bytes_lt(ks@[i2 as int]@, k@));
-                    assert(ks@[i2 as int]@ != k@);
-                    assert(bytes_lt(k@, ks@[i2 as int]@));
+                    assert(!bytes_lt(ks@[i2 as int], k@));
+                    assert(ks@[i2 as int] != k@);
+                    assert(bytes_lt(k@, ks@[i2 as int]));
                 }
                 lemma_apply_step_op(base2, oo);
             }
@@ -1239,20 +1239,41 @@ fn make_inner<R>(
         node_good(r, sch, h + 1),
         node_ents(r) == nodes_cat(kids@.subrange(a as int, b as int)),
 {
-    let mut mins = Keys::with_capacity(b - a);
-    let mut ks: Vec<Node<R>> = Vec::with_capacity(b - a);
+    // The room for the first keys: words when each is one, else their
+    // bytes, so that the keys are one allocation (two for bytes).
+    let mut w = true;
+    let mut nb: usize = 0;
     let mut i = a;
+    while i < b
+        invariant
+            a <= i <= b <= kids@.len(),
+            kids_ok(kids@, sch, h),
+        decreases b - i,
+    {
+        match first_ref(&kids[i], Ghost(sch), Ghost(h)) {
+            KeyRef::W(_) => {
+                nb = nb.saturating_add(8);
+            },
+            KeyRef::B(s) => {
+                w = false;
+                nb = nb.saturating_add(s.len());
+            },
+        }
+        i += 1;
+    }
+    let mut mins = Keys::with_room(b - a, w, nb);
+    let mut ks: Vec<Node<R>> = Vec::with_capacity(b - a);
+    i = a;
     while i < b
         invariant
             a <= i <= b <= kids@.len(),
             kids_ok(kids@, sch, h),
             ks@ == kids@.subrange(a as int, i as int),
             mins@.len() == ks@.len(),
-            forall|t: int| 0 <= t < ks@.len() ==> (#[trigger] mins@[t])@ == node_first(ks@[t]),
+            forall|t: int| 0 <= t < ks@.len() ==> #[trigger] mins@[t] == node_first(ks@[t]),
         decreases b - i,
     {
-        let k = first_key(&kids[i], Ghost(sch), Ghost(h));
-        mins = mins.pushed(k);
+        mins = mins.pushed_ref(first_ref(&kids[i], Ghost(sch), Ghost(h)));
         ks.push(clone_node(&kids[i]));
         proof {
             assert(ks@ =~= kids@.subrange(a as int, i + 1));
@@ -1590,16 +1611,18 @@ fn append_nodes<R, P: Pages<Page = R>>(
 }
 
 /// First index in `[j, b)` whose op key is not below `bound`.
-fn ops_lower_bound(ops: &[KeyOp], j: usize, b: usize, bound: &Key) -> (r: usize)
+fn ops_lower_bound(ops: &[KeyOp], j: usize, b: usize, mins: &Keys, i: usize) -> (r: usize)
     requires
         j <= b <= ops@.len(),
         ops_sorted(ops_view(ops@)),
+        i < mins@.len(),
     ensures
         j <= r <= b,
-        forall|t: int| j <= t < r ==> bytes_lt((#[trigger] ops_view(ops@)[t]).0, bound@),
-        forall|t: int| r <= t < b ==> !bytes_lt((#[trigger] ops_view(ops@)[t]).0, bound@),
+        forall|t: int| j <= t < r ==> bytes_lt((#[trigger] ops_view(ops@)[t]).0, mins@[i as int]),
+        forall|t: int| r <= t < b ==> !bytes_lt((#[trigger] ops_view(ops@)[t]).0, mins@[i as int]),
 {
     let ghost o = ops_view(ops@);
+    let ghost bound = mins@[i as int];
     let mut lo = j;
     let mut hi = b;
     while lo < hi
@@ -1607,17 +1630,19 @@ fn ops_lower_bound(ops: &[KeyOp], j: usize, b: usize, bound: &Key) -> (r: usize)
             j <= lo <= hi <= b <= ops@.len(),
             o == ops_view(ops@),
             ops_sorted(o),
-            forall|t: int| j <= t < lo ==> bytes_lt((#[trigger] o[t]).0, bound@),
-            forall|t: int| hi <= t < b ==> !bytes_lt((#[trigger] o[t]).0, bound@),
+            i < mins@.len(),
+            bound == mins@[i as int],
+            forall|t: int| j <= t < lo ==> bytes_lt((#[trigger] o[t]).0, bound),
+            forall|t: int| hi <= t < b ==> !bytes_lt((#[trigger] o[t]).0, bound),
         decreases hi - lo,
     {
         let mid = lo + (hi - lo) / 2;
         proof {
             assert(o[mid as int] == ops@[mid as int]@);
         }
-        if key_less(&ops[mid].key, bound) {
+        if mins.before_at(&ops[mid].key, i) {
             proof {
-                assert forall|t: int| j <= t < mid + 1 implies bytes_lt((#[trigger] o[t]).0, bound@) by {
+                assert forall|t: int| j <= t < mid + 1 implies bytes_lt((#[trigger] o[t]).0, bound) by {
                     if t < mid {
                         assert(bytes_lt(o[t].0, o[mid as int].0));
                     }
@@ -1626,7 +1651,7 @@ fn ops_lower_bound(ops: &[KeyOp], j: usize, b: usize, bound: &Key) -> (r: usize)
             lo = mid + 1;
         } else {
             proof {
-                assert forall|t: int| mid <= t < b implies !bytes_lt((#[trigger] o[t]).0, bound@) by {
+                assert forall|t: int| mid <= t < b implies !bytes_lt((#[trigger] o[t]).0, bound) by {
                     if t > mid {
                         assert(bytes_lt(o[mid as int].0, o[t].0));
                     }
@@ -1827,7 +1852,7 @@ fn apply_node<R, P: Pages<Page = R>>(
                     kids_ok(kids, sch@, hk),
                     hk + 1 == h,
                     x.mins@.len() == m,
-                    forall|i: int| 0 <= i < m ==> (#[trigger] x.mins@[i])@ == node_first(kids[i]),
+                    forall|i: int| 0 <= i < m ==> #[trigger] x.mins@[i] == node_first(kids[i]),
                     nodes_cat(kids) == node_ents(*n),
                     o == ops_view(ops@),
                     ops_sorted(o),
@@ -1854,7 +1879,7 @@ fn apply_node<R, P: Pages<Page = R>>(
                 decreases m - c,
             {
                 let j2 = if c + 1 < m {
-                    ops_lower_bound(ops, j, b, &x.mins.get(c + 1))
+                    ops_lower_bound(ops, j, b, &x.mins, c + 1)
                 } else {
                     b
                 };
@@ -1866,7 +1891,7 @@ fn apply_node<R, P: Pages<Page = R>>(
                 );
                 proof {
                     if c + 1 < m {
-                        assert(x.mins@[c + 1]@ == node_first(kids[c + 1]));
+                        assert(x.mins@[c + 1] == node_first(kids[c + 1]));
                     }
                     lemma_inner_step(
                         kids,

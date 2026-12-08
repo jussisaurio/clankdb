@@ -22,6 +22,22 @@ the result of an index lookup) is copied.
 The cost of byte keys on tables keyed by one INTEGER (load, reopen,
 range, ycsb_a and ycsb_b) is `backlog/word-keys-cost.md`.
 
+Built: a leaf keeps its byte keys in one buffer and an array of ends
+(`BKeys`), a key leaves it as a `KeyRef`, and `bytes_less` compares
+eight bytes at a time. `tpcc` now counts 99,055,306 instructions and
+163,941 allocations. Of the 30.1M instructions over word keys, 14.1M
+are malloc and free, 3.2M memcpy, 2.8M `push_be` and 2.4M
+`BKeys::lower`. Of the 50,607 allocations over word keys, about 10K
+are in the store: the first and last key of each flushed leaf and the
+`Arc` that holds them (5,943, a decision of
+`backlog/pages-are-the-truth.md`), `plan_bkeys` (3,966), the inner
+nodes' `mins` (1,318) and `row_has_key` (1,618). About 40K are outside
+it, one or more a statement: `build_int` (7,202), the binder (about
+12K), the key ranges of `keyrange` (about 7.6K), `TableDef::key_def`
+(2,536), `coalesce` (1,502), `validate` (2,536), `Indexed::apply`
+(about 1.9K) and `note_key` (1,218). The store alone cannot reach the
+line below.
+
 Area: storage
 Done when: the perf gate's `tpcc` counts at most 1.25 times the
 instructions with word keys (68,906,034, so at most 86,132,542) and at
