@@ -243,7 +243,7 @@ big-endian bytes are the key) or bytes (`Key::B`). A tree keyed by one
 INTEGER NOT NULL ASC column holds only words (`word_key`), so its keys
 compare, and a leaf stores them, as one integer each, as before; the
 paths around them still cost more than with `i64` keys
-(`backlog/word-keys-cost.md`). Any other leaf holds its keys in one byte
+(`backlog/byte-keys-cost.md`). Any other leaf holds its keys in one byte
 buffer and an array of ends (`BKeys`, viewed as the sequence of key
 strings), so a copy of the keys of a leaf is two allocations however
 many they are. A key leaves a leaf as a borrowed slice (`KeyRef`), and a

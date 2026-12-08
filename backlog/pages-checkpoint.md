@@ -26,7 +26,7 @@ the log half of `theorem_restart`, and `Tables::replay`. What goes:
 `CkptImage`, the checkpoint file per run, `Replay(Ckpt)`. The store
 gives the checkpointer a node's page number, whether it changed, and its
 image as bytes; the codec of a node stays behind that interface, so that
-`backlog/byte-key-leaves.md` can change the leaf.
+the store can change the leaf (`backlog/pages-are-the-truth.md`).
 
 Builds: DESIGN.md, The storage and query cores, S2 (pages) and S5 (checkpoint and restart).
 Area: durability

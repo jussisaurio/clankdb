@@ -25,18 +25,17 @@ what to do about it.
 ## Now
 
 - [The glue runs the logical plan](backlog/plan-in-glue.md). Owner: query agent.
-- [Byte keys in a leaf as one buffer](backlog/byte-key-leaves.md). Owner: storage agent.
+- [Byte keys at the cost of word keys](backlog/byte-keys-cost.md). Owner: storage agent.
 - [Checkpoints write pages](backlog/pages-checkpoint.md). Owner: durability agent.
 
 ## Next
 
 1. [Pages are the source of truth](backlog/pages-are-the-truth.md)
-2. [Word keys at the cost of integer keys](backlog/word-keys-cost.md)
-3. [Column batches between operators](backlog/column-batches.md)
-4. [A write costs the size of its change](backlog/writes-cost-the-change.md)
-5. [A failed sync leaves the file unknown](backlog/failed-sync.md)
-6. [Floating point and AVG](backlog/real-and-avg.md)
-7. [One value order](backlog/one-value-order.md)
+2. [Column batches between operators](backlog/column-batches.md)
+3. [A write costs the size of its change](backlog/writes-cost-the-change.md)
+4. [A failed sync leaves the file unknown](backlog/failed-sync.md)
+5. [Floating point and AVG](backlog/real-and-avg.md)
+6. [One value order](backlog/one-value-order.md)
 
 ## Pool
 
