@@ -181,20 +181,33 @@ fn aggregate(src: Source, args: Vec<Expr>, nkeys: usize, calls: &[AggCall]) -> R
     let out = match src {
         Source::Leaves { mut scan, pred } => {
             let q = GroupAgg { pred, args, nkeys, calls };
-            if scan.more() {
+            let multi = scan.more();
+            // The prefix already holds all earlier groups. Limit extra
+            // tables to one per worker and keep a single DISTINCT set
+            // per group across windows until partial state is metered.
+            let distinct = q.calls.iter().any(|call| call.distinct);
+            let morsel = |scan: &Scan<Metered<'_>>| {
+                let slices = &scan.slices;
+                let rows: usize = slices.iter().map(|s| s.end.saturating_sub(s.start)).sum();
+                if rows < PAR_MIN_ROWS || (multi && distinct) {
+                    slices.len().max(1)
+                } else if multi {
+                    slices.len().div_ceil(rayon::current_num_threads()).max(MORSEL_SLICES)
+                } else {
+                    agg_morsel(slices.len())
+                }
+            };
+            if multi {
                 let mut fold = GroupFold::start(q)?;
                 loop {
-                    fold = fold.feed(&scan.slices)?;
+                    fold = fold.feed(&scan.slices, morsel(&scan))?;
                     if !scan.advance()? {
                         break;
                     }
                 }
                 fold.finish()
             } else {
-                let slices = &scan.slices;
-                let rows: usize = slices.iter().map(|s| s.end.saturating_sub(s.start)).sum();
-                let morsel = if rows < PAR_MIN_ROWS { slices.len().max(1) } else { agg_morsel(slices.len()) };
-                group_agg_leaves(slices, &q, morsel)
+                group_agg_leaves(&scan.slices, &q, morsel(&scan))
             }
         },
         Source::Rows(rows) => {

@@ -3218,6 +3218,8 @@ pub struct GroupFold {
     plan: GroupAgg,
     table: GroupTable,
     nsets: usize,
+    // None permanently disables parallel merging beyond the theorem's bound.
+    count: Option<u64>,
     _input: Ghost<Seq<Seq<Val>>>,
 }
 
@@ -3235,6 +3237,7 @@ impl GroupFold {
         let q = self.query();
         let a = tbl_rows_from(q, tbl_init(q), self.rows());
         &&& self.plan.wf()
+        &&& (self.count is Some ==> self.count->0 == self.rows().len() && self.count->0 <= i64::MAX)
         &&& a is Ok
         &&& tbl_rep(q, self.table, a->Ok_0, self.nsets)
     }
@@ -3251,10 +3254,10 @@ impl GroupFold {
         }
         let nsets = nsets_for(&plan.calls);
         let table = tbl_new(&plan, nsets);
-        Ok(GroupFold { plan, table, nsets, _input: Ghost(Seq::empty()) })
+        Ok(GroupFold { plan, table, nsets, count: Some(0), _input: Ghost(Seq::empty()) })
     }
 
-    pub fn feed(self, slices: &[LeafSlice]) -> (r: Result<Self, EvalError>)
+    pub fn feed(self, slices: &[LeafSlice], morsel: usize) -> (r: Result<Self, EvalError>)
         requires
             forall|i: int| 0 <= i < slices@.len() ==> (#[trigger] slices@[i]).wf(),
         ensures
@@ -3275,8 +3278,28 @@ impl GroupFold {
         let plan = self.plan;
         let table = self.table;
         let nsets = self.nsets;
-        let table = tbl_continue(slices, &plan, nsets, table, Ghost(before))?;
-        Ok(GroupFold { plan, table, nsets, _input: Ghost(input) })
+        let count = match (self.count, count_rows(slices)) {
+            (Some(n), Some(m)) if n <= i64::MAX as u64 - m => Some(n + m),
+            _ => None,
+        };
+        // Finish only after the last window. A partial SUM can be wider
+        // than i64, and DISTINCT values can recur in later windows.
+        let table = if count.is_some() && morsel > 0 && morsel < slices.len() {
+            proof {
+                lemma_group_merge(q, self.rows(), leaf_rows(slices@));
+            }
+            let part = parallel_leaves(slices, &plan, nsets, morsel)?;
+            let ghost right = tbl_rows_from(q, tbl_init(q), leaf_rows(slices@))->Ok_0;
+            let mut accumulated = table;
+            tbl_merge_exec(
+                &plan, Ghost(nsets), &mut accumulated, part, Ghost(before), Ghost(right),
+                Ghost((self.rows().len() as int, leaf_rows(slices@).len() as int)),
+            );
+            accumulated
+        } else {
+            tbl_continue(slices, &plan, nsets, table, Ghost(before))?
+        };
+        Ok(GroupFold { plan, table, nsets, count, _input: Ghost(input) })
     }
 
     pub fn finish(self) -> (r: Result<Vec<Vec<Value>>, EvalError>)
@@ -3708,14 +3731,14 @@ spec fn gpart_ok(q: GroupQ, nsets: usize, p: Result<GroupTable, EvalError>, s: R
     }
 }
 
-/// Merge the morsel tables in scan order, then finish. The first table is
+/// Merge the morsel tables in scan order without finalizing. The first table is
 /// the accumulator, so its groups are not looked up again.
 fn combine(
     plan: &GroupAgg,
     nsets: usize,
     parts: Vec<Result<GroupTable, EvalError>>,
     Ghost(chunks): Ghost<Seq<Seq<Seq<Val>>>>,
-) -> (r: Result<Vec<Vec<Value>>, EvalError>)
+) -> (r: Result<GroupTable, EvalError>)
     requires
         plan.wf(),
         nsets_ok(plan.calls@, nsets),
@@ -3729,7 +3752,7 @@ fn combine(
                 tbl_rows_from(plan.q(), tbl_init(plan.q()), chunks[i]),
             ),
     ensures
-        rows_view(r) == group_agg_spec(plan.q(), concat_all(chunks)),
+        gpart_ok(plan.q(), nsets, r, tbl_rows_from(plan.q(), tbl_init(plan.q()), concat_all(chunks))),
 {
     let ghost q = plan.q();
     let ghost cs = plan.calls@;
@@ -3741,7 +3764,7 @@ fn combine(
         proof {
             assert(concat_all(chunks) == Seq::<Seq<Val>>::empty());
         }
-        return tbl_finish_exec(plan, Ghost(nsets), t, Ghost(init));
+        return Ok(t);
     }
     let mut first: Result<GroupTable, EvalError> = Err(EvalError::Overflow);
     std::mem::swap(&mut parts[0], &mut first);
@@ -3820,7 +3843,7 @@ fn combine(
     proof {
         assert(chunks.take(k as int) =~= chunks);
     }
-    tbl_finish_exec(plan, Ghost(nsets), t, Ghost(cur))
+    Ok(t)
 }
 
 /// Aggregate a scan, with or without GROUP BY: morsels of `morsel` slices
@@ -3841,19 +3864,25 @@ pub fn group_agg_leaves(slices: &[LeafSlice], plan: &GroupAgg, morsel: usize) ->
         return Err(EvalError::BadColumn);
     }
     let nsets = nsets_for(&plan.calls);
-    let total = count_rows(slices);
-    if total.is_none() {
-        // Beyond the capacity bound the merge theorem does not apply: scan
-        // sequentially.
-        let t = match tbl_scan_leaves(slices, plan, nsets) {
-            Ok(t) => t,
-            Err(e) => {
-                return Err(e);
-            },
-        };
-        let ghost a = tbl_rows_from(plan.q(), tbl_init(plan.q()), leaf_rows(slices@))->Ok_0;
-        return tbl_finish_exec(plan, Ghost(nsets), t, Ghost(a));
-    }
+    let t = if count_rows(slices).is_some() {
+        parallel_leaves(slices, plan, nsets, morsel)?
+    } else {
+        tbl_scan_leaves(slices, plan, nsets)?
+    };
+    let ghost a = tbl_rows_from(plan.q(), tbl_init(plan.q()), leaf_rows(slices@))->Ok_0;
+    tbl_finish_exec(plan, Ghost(nsets), t, Ghost(a))
+}
+
+fn parallel_leaves(slices: &[LeafSlice], plan: &GroupAgg, nsets: usize, morsel: usize)
+    -> (r: Result<GroupTable, EvalError>)
+    requires
+        forall|i: int| 0 <= i < slices@.len() ==> (#[trigger] slices@[i]).wf(),
+        plan.wf(),
+        nsets_ok(plan.calls@, nsets),
+        leaf_rows(slices@).len() <= i64::MAX,
+    ensures
+        gpart_ok(plan.q(), nsets, r, tbl_rows_from(plan.q(), tbl_init(plan.q()), leaf_rows(slices@))),
+{
     let bounds = morsel_bounds(slices.len(), morsel);
     let run = |b: (usize, usize)| -> (p: Result<GroupTable, EvalError>)
         requires
@@ -3959,7 +3988,9 @@ pub fn group_agg_rows(rows: &[Vec<Value>], plan: &GroupAgg, morsel: usize) -> (r
             assert(run.ensures((bounds@[i],), parts@[i]));
         }
     }
-    combine(plan, nsets, parts, Ghost(chunks))
+    let t = combine(plan, nsets, parts, Ghost(chunks))?;
+    let ghost a = tbl_rows_from(plan.q(), tbl_init(plan.q()), vals_rows(rows@))->Ok_0;
+    tbl_finish_exec(plan, Ghost(nsets), t, Ghost(a))
 }
 
 } // verus!

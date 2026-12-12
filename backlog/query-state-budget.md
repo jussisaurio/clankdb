@@ -12,6 +12,15 @@ chunks and keep the rest locally, so a database limit does not make
 concurrent statements contend on one counter (see Memory limits, Cost,
 in DESIGN.md).
 
+Parallel aggregation can hold a prefix table plus one partial table per
+worker during a multi-window scan. Each can hold the same wide keys.
+Charge them together before choosing concurrency. Until then multi-window
+DISTINCT uses one continuing table. A stress case for the budget is
+614,400 rows grouped by 2,048 repeating 128-byte keys with
+`count(DISTINCT id % 127)`. Measure peak resident bytes and elapsed time
+with 16 and 512 pages per window and one and eight workers. Also cover
+the single-window path, which can create four partials per worker.
+
 Area: memory
 After: column-batches
 Done when: a test shows that rows, text payloads, the aggregation tables

@@ -919,3 +919,59 @@ fn indexed_reopen_page_traffic() {
         }
     }
 }
+
+#[test]
+fn aggregate_is_independent_of_window_partition() {
+    use std::sync::atomic::AtomicUsize;
+    #[derive(Debug)]
+    struct Window(AtomicUsize);
+    impl clank::ScanPolicy for Window {
+        fn window_pages(&self, _: u32, _: usize) -> usize {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    let window = Arc::new(Window(AtomicUsize::new(1)));
+    let db = Database::open_with(
+        Arc::new(SimVfs::new()),
+        Options { scan_policy: Some(window.clone()), ..Options::default() },
+    )
+    .unwrap();
+    let mut c = db.connect();
+    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, g INTEGER, x INTEGER)").unwrap();
+    let insert = format!("INSERT INTO t VALUES {}", vec!["(?,?,?)"; 512].join(","));
+    c.execute("BEGIN").unwrap();
+    for batch in 0..256i64 {
+        let mut args = Vec::new();
+        for j in 0..512 {
+            let i = batch * 512 + j;
+            // Each half overflows a narrow sum, but the complete sum is zero.
+            let x = if batch < 128 { i64::MAX } else { -i64::MAX };
+            args.extend([i.into(), if i % 13 == 0 { Value::Null } else { (i % 7).into() }, x.into()]);
+        }
+        c.execute_with(&insert, &args).unwrap();
+    }
+    c.execute("COMMIT").unwrap();
+    let grouped =
+        "SELECT g, count(*), count(DISTINCT id % 17), sum(DISTINCT x), min(id), max(id) FROM t GROUP BY g ORDER BY g";
+    let expected = c.query(grouped, &[]).unwrap();
+    assert_eq!(expected.rows.len(), 8);
+    let regular = "SELECT g, count(*), sum(id), min(x), max(x) FROM t WHERE id % 3 <> 0 GROUP BY g ORDER BY g";
+    let regular_expected = c.query(regular, &[]).unwrap();
+    let fail = "SELECT sum(1 / (id - 110000)) FROM t";
+    let error = c.query(fail, &[]).unwrap_err();
+    assert!(matches!(error, Error::Eval(_)));
+    // Include tiny serial windows, parallel windows with a short tail,
+    // and a complete scan. Reuse the same cached plans throughout.
+    for pages in [1, 41, 65, 79, 1024] {
+        window.0.store(pages, Ordering::Relaxed);
+        assert_eq!(c.query(grouped, &[]).unwrap(), expected);
+        assert_eq!(c.query(regular, &[]).unwrap(), regular_expected);
+        assert_eq!(c.query("SELECT sum(x) FROM t", &[]).unwrap().rows, vec![vec![0.into()]]);
+        assert_eq!(
+            c.query("SELECT sum(x), count(DISTINCT g) FROM t", &[]).unwrap().rows,
+            vec![vec![0.into(), 7.into()]]
+        );
+        assert_eq!(c.query(fail, &[]).unwrap_err(), error);
+    }
+}
