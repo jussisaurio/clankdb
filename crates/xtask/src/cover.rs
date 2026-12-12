@@ -3,6 +3,7 @@
 //! `checks/hypotheses.txt` must run the guarded call or the glue's method
 //! (`hyp::obligations`). An `exercise` item must run the marked production line.
 //!
+//! Plain theorem and lemma tests must pass alone with no line requirement.
 //! The step builds the named tests' targets with `-C instrument-coverage`
 //! in `target/covers`, runs each test alone (`--exact`, one thread, without
 //! the `CLANK_*` variables of a deep run), merges its profile with
@@ -137,7 +138,16 @@ pub fn run(cx: &mut Cx, obligations: &[Obligation]) {
                 None => cmd.arg("--lib"),
             };
         }
-        cmd.env("CARGO_TARGET_DIR", &dir).env("RUSTFLAGS", "-C instrument-coverage").env("LLVM_PROFILE_FILE", DISCARD);
+        // Instrumented tests witness source lines. Keep release cfg and
+        // overflow checks, but skip whole-program optimization here. The
+        // concurrent workspace tests still use the actual release profile.
+        cmd.env("CARGO_TARGET_DIR", &dir)
+            .env("CARGO_PROFILE_RELEASE_LTO", "off")
+            .env("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "16")
+            .env("CARGO_PROFILE_RELEASE_OPT_LEVEL", "1")
+            .env("CARGO_PROFILE_RELEASE_DEBUG", "0")
+            .env("RUSTFLAGS", "-C instrument-coverage")
+            .env("LLVM_PROFILE_FILE", DISCARD);
         eprintln!("xtask: covers: build the tests of {krate} with coverage");
         match cmd.stderr(Stdio::inherit()).output() {
             Ok(o) if o.status.success() => exes.extend(executables(&o.stdout)),
@@ -164,6 +174,10 @@ pub fn run(cx: &mut Cx, obligations: &[Obligation]) {
             run_one(cx, &tools, Path::new(exe), o, id, &name)
         });
         let result = match data {
+            Ok(_) if o.sites.is_empty() => {
+                eprintln!("xtask: {at}: passed alone (no guarded line)");
+                continue;
+            },
             Ok(path) => check_sites(cx, &tools, Path::new(exe), o, path),
             Err(e) => Err(e.clone()),
         };

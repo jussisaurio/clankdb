@@ -134,8 +134,9 @@ Run a focused suite with `cargo test -p clank --test integration pages::`
 or run `cargo test -p clank --test concurrency` for the subprocess tests.
 Most Clank integration tests share one binary to amortize release linking.
 Register each new test file in `crates/clank/tests/integration.rs`.
-`cargo xtask lint` checks the module list, and coverage still runs each
-cited test separately by its exact name.
+`cargo xtask lint` checks the module list, and coverage runs each test
+cited in `checks/hypotheses.txt` separately by its exact name. Only
+`call`, `impl` and `exercise` citations require specific lines to run.
 
 `cargo xtask verify` and `cargo xtask perf` run in a pinned linux/arm64
 Docker image (`crates/bench/Dockerfile`), so they need Docker. For a quick

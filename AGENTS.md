@@ -5,7 +5,12 @@ subagent review the implemented change before building further on it.
 Use a fresh context and a read-only brief. Give the reviewer the base
 revision, scope and intended workloads. Let it form its own judgment
 from the diff, production call paths, proof contracts and measurements.
-Run the review alongside validation.
+Run the review alongside validation. Select `gpt-6.3-astra` explicitly
+with a fresh context. A reviewer name alone cannot establish the model.
+Record the model, scope, base revision and outcome in an `Astra-Review`
+commit trailer so the review history is searchable with
+`git log --grep='^Astra-Review:'`. Include the reviewed tip for a
+retrospective review.
 
 Trigger a review when a change establishes or alters a durable format,
 page or snapshot lifetime, recovery protocol, transaction model, query

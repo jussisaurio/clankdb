@@ -25,9 +25,9 @@
 #
 # A cover is one or more items separated by `;`. Each item may end with a
 # comment in parentheses. The lint checks each item against the code:
-# * `test NAME`: a `#[test]` function, not ignored. On a `call` or `impl`
-#   line, `cargo xtask test` also runs it alone under coverage, and it must
-#   run the line of each guarded call (or a line of the glue's method);
+# * `test NAME`: one runnable test, checked in isolation by exact name.
+#   On a `call` or `impl` line the test must also run the line of each
+#   guarded call (or a line of the glue method);
 # * `exercise TEST at SITE` on a theorem or lemma ties a runnable test to
 #   the executable line marked `// trust-site:SITE` in crates/clank/src.
 #   Each site must be unique and cited. Coverage checks execution only.

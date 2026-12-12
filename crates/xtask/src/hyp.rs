@@ -43,10 +43,9 @@
 //! Each cover is checked against the code ([`cover_errors`]):
 //!
 //! * `test NAME`: one `#[test]` function of that name, not `#[ignore]`d.
-//!   On a `call` or `impl` line it must also be the only test of that name
-//!   in a target cargo can build alone, and [`obligations`] gives the
-//!   coverage step (`cover.rs`, in `cargo xtask test`) the lines it must
-//!   run: each guarded call, or the glue's method.
+//!   The coverage step runs each citation by exact name. For a `call`,
+//!   `impl` or `exercise`, [`obligations`] also supplies the lines the
+//!   test must run.
 //! * `check NAME`: on a `call` line, every path through the function to
 //!   each guarded call first passes the check (`flow.rs`). A `theorem` or
 //!   `lemma` line names the call: `check NAME before CALLEE in FILE
@@ -543,9 +542,9 @@ pub struct Obligation {
     pub krate: String,
     /// The integration test that holds it, or `None` for the library.
     pub target: Option<String>,
-    /// The file of the call or the method.
+    /// Production file, or the test source for a plain claim.
     pub file: String,
-    /// Line ranges: each call's line, or the method's lines.
+    /// Required line ranges. Empty only for a plain claim test.
     pub sites: Vec<(usize, usize)>,
 }
 
@@ -595,16 +594,25 @@ pub fn trust_sites(sources: &[Source], list: &str) -> (Vec<Obligation>, Vec<Stri
         };
         let f = fields(line, count);
         let Some(cover) = f.get(count - 1) else { continue };
-        for (item, _, target) in items(cover).filter(|(_, k, _)| *k == "exercise") {
-            let Some((name, tag)) = target.split_once(" at ") else {
-                errs.push(format!("{LIST_PATH}:{n}: expected exercise TEST at SITE"));
-                continue;
+        for (item, kind, target) in items(cover) {
+            // Plain claim citations must pass in isolation too. Only an
+            // exercise identifies a production line that must execute.
+            let (name, site) = match kind {
+                "test" => (target, None),
+                "exercise" => {
+                    let Some((name, tag)) = target.split_once(" at ") else {
+                        errs.push(format!("{LIST_PATH}:{n}: expected exercise TEST at SITE"));
+                        continue;
+                    };
+                    let Some(&(file, at)) = sites.get(tag) else {
+                        errs.push(format!("{LIST_PATH}:{n}: no trust-site {tag}"));
+                        continue;
+                    };
+                    used.insert(tag.to_string());
+                    (name, Some((file, at)))
+                },
+                _ => continue,
             };
-            let Some(&(file, at)) = sites.get(tag) else {
-                errs.push(format!("{LIST_PATH}:{n}: no trust-site {tag}"));
-                continue;
-            };
-            used.insert(tag.to_string());
             match the_test(sources, name) {
                 Ok((s, d)) => {
                     let (krate, target) = test_target(sources, &s.rel).expect("the_test checked its target");
@@ -613,8 +621,8 @@ pub fn trust_sites(sources: &[Source], list: &str) -> (Vec<Obligation>, Vec<Stri
                         test: d.name.clone(),
                         krate,
                         target,
-                        file: file.clone(),
-                        sites: vec![(at, at)],
+                        file: site.map_or_else(|| s.rel.clone(), |(file, _)| file.clone()),
+                        sites: site.map_or_else(Vec::new, |(_, at)| vec![(at, at)]),
                     });
                 },
                 Err(e) => errs.push(format!("{LIST_PATH}:{n}: {item}: {e}")),
@@ -629,7 +637,7 @@ pub fn trust_sites(sources: &[Source], list: &str) -> (Vec<Obligation>, Vec<Stri
     (out, errs)
 }
 
-/// The `test` items of the `call` and `impl` lines, for the coverage step.
+/// All test and exercise items for the coverage step.
 /// An item that names no single runnable test, or a line whose call the
 /// code no longer makes, is an error; `cargo xtask lint` says more.
 pub fn obligations(
@@ -1744,6 +1752,17 @@ theorem | Durability | the disk works | design Trust ledger (a comment); check f
         // The coverage step runs the test of a `call` or `impl` line, so it
         // must name one test, in a target cargo can build.
         assert!(errs("test twice; test nested", &Guard::Claim).is_empty());
+        for kind in ["theorem | Durability | reads", "lemma | read"] {
+            for name in ["nested", "twice", "gone", "slow"] {
+                let list = format!("{kind} | test {name}");
+                assert!(!trust_sites(&s, &list).1.is_empty());
+            }
+            let (checks, errors) = trust_sites(&s, &format!("{kind} | test in_lib"));
+            assert!(errors.is_empty());
+            assert_eq!(checks.len(), 1);
+            assert!(checks[0].sites.is_empty());
+            assert_eq!(checks[0].test, "in_lib");
+        }
         // The test of a capability (capabilities.rs) is a claim's test.
         assert_eq!(test_runs(&s, "pool_works"), None);
         assert_eq!(test_runs(&s, "twice"), None);

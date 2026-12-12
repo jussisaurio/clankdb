@@ -1738,15 +1738,18 @@ it also checks part of the argument: a `test` must run the call and a
   Each cover item says what covers the hypothesis. The lint checks each
   kind against the code:
 
-  * `test NAME`: a `#[test]` function of that name exists and is not
-    `#[ignore]`d. On a `call` or `impl` line, `cargo xtask test` then
-    builds the tests with LLVM source coverage (`-C instrument-coverage`,
-    in `target/covers`), runs the test alone, and fails unless the test
-    passes and runs the line of each guarded call (for an `impl` line, a
-    line of the glue's method). So the name must be unique in a target
-    that cargo can build. This step is not in the lint because it needs a
-    second, instrumented build: about 45 s from cold, a few seconds when
-    warm. Limit: a line counts as run when any code on it ran.
+  * `test NAME` must resolve to one runnable test. The coverage step
+    checks the compiled test list and runs each cited test alone by
+    exact name. On a `call` or `impl` line it also checks execution of
+    each guarded call or a line of the glue method. Plain theorem and
+    lemma citations still need human review for relevance. An
+    `exercise TEST at SITE` additionally requires the test to execute
+    the marked production line. These checks use LLVM source coverage
+    (`-C instrument-coverage` in `target/covers`) and require a
+    second, instrumented build. That build uses optimization level 1
+    without LTO or debug symbols. It keeps release assertions and
+    overflow settings. The full suite separately runs at production
+    release settings. Limit: a line counts as run when any code on it ran.
   * `check NAME`: on a `call` line, the function that holds the call must
     call NAME before each guarded call, on every path, and go on only when
     NAME passes. The return type of NAME says what passes: `true` for a
