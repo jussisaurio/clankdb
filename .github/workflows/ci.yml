@@ -27,6 +27,7 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: ${{ runner.os }}-cargo-
 
       - run: cargo xtask check
 
@@ -131,6 +132,7 @@ jobs:
             target/debug
             target/release
           key: clickbench-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: clickbench-${{ runner.os }}-
 
       - name: Clippy on the bench with DuckDB
         run: cargo clippy -p clank-bench --all-targets --locked --features duckdb -- -D warnings
