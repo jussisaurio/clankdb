@@ -709,7 +709,7 @@ fn unique_failed(def: &TableDef) -> Error {
 
 /// Refuse the new UNIQUE index `ix` (defined by `def`) of the rows
 /// `rows` if two rows share its key.
-fn check_unique_all(ix: &IndexTree<Backend>, rows: &Arc<Table>, def: &TableDef) -> Result<()> {
+pub(crate) fn check_unique_all(ix: &IndexTree<Backend>, rows: &Arc<Table>, def: &TableDef) -> Result<()> {
     let mut scan = Scan::start(rows, &Key::empty(), &None, 1, Global)?;
     loop {
         for s in &scan.slices {

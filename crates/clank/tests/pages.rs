@@ -21,6 +21,8 @@ const FLIP: u8 = 1;
 const MISDIRECT: u8 = 2;
 /// Start corrupting reads once the first private index pages spill.
 const FLIP_AFTER_WRITE: u8 = 3;
+const SHORT_LENGTH: u8 = 4;
+const LONG_LENGTH: u8 = 5;
 
 /// How the page file lies, and what it saw.
 #[derive(Default)]
@@ -120,7 +122,12 @@ impl VFile for LyingFile {
         self.inner.sync()
     }
     fn len(&self) -> io::Result<u64> {
-        self.inner.len()
+        let n = self.inner.len()?;
+        Ok(match self.lies.mode.load(Ordering::SeqCst) {
+            SHORT_LENGTH => n.saturating_sub(4096),
+            LONG_LENGTH => n + 4096,
+            _ => n,
+        })
     }
 }
 
@@ -577,4 +584,204 @@ fn join_feedback_distinguishes_local_and_scattered_probes() {
             assert!(reads <= 4, "expected reuse without a full scan");
         }
     }
+}
+
+#[test]
+fn snapshot_catalog_and_indexes_roundtrip() {
+    use clank::pages::{image::TreeFile, PageCache};
+    use clank::vfs::StdVfs;
+    use clank::MemLimits;
+    let dir = tempfile::tempdir().unwrap();
+    let vfs: Arc<dyn Vfs> = Arc::new(StdVfs::new(dir.path()).unwrap());
+    let by_tag = "SELECT k,n FROM t WHERE tag=? ORDER BY k,n";
+    let args = [Value::from("new")];
+    let (epoch, expected) = {
+        let db = Database::open_with(Arc::new(SimVfs::new()), Options { pool_pages: 0, ..Options::default() }).unwrap();
+        let mut c = db.connect();
+        c.execute("CREATE TABLE t(k TEXT, n INTEGER, tag TEXT, PRIMARY KEY(k,n))").unwrap();
+        c.execute("CREATE TABLE other(id INTEGER PRIMARY KEY, label TEXT)").unwrap();
+        c.execute("CREATE TABLE empty(x INTEGER)").unwrap();
+        c.execute("INSERT INTO other VALUES (1,'one'),(2,'two'),(3,NULL),(4,NULL)").unwrap();
+        c.execute("CREATE UNIQUE INDEX ux ON other(label)").unwrap();
+        for start in (0..10000).step_by(500) {
+            let values: Vec<_> = (start..start + 500).map(|i| format!("('k',{i},'tag{}')", i % 19)).collect();
+            c.execute(&format!("INSERT INTO t VALUES {}", values.join(","))).unwrap();
+        }
+        c.execute("CREATE INDEX ix ON t(tag)").unwrap();
+        c.execute("CREATE TABLE gone(id INTEGER)").unwrap();
+        c.execute("DROP TABLE gone").unwrap();
+        let file = vfs.create("images").unwrap();
+        let mut images = TreeFile::new(file.clone());
+        let old = db.write_snapshot(&mut images).unwrap();
+        vfs.sync_dir().unwrap();
+        let full = file.len().unwrap();
+        c.execute("UPDATE t SET tag='new' WHERE k='k' AND n=42").unwrap();
+        c.execute("BEGIN").unwrap();
+        c.execute("DELETE FROM other").unwrap();
+        let new = db.write_snapshot(&mut images).unwrap();
+        c.execute("ROLLBACK").unwrap();
+        let delta = file.len().unwrap() - full;
+        eprintln!("database image {full} bytes, changed {delta}");
+        assert!(delta < full / 4);
+        let expected = c.query(by_tag, &args).unwrap().rows;
+        assert_eq!(expected, vec![vec![Value::from("k"), Value::Int(42)]]);
+        for (name, token) in [("prior", old), ("latest", new)] {
+            let f = vfs.create_new(name).unwrap();
+            f.write_at(0, &token).unwrap();
+            f.sync().unwrap();
+        }
+        vfs.sync_dir().unwrap();
+        (db.epoch(), expected)
+    };
+    drop(vfs);
+    let vfs: Arc<dyn Vfs> = Arc::new(StdVfs::new(dir.path()).unwrap());
+    let old = vfs.open("prior").unwrap().read_all().unwrap();
+    let new = vfs.open("latest").unwrap().read_all().unwrap();
+    let mut images = TreeFile::new(vfs.open("images").unwrap());
+    let cache = Arc::new(PageCache::open(&vfs, 0, false).unwrap());
+    let read = |file: &mut TreeFile, token: &[u8]| file.restore_snapshot(token, cache.clone(), MemLimits::default());
+    let a = read(&mut images, &old).unwrap();
+    let b = read(&mut images, &new).unwrap();
+    assert!(a.epoch() < b.epoch());
+    assert_eq!(b.epoch(), epoch);
+    assert_eq!(b.query(by_tag, &args).unwrap().rows, expected);
+    assert!(a.query(by_tag, &args).unwrap().rows.is_empty());
+    assert_eq!(b.query("SELECT count(*) FROM t", &[]).unwrap().rows, vec![vec![Value::Int(10000)]]);
+    assert_eq!(b.query("SELECT id FROM other WHERE label='two'", &[]).unwrap().rows, vec![vec![Value::Int(2)]]);
+    assert!(b.query("SELECT * FROM empty", &[]).unwrap().rows.is_empty());
+    assert!(b.query("DELETE FROM other", &[]).is_err());
+    assert!(b.query("SELECT 1; DELETE FROM t", &[]).is_err());
+    for i in 0..new.len() {
+        let mut bad = new.clone();
+        bad[i] ^= 1;
+        assert!(matches!(read(&mut images, &bad), Err(Error::Corrupt(_))));
+        assert!(matches!(read(&mut images, &new[..i]), Err(Error::Corrupt(_))));
+    }
+    assert!(matches!(
+        images
+            .restore_snapshot(&new, cache, MemLimits { query: 1, ..MemLimits::default() })
+            .unwrap()
+            .query("SELECT * FROM t", &[]),
+        Err(Error::OutOfMemory)
+    ));
+    let state = b.into_state();
+    assert_eq!(state.catalog.indexes().count(), 2);
+    assert_eq!(state.catalog.next_id, 7);
+    assert_eq!(state.tables.indexed(state.catalog.lookup("t").unwrap().id).unwrap().indexes().len(), 1);
+}
+
+#[test]
+fn snapshot_power_cuts_keep_catalog_and_data_together() {
+    use clank::pages::{image::TreeFile, PageCache};
+    use clank::MemLimits;
+    let db = Database::open_with(Arc::new(SimVfs::new()), Options::default()).unwrap();
+    let mut c = db.connect();
+    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, label TEXT)").unwrap();
+    c.execute("INSERT INTO t VALUES (1,'old')").unwrap();
+    c.execute("CREATE INDEX ix ON t(label)").unwrap();
+    // Start each cut with the same synced file. Reopening the writer
+    // discards all cache hints, so even the new leaves must reach disk.
+    let initial = SimVfs::new();
+    let old = db.write_snapshot(&mut TreeFile::new(initial.create("image").unwrap())).unwrap();
+    initial.sync_dir().unwrap();
+    c.execute("BEGIN").unwrap();
+    c.execute("UPDATE t SET label='new' WHERE id=1").unwrap();
+    c.execute("CREATE TABLE another(id INTEGER PRIMARY KEY)").unwrap();
+    c.execute("INSERT INTO another VALUES (2)").unwrap();
+    c.execute("COMMIT").unwrap();
+    let export = |disk: &SimVfs| {
+        let mut file = TreeFile::new(disk.open("image").unwrap());
+        db.write_snapshot(&mut file)
+    };
+    let scratch: Arc<dyn Vfs> = Arc::new(SimVfs::new());
+    let cache = Arc::new(PageCache::open(&scratch, 1, false).unwrap());
+    let measure = initial.crash_image(0);
+    let start = measure.ops();
+    let new = export(&measure).unwrap();
+    let steps = measure.ops() - start;
+    assert!(steps >= 6);
+    for cut in 0..=steps {
+        let disk = initial.crash_image(0);
+        disk.fail_after(cut);
+        let token = export(&disk);
+        assert_eq!(token.is_ok(), cut == steps);
+        for seed in 0..8 {
+            let after = disk.crash_image(seed);
+            let mut reader = TreeFile::new(after.open("image").unwrap());
+            let read = |file: &mut TreeFile, t: &[u8]| file.restore_snapshot(t, cache.clone(), MemLimits::default());
+            let prior = read(&mut reader, &old).unwrap();
+            assert_eq!(prior.query("SELECT id FROM t WHERE label='old'", &[]).unwrap().rows, vec![vec![Value::Int(1)]]);
+            assert!(prior.query("SELECT * FROM another", &[]).is_err());
+            // Even when the caller tries the future root from the intact
+            // reference run, it must either fail or give a complete cut.
+            match read(&mut reader, &new) {
+                Ok(snapshot) => {
+                    assert_eq!(snapshot.epoch(), db.epoch());
+                    assert_eq!(
+                        snapshot.query("SELECT id FROM t WHERE label='new'", &[]).unwrap().rows,
+                        vec![vec![Value::Int(1)]]
+                    );
+                    assert_eq!(snapshot.query("SELECT * FROM another", &[]).unwrap().rows, vec![vec![Value::Int(2)]]);
+                },
+                Err(Error::Corrupt(_)) if token.is_err() => {},
+                _ => panic!("invalid recovery at cut {cut}, seed {seed}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn snapshot_replay_maintains_secondary_keys() {
+    use clank::pages::{image::TreeFile, PageCache};
+    use clank::txn::{RowIds, Txn};
+    use clank::{MemLimits, Output};
+    use clank_spec::Key;
+    use clank_wal::{EpochRecord, LogOp};
+    let db = Database::open_with(Arc::new(SimVfs::new()), Options::default()).unwrap();
+    let mut c = db.connect();
+    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)").unwrap();
+    c.execute("INSERT INTO t VALUES (1,'x'),(2,'x'),(3,NULL)").unwrap();
+    c.execute("CREATE INDEX ix ON t(v)").unwrap();
+    let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new());
+    let mut image = TreeFile::new(vfs.create("images").unwrap());
+    let token = db.write_snapshot(&mut image).unwrap();
+    let cache = Arc::new(PageCache::open(&vfs, 0, false).unwrap());
+    let mut state = image.restore_snapshot(&token, cache, MemLimits::default()).unwrap().into_state();
+    let table = state.catalog.lookup("t").unwrap().id;
+    let put = |id| LogOp::Put { table, key: Key::int(id), row: vec![Value::Int(id), Value::from("y")] };
+    let record =
+        EpochRecord { epoch: state.epoch + 1, ops: vec![put(1), LogOp::Del { table, key: Key::int(2) }, put(4)] };
+    clank::state::replay_records(&mut state, [record]).unwrap();
+    let mut txn = Txn::begin_query(Arc::new(state), None, MemLimits::default());
+    let mut sql = clank::sql::prepare("SELECT id FROM t WHERE v=? ORDER BY id").unwrap();
+    for (tag, expected) in [("x", vec![]), ("y", vec![vec![Value::Int(1)], vec![Value::Int(4)]])] {
+        let out =
+            clank::sql::exec_stmt(&mut txn, &RowIds::default(), &mut sql[0], &[Value::from(tag)], &mut 0).unwrap();
+        let Output::Rows(rows) = out else { panic!("expected rows") };
+        assert_eq!(rows.rows, expected);
+    }
+}
+
+#[test]
+fn snapshot_stale_length_cannot_overwrite_a_root() {
+    use clank::pages::{image::TreeFile, PageCache};
+    let db = Database::open_with(Arc::new(SimVfs::new()), Options::default()).unwrap();
+    let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new());
+    let file = vfs.create("images").unwrap();
+    let mut c = db.connect();
+    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)").unwrap();
+    c.execute("INSERT INTO t VALUES (1)").unwrap();
+    let token = db.write_snapshot(&mut TreeFile::new(file.clone())).unwrap();
+    let bytes = file.read_all().unwrap();
+    c.execute("INSERT INTO t VALUES (2)").unwrap();
+    for mode in [SHORT_LENGTH, LONG_LENGTH] {
+        let lies = Arc::new(Lies::default());
+        lies.mode.store(mode, Ordering::SeqCst);
+        let mut images = TreeFile::new(Arc::new(LyingFile { inner: file.clone(), lies }));
+        assert!(db.write_snapshot(&mut images).is_err());
+        assert_eq!(file.read_all().unwrap(), bytes);
+    }
+    let cache = Arc::new(PageCache::open(&vfs, 0, false).unwrap());
+    let cut = TreeFile::new(file).restore_snapshot(&token, cache, Default::default()).unwrap();
+    assert_eq!(cut.query("SELECT * FROM t", &[]).unwrap().rows, vec![vec![Value::Int(1)]]);
 }

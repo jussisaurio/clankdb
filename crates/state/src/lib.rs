@@ -1,4 +1,4 @@
-//! The tables of the database, changed only by verified replay.
+//! The tables of the database, built by verified replay or page loading.
 //!
 //! [`Tables`] maps each table id to a table version with its indexes
 //! ([`Indexed`]). Its view is the table state of `clank_wal::tables`
@@ -18,6 +18,8 @@
 //!   groups into parts with `into_parts`. If it succeeds, the new state is
 //!   `replay` of the old state and the record, and it returns the parts.
 //!
+//! [`TableLoader`] binds an ordered leaf stream to a base definition
+//! and inserts a fresh id. Index definitions then use ordinary replay.
 //! The type invariant of `Tables` is that its map is well formed.
 //!
 //! A `Writes` part applies as batches: each maximal run of strictly
@@ -27,6 +29,8 @@
 //! `CreateTable` of an index definition builds the index from the rows of
 //! its table (`Indexed::add_index`).
 mod index;
+mod restore;
+pub use restore::TableLoader;
 
 pub use index::*;
 

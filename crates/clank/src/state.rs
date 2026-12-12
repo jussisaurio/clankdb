@@ -2,7 +2,7 @@
 //!
 //! A `DbState` is an immutable snapshot: the catalog plus the tables
 //! (`clank_state::Tables`, one persistent table version per table). Only
-//! two verified functions change the tables, and their `ensures` say what
+//! two verified functions change the tables during normal operation, and their `ensures` say what
 //! the new tables are in terms of the log's meaning (`clank_wal::tables`):
 //! the commit lane applies the parts of the record it logs through
 //! `Tables::apply_parts` (after the verified `parts_valid` check), and
@@ -13,6 +13,8 @@
 //! through the verified `Keyed::apply_checked`, which runs the certifying
 //! checks `ops_pk_ok` and `ops_valid` and then `Storage::apply`.
 //!
+//! Experimental snapshot restore also installs checked base tables with
+//! `TableLoader` before applying the index definitions through replay.
 //! The catalog (names and scopes) is glue: [`apply_parts`] and
 //! [`replay_records`] apply the table definitions among the parts to it.
 use crate::catalog::Catalog;
@@ -40,7 +42,7 @@ pub struct DbState {
     /// Last epoch reflected in this state.
     pub epoch: u64,
     pub catalog: Arc<Catalog>,
-    /// The table versions, changed only by verified replay.
+    /// The table versions, installed by verified loading or replay.
     pub tables: Tables<Backend>,
     /// Where every table keeps its leaves.
     pub pages: Arc<PageCache>,

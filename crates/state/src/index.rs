@@ -90,7 +90,7 @@ impl<S: Storage> Indexed<S> {
     }
 
     /// A table without indexes.
-    fn new(rows: Keyed<S>) -> (r: Indexed<S>)
+    pub(crate) fn new(rows: Keyed<S>) -> (r: Indexed<S>)
         requires
             rows.inv(),
         ensures

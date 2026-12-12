@@ -98,6 +98,22 @@ writes, resident tree metadata and blocking
 operators can still require memory proportional to their inputs.
 [Capabilities](checks/capabilities.txt) tracks these limits separately.
 
+### Experimental incremental snapshots
+
+`Database::write_snapshot` appends changed base leaves and a complete
+catalog to a dedicated `pages::image::TreeFile`. Reuse the same writer
+between exports. Keep its file exclusive and separate from the live
+database. After syncing the data directory, save the returned token
+durably alongside the image. Keep the prior token until that succeeds.
+`TreeFile::restore_snapshot` takes the token, a fresh scratch cache and
+query limits. It rebuilds indexes and returns a read-only SQL snapshot.
+See [the disk round trip](crates/clank/tests/pages.rs) in
+`snapshot_catalog_and_indexes_roundtrip`.
+
+The format is experimental. The token must come from the matching
+trusted file. Checksums detect accidental corruption. Automatic
+checkpoints and log retirement still use the existing record format.
+
 ## Building and testing
 
 ```sh

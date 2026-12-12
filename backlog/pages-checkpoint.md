@@ -13,15 +13,20 @@ images. The database driver still runs the file checkpointer. Keep the
 two formats separate until a root can be read back and interpreted as
 the committed tables, including indexes, under fault injection.
 
-The single-tree prototype in `pages/image.rs` appends changed leaves and
-a flat ordered directory. It restores through the verified `TreeLoader`
-and reuses unchanged frames after reopen. Its directory and reuse map
-still scale with leaf count. It rereads every leaf into the scratch
-store. The root is held by the caller. Before switching SQL to pages,
-connect a durable catalog to the pager, validate index contents against
-base rows, stream the writes without buffering a whole dirty set, and
-test manifest selection plus log suffix replay across power cuts.
-The current power-cut test covers a caller retaining the old root.
+The experimental `Database::write_snapshot` appends changed base leaves,
+a flat ordered directory per table and a catalog under one checksummed
+root. `TreeFile::restore_snapshot` uses verified `TableLoader` installation
+and rebuilds secondary indexes through replay. The disk round trip
+restores two cuts with a zero-frame cache. The power-cut test interrupts
+each image write and sync, with the old token already safe. A separate
+test applies a later epoch to a restored indexed table.
+
+Automatic checkpoints still need pager-owned publication and recovery
+of the token, safe log retirement and end-to-end WAL suffix replay under
+fault injection. Replace resident directories with paged routing nodes,
+stream dirty frames to the pager and reclaim unreachable blocks. Open
+currently reads every base leaf into scratch. Persisted secondary roots
+will need validation against base rows before replacing index rebuilds.
 
 Give each node of the copy-on-write tree a page. A checkpoint writes the
 pages changed since the last one, syncs, then writes a superblock that

@@ -187,6 +187,14 @@ impl Database {
         self.inner.pipe.checkpoint()
     }
 
+    /// Append the latest published database snapshot to an exclusively
+    /// owned image file. Persist the returned token and sync the directory
+    /// before relying on it. This does not change automatic checkpoints.
+    pub fn write_snapshot(&self, images: &mut pages::image::TreeFile) -> Result<Vec<u8>> {
+        self.inner.pipe.check()?;
+        images.append_snapshot(&self.inner.pipe.state().load_full())
+    }
+
     /// The epoch of the latest durable, published snapshot.
     pub fn epoch(&self) -> u64 {
         self.inner.pipe.state().load().epoch
