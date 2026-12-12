@@ -553,9 +553,9 @@ fn execute_steps<'q>(
     filter_rows(rows, &and_all(final_filter), alloc)
 }
 
-/// lemma_join_split permits any contiguous partition. A refused batch
-/// has emitted nothing. Bisect only on memory pressure, and stop if a
-/// single left row fans out beyond the remaining budget.
+/// By lemma_join_split each successful prefix may be emitted once.
+/// On memory pressure keep the smaller width for the rest of this page.
+/// Thus even a hot page incurs at most logarithmically many retries.
 fn feed_batch<'q>(
     table: &JoinTable<'_, Metered<'q>>,
     rows: &[Vec<Value>],
@@ -564,17 +564,20 @@ fn feed_batch<'q>(
     alloc: Metered<'q>,
     emit: &mut Emit<'_>,
 ) -> Result<()> {
-    let result =
-        probe(table, rows, plan, alloc).map_err(Error::from).and_then(|joined| filter_rows(joined, post, alloc));
-    match result {
-        Err(Error::OutOfMemory) if rows.len() > 1 => {
-            let (a, b) = rows.split_at(rows.len() / 2);
-            feed_batch(table, a, plan, post, alloc, emit)?;
-            feed_batch(table, b, plan, post, alloc, emit)
-        },
-        other => {
-            emit(&other?);
-            Ok(())
-        },
+    let mut pending = rows;
+    let mut width = rows.len();
+    while !pending.is_empty() {
+        let n = width.min(pending.len());
+        let (batch, rest) = pending.split_at(n);
+        let result =
+            probe(table, batch, plan, alloc).map_err(Error::from).and_then(|joined| filter_rows(joined, post, alloc));
+        match result {
+            Err(Error::OutOfMemory) if n > 1 => width = n / 2,
+            other => {
+                emit(&other?);
+                pending = rest;
+            },
+        }
     }
+    Ok(())
 }
