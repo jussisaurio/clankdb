@@ -275,7 +275,7 @@ fn read_blocks<S>(
     file: &dyn VFile,
     len: u64,
     mut stream: S,
-    mut feed: impl FnMut(S, &[u8]) -> Result<S>,
+    mut feed: impl FnMut(S, u64, &[u8]) -> Result<S>,
 ) -> Result<(S, Vec<u8>)> {
     const WINDOW: usize = 16 * BLOCK_SIZE;
     let invalid = || Error::Io("invalid recovery window".into());
@@ -288,8 +288,10 @@ fn read_blocks<S>(
         let end = offset.checked_add(u64::try_from(n).map_err(|_| invalid())?).ok_or_else(invalid)?;
         crate::vfs::read_extent(file, offset, window, end == len)?;
         let (blocks, tail) = window.as_chunks::<BLOCK_SIZE>();
+        let mut at = offset;
         for block in blocks {
-            stream = feed(stream, block)?;
+            stream = feed(stream, at, block)?;
+            at = at.checked_add(u64::try_from(BLOCK_SIZE).map_err(|_| invalid())?).ok_or_else(invalid)?;
         }
         if end == len {
             return Ok((stream, tail.to_vec()));
@@ -321,7 +323,7 @@ fn stage_checkpoint(
         }
         return Err(invalid());
     }
-    let (stream, _) = read_blocks(file, len, CheckpointStream::new(id, epoch), |stream, block| {
+    let (stream, _) = read_blocks(file, len, CheckpointStream::new(id, epoch), |stream, _, block| {
         let (next, record) = stream.feed(block).ok_or_else(invalid)?;
         if let Some(rec) = record {
             state.apply(rec.ops)?; // trust-site:recovery.stream
@@ -425,8 +427,14 @@ pub(crate) fn open_and_recover(
                 let state = building.as_mut().ok_or_else(|| recovery_error(RFail::Protocol, &mut files))?;
                 let file = files.handle(f)?.as_ref();
                 let mut replay = LogReplay::default();
-                let (stream, tail) = read_blocks(file, file.len()?, m.log_stream(), |stream, block| {
+                // Only the first rejected block can move the cut. Keep it
+                // for a consistency check if no later mark rules out a tear.
+                let mut rejected = None;
+                let (stream, tail) = read_blocks(file, file.len()?, m.log_stream(), |stream, at, block| {
                     let (next, event) = stream.feed(block).ok_or_else(|| Error::Io("invalid log block".into()))?;
+                    if rejected.is_none() && matches!(event, LogEvent::Stop) {
+                        rejected = Some((at, block.to_vec()));
+                    }
                     if replay.accept(state, event) {
                         replayed = replayed.checked_add(1).ok_or_else(|| Error::Corrupt("too many records".into()))?;
                     }
@@ -434,6 +442,18 @@ pub(crate) fn open_and_recover(
                 })?;
                 let cmd = m.log_read(stream, &tail);
                 if !matches!(cmd, RCmd::Fail(_)) {
+                    if let Some((at, first)) = rejected {
+                        // An immutable crash image cannot change between
+                        // reads. Never pick either version on disagreement.
+                        let mut again = [0; BLOCK_SIZE];
+                        crate::vfs::read_extent(file, at, &mut again, false)?; // trust-site:recovery.tail
+                        if first.as_slice() != again {
+                            if sim {
+                                crate::sim::count(FileKind::Log.corrupt_counter());
+                            }
+                            return Err(Error::Corrupt(format!("inconsistent WAL reads at byte {at}")));
+                        }
+                    }
                     if let Some(err) = replay.failed {
                         return Err(err);
                     }

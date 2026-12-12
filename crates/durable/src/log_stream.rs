@@ -151,6 +151,8 @@ impl LogStream {
             r is Some <==> b.len() == BLOCK_SIZE && self.position() < u64::MAX,
             r matches Some((s, rec)) ==> {
                 &&& s.target() == self.target()
+                &&& s.position() == self.position() + 1
+                &&& !block_valid(self.target().0, self.position(), b@) ==> rec is Stop
                 &&& s.bytes() == self.bytes() + b@
                 &&& match rec {
                     LogEvent::Stage(ops) => {

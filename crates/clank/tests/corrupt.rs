@@ -102,6 +102,7 @@ impl Vfs for NoCheckpoint {
 #[derive(Clone, Copy)]
 enum Fault {
     Flip(usize),
+    Confirm { at: usize, eof: bool },
     Eof(usize),
     Interrupted,
     Short,
@@ -187,6 +188,13 @@ impl VFile for BadFile {
                 let n = buf.len().min(at - start);
                 return self.f.read_at(off, &mut buf[..n]);
             },
+            Fault::Confirm { at, eof } => {
+                if start != at || buf.len() != BLOCK {
+                    return self.f.read_at(off, buf);
+                }
+                self.armed.store(false, Ordering::SeqCst);
+                return if eof { Ok(0) } else { self.f.read_at(off, &mut buf[..13]) };
+            },
             Fault::Flip(at) => {
                 let n = self.f.read_at(off, buf)?;
                 if start <= at && at < start + n && self.armed.swap(false, Ordering::SeqCst) {
@@ -206,6 +214,7 @@ impl VFile for BadFile {
             | Fault::PartialCheckpoint
             | Fault::RecoverySync
             | Fault::Length(_)
+            | Fault::Confirm { .. }
             | Fault::Flip(_)
             | Fault::Omit(_) => {
                 unreachable!()
@@ -1146,4 +1155,64 @@ fn recovery_discards_provisional_not_null_error_on_incomplete_group() {
     db.connect().execute("INSERT INTO t VALUES (0,0,'ok')").unwrap();
     drop(db);
     assert_eq!(keys(&open(&fs).unwrap()), [0]);
+}
+
+/// Flip one byte in each possible block of the final acknowledged
+/// transaction. There is no later mark to witness the damaged record.
+#[test]
+fn transient_wal_tail_cannot_erase_an_acknowledged_epoch() {
+    let (disk, first, image) = indexed_epoch();
+    let name = log_name(1);
+    let manifest = read(&disk, MANIFEST);
+    for block in first as usize..image.len() / BLOCK {
+        let vfs = disk.crash_image(0);
+        let armed = Arc::new(AtomicBool::new(true));
+        let bad = BadRead {
+            name: name.clone(),
+            vfs: vfs.clone(),
+            fault: Fault::Flip(block * BLOCK + 100),
+            armed: armed.clone(),
+        };
+        let result = Database::open_with(Arc::new(bad), Options { pool_pages: 0, ..Options::default() });
+        assert!(!armed.load(Ordering::SeqCst));
+        match result {
+            Err(Error::Corrupt(m)) => assert!(m.contains("inconsistent WAL"), "{m}"),
+            Ok(db) => panic!("block {block}: opened with keys {:?}", keys(&db)),
+            Err(e) => panic!("{e}"),
+        }
+        assert_eq!(read(&vfs, MANIFEST), manifest);
+        assert_eq!(read(&vfs, &name), image);
+        assert_eq!(logs(&vfs), std::slice::from_ref(&name));
+        let db = open(&vfs).unwrap();
+        assert_eq!(keys(&db), (1..=72).collect::<Vec<_>>());
+        assert_eq!(db.connect().query("SELECT id FROM t WHERE a=999", &[]).unwrap().rows, vec![vec![Value::Int(1)]]);
+    }
+}
+
+/// Identical damage on disk and a torn final write can produce the same
+/// bytes. A stable tear still opens at the previous complete epoch. A
+/// failed consistency read must not grant permission to discard anything.
+#[test]
+fn wal_tail_confirmation_requires_a_complete_block() {
+    let (disk, first, mut image) = indexed_epoch();
+    let name = log_name(1);
+    let at = first as usize * BLOCK;
+    image[at + 100] ^= 1;
+    write(&disk, &name, &image);
+    for eof in [true, false] {
+        let vfs = disk.crash_image(0);
+        let armed = Arc::new(AtomicBool::new(true));
+        let bad =
+            BadRead { name: name.clone(), vfs: vfs.clone(), fault: Fault::Confirm { at, eof }, armed: armed.clone() };
+        let result = Database::open_with(Arc::new(bad), Options::default());
+        assert!(!armed.load(Ordering::SeqCst));
+        if eof {
+            assert!(matches!(result, Err(Error::Io(_))));
+            assert_eq!(logs(&vfs), std::slice::from_ref(&name));
+            assert_eq!(read(&vfs, &name), image);
+        } else {
+            assert_eq!(keys(&result.unwrap()), [1]);
+        }
+        assert_eq!(keys(&open(&vfs).unwrap()), [1]);
+    }
 }

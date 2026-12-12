@@ -1363,16 +1363,19 @@ file (`durability::FileKind`):
   that point, a synced block is bad, and the open fails with `Corrupt`
   (`RFail::LogCut`, found by `tail_witness`). If a later generation holds
   a record, that record's epoch does not follow the cut, and the open
-  fails with `Corrupt` too. One case is left that recovery cannot tell
-  from a crash: a bad block among the blocks that the last generation
-  with records got in its last write (the records framed after its last
-  sync). No later block shows that this write was synced, so recovery
-  takes the bad block for a torn tail. It replays the records before the
-  bad block and opens without an error. The acknowledged commits from the
-  bad block on are lost, and the next commits reuse their epoch numbers.
-  To find this case, recovery needs a block written after that sync,
-  which costs a write per commit or a seal at shutdown. The trust ledger
-  states this loss (environment assumption 1).
+  fails with `Corrupt` too.
+  If no witness rejects the cut, the driver rereads the first block
+  that produced Stop on the same immutable log. A disagreement fails
+  open before executing the next command. A short read must complete.
+  `LogStream::feed` proves that every invalid block produces Stop.
+  The driver still owes recording the first Stop at the correct offset
+  and comparing the second read. No extra read is needed on clean logs.
+
+  A consistently bad block in the last write of the last generation
+  with records still looks like a torn tail. Recovery can discard
+  acknowledged commits and reuse their epochs. Distinguishing those
+  histories needs durable evidence beyond that write. A shutdown seal
+  would only cover clean shutdowns. See environment assumption 1.
 
 The manifest write does not weaken a theorem: recovery still hands out
 the superblock it took, on every crash image (`theorem_restart`), and P5
@@ -1385,10 +1388,10 @@ default seeds must reach each counter (`MUST_REACH`). The simulator
 refuses a file that has no kind, and fails if the counter of a kind that
 the database opens is not in `MUST_REACH`. A new kind of file does not
 compile until it has a counter and the simulator can corrupt it. The
-simulator corrupts reads of every log, except a read that recovery would
-take for a torn tail (the case above): that read is good, and the
-corrupt read moves to a later read. The default seeds must find a bad
-synced block through a later block of its log (`corrupt.log_cut`). After
+simulator injects transient corruption even into the last acknowledged
+record. Default seeds must detect both a later sync witness
+(`corrupt.log_cut`) and inconsistent reads of the proposed cut
+(`corrupt.log_inconsistent`). After
 an open that a bad manifest slot rolled back, the simulator opens the
 database again with good reads, and that open must succeed with the same
 state (`corrupt.rollback_reopened`).
@@ -2324,7 +2327,7 @@ process would not).
 **Environment assumptions** (the `crash_ok` predicate):
 1. blocks written before a completed fsync read back exactly (Corrupt
    reads says what happens when one does not). When one does not, one
-   loss is silent: a bad block in the last write of the last log
+   loss is silent: a consistently bad block in the last write of the last log
    generation with records is taken for a torn tail, and the
    acknowledged commits from it on are lost;
 2. un-synced blocks may be lost, torn, stale, zero or garbage;

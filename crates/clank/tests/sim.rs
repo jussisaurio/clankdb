@@ -23,9 +23,8 @@
 //! A corrupt read has a flipped bit, or the bytes at another offset of the
 //! file, or stale bytes: the ones from before the latest write to them, as
 //! if that write was lost. The next read of the same bytes is good, so an
-//! open that a corrupt read fails is tried again. One case is left out: a
-//! corrupt read of a log that recovery takes for the torn tail of a crash
-//! (see [`FaultFile::taken_for_torn`]).
+//! open that a corrupt read fails is tried again. This includes the last synced
+//! record, even when no later log block witnesses it.
 //!
 //! Checked against an independent model:
 //!   * every statement's outcome and affected-row count, and every read
@@ -52,12 +51,11 @@
 #![expect(clippy::disallowed_methods, reason = "test driver")]
 
 use crate::common::{gen_op, is_io, read_all, rows_of, Model, Op, SELECT_ALL};
-use clank::durability::{file_id, FileKind};
+use clank::durability::FileKind;
 use clank::error::PAGE_CORRUPT;
 use clank::vfs::{SimRng, SimVfs, VFile, Vfs};
 use clank::{Connection, Database, Error, Options, Output, PendingCommit};
 use clank_durable::recovery::pick;
-use clank_durable::FileId;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::sync::{Arc, Mutex, Once};
@@ -121,6 +119,7 @@ const MUST_REACH: &[&str] = &[
     // A damaged synced block in a log, found by a later block of the same
     // log (`RFail::LogCut`; counted by this test).
     "corrupt.log_cut",
+    "corrupt.log_inconsistent",
     // An open after one that a corrupt read of the manifest rolled back
     // (counted by this test).
     "corrupt.rollback_reopened",
@@ -411,31 +410,6 @@ fn contents(fs: &SimVfs, name: &str) -> Vec<u8> {
 }
 
 impl FaultFile {
-    /// Whether recovery would take `out`, read at `off` in place of the
-    /// bytes of this file, for the torn tail of a crash: this is a log, its
-    /// records stop earlier with `out`, no valid block after them was
-    /// written when more blocks were synced ([`clank_wal::tail_witness`]),
-    /// and no later log holds a record. Then recovery loses the records
-    /// past the bad block without an error. Each later batch of the log
-    /// shows the bad block, so it is in the last batch of the last log
-    /// with records (DESIGN.md, "Corrupt reads").
-    fn taken_for_torn(&self, off: u64, out: &[u8]) -> bool {
-        let Some(FileId::Log(g)) = file_id(&self.name) else { return false };
-        let good = contents(&self.fs, &self.name);
-        let mut bad = good.clone();
-        let at = off as usize;
-        bad[at..at + out.len()].copy_from_slice(out);
-        let n = clank_wal::recover(g, &bad).1;
-        if n >= clank_wal::recover(g, &good).1 || clank_wal::tail_witness(g, &bad, n).is_some() {
-            return false;
-        }
-        let names = self.fs.list().unwrap_or_default();
-        !names.iter().any(|n| match file_id(n) {
-            Some(FileId::Log(h)) if h > g => !clank_wal::recover(h, &contents(&self.fs, n)).0.is_empty(),
-            _ => false,
-        })
-    }
-
     /// The planned corrupt read, if this read of `n` bytes may be it. The
     /// plan is used up only when [`FaultFile::corrupt`] returns bad bytes.
     fn planned(&self, n: usize) -> Option<Corrupt> {
@@ -500,9 +474,7 @@ impl FaultFile {
         out
     }
 
-    /// Corrupt `buf`, the bytes read at `off`, as `c` plans. Not if
-    /// recovery would take the bad bytes for the torn tail of a crash: then
-    /// the read is good, and the plan stays for a later read.
+    /// Corrupt `buf`, the bytes read at `off`, as `c` plans.
     fn corrupt(&self, c: Corrupt, off: u64, buf: &mut [u8]) {
         let good = buf.to_vec();
         let (bad, out) = match c.bad {
@@ -514,10 +486,6 @@ impl FaultFile {
             Some(out) => (bad, out),
             None => (Bad::Flip, self.flip(c.r, &good)),
         };
-        if self.taken_for_torn(off, &out) {
-            *self.past.lock().unwrap().counts.entry("skip.torn_tail").or_default() += 1;
-            return;
-        }
         {
             let mut g = self.f.lock().unwrap();
             g.corrupt = None;
@@ -990,6 +958,9 @@ fn open(seed: u64, cycle: u64, fv: &FaultVfs, opts: &Options, st: &mut Stats) ->
                     "seed {seed} cycle {cycle}: a corrupt read of the {corrupted:?} failed the open ({m}), counted in {rose:?}"
                 );
                 st.detected += 1;
+                if m.contains("inconsistent WAL") {
+                    *st.counts.entry("corrupt.log_inconsistent").or_default() += 1;
+                }
                 if m.contains("blocks were synced") {
                     *st.counts.entry("corrupt.log_cut").or_default() += 1;
                 }
