@@ -24,6 +24,7 @@ pub mod durability;
 pub mod epoch;
 pub mod error;
 pub mod mem;
+pub mod optimizer;
 pub mod pages;
 pub mod sim;
 pub mod sql;

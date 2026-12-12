@@ -541,3 +541,81 @@ fn singleton_join_tracks_only_the_probed_index_range_and_rows() {
         assert_eq!(a.execute("COMMIT").map(|_| ()), expected, "{write}");
     }
 }
+
+/// Changing only the bound values switches the cheapest path. In both
+/// directions the write changes the broad index range, and is disjoint
+/// from the narrow one. A first-match planner spuriously aborts a writer.
+#[test]
+fn competing_indexes_follow_snapshot_fanout() {
+    for reversed in [false, true] {
+        let db = open(&SimVfs::new());
+        let mut a = db.connect();
+        a.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, x INTEGER, y INTEGER, payload INTEGER)").unwrap();
+        let mut ddl = ["CREATE INDEX ix ON t(x)", "CREATE INDEX iy ON t(y)"];
+        if reversed {
+            ddl.reverse();
+        }
+        for q in ddl {
+            a.execute(q).unwrap();
+        }
+        a.execute("INSERT INTO t VALUES (1,1,1,10),(2,1,2,20),(3,1,3,30),(4,2,2,40),(5,3,2,50),(6,9,9,60)").unwrap();
+        let sql = "SELECT id FROM t WHERE x=? AND y=?";
+        for (x, y, want, other) in [(1, 1, 1, 3), (2, 2, 4, 5)] {
+            a.execute("BEGIN").unwrap();
+            let args = [int(x), int(y)];
+            assert_eq!(a.query(sql, &args).unwrap().rows, ints(&[want]));
+            db.connect().execute_with("UPDATE t SET payload=payload+1 WHERE id=?", &[int(other)]).unwrap();
+            a.execute("UPDATE t SET payload=payload+1 WHERE id=6").unwrap();
+            a.execute("COMMIT").unwrap();
+        }
+        // A phantom in the chosen range still invalidates the snapshot.
+        a.execute("BEGIN").unwrap();
+        assert_eq!(a.query(sql, &[int(1), int(1)]).unwrap().rows, ints(&[1]));
+        db.connect().execute("INSERT INTO t VALUES (7,1,1,70)").unwrap();
+        a.execute("UPDATE t SET payload=99 WHERE id=6").unwrap();
+        assert_eq!(a.execute("COMMIT").unwrap_err(), Error::Conflict);
+    }
+}
+
+#[test]
+fn cost_estimates_only_choose_legal_paths() {
+    use clank::optimizer::CostModel;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Debug)]
+    struct Prices {
+        costs: CostModel,
+        inspected: AtomicUsize,
+    }
+    impl clank::ScanPolicy for Prices {
+        fn cost_model(&self) -> CostModel {
+            self.costs
+        }
+        fn use_index(&self, _: u32, _: u32, _: &[usize]) -> bool {
+            self.inspected.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+    }
+    for (index_seek, table_seek, expected) in [(0, u64::MAX, 2), (u64::MAX, 1, 1), (0, 0, 1)] {
+        let p = Arc::new(Prices { costs: CostModel { index_seek, table_seek }, inspected: AtomicUsize::new(0) });
+        let db = Database::open_with(
+            Arc::new(SimVfs::new()),
+            Options { scan_policy: Some(p.clone()), ..Options::default() },
+        )
+        .unwrap();
+        customers(&db);
+        let mut c = db.connect();
+        c.execute("CREATE INDEX customer_bal ON customer(bal)").unwrap();
+        let q = "SELECT id FROM customer WHERE last='a' AND bal=?";
+        p.inspected.store(0, Ordering::SeqCst);
+        assert_eq!(c.query(q, &[int(30)]).unwrap().rows, ints(&[3]));
+        assert_eq!(p.inspected.load(Ordering::SeqCst), expected);
+        // The entire predicate still runs even with a deliberately poor price.
+        assert!(c.query(q, &[int(20)]).unwrap().rows.is_empty());
+        assert!(c.query(q, &[Value::Null]).unwrap().rows.is_empty());
+        c.execute("BEGIN").unwrap();
+        c.execute("UPDATE customer SET bal=10 WHERE id=3").unwrap();
+        assert_eq!(c.query(q, &[int(10)]).unwrap().rows, ints(&[1, 3]));
+        c.execute("ROLLBACK").unwrap();
+        assert_eq!(c.query(q, &[int(10)]).unwrap().rows, ints(&[1]));
+    }
+}

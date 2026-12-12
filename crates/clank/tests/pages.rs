@@ -310,3 +310,42 @@ fn count_tracks_phantoms_and_local_changes_after_recovery() {
     c.execute("INSERT INTO t VALUES ('B',2,3)").unwrap();
     assert_eq!(c.execute("COMMIT").unwrap_err(), Error::Conflict);
 }
+
+#[test]
+fn competing_indexes_avoid_full_scan_after_wide_match() {
+    // Reprice and re-evaluate the same cached query. Limit the pool to
+    // one frame, so the first range alone would force a full base scan.
+    #[derive(Debug, Default)]
+    struct Policy(std::sync::atomic::AtomicBool);
+    impl clank::ScanPolicy for Policy {
+        fn use_index(&self, _: u32, _: u32, columns: &[usize]) -> bool {
+            columns == [1] || self.0.load(Ordering::SeqCst)
+        }
+    }
+    let lies = Arc::new(Lies::default());
+    let policy = Arc::new(Policy::default());
+    let vfs = LyingVfs { inner: SimVfs::new(), lies: lies.clone() };
+    let opts = Options { pool_pages: 1, scan_policy: Some(policy.clone()), ..Options::default() };
+    let db = Database::open_with(Arc::new(vfs), opts).unwrap();
+    let mut c = db.connect();
+    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, x INTEGER, y TEXT)").unwrap();
+    c.execute("BEGIN").unwrap();
+    for i in 0..10_000i64 {
+        c.execute_with("INSERT INTO t VALUES (?,1,?)", &[i.into(), format!("k{i}").into()]).unwrap();
+    }
+    c.execute("COMMIT").unwrap();
+    c.execute("CREATE INDEX broad ON t(x)").unwrap();
+    c.execute("CREATE INDEX narrow ON t(y)").unwrap();
+    let sql = "SELECT id FROM t WHERE x=1 AND y=?";
+    let mut run = |both| {
+        policy.0.store(both, Ordering::SeqCst);
+        lies.reads.store(0, Ordering::SeqCst);
+        assert_eq!(c.query(sql, &["k4321".into()]).unwrap().rows, vec![vec![Value::Int(4321)]]);
+        lies.reads.load(Ordering::SeqCst)
+    };
+    let first = run(false);
+    let chosen = run(true);
+    eprintln!("page reads with broad index alone {first}, competing indexes {chosen}");
+    assert!(chosen < first);
+    assert!(chosen <= 3); // one page from each index, one base page
+}

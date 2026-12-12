@@ -409,10 +409,20 @@ when the two keys are equal. `lemma_index_ops` proves that the changed
 index is the index of the changed rows. The index changes join the
 transaction's write set.
 
-A read set is a set of ranges over any tree. A predicate that fixes each
-column of an index to a value that is not NULL is looked up through the
-index (`pick_index`, `index_lookup`; a trust line): the index range of
-those values, then each row that the range names. The lookup records
+A read set is a set of ranges over any tree. For a secondary lookup the
+predicate must fix all index columns to non-NULL values. `pick_index`
+compares eligible ranges in the current snapshot before fetching base
+rows. The measured number of hits prices the remaining base-tree seeks.
+`optimizer::Search` stops if inspecting another index would cost at
+least that much even if the next range were empty. `ScanPolicy::cost_model`
+supplies the relative seek prices. The default counts tree descents.
+Incomplete or over-budget ranges cannot win. The search keeps at most
+two index windows, then the winning window and its bounded base hits.
+When none fits, the normal primary scan runs. The current primary-prefix
+eligibility rule remains separate from this local comparison.
+
+`index_lookup` resolves the winning keys in order and the full
+predicate is still applied. The lookup records
 the index range and the key of each row, so two writers of different
 rows found through one index do not conflict
 (`writers_through_one_index_do_not_conflict`). A writer of a table with

@@ -33,8 +33,10 @@ explainable plan. Keep physical limits such as buffer capacity and
 statement budgets explicit. A bound on pinned pages is a limit on
 execution, not a reason to prefer one join algorithm at every scale.
 
-Migrate the first-eligible secondary index in `txn::pick_index`, fixed
-FROM order and right-side hash build, and the parallelism cutoff in
+The first live search compares eligible secondary equality ranges in
+`txn::pick_index` by observed fanout. Extend it to include the primary
+range and scan, then migrate fixed FROM order, hash build side and the
+parallelism cutoff in
 `sql/query.rs`. Compare whole plans, including interesting orders,
 startup cost for LIMIT, required sorts, materialization, hash build,
 spill and parallel scheduling. Use snapshot row counts, key statistics,
@@ -48,6 +50,39 @@ probe experiment crossed over at different points for primary and
 secondary indexes. Keep a single place for calibrated costs and expose
 estimation errors alongside actual operator work. Include cached queries
 whose best plan changes after writes or rebinding.
+
+## Design basis and integration order
+
+1. Keep the existing binder and `Planned::apply` as the checked entry for
+   transformations. A proposer may name a step, never assert equivalence.
+   The spec compares bags and sets of errors. The live join path promises
+   a particular output and first-error order. Reconcile those contracts
+   before reordering any observable execution, including LIMIT, tied
+   sort keys, and nullable outer joins.
+2. Use [ORCA's memo and required properties](https://15799.courses.cs.cmu.edu/spring2025/papers/21-orca/p337-soliman.pdf).
+   Group equivalent logical alternatives and key each winner by required
+   order, row goal, memory constraints and available outer bindings.
+   Preserve alternatives useful to parents. A locally cheaper unordered
+   scan can lose after sorting. Today's `Search` is one contest among
+   alternatives with identical properties. It cannot merge those groups.
+3. Keep join enumeration replaceable. Start with connected inner joins
+   and check small graphs against exhaustive enumeration. For outer and
+   semi joins evaluate [Birler and Neumann 2025](https://doi.org/10.1145/3735106.3736536)
+   and the legal transformations behind their completeness result.
+   [Neumann's unnesting proof](https://arxiv.org/abs/2412.04294) motivates
+   explicit dependent joins and correlated bindings. Preserve a legal
+   incumbent when the search exhausts its time or memory budget.
+4. Isolate cardinality estimation from physical pricing. The
+   [Join Order Benchmark retrospective](https://ir.cwi.nl/pub/35880/)
+   makes correlated estimation errors a first-class benchmark target.
+   Compare estimates to actual intermediate cardinalities and measure
+   planning time plus execution time, with cold and warm pages and plan
+   reuse. Do not retain sampled rows or transaction handles in cached plans.
+5. [DataFusion's rule APIs](https://datafusion.apache.org/library-user-guide/query-optimizer.html)
+   could propose alternatives. Importing its plan types alone would
+   leave the ClankDB proof boundary, costs and execution adapters to build.
+   Keep the dependency out until an adapter demonstrates better coverage
+   or end-to-end performance on the same SQL and semantics.
 
 ## Current implementation
 

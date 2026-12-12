@@ -27,6 +27,7 @@ use crate::catalog::Catalog;
 use crate::commit::{CommitJob, Ddl};
 use crate::error::{Error, Result};
 use crate::mem::{Budget, MemLimits};
+use crate::optimizer::{CostModel, Search};
 use crate::state::{Backend, DbState, Table};
 use clank_exec::{scan_bounds, BinOp, Expr};
 use clank_spec::{key_less, GKey, Key, KeyOp, KeyRange, TableDef, Value, CATALOG_KEY, CATALOG_TABLE};
@@ -81,8 +82,13 @@ pub trait ScanPolicy: std::fmt::Debug + Send + Sync {
         cap
     }
 
-    /// May this equality lookup use the given index? The first accepted
-    /// candidate wins. Decline all candidates to force a primary scan.
+    /// Prices used when comparing legal physical alternatives.
+    fn cost_model(&self) -> CostModel {
+        CostModel::default()
+    }
+
+    /// May this equality lookup use the given index? Decline all
+    /// candidates to force a primary scan.
     fn use_index(&self, _table: u32, _index: u32, _columns: &[usize]) -> bool {
         true
     }
@@ -304,12 +310,11 @@ impl Txn {
         let cap = pages.clamp(1, self.snap.pages.window());
         let policy = self.snap.scan_policy.as_deref();
         let pages = policy.map_or(cap, |p| p.window_pages(table, cap).clamp(1, cap));
-        if !t.indexes().is_empty() {
-            if let Some((j, p)) = pred.as_ref().and_then(|e| pick_index(table, t, e, policy)) {
+        if let (false, Some(e)) = (t.indexes().is_empty(), pred.as_ref()) {
+            if let Some(range) = pick_index(table, t, e, policy, pages)? {
                 let reads = if self.track { Some(&mut self.reads) } else { None };
-                if let Some(slices) = index_lookup(reads, table, t, j, p, pages, alloc)? {
-                    return Ok((Scan { slices, next: None }, pred));
-                }
+                let slices = index_lookup(reads, table, t, range, alloc)?;
+                return Ok((Scan { slices, next: None }, pred));
             }
         }
         let (lo, hi, rest) = scan_bounds(&**t.rows(), pred);
@@ -547,15 +552,31 @@ fn fixed_cols<'e>(e: &'e Expr, out: &mut Vec<(usize, &'e Value)>) {
     }
 }
 
-/// The index of `t` to look `pred` up in, and the key prefix to look up:
-/// one whose every column `pred` fixes to a value that is not NULL, if
-/// `pred` fixes fewer leading columns of the primary key than the index
-/// has columns. The first such index.
-fn pick_index(table: u32, t: &Indexed<Backend>, pred: &Expr, policy: Option<&dyn ScanPolicy>) -> Option<(usize, Key)> {
+/// A complete range, retained so the winner never repeats its index IO.
+struct IndexRange {
+    id: u32,
+    lo: Key,
+    hi: Option<Key>,
+    prefix_len: usize,
+    found: Vec<LeafSlice>,
+    hits: usize,
+}
+
+/// Compare only eligible paths with identical order and residuals.
+/// Inspection uses the current transaction's immutable trees. Only the
+/// winner supplies rows and read dependencies. A wide range cannot pin
+/// arbitrarily many base pages, so keep looking for another index.
+fn pick_index(
+    table: u32,
+    t: &Indexed<Backend>,
+    pred: &Expr,
+    policy: Option<&dyn ScanPolicy>,
+    pages: usize,
+) -> Result<Option<IndexRange>> {
     let mut fixed = Vec::new();
     fixed_cols(pred, &mut fixed);
     if fixed.is_empty() {
-        return None;
+        return Ok(None);
     }
     let value = |c: usize| fixed.iter().find(|(x, v)| *x == c && !matches!(v, Value::Null)).map(|(_, v)| *v);
     let lead = match t.rows().key_def() {
@@ -563,7 +584,12 @@ fn pick_index(table: u32, t: &Indexed<Backend>, pred: &Expr, policy: Option<&dyn
         None => 0,
     };
     let width = t.rows().schema_exec().len();
-    for (j, ix) in t.indexes().iter().enumerate() {
+    let costs = policy.map_or_else(CostModel::default, ScanPolicy::cost_model);
+    let mut search = Search::new();
+    for ix in t.indexes() {
+        if !search.worth_exploring(u128::from(costs.index_seek)) {
+            break;
+        }
         if ix.def.idx.len() <= lead || !ix.def.idx.iter().all(|&c| value(c).is_some()) {
             continue;
         }
@@ -576,11 +602,22 @@ fn pick_index(table: u32, t: &Indexed<Backend>, pred: &Expr, policy: Option<&dyn
                 *slot = v.clone();
             }
         }
-        if let Some(p) = ix.def.key_of(&row) {
-            return Some((j, p));
+        let Some(p) = ix.def.key_of(&row) else { continue };
+        let pre = p.to_bytes();
+        let prefix_len = pre.len();
+        let lo = Key::B(pre);
+        let hi = lo.prefix_end();
+        let (found, next) = ix.tree.scan_window(&lo, &hi, pages, Global)?;
+        if next.is_some() {
+            continue;
+        }
+        let hits = found.iter().map(|s| s.end.saturating_sub(s.start)).sum::<usize>();
+        if hits <= pages {
+            let path = IndexRange { id: ix.id, lo, hi, prefix_len, found, hits };
+            search.offer(costs.table_lookups(hits), path); // trust-site:planner.access
         }
     }
-    None
+    Ok(search.finish())
 }
 
 /// The range of the index `ix` that holds the keys of rows with the index
@@ -633,45 +670,27 @@ fn check_unique_all(ix: &IndexTree<Backend>, rows: &Arc<Table>, def: &TableDef) 
     }
 }
 
-/// The rows of `t` (table `table`) whose key in its index `j` starts with
-/// `p`, in key order: the range of `p` in the index, then a point lookup
-/// of each row. Records the range and each row's key in `reads`, if given.
-/// The rest of an index key after `p` is the row's key because the
-/// encodings of two different tuples diverge (`lemma_enc_key_order`).
+/// Resolve the winning index range in primary-key order. The suffix
+/// of each index entry is a complete base key (`lemma_enc_key_order`).
 fn index_lookup<A: Allocator>(
     mut reads: Option<&mut Vec<KeyRange>>,
     table: u32,
     t: &Indexed<Backend>,
-    j: usize,
-    p: Key,
-    pages: usize,
+    range: IndexRange,
     alloc: A,
-) -> Result<Option<Vec<LeafSlice, A>>> {
-    let ix = t.indexes().get(j).ok_or_else(|| Error::Corrupt("index out of range".into()))?;
+) -> Result<Vec<LeafSlice, A>> {
+    let IndexRange { id, lo, hi, prefix_len, found, hits } = range;
     let rows = t.rows();
     let words = rows.key_def().is_none_or(|d| d.word());
-    let pre = p.to_bytes();
-    let lo = Key::B(pre.clone());
-    let hi = lo.prefix_end();
-    // A wide secondary match could pin a different base page per hit.
-    // Fall back to the ordered table scan before fetching any base rows.
-    let (found, next) = ix.tree.scan_window(&lo, &hi, pages, Global)?;
-    if next.is_some() {
-        return Ok(None);
-    }
-    let hits = found.iter().map(|s| s.end.saturating_sub(s.start)).sum::<usize>();
-    if hits > pages {
-        return Ok(None);
-    }
     if let Some(r) = reads.as_deref_mut() {
-        note_read(r, ix.id, lo, hi);
+        note_read(r, id, lo, hi);
     }
     let mut out = Vec::new_in(alloc);
     crate::mem::reserve(&mut out, hits)?;
     for s in &found {
         for i in s.start..s.end {
             let ik = s.leaf.key(i).to_bytes();
-            let rest = ik.get(pre.len()..).map(<[u8]>::to_vec).unwrap_or_default();
+            let rest = ik.get(prefix_len..).map(<[u8]>::to_vec).unwrap_or_default();
             let k = if words {
                 let w: [u8; 8] = rest.try_into().map_err(|_| Error::Corrupt("index key of a word table".into()))?;
                 Key::W(u64::from_be_bytes(w))
@@ -688,7 +707,7 @@ fn index_lookup<A: Allocator>(
             out.extend(hit);
         }
     }
-    Ok(Some(out))
+    Ok(out)
 }
 
 /// Sort and coalesce overlapping/adjacent ranges per table.
