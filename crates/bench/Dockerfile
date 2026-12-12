@@ -3,8 +3,8 @@
 # silicon is linux/arm64) and in CI on arm64 runners. Every input that
 # changes a result is pinned: the base image (and its glibc, whose malloc
 # the counts include) by digest; Valgrind and libc6-dev by exact version, so
-# apt cannot upgrade glibc (a version that leaves the archive fails the
-# build instead of changing the counts); the Rust toolchain by
+# apt cannot upgrade glibc. A dated Ubuntu archive keeps those versions
+# available after the live archive rotates them out. Rust is pinned by
 # `rust-toolchain.toml`, whose channel the xtask passes in as TOOLCHAIN and
 # installs here, so a run never downloads a compiler; and the Verus release
 # (with its Z3) by version and checksum. The platform is pinned too, because
@@ -30,7 +30,11 @@ RUN test "$(uname -m)" = aarch64 \
 
 FROM ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 
-RUN apt-get update \
+# Bootstrap HTTPS from the download stage. Keep Ubuntu signature checks.
+COPY --from=verus /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+ARG UBUNTU_SNAPSHOT=20261208T002224Z
+RUN sed -i "s|http://ports.ubuntu.com/ubuntu-ports/|https://snapshot.ubuntu.com/ubuntu/$UBUNTU_SNAPSHOT/|g" /etc/apt/sources.list.d/ubuntu.sources \
+ && apt-get update --error-on=any \
  && apt-get install -y --no-install-recommends \
       valgrind=1:3.22.0-0ubuntu3 libc6-dev=2.39-0ubuntu8.12 gcc ca-certificates curl \
  && rm -rf /var/lib/apt/lists/*
