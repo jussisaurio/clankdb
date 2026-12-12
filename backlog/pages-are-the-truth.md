@@ -1,8 +1,8 @@
 # Pages are the source of truth
 
-SQL scans and checkpoint input now use `Keyed::scan_window`. The eager
-`Storage::scan` still loads an entire range when used directly, including
-when building a secondary index. Inner nodes and extent metadata remain
+SQL scans, secondary index builds and checkpoint input now use
+`Keyed::scan_window`. The eager `Storage::scan` still loads an entire
+range when used directly. Inner nodes and extent metadata remain
 resident. Checkpoint output and recovery materialize full images.
 Once checkpoints write
 pages (`backlog/pages-checkpoint.md`), the pages on disk hold the data,

@@ -229,7 +229,12 @@ impl Engine for Sqlite {
     }
     fn checkpoint(&self) {
         let c = rusqlite::Connection::open(&self.path).expect("open SQLite");
-        c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).expect("SQLite checkpoint");
+        let mode: String = c.query_row("PRAGMA journal_mode", [], |row| row.get(0)).expect("SQLite journal");
+        assert_eq!(mode, "wal");
+        let status: (i64, i64, i64) = c
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .expect("SQLite checkpoint");
+        assert_eq!(status, (0, 0, 0), "SQLite did not truncate its WAL");
     }
     fn reopen(&mut self) {}
 }

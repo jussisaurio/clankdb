@@ -83,8 +83,9 @@ later page fails, earlier callbacks have already run. Use `query` to
 collect results or to run joins, sorting, DISTINCT and aggregation.
 
 The page cache can be smaller than a table. SQL scans load bounded
-windows and aggregation retains group state between windows. Full
-checkpoints, recovery, index construction, large writes and blocking
+windows and aggregation retains group state between windows. Index
+builds sort one window at a time. Full checkpoints, recovery, large
+writes, resident tree metadata and blocking
 operators can still require memory proportional to their inputs.
 [Capabilities](checks/capabilities.txt) tracks these limits separately.
 

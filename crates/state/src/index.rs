@@ -236,7 +236,7 @@ impl<S: Storage> Indexed<S> {
     }
 
     /// This table with the index `id` keyed by `d` added, built from the
-    /// rows (`alloc` holds the scan of the rows).
+    /// rows (`alloc` holds one window of the scan).
     pub fn add_index<A: Allocator>(&self, ctx: &S::Ctx, id: u32, d: KeyDef, alloc: A) -> (r: Result<
         Indexed<S>,
         StorageError,
@@ -559,27 +559,41 @@ fn update_indexes<S: Storage>(old: &Keyed<S>, ixs: &[IndexTree<S>], run: &[KeyOp
     Ok((w, o))
 }
 
-/// The index keyed by `d` of the rows of `base`, built in one pass.
-fn build_index<S: Storage, A: Allocator>(ctx: &S::Ctx, base: &Keyed<S>, d: &KeyDef, alloc: A) -> (r: Result<
-    Keyed<S>,
-    StorageError,
->)
+/// The changes for consecutive windows compose in primary key order,
+/// even when their secondary keys interleave.
+proof fn lemma_index_concat(d: KeyDefV, a: Seq<Entry>, b: Seq<Entry>)
+    ensures ({
+        let e = Map::<Seq<u8>, Seq<Val>>::empty();
+        index_ops(e, d, puts(a + b)) == index_ops(e, d, puts(a)).union_prefer_right(index_ops(e, d, puts(b)))
+    }),
+    decreases b.len(),
+{
+    let e = Map::<Seq<u8>, Seq<Val>>::empty();
+    if b.len() > 0 {
+        lemma_index_concat(d, a, b.drop_last());
+        assert(puts(a + b).drop_last() =~= puts(a + b.drop_last()));
+        assert(puts(b).drop_last() =~= puts(b.drop_last()));
+        assert(puts(a + b).last() == puts(b).last());
+    } else {
+        assert(a + b =~= a);
+    }
+    assert(index_ops(e, d, puts(a + b)) =~= index_ops(e, d, puts(a)).union_prefer_right(index_ops(e, d, puts(b))));
+}
+
+/// Sort only the current window's keys. Release its source leaves before
+/// applying the sorted run to the private index.
+fn window_ops<A: Allocator>(slices: Vec<LeafSlice, A>, d: &KeyDef) -> (r: Result<Vec<KeyOp>, StorageError>)
+    requires
+        forall|k: int| 0 <= k < slices@.len() ==> (#[trigger] slices@[k]).wf(),
     ensures
-        r matches Ok(t) ==> {
-            &&& t.schema() == Seq::<ColType>::empty()
-            &&& t.key_view() is None
-            &&& t.inv()
-            &&& index_holds(t.entries(), base.entries(), d@)
+        r matches Ok(ops) ==> {
+            &&& ops_sorted(ops_view(ops@))
+            &&& ops_fit(ops_view(ops@), Seq::<ColType>::empty())
+            &&& ops_map(ops_view(ops@)) == index_ops(Map::empty(), d@, puts(slices_entries(slices@)))
         },
 {
-    let ghost all = base.entries();
+    let ghost all = slices_entries(slices@);
     let ghost e = Map::<Seq<u8>, Seq<Val>>::empty();
-    proof {
-        base.lemma_wf();
-        lemma_range_everything(all);
-    }
-    let lo = Key::empty();
-    let slices = base.scan(&lo, &None, alloc)?;
     let mut runs = OpRuns::empty();
     let mut i: usize = 0;
     while i < slices.len()
@@ -632,16 +646,66 @@ fn build_index<S: Storage, A: Allocator>(ctx: &S::Ctx, base: &Keyed<S>, d: &KeyD
     }
     assert(slices@.take(slices@.len() as int) =~= slices@);
     let ops = runs.into_ops();
+    proof {
+        lemma_index_ops_empty(e, d@, puts(all));
+        lemma_empty_puts_fit(ops_view(ops@));
+    }
+    Ok(ops)
+}
+
+/// The private tree contains exactly the changes of the consumed prefix.
+#[verifier::opaque]
+spec fn built(d: KeyDefV, rows: Seq<Entry>) -> Map<Seq<u8>, Seq<Val>> {
+    let e = Map::<Seq<u8>, Seq<Val>>::empty();
+    apply_ops_map(e, index_ops(e, d, puts(rows)))
+}
+
+proof fn lemma_built(d: KeyDefV, rows: Seq<Entry>)
+    requires keys_sorted(rows),
+    ensures built(d, rows) == index_map(entries_map(rows), d),
+{
+    reveal(built);
+    lemma_puts(rows);
+    lemma_index_ops(Map::empty(), d, puts(rows));
+    lemma_index_empty(d);
+}
+
+proof fn lemma_extend(d: KeyDefV, a: Seq<Entry>, b: Seq<Entry>)
+    ensures built(d, a + b) == apply_ops_map(built(d, a), index_ops(Map::empty(), d, puts(b))),
+{
+    reveal(built);
+    let e = Map::<Seq<u8>, Seq<Val>>::empty();
+    lemma_index_concat(d, a, b);
+    lemma_apply_ops_map_compose(e, index_ops(e, d, puts(a)), index_ops(e, d, puts(b)));
+}
+
+fn extend_index<S: Storage, A: Allocator>(
+    t: &Keyed<S>, slices: Vec<LeafSlice, A>, d: &KeyDef, Ghost(done): Ghost<Seq<Entry>>,
+) -> (r: Result<Keyed<S>, StorageError>)
+    requires
+        t.inv(),
+        t.schema() == Seq::<ColType>::empty(),
+        t.key_view() is None,
+        entries_map(t.entries()) == built(d@, done),
+        forall|k: int| 0 <= k < slices@.len() ==> (#[trigger] slices@[k]).wf(),
+    ensures
+        r matches Ok(n) ==> {
+            &&& n.inv()
+            &&& n.schema() == Seq::<ColType>::empty()
+            &&& n.key_view() is None
+            &&& entries_map(n.entries()) == built(d@, done + slices_entries(slices@))
+        },
+{
+    let ghost rows = slices_entries(slices@);
+    let ops = window_ops(slices, d)?;
     let ghost iv = ops_view(ops@);
     proof {
-        lemma_puts(all);
-        lemma_index_ops(e, d@, puts(all));
-        lemma_index_empty(d@);
-        lemma_index_ops_empty(e, d@, puts(all));
-        lemma_empty_puts_fit(iv);
+        t.lemma_wf();
+        lemma_apply_ops_map(t.entries(), iv);
+        lemma_extend(d@, done, rows);
+        assert(entries_map(apply_ops(t.entries(), iv)) == built(d@, done + rows));
     }
-    let t = Keyed::<S>::new(ctx, Vec::new(), None)?;
-    let r = match t.apply_checked(ops.as_slice()) {
+    let next = match t.apply_checked(ops.as_slice()) {
         Some(Ok(r)) => r,
         Some(Err(err)) => return Err(err),
         None => {
@@ -649,11 +713,85 @@ fn build_index<S: Storage, A: Allocator>(ctx: &S::Ctx, base: &Keyed<S>, d: &KeyD
             return Err(StorageError::Corrupt);
         },
     };
+    Ok(next)
+}
+
+proof fn lemma_suffix(done: Seq<Entry>, rows: Seq<Entry>, rest: Seq<Entry>)
+    ensures (done + rows) + rest == done + (rows + rest),
+{
+    assert((done + rows) + rest =~= done + (rows + rest));
+}
+
+/// The index keyed by `d` of the rows of `base`, built in one pass.
+fn build_index<S: Storage, A: Allocator>(ctx: &S::Ctx, base: &Keyed<S>, d: &KeyDef, alloc: A) -> (r: Result<
+    Keyed<S>,
+    StorageError,
+>)
+    ensures
+        r matches Ok(t) ==> {
+            &&& t.schema() == Seq::<ColType>::empty()
+            &&& t.key_view() is None
+            &&& t.inv()
+            &&& index_holds(t.entries(), base.entries(), d@)
+        },
+{
+    hide(entries_in_range);
+    hide(slices_entries);
+    let ghost all = base.entries();
     proof {
-        lemma_apply_ops_map(t.entries(), iv);
-        assert(entries_map(Seq::<Entry>::empty()) == e);
+        base.lemma_wf();
+        lemma_range_everything(all);
     }
-    Ok(r)
+    let mut lo = Key::empty();
+    let mut t = Keyed::<S>::new(ctx, Vec::new(), None)?;
+    let ghost mut done = Seq::<Entry>::empty();
+    proof {
+        lemma_built(d@, done);
+        lemma_index_empty(d@);
+    }
+    assert(done + all =~= all);
+    // A generic backend can split even an empty range. Bound the number
+    // of requests independently of the size of the byte key space.
+    let mut left = usize::MAX;
+    loop
+        invariant
+            all == base.entries(),
+            keys_sorted(all),
+            t.inv(),
+            t.schema() == Seq::<ColType>::empty(),
+            t.key_view() is None,
+            done + entries_in_range(all, lo@, None) == all,
+            entries_map(t.entries()) == built(d@, done),
+        decreases left,
+    {
+        if left == 0 {
+            return Err(StorageError::Corrupt);
+        }
+        left -= 1;
+        let (slices, next) = base.scan_window(&lo, &None, 32, &alloc)?;
+        let ghost rows = slices_entries(slices@);
+        t = extend_index(&t, slices, d, Ghost(done))?;
+        let ghost prior = done;
+        proof {
+            done = done + rows;
+        }
+        match next {
+            Some(k) => {
+                proof {
+                    lemma_suffix(prior, rows, entries_in_range(all, k@, None));
+                }
+                assert(done + entries_in_range(all, k@, None) == all);
+                lo = k;
+            },
+            None => {
+                proof {
+                    assert(done == all);
+                    lemma_built(d@, all);
+                }
+                return Ok(t);
+            },
+        }
+    }
 }
 
 } // verus!

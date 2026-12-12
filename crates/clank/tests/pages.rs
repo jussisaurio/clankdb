@@ -19,6 +19,8 @@ const FLIP: u8 = 1;
 /// Read another page of the same length instead of the one asked for:
 /// bytes that decode as a leaf of the same table.
 const MISDIRECT: u8 = 2;
+/// Start corrupting reads once the first private index pages spill.
+const FLIP_AFTER_WRITE: u8 = 3;
 
 /// How the page file lies, and what it saw.
 #[derive(Default)]
@@ -110,7 +112,9 @@ impl VFile for LyingFile {
     }
     fn write_at(&self, off: u64, data: &[u8]) -> io::Result<()> {
         self.lies.writes.lock().unwrap().insert(off, data.len());
-        self.inner.write_at(off, data)
+        self.inner.write_at(off, data)?;
+        let _ = self.lies.mode.compare_exchange(FLIP_AFTER_WRITE, FLIP, Ordering::SeqCst, Ordering::SeqCst);
+        Ok(())
     }
     fn sync(&self) -> io::Result<()> {
         self.inner.sync()
@@ -201,4 +205,26 @@ fn limit_stops_page_reads_and_group_state_crosses_windows() {
     assert_eq!(rows, vec![vec![Value::Int(7000)], vec![8000.into()], vec![9000.into()]]);
     let rows = c.query("SELECT a, count(*) FROM t GROUP BY a ORDER BY a", &[]).unwrap().rows;
     assert_eq!(rows, (0..1000i64).map(|i| vec![i.into(), Value::Int(20)]).collect::<Vec<_>>());
+}
+
+#[test]
+fn failed_later_index_window_is_never_published() {
+    let lies = Arc::new(Lies::default());
+    let (db, sum) = setup(&lies);
+    let mut c = db.connect();
+    let create = "CREATE INDEX by_a ON t(a, id)";
+    // With one frame and a clean source, only a new index can write.
+    // The full-table builder would finish reading before its first write.
+    lies.reads.store(0, Ordering::SeqCst);
+    lies.mode.store(FLIP_AFTER_WRITE, Ordering::SeqCst);
+    assert_corrupt(c.execute(create));
+    assert_eq!(lies.mode.swap(HONEST, Ordering::SeqCst), FLIP);
+    assert!(lies.reads.load(Ordering::SeqCst) > 1);
+    assert_eq!(total(&db).unwrap(), sum);
+    c.execute(create).unwrap();
+    // Secondary order interleaves rows from opposite ends of the table.
+    for i in [0i64, 1, 16_383, 16_384, 19_999] {
+        let r = c.query("SELECT id FROM t WHERE a = ? AND id = ?", &[(i * 7 % 1000).into(), i.into()]).unwrap();
+        assert_eq!(r.rows, vec![vec![Value::Int(i)]]);
+    }
 }

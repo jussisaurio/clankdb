@@ -256,17 +256,28 @@ fn micro(a: &Args, kind: Kind, vals: &mut Vals, checks: &mut Checks) {
         checks.insert(format!("micro {name}"), sorted(rows));
         vals.insert(name, best_ms(c.as_mut(), sql, 5));
     }
+    // Give each engine the same log suffix. A timed commit loop would
+    // give faster writers more work at reopen. Include the last connection
+    // closing (SQLite can checkpoint there) and keep the new one alive.
+    let key = [clank::Value::Int(a.rows / 2)];
+    c.exec(w::T_UPDATE, &key).expect("commit before reopen");
+    let expected = c.rows(w::T_LOOKUP, &key).expect("read before reopen");
+    assert_eq!(expected.len(), 1);
+    let (s, (mut c, recovered)) = timed(|| {
+        drop(c);
+        e.reopen();
+        let mut next = e.connect();
+        let row = next.rows(w::T_LOOKUP, &key).expect("read after reopen");
+        (next, row)
+    });
+    vals.insert("reopen", s * 1e3);
+    assert_eq!(recovered, expected, "reopen lost a committed update");
+    checks.insert("micro reopen".into(), recovered);
     let (s, n) = timed(|| w::t_commits(c.as_mut(), a.rows, ALL, 76, until(a)));
     vals.insert("commit", n as f64 / s);
     let (s, n) = w::par(e.as_ref(), a.threads, a.seconds, |t, c, u| w::t_commits(c, a.rows, ALL, 77 + t as u64, u));
     vals.insert("commit_par", n as f64 / s);
     drop(c);
-    let (s, ()) = timed(|| {
-        e.reopen();
-        let mut c = e.connect();
-        assert_eq!(c.scan(w::T_LOOKUP, &[clank::Value::Int(a.rows / 2)]).expect("lookup"), 1);
-    });
-    vals.insert("reopen", s * 1e3);
     drop(e);
     let _ = std::fs::remove_dir_all(&dir);
 }
