@@ -178,11 +178,59 @@ impl ReplayState {
         let before = std::mem::replace(&mut self.tables, clank_state::ReplayTables::empty());
         let (tables, parts) = before.replay(&self.pages, ops, Global).map_err(replay_error)?;
         self.tables = tables;
-        catalog_parts(&mut self.catalog, &parts)
+        // Observe definitions at the position of each write. Later DDL
+        // in this same batch can remove or replace the table.
+        for part in parts {
+            match part {
+                RecordPart::Op(LogOp::CreateTable(def)) => {
+                    Arc::make_mut(&mut self.catalog).create(def).map_err(|e| Error::Corrupt(e.to_string()))?;
+                },
+                RecordPart::Op(op @ LogOp::DropTable { .. }) => catalog_op(&mut self.catalog, &op)?,
+                RecordPart::Op(_) => return Err(Error::Corrupt("ungrouped write in replay".into())),
+                RecordPart::Writes { table, ops } => {
+                    let def =
+                        self.catalog.get(table).ok_or_else(|| Error::Corrupt(format!("missing table {table}")))?;
+                    if def.cols.iter().any(|c| c.not_null) {
+                        let valid = clank_state::constraints::writes_present(def, &ops); // trust-site:recovery.required
+                        if !valid {
+                            return Err(Error::Corrupt(format!("NULL in required column of table {table}")));
+                        }
+                    }
+                },
+            }
+        }
+        Ok(())
     }
 
     pub fn finish(self) -> Result<DbState> {
         let tables = self.tables.finish(&self.pages, Global)?;
+        // The WAL can temporarily contain equal secondary keys during
+        // a legal swap. Only check uniqueness on the final ordered tree.
+        let mut remaining = self.catalog.indexes().filter(|d| d.unique).count();
+        if remaining != 0 {
+            for table in self.catalog.tables() {
+                let t =
+                    tables.indexed(table.id).ok_or_else(|| Error::Corrupt(format!("missing table {}", table.id)))?;
+                for ix in t.indexes() {
+                    let def = self
+                        .catalog
+                        .index(ix.id)
+                        .filter(|d| d.on == table.id)
+                        .ok_or_else(|| Error::Corrupt(format!("missing definition for index {}", ix.id)))?;
+                    if def.unique {
+                        let unique = ix.unique(Global)?; // trust-site:recovery.unique
+                        if !unique {
+                            return Err(Error::Corrupt(format!("duplicate key in unique index {}", def.id)));
+                        }
+                        remaining =
+                            remaining.checked_sub(1).ok_or_else(|| Error::Corrupt("extra unique index".into()))?;
+                    }
+                }
+            }
+            if remaining != 0 {
+                return Err(Error::Corrupt("missing unique index".into()));
+            }
+        }
         Ok(DbState { epoch: 0, tables, catalog: self.catalog, pages: self.pages, scan_policy: None })
     }
 }

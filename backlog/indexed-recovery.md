@@ -1,7 +1,11 @@
 # Avoid rebuilding secondary trees at open
 
 The production checkpoint stores definitions and base rows. Open rebuilds
-each index. The former single-tree builder could rewrite most of the
+each surviving index once after replaying the complete log suffix.
+Building at the end avoids rewriting scattered secondary pages for
+every 64 KiB decoder batch. The indexed WAL cases in `reopen_heap`
+guard live heap and page traffic for fixed data sizes. Each UNIQUE
+index also requires a final ordered check. The former single-tree builder could rewrite most of the
 destination per batch on scattered input. The builder now stacks private
 trees and merges in key order. All runs use the configured page store.
 Routing data for every live tree remains resident, and a merge can hold

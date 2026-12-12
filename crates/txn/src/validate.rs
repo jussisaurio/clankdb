@@ -6,6 +6,38 @@ verus! {
 
 broadcast use group_bytes_lt;
 
+/// Join overlapping or adjacent ranges without allocating. The caller
+/// discards `next` only on success. Its upper bound may have moved into
+/// `prev`. On failure both ranges are unchanged, even out of order.
+#[inline]
+pub fn try_extend_range(prev: &mut KeyRange, next: &mut KeyRange) -> (merged: bool)
+    ensures
+        merged == (old(prev)@.table == old(next)@.table
+            && !bytes_lt(old(next)@.lo, old(prev)@.lo)
+            && match old(prev)@.hi { Some(h) => !bytes_lt(h, old(next)@.lo), None => true }),
+        !merged ==> *final(prev) == *old(prev) && *final(next) == *old(next),
+        merged ==> final(prev)@.lo == old(prev)@.lo && final(prev)@.table == old(prev)@.table,
+        merged ==> forall|k: GKeyV| #[trigger] range_contains(final(prev)@, k)
+            == (range_contains(old(prev)@, k) || range_contains(old(next)@, k)),
+{
+    if prev.table != next.table || key_less(&next.lo, &prev.lo) {
+        return false;
+    }
+    if let Some(hi) = &prev.hi {
+        if key_less(hi, &next.lo) {
+            return false;
+        }
+        let extend = match &next.hi {
+            Some(end) => key_less(hi, end),
+            None => true,
+        };
+        if extend {
+            core::mem::swap(&mut prev.hi, &mut next.hi);
+        }
+    }
+    true
+}
+
 /// What a transaction submits for commit: the epoch its snapshot reflects,
 /// the key ranges it read, and the keys it writes (strictly sorted).
 pub struct CommitRequest {
@@ -1334,6 +1366,34 @@ mod tests {
         let a = vec![k(1, 1), k(1, 3), k(2, 0)];
         let b = vec![k(1, 2), k(1, 3), k(3, 0)];
         assert_eq!(merge_union(a, b), vec![k(1, 1), k(1, 2), k(1, 3), k(2, 0), k(3, 0)]);
+    }
+
+    #[test]
+    fn read_union_preserves_mixed_key_coverage() {
+        let keys = [Key::empty(), Key::B(vec![0]), Key::W(0), Key::B(vec![0; 8]), Key::B(vec![0; 9]), Key::W(1)];
+        let mut ranges = Vec::new();
+        for lo in &keys {
+            for hi in keys.iter().map(|k| Some(k.clone_key())).chain([None]) {
+                ranges.push(KeyRange { table: 1, lo: lo.clone_key(), hi });
+            }
+        }
+        ranges.push(KeyRange { table: 2, lo: Key::W(0), hi: None });
+        for a in &ranges {
+            for b in &ranges {
+                let (mut prev, mut next) = (a.clone(), b.clone());
+                let ok = try_extend_range(&mut prev, &mut next);
+                let touch = a.hi.as_ref().is_none_or(|hi| hi.to_bytes() >= b.lo.to_bytes());
+                assert_eq!(ok, a.table == b.table && a.lo.to_bytes() <= b.lo.to_bytes() && touch);
+                if ok {
+                    for key in &keys {
+                        let same = |r: &KeyRange| range_contains_exec(r, &GKey { table: 1, key: key.clone_key() });
+                        assert_eq!(same(&prev), same(a) || same(b));
+                    }
+                } else {
+                    assert_eq!((&prev, &next), (a, b));
+                }
+            }
+        }
     }
 
     #[test]

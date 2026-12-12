@@ -898,3 +898,252 @@ fn final_index_io_failure_precedes_new_log_and_is_retryable() {
     }
     check_final_indexes(&fs, epoch);
 }
+
+/// Replace one row of a genuine durable log or checkpoint, preserving
+/// primary keys, record counts, epochs, sync marks and file length.
+fn malformed_constraint(checkpoint: bool, duplicate: bool) -> (SimVfs, String) {
+    use clank_wal::{encode_record, frame_record_checked, recover, LogOp};
+    let fs = SimVfs::new();
+    let db = open(&fs).unwrap();
+    let mut c = db.connect();
+    c.execute(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b TEXT NOT NULL);
+               CREATE UNIQUE INDEX ix ON t(a);
+               INSERT INTO t VALUES (1,7,'x'),(2,8,'y'),(3,NULL,'a'),(4,NULL,'b')",
+    )
+    .unwrap();
+    assert!(matches!(c.execute("UPDATE t SET a=7 WHERE id=2"), Err(Error::Constraint(_))));
+    assert!(matches!(c.execute("UPDATE t SET b=NULL WHERE id=2"), Err(Error::Constraint(_))));
+    let (generation, name) = if checkpoint {
+        db.checkpoint().unwrap();
+        let id = pick(&read(&fs, MANIFEST)).unwrap().ckpt_id;
+        (id, ckpt_name(id))
+    } else {
+        (1, log_name(1))
+    };
+    drop(c);
+    drop(db);
+    let bytes = read(&fs, &name);
+    let (mut records, blocks) = recover(generation, &bytes);
+    assert_eq!(blocks as usize * BLOCK, bytes.len());
+    let mut image = Vec::new();
+    let mut altered = 0;
+    for rec in &mut records {
+        for op in &mut rec.ops {
+            if let LogOp::Put { row, .. } = op {
+                if row[0] == Value::Int(2) {
+                    if duplicate {
+                        row[1] = Value::Int(7);
+                    } else {
+                        row[2] = Value::Null;
+                    }
+                    altered += 1;
+                }
+            }
+        }
+        let mut payload = Vec::new();
+        encode_record(rec, &mut payload);
+        let at = image.len();
+        let mark = u64::from_le_bytes(bytes[at + 28..at + 36].try_into().unwrap());
+        frame_record_checked(generation, (at / BLOCK) as u64, mark, &payload, &mut image).unwrap();
+    }
+    assert_eq!(altered, 1);
+    assert_eq!(image.len(), bytes.len());
+    assert_eq!(recover(generation, &image).1, blocks);
+    write(&fs, &name, &image);
+    (fs, name)
+}
+
+#[test]
+fn recovery_checks_not_null_and_unique_before_publication() {
+    for ckpt in [false, true] {
+        for dup in [false, true] {
+            let (fs, name) = malformed_constraint(ckpt, dup);
+            let durable = read(&fs, &name);
+            let prior = logs(&fs);
+            let manifest = read(&fs, MANIFEST);
+            let want = if dup { "duplicate key in unique index" } else { "NULL in required column" };
+            for _ in 0..2 {
+                assert!(matches!(open(&fs), Err(Error::Corrupt(m)) if m.contains(want)));
+                assert_eq!(logs(&fs), prior);
+                assert_eq!(read(&fs, &name), durable);
+                assert_eq!(read(&fs, MANIFEST), manifest);
+            }
+        }
+    }
+}
+
+#[test]
+fn replay_allows_key_swaps_and_repeated_nulls() {
+    let fs = SimVfs::new();
+    let db = open(&fs).unwrap();
+    let mut c = db.connect();
+    c.execute(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b TEXT NOT NULL);
+               CREATE UNIQUE INDEX ix ON t(a,b);
+               INSERT INTO t VALUES (1,7,'x'),(2,8,'x'),(3,NULL,'x'),(4,NULL,'x')",
+    )
+    .unwrap();
+    db.checkpoint().unwrap();
+    c.execute("UPDATE t SET a=15-a WHERE id<=2").unwrap();
+    drop(c);
+    drop(db);
+    for _ in 0..2 {
+        let db = open(&fs).unwrap();
+        let mut c = db.connect();
+        assert_eq!(
+            c.query("SELECT a FROM t ORDER BY id", &[]).unwrap().rows,
+            vec![vec![Value::Int(8)], vec![Value::Int(7)], vec![Value::Null], vec![Value::Null]]
+        );
+        assert!(matches!(c.execute("UPDATE t SET a=7 WHERE id=1"), Err(Error::Constraint(_))));
+        db.checkpoint().unwrap();
+    }
+}
+
+/// Start with genuine DDL and append one canonical, checksummed epoch.
+/// Bypass SQL so malformed writes actually reach recovery.
+fn constraint_epoch(rows: impl Iterator<Item = (i64, Value)>) -> (SimVfs, u32, u64, Vec<u8>) {
+    use clank_wal::{encode_record, recover, EpochRecord, Key, LogOp};
+
+    let fs = SimVfs::new();
+    let db = open(&fs).unwrap();
+    db.connect()
+        .execute(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b TEXT NOT NULL);
+         CREATE UNIQUE INDEX ix ON t(a)",
+        )
+        .unwrap();
+    let base = db.epoch();
+    drop(db);
+    let mut image = read(&fs, &log_name(1));
+    let (ddl, blocks) = recover(1, &image);
+    assert_eq!(blocks as usize * BLOCK, image.len());
+    let table = ddl
+        .iter()
+        .flat_map(|r| &r.ops)
+        .find_map(|op| match op {
+            LogOp::CreateTable(def) if def.on == 0 => {
+                assert!(def.cols[2].not_null);
+                Some(def.id)
+            },
+            _ => None,
+        })
+        .unwrap();
+    assert!(ddl.iter().flat_map(|r| &r.ops).any(|op| matches!(op, LogOp::CreateTable(d) if d.on == table && d.unique)));
+    let ops = rows
+        .enumerate()
+        .map(|(i, (a, b))| LogOp::Put {
+            table,
+            key: Key::int(i as i64),
+            row: vec![Value::Int(i as i64), Value::Int(a), b],
+        })
+        .collect();
+    let mut payload = vec![];
+    encode_record(&EpochRecord { epoch: base + 1, ops }, &mut payload);
+    append_frame(&mut image, &payload);
+    assert_eq!(recover(1, &image).1 as usize * BLOCK, image.len());
+    (fs, table, base, image)
+}
+
+#[test]
+fn recovery_checks_unique_across_adjacent_index_leaves() {
+    use clank::pages::PageCache;
+    use clank_spec::{index_key_of, Key};
+    use clank_store::{LEAF_MAX, LEAF_TARGET};
+
+    let cut = LEAF_TARGET as i64;
+    let (fs, table, _, image) =
+        constraint_epoch((0..=LEAF_MAX as i64).map(|i| (if i == cut { i - 1 } else { i }, Value::from("x"))));
+    // Check the physical fixture using the same index builder as recovery.
+    // The only repeated value must straddle the two one-page scan windows.
+    let scratch: Arc<dyn Vfs> = Arc::new(SimVfs::new());
+    let pages = Arc::new(PageCache::open(&scratch, 0, false).unwrap());
+    let budget = clank::mem::Budget::new(usize::MAX, None);
+    let mut build = clank_state::ReplayTables::<clank::state::Backend>::empty();
+    for record in clank_wal::recover(1, &image).0 {
+        build = build.replay(&pages, record.ops, budget.alloc()).unwrap().0;
+    }
+    let tables = build.finish(&pages, budget.alloc()).unwrap();
+    let ix = &tables.indexed(table).unwrap().indexes()[0];
+    let leaves = ix.tree.scan(&Key::empty(), &None, budget.alloc()).unwrap();
+    assert_eq!(leaves.len(), 2);
+    let expected =
+        |id| index_key_of(&ix.def, &Key::int(id), &[Value::Int(id), Value::Int(cut - 1), Value::from("x")]).unwrap();
+    assert_eq!(leaves[0].leaf.key(leaves[0].end - 1), expected(cut - 1));
+    assert_eq!(leaves[1].leaf.key(leaves[1].start), expected(cut));
+
+    write(&fs, &log_name(1), &image);
+    let result = Database::open_with(Arc::new(fs.clone()), Options { pool_pages: 0, ..Options::default() });
+    assert!(matches!(result, Err(Error::Corrupt(m)) if m.contains("duplicate key in unique index")));
+    assert_eq!(logs(&fs), [log_name(1)]);
+    assert_eq!(read(&fs, &log_name(1)), image);
+}
+
+#[test]
+fn recovery_checks_uniqueness_after_wal_repairs_a_checkpoint() {
+    use clank_wal::{encode_record, frame_record_checked, recover, EpochRecord, LogOp};
+
+    let (fs, name) = malformed_constraint(true, true);
+    let sb = pick(&read(&fs, MANIFEST)).unwrap();
+    let (records, blocks) = recover(sb.ckpt_id, &read(&fs, &name));
+    assert_eq!(blocks, sb.ckpt_blocks);
+    let mut dup: Vec<_> = records
+        .into_iter()
+        .flat_map(|r| r.ops)
+        .filter(|op| matches!(op, LogOp::Put {row, ..} if row[1] == Value::Int(7)))
+        .collect();
+    assert_eq!(dup.len(), 2);
+    let mut repair = dup.pop().unwrap();
+    if let LogOp::Put { row, .. } = &mut repair {
+        assert_eq!(row[0], Value::Int(2));
+        row[1] = Value::Int(8);
+    }
+    let log = log_name(sb.log_gen);
+    assert!(read(&fs, &log).is_empty());
+    let mut payload = vec![];
+    encode_record(&EpochRecord { epoch: sb.ckpt_epoch + 1, ops: vec![repair] }, &mut payload);
+    let mut image = vec![];
+    frame_record_checked(sb.log_gen, 0, 0, &payload, &mut image).unwrap();
+    write(&fs, &log, &image);
+
+    let db = open(&fs).unwrap();
+    assert_eq!(db.epoch(), sb.ckpt_epoch + 1);
+    let mut c = db.connect();
+    assert_eq!(
+        c.query("SELECT id,a FROM t WHERE a IS NOT NULL ORDER BY id", &[]).unwrap().rows,
+        vec![vec![Value::Int(1), Value::Int(7)], vec![Value::Int(2), Value::Int(8)]]
+    );
+    assert!(matches!(c.execute("UPDATE t SET a=7 WHERE id=2"), Err(Error::Constraint(_))));
+}
+
+#[test]
+fn recovery_discards_provisional_not_null_error_on_incomplete_group() {
+    use clank_durable::log_stream::{LogEvent, LogStream};
+    use clank_wal::LogOp;
+
+    let (fs, _, base, image) =
+        constraint_epoch((0..40).map(|i| (i, if i == 0 { Value::Null } else { Value::Text(vec![42; BLOCK]) })));
+    let torn = &image[..image.len() - BLOCK];
+    assert!(torn.len() > read(&fs, &log_name(1)).len() + (64 << 10));
+    let mut stream = LogStream::new(1, 0);
+    let mut staged = false;
+    for block in torn.as_chunks::<BLOCK>().0 {
+        let (next, event) = stream.feed(block).unwrap();
+        if let LogEvent::Stage(ops) = event {
+            staged |= ops.iter().any(|op| matches!(op, LogOp::Put {row, ..} if row[2] == Value::Null));
+        }
+        stream = next;
+    }
+    assert!(staged, "required-column error must occur before LAST");
+    assert_eq!(stream.finish(&[]).ok().unwrap().1, base);
+    write(&fs, &log_name(1), &image);
+    assert!(matches!(open(&fs), Err(Error::Corrupt(m)) if m.contains("NULL in required column")));
+    assert_eq!(logs(&fs), [log_name(1)]);
+    write(&fs, &log_name(1), torn);
+    let db = open(&fs).unwrap();
+    assert_eq!(db.epoch(), base);
+    assert!(keys(&db).is_empty());
+    db.connect().execute("INSERT INTO t VALUES (0,0,'ok')").unwrap();
+    drop(db);
+    assert_eq!(keys(&open(&fs).unwrap()), [0]);
+}

@@ -10,6 +10,11 @@ fn shared_sums_match_independent_folds() {
     let mut c = db.connect();
     c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, x INTEGER, y TEXT)").unwrap();
     let queries = [
+        "sum(x)",
+        "sum(x + ?)",
+        "sum(? + x)",
+        "sum(DISTINCT x)",
+        "sum(y)",
         "sum(x), sum(x + 1), sum(9 + x)",
         "sum(x + ?), sum(x + ?), sum(x)",
         "sum(x + 1), sum(2 + x), sum(3 + x)",
@@ -48,6 +53,12 @@ fn shared_sums_match_independent_folds() {
                 c.query(sql, &[0.into(), 19999.into()]).unwrap().rows,
                 vec![vec![Value::Int(total), Value::Int(total + 19999)]]
             );
+            let single = "SELECT sum(x) FROM t WHERE id BETWEEN ? AND ?";
+            let slow = format!("{single} AND (x IS NULL OR x IS NOT NULL)");
+            for (lo, hi) in [(-1, 20000), (0, 0), (0, 19999), (19999, 20001), (33, 132), (123, 122)] {
+                let args = [Value::Int(lo), Value::Int(hi)];
+                assert_eq!(c.query(single, &args), c.query(&slow, &args), "{lo}..={hi}");
+            }
             for (lo, hi) in [(-1, 19999), (0, 20000)] {
                 assert_eq!(c.query(sql, &[lo.into(), hi.into()]), Err(Error::Eval(EvalError::Overflow)));
             }
@@ -56,7 +67,7 @@ fn shared_sums_match_independent_folds() {
             let sql = format!("SELECT {cols} FROM t");
             let slow = format!("{sql} WHERE x IS NULL OR x IS NOT NULL");
             for offsets in [[1_i64, -1], [i64::MAX, i64::MIN], [0, 42]] {
-                let args: Vec<Value> = if cols.contains('?') { offsets.map(Value::Int).to_vec() } else { vec![] };
+                let args: Vec<Value> = offsets.map(Value::Int)[..cols.matches('?').count()].to_vec();
                 let got = c.query(&sql, &args);
                 let want = c.query(&slow, &args);
                 assert!(matches!(want, Ok(_) | Err(Error::Eval(_))), "{want:?}");

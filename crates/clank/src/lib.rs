@@ -417,7 +417,7 @@ impl Session {
                         return Err(Error::Txn("cannot start a transaction within a transaction".into()));
                     }
                     self.inner.pipe.check()?;
-                    self.txn = Some(Txn::begin(self.snapshot(), self.inner.mem.as_ref(), self.inner.opts.memory));
+                    self.txn = Some(Txn::begin_sql(self.snapshot(), self.inner.mem.as_ref(), self.inner.opts.memory));
                     Ok(Output::Ok)
                 },
                 sql::Control::Commit => {

@@ -774,7 +774,7 @@ impl Leaf {
                 out@ == head + bcat(cv.take(i as int), col_enc()),
             decreases self.cols@.len() - i,
         {
-            push_col(out, &self.cols[i]);
+            push_col(out, self.cols.at(i));
             proof {
                 lemma_bcat_snoc(cv, col_enc(), i as int);
                 assert(cv[i as int] == colv(self.cols@[i as int]));
@@ -2009,7 +2009,7 @@ impl Leaf {
                 Err(StorageError::Corrupt)
             },
             Some((keys, cols)) => {
-                let l = Leaf { keys, cols };
+                let l = Leaf { keys, cols: LeafColumns::Fresh(cols) };
                 proof {
                     assert forall|x: Leaf| x.inv() && #[trigger] x.bytes() == b@ implies l.entries()
                         == x.entries() && l.schema() == x.schema() by {
@@ -2069,6 +2069,23 @@ mod tests {
             .collect();
         let rows: Vec<Vec<Value>> = (0..n).map(|i| vec![Value::Int(i as i64)]).collect();
         Leaf::from_rows(&schema, &keys, &rows)
+    }
+
+    #[test]
+    fn immutable_columns_preserve_page_encoding_and_values() {
+        for original in [sample(0), sample(1), sample(512), byte_sample(30, None)] {
+            let mut encoded = Vec::new();
+            original.encode(&mut encoded);
+            let fresh = Leaf::decode(&encoded).unwrap();
+            let LeafColumns::Fresh(cols) = original.cols else { panic!("expected contiguous columns") };
+            let shared =
+                Leaf { keys: original.keys, cols: LeafColumns::Shared(cols.into_iter().map(Arc::new).collect()) };
+            let mut from_shared = Vec::new();
+            shared.encode(&mut from_shared);
+            assert_eq!(encoded, from_shared);
+            same(&fresh, &shared);
+            same(&shared, &Leaf::decode(&from_shared).unwrap());
+        }
     }
 
     #[test]

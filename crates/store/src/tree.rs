@@ -1125,11 +1125,14 @@ fn flush<'a, R, P: Pages<Page = R>>(
     out: &mut Vec<Node<R>>,
     sch: &[ColType],
     cur: &Vec<Piece<'a>>,
+    source: Option<&Leaf>,
     Ghost(rest): Ghost<Seq<Entry>>,
 ) -> (r: Result<(), StorageError>)
     requires
         kids_ok(old(out)@, sch@, 0),
         forall|t: int| 0 <= t < cur@.len() ==> piece_ok(#[trigger] cur@[t], sch@),
+        source matches Some(old) ==> old.schema() == sch@,
+        forall|t: int| 0 <= t < cur@.len() ==> piece_from(#[trigger] cur@[t], source),
         plan_ents(cur@).len() > 0,
         keys_sorted(nodes_cat(old(out)@) + plan_ents(cur@) + rest),
     ensures
@@ -1143,7 +1146,11 @@ fn flush<'a, R, P: Pages<Page = R>>(
         lemma_sorted_add_rev(dd, cc);
         lemma_plan_fit(cur@, sch@);
     }
-    let leaf = Leaf::from_pieces(sch, cur.as_slice());
+    let leaf = if source.is_some() {
+        Leaf::from_source(sch, cur.as_slice(), source)
+    } else {
+        Leaf::from_pieces(sch, cur.as_slice())
+    };
     let n = leaf.len();
     let bytes = leaf.payload(0, n);
     if bytes > LEAF_PAYLOAD && n > 1 && !contains_giant(&leaf) {
@@ -1155,12 +1162,14 @@ fn flush<'a, R, P: Pages<Page = R>>(
 
 /// Cut a plan into non-empty leaves of at most `LEAF_MAX` rows (about
 /// `LEAF_TARGET` rows each when the plan is larger than `LEAF_MAX`).
-fn build_leaves<'a, R, P: Pages<Page = R>>(pages: &P, sch: &[ColType], ps: &[Piece<'a>]) -> (r: Result<
+fn build_leaves<'a, R, P: Pages<Page = R>>(pages: &P, sch: &[ColType], ps: &[Piece<'a>], source: Option<&Leaf>) -> (r: Result<
     Vec<Node<R>>,
     StorageError,
 >)
     requires
         forall|i: int| 0 <= i < ps@.len() ==> piece_ok(#[trigger] ps@[i], sch@),
+        source matches Some(old) ==> old.schema() == sch@,
+        forall|i: int| 0 <= i < ps@.len() ==> piece_from(#[trigger] ps@[i], source),
         keys_sorted(plan_ents(ps@)),
     ensures
         r matches Ok(r) ==> kids_ok(r@, sch@, 0),
@@ -1208,6 +1217,9 @@ fn build_leaves<'a, R, P: Pages<Page = R>>(pages: &P, sch: &[ColType], ps: &[Pie
             np == ps@.len(),
             i <= np,
             forall|t: int| 0 <= t < ps@.len() ==> piece_ok(#[trigger] ps@[t], sch@),
+            source matches Some(old) ==> old.schema() == sch@,
+            forall|t: int| 0 <= t < ps@.len() ==> piece_from(#[trigger] ps@[t], source),
+            forall|t: int| 0 <= t < cur@.len() ==> piece_from(#[trigger] cur@[t], source),
             keys_sorted(pe),
             pe == plan_ents(ps@),
             1 <= target <= LEAF_MAX,
@@ -1290,7 +1302,7 @@ fn build_leaves<'a, R, P: Pages<Page = R>>(pages: &P, sch: &[ColType], ps: &[Pie
             },
         }
         if cur_n == target {
-            match flush(pages, &mut out, sch, &cur, Ghost(rest)) {
+            match flush(pages, &mut out, sch, &cur, source, Ghost(rest)) {
                 Ok(()) => {},
                 Err(e) => return Err(e),
             }
@@ -1305,7 +1317,7 @@ fn build_leaves<'a, R, P: Pages<Page = R>>(pages: &P, sch: &[ColType], ps: &[Pie
         }
     }
     if cur_n > 0 {
-        match flush(pages, &mut out, sch, &cur, Ghost(rest)) {
+        match flush(pages, &mut out, sch, &cur, source, Ghost(rest)) {
             Ok(()) => {},
             Err(e) => return Err(e),
         }
@@ -1325,6 +1337,7 @@ fn merge_plan<'a>(l: &'a Leaf, ops: &'a [KeyOp], a: usize, b: usize) -> (ps: Vec
         ops_fit(ops_view(ops@), l.schema()),
     ensures
         forall|i: int| 0 <= i < ps@.len() ==> piece_ok(#[trigger] ps@[i], l.schema()),
+        forall|i: int| 0 <= i < ps@.len() ==> piece_from(#[trigger] ps@[i], Some(l)),
         plan_ents(ps@) == apply_ops(l.entries(), ops_view(ops@).subrange(a as int, b as int)),
 {
     let ghost le = l.entries();
@@ -1364,6 +1377,7 @@ fn merge_plan<'a>(l: &'a Leaf, ops: &'a [KeyOp], a: usize, b: usize) -> (ps: Vec
             le == l.entries(),
             total == apply_ops(le, o.subrange(a as int, b as int)),
             forall|t: int| 0 <= t < ps@.len() ==> piece_ok(#[trigger] ps@[t], l.schema()),
+            forall|t: int| 0 <= t < ps@.len() ==> piece_from(#[trigger] ps@[t], Some(l)),
             plan_ents(ps@) + apply_ops(le.subrange(i as int, n as int), o.subrange(j as int, b as int))
                 == total,
         decreases b - j,
@@ -1696,7 +1710,7 @@ fn combine<R, P: Pages<Page = R>>(
                     assert(lq.entries().subrange(0, lq.entries().len() as int) =~= eq);
                     assert(plan_ents(ps@) =~= ep + eq);
                 }
-                let r = build_leaves(pages, sch, ps.as_slice())?;
+                let r = build_leaves(pages, sch, ps.as_slice(), None)?;
                 proof {
                     lemma_kids(r@, sch@, h);
                 }
@@ -2091,7 +2105,7 @@ fn apply_node<R, P: Pages<Page = R>>(
                     lemma_apply_sorted(none, batch);
                 }
                 let ps = merge_plan(&empty, ops, a, b);
-                let mut extra = build_leaves(pages, sch, ps.as_slice())?;
+                let mut extra = build_leaves(pages, sch, ps.as_slice(), None)?;
                 let mut out = Vec::new();
                 out.push(Node::Leaf(lr.share()));
                 proof {
@@ -2129,7 +2143,7 @@ fn apply_node<R, P: Pages<Page = R>>(
                 l.lemma_wf();
                 lemma_apply_sorted(l.entries(), o.subrange(a as int, b as int));
             }
-            build_leaves(pages, sch, ps.as_slice())
+            build_leaves(pages, sch, ps.as_slice(), Some(&*l))
         },
         Node::Inner(x) => {
             proof {
@@ -2625,7 +2639,7 @@ impl<P: Pages> Storage for Tree<P> {
                 proof {
                     lemma_apply_sorted(Seq::<Entry>::empty(), o);
                 }
-                let lv = build_leaves(&*self.pages, sch, ps.as_slice())?;
+                let lv = build_leaves(&*self.pages, sch, ps.as_slice(), None)?;
                 Ok(make_root(self.schema.clone(), self.pages.clone(), lv, Ghost(0)))
             },
             Some(n) => {
@@ -3158,6 +3172,121 @@ mod tests {
                     assert!(size <= LEAF_PAYLOAD || leaf.len() == 1, "{size} bytes, {} rows", leaf.len());
                 }
                 assert!(rows.next().is_none());
+            }
+        }
+    }
+
+    /// Compare the actual page boundaries against the same ranges of
+    /// the independent row model. A replacement must have exactly the
+    /// bytes of a fresh page, including null masks and text offsets.
+    fn check_replacement(tree: &MemTree, model: &Model, key: &impl Fn(i64) -> Key) {
+        let mut expected = model.iter();
+        for slice in scan_all(tree) {
+            let leaf = &slice.leaf;
+            assert_eq!((slice.start, slice.end), (0, leaf.len()));
+            let mut keys = Vec::new();
+            let mut rows = Vec::new();
+            for i in 0..leaf.len() {
+                let (&k, row) = expected.next().unwrap();
+                keys.push(key(k));
+                rows.push(row.clone());
+                assert_eq!(leaf.key(i), keys[i]);
+                assert_eq!(&leaf.row(i).unwrap(), row, "key {k}, slot {i}");
+            }
+            let fresh = Leaf::from_rows(tree.schema_exec(), &keys, &rows);
+            let mut want = Vec::new();
+            let mut got = Vec::new();
+            fresh.encode(&mut want);
+            leaf.encode(&mut got);
+            assert_eq!(got.len(), want.len());
+            assert_eq!(got.iter().zip(want).position(|(&a, b)| a != b), None, "first unequal byte");
+        }
+        assert!(expected.next().is_none());
+    }
+
+    #[test]
+    fn replacement_pages_match_fresh_rows_across_versions() {
+        for bytes in [false, true] {
+            let key = |k: i64| {
+                let word = Key::int(k);
+                if !bytes {
+                    return word;
+                }
+                let mut b = word.to_bytes();
+                b.extend_from_slice(&[0, 0xff, 0][..k as usize % 4]);
+                Key::B(b)
+            };
+            let schema = vec![ColType::Int, ColType::Text, ColType::Int, ColType::Text];
+            let mut tree = MemTree::new(&Arc::new(MemPages), schema).unwrap();
+            let mut model = Model::new();
+            let mut snapshots = Vec::new();
+            let mut apply = |tree: &MemTree, model: &mut Model, batch: Batch| {
+                let ops: Vec<_> = batch.iter().map(|(&k, row)| KeyOp { key: key(k), row: row.clone() }).collect();
+                let next = tree.apply(&ops).unwrap();
+                apply_model(model, &batch);
+                check_replacement(&next, model, &key);
+                snapshots.push((next.snapshot(), model.clone()));
+                next
+            };
+            let initial = (0..LEAF_MAX as i64)
+                .map(|i| {
+                    let mut row = row_for(i, i as u64);
+                    row.extend([Value::Int(i), Value::Text(i.to_le_bytes().to_vec())]);
+                    (i * 2, Some(row))
+                })
+                .collect();
+            tree = apply(&tree, &mut model, initial);
+            assert_eq!(tree.page_count(), 1);
+            let mut rng = Rng(0x4567_1d3b);
+            // Change just one column per batch. Leave long runs and
+            // untouched columns through multiple intermediate versions.
+            for round in 0..20 {
+                let mut edits = Batch::new();
+                let col = round % 4;
+                let n = if round < 8 { 0 } else { 1 + rng.below(25) };
+                for _ in 0..n {
+                    let k = 2 * rng.below(LEAF_MAX as u64) as i64;
+                    let mut row = model[&k].clone();
+                    row[col] = match (col % 2, rng.below(5)) {
+                        (_, 0) => Value::Null,
+                        (0, 1) => Value::Int(0),
+                        (0, _) => Value::Int(rng.next() as i64),
+                        (_, 1) => Value::Text(Vec::new()),
+                        _ => Value::Text(vec![round as u8; rng.below(100) as usize]),
+                    };
+                    edits.insert(k, Some(row));
+                }
+                // Null and zero (or empty text) can have identical stored
+                // payloads. The validity bit alone distinguishes them.
+                let mut first = model[&0].clone();
+                first[col] = match (round / 4 % 2, col % 2) {
+                    (1, _) => Value::Null,
+                    (_, 0) => Value::Int(0),
+                    _ => Value::Text(Vec::new()),
+                };
+                edits.insert(0, Some(first));
+                tree = apply(&tree, &mut model, edits);
+            }
+            // Same cardinality, and the put agrees with the row at its
+            // output slot. A retained run moves right and then left.
+            let right = Batch::from([(1, Some(model[&2].clone())), (6, None)]);
+            tree = apply(&tree, &mut model, right);
+            let left = Batch::from([(1, None), (6, Some(model[&4].clone()))]);
+            tree = apply(&tree, &mut model, left);
+            let swapped = Batch::from([(2, Some(model[&8].clone())), (8, Some(model[&2].clone()))]);
+            tree = apply(&tree, &mut model, swapped);
+            // Overflow the leaf, then shrink its left child to one row.
+            // Rebalancing has to preserve rows from both siblings.
+            let extra = Batch::from([(1, Some(model[&2].clone()))]);
+            tree = apply(&tree, &mut model, extra);
+            assert_eq!(tree.page_count(), 2);
+            let left = scan_all(&tree)[0].leaf.len();
+            let shrink = model.keys().skip(1).take(left - 1).map(|&k| (k, None)).collect();
+            tree = apply(&tree, &mut model, shrink);
+            assert_eq!(tree.page_count(), 1);
+            drop(tree);
+            for (old, expected) in snapshots.into_iter().rev() {
+                check_replacement(&old, &expected, &key);
             }
         }
     }

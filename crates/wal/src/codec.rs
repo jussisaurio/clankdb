@@ -2621,7 +2621,10 @@ fn parse_vals(b: &[u8], p: usize, n: usize) -> (r: Option<(Vec<Value>, usize)>)
                 (row, q),
             ) && row.deep_view() == s),
 {
-    let mut row: Vec<Value> = Vec::new();
+    // Each value has at least a tag. Bound speculative capacity for
+    // incomplete or corrupt records independently of the encoded count.
+    let room = crate::frame::BLOCK_SIZE / core::mem::size_of::<Value>().max(1);
+    let mut row: Vec<Value> = Vec::with_capacity(n.min(b.len() - p).min(room));
     let mut q = p;
     let mut i: usize = 0;
     assert(row.deep_view() =~= Seq::<Val>::empty());

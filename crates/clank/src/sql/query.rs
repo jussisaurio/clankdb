@@ -206,9 +206,6 @@ fn aggregate(
     let out = match src {
         Source::Leaves { mut scan, pred } => {
             let q = GroupAgg { pred, args, nkeys, calls };
-            if let Some(rows) = super::sums::try_sums(&mut scan, &q)? {
-                return Ok(rows);
-            }
             let multi = scan.more();
             // The prefix already holds all earlier groups. Limit extra
             // tables to one per worker and keep a single DISTINCT set
@@ -223,6 +220,17 @@ fn aggregate(
                     slices.len().div_ceil(workers).max(MORSEL_SLICES)
                 }
             };
+            // A single sum gets no cross-expression reuse. Preserve a
+            // parallel fold when the ordinary schedule can split the work.
+            // A later window can be larger than the first.
+            if q.calls.len() != 1
+                || (!multi && morsel(&scan) >= scan.slices.len())
+                || (multi && rayon::current_num_threads() == 1)
+            {
+                if let Some(rows) = super::sums::try_sums(&mut scan, &q)? {
+                    return Ok(rows);
+                }
+            }
             if multi {
                 let mut fold = GroupFold::start(q)?;
                 loop {
@@ -1005,7 +1013,7 @@ impl QueryPlan {
                         [AggCall { f: AggFunc::CountStar, arg: None, distinct: false }]
                     ) =>
             {
-                txn.table_count(t.def.id) // trust-site:count.bind
+                txn.table_count(t.def.id)? // trust-site:count.bind
             },
             _ => None,
         };

@@ -22,7 +22,49 @@ pub const LEAF_TARGET: usize = 512;
 /// column vector per table column (PAX layout).
 pub struct Leaf {
     keys: Keys,
-    cols: Vec<Column>,
+    cols: LeafColumns,
+}
+
+/// A leaf owns its columns contiguously, or holds each independently
+/// behind an immutable reference. Neither the page codec nor the scan
+/// kernels need to distinguish their ownership.
+enum LeafColumns {
+    Fresh(Vec<Column>),
+    Shared(Vec<Arc<Column>>),
+}
+
+impl View for LeafColumns {
+    type V = Seq<Column>;
+
+    closed spec fn view(&self) -> Seq<Column> {
+        match self {
+            Self::Fresh(v) => v@,
+            Self::Shared(v) => v@.map_values(|c: Arc<Column>| *c),
+        }
+    }
+}
+
+impl LeafColumns {
+    #[inline]
+    fn len(&self) -> (n: usize)
+        ensures n == self@.len(),
+    {
+        match self {
+            Self::Fresh(v) => v.len(),
+            Self::Shared(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    fn at(&self, i: usize) -> (c: &Column)
+        requires i < self@.len(),
+        ensures *c == self@[i as int],
+    {
+        match self {
+            Self::Fresh(v) => &v[i],
+            Self::Shared(v) => &*v[i],
+        }
+    }
 }
 
 /// The keys of a leaf. A leaf whose keys are all words (every leaf of a tree
@@ -1008,14 +1050,14 @@ impl Leaf {
         while c < self.cols.len()
             invariant c <= self.cols@.len(), self.inv(), s <= e <= self.keys@.len(),
                 bytes == self.payload_through(s, e, c as nat),
-            decreases self.cols.len() - c,
+            decreases self.cols@.len() - c,
         {
             assert(self.cols@[c as int].wf());
             assert(self.payload_through(s, e, (c + 1) as nat) == match self.cols@[c as int] {
                 Column::Int { .. } => bytes,
                 Column::Text { offsets, .. } => bytes.saturating_add((offsets@[e as int] - offsets@[s as int]) as usize),
             });
-            if let Column::Text { offsets, .. } = &self.cols[c] {
+            if let Column::Text { offsets, .. } = self.cols.at(c) {
                 assert(offsets@[s as int] <= offsets@[e as int]);
                 bytes = bytes.saturating_add(offsets[e] - offsets[s]);
             }
@@ -1171,7 +1213,7 @@ impl Leaf {
         proof {
             use_type_invariant(self);
         }
-        &self.cols[c]
+        self.cols.at(c)
     }
 
     /// Materialize row `i`; `Err` if the row cannot be allocated.
@@ -1199,7 +1241,7 @@ impl Leaf {
             decreases self.cols@.len() - c,
         {
             assert(self.cols@[c as int].wf());
-            if try_push(&mut r, self.cols[c].get(i)).is_err() {
+            if try_push(&mut r, self.cols.at(c).get(i)).is_err() {
                 return Err(OutOfMemory);
             }
             c += 1;
@@ -1260,7 +1302,7 @@ impl Leaf {
             c += 1;
         }
         let ghost kq = kv@;
-        let l = Leaf { keys: kv, cols };
+        let l = Leaf { keys: kv, cols: LeafColumns::Fresh(cols) };
         proof {
             assert(l.schema() =~= schema@);
             let want = Seq::new(keys@.len(), |i: int| (keys@[i]@, rows@[i].deep_view()));
@@ -1288,6 +1330,21 @@ impl Leaf {
             l.schema() == schema@,
             l.entries() == plan_ents(ps@),
     {
+        Self::from_source(schema, ps, None)
+    }
+
+    /// A replacement candidate for a single source. The plan may
+    /// contain insertions and deletions as well as updates.
+    pub(crate) fn from_source(schema: &[ColType], ps: &[Piece], source: Option<&Leaf>) -> (l: Leaf)
+        requires
+            forall|i: int| 0 <= i < ps@.len() ==> piece_ok(#[trigger] ps@[i], schema@),
+            keys_sorted(plan_ents(ps@)),
+            source matches Some(old) ==> old.schema() == schema@,
+            forall|i: int| 0 <= i < ps@.len() ==> piece_from(#[trigger] ps@[i], source),
+        ensures
+            l.schema() == schema@,
+            l.entries() == plan_ents(ps@),
+    {
         let ghost f = piece_fn();
         let ghost pe = plan_ents(ps@);
         let kv = if plan_w(ps) {
@@ -1300,13 +1357,25 @@ impl Leaf {
         proof {
             lemma_plan_fit(ps@, schema@);
         }
-        let mut cols: Vec<Column> = Vec::with_capacity(schema.len());
+        // A shorter plan than the row count must contain a retained run.
+        // Inserts, removals and whole-page replacements use packed columns.
+        let candidate = match source {
+            Some(l) if l.len() == n && ps.len() < n => Some(l),
+            _ => None,
+        };
+        let mut cols = if candidate.is_some() {
+            LeafColumns::Shared(Vec::with_capacity(schema.len()))
+        } else {
+            LeafColumns::Fresh(Vec::with_capacity(schema.len()))
+        };
         let mut c: usize = 0;
         while c < schema.len()
             invariant
                 0 <= c <= schema@.len(),
                 f == piece_fn(),
                 pe == plan_ents(ps@),
+                candidate matches Some(l) ==> l.schema() == schema@ && l.entries().len() == pe.len(),
+                forall|i: int| 0 <= i < ps@.len() ==> piece_from(#[trigger] ps@[i], candidate),
                 entries_fit(pe, schema@),
                 forall|i: int| 0 <= i < ps@.len() ==> piece_ok(#[trigger] ps@[i], schema@),
                 cols@.len() == c,
@@ -1316,13 +1385,19 @@ impl Leaf {
                     0 <= c2 < c && 0 <= i < pe.len() ==> #[trigger] cols@[c2].val(i) == pe[i].1[c2],
             decreases schema@.len() - c,
         {
-            // One pass over the plan per column, with the column's arrays
-            // in locals of their own type.
-            let col = match schema[c] {
-                ColType::Int => build_int(Ghost(schema@), ps, c, n),
-                ColType::Text => build_text(Ghost(schema@), ps, c, n),
-            };
-            cols.push(col);
+            let ghost before = cols@;
+            match &mut cols {
+                LeafColumns::Fresh(v) => {
+                    let col = build_column(schema, ps, c, n);
+                    v.push(col);
+                    assert(v@ == before.push(col));
+                },
+                LeafColumns::Shared(v) => {
+                    let col = share_or_build(schema, ps, candidate, c, n);
+                    v.push(col);
+                    assert(v@.map_values(|x: Arc<Column>| *x) =~= before.push(*col));
+                },
+            }
             c += 1;
         }
         let ghost kq = kv@;
@@ -1642,6 +1717,15 @@ pub enum Piece<'a> {
     Put(&'a Key, &'a Vec<Value>),
 }
 
+/// Every retained range is from the candidate source. This says
+/// nothing about row positions within the output.
+pub open spec fn piece_from(p: Piece, source: Option<&Leaf>) -> bool {
+    match (p, source) {
+        (Piece::Run(l, _, _), Some(old)) => *l == *old,
+        _ => true,
+    }
+}
+
 pub open spec fn piece_ents(p: Piece) -> Seq<Entry> {
     match p {
         Piece::Run(l, s, e) => l.entries().subrange(s as int, e as int),
@@ -1658,6 +1742,139 @@ pub open spec fn piece_ok(p: Piece, sch: Seq<ColType>) -> bool {
         Piece::Run(l, s, e) => s <= e <= l.entries().len() && l.schema() == sch,
         Piece::Put(k, r) => row_fits(r.deep_view(), sch),
     }
+}
+
+/// Byte equality reads the existing text slice directly.
+fn same_value(col: &Column, i: usize, v: &Value) -> (r: bool)
+    requires col.wf(), i < col.spec_len(),
+    ensures r ==> col.val(i as int) == v@,
+{
+    match col {
+        Column::Int { vals, valid } => match v {
+            Value::Null => !valid[i],
+            Value::Int(x) => valid[i] && vals[i] == *x,
+            _ => false,
+        },
+        Column::Text { offsets, data, valid } => match v {
+            Value::Null => !valid[i],
+            Value::Text(x) => {
+                if !valid[i] { return false; }
+                assert(offsets@[i as int] <= offsets@[i + 1]);
+                assert(offsets@[i + 1] <= offsets@[valid@.len() as int]);
+                let s = vstd::slice::slice_subrange(data.as_slice(), offsets[i], offsets[i + 1]);
+                bytes_same(s, x.as_slice())
+            },
+            _ => false,
+        },
+    }
+}
+
+/// A retained run keeps the same values only at its original offsets.
+/// A replacement must match the old value at its output offset.
+fn unchanged(Ghost(old): Ghost<&Leaf>, ps: &[Piece], c: usize, col: &Column) -> (r: bool)
+    requires
+        old.inv(),
+        c < old.schema().len(),
+        *col == old.cols@[c as int],
+        forall|j: int| 0 <= j < ps@.len() ==> piece_ok(#[trigger] ps@[j], old.schema()),
+        forall|j: int| 0 <= j < ps@.len() ==> piece_from(#[trigger] ps@[j], Some(old)),
+    ensures
+        r ==> forall|i: int| 0 <= i < plan_ents(ps@).len() ==>
+            #[trigger] col.val(i) == plan_ents(ps@)[i].1[c as int],
+{
+    let ghost f = piece_fn();
+    let mut at = 0usize;
+    let mut j = 0usize;
+    while j < ps.len()
+        invariant
+            j <= ps@.len(), f == piece_fn(), old.inv(),
+            c < old.schema().len(), *col == old.cols@[c as int],
+            forall|t: int| 0 <= t < ps@.len() ==> piece_ok(#[trigger] ps@[t], old.schema()),
+            forall|t: int| 0 <= t < ps@.len() ==> piece_from(#[trigger] ps@[t], Some(old)),
+            at == cat(ps@.subrange(0, j as int), f).len(),
+            forall|i: int| 0 <= i < at ==> #[trigger] col.val(i)
+                == cat(ps@.subrange(0, j as int), f)[i].1[c as int],
+        decreases ps.len() - j,
+    {
+        let ghost before = cat(ps@.subrange(0, j as int), f);
+        let ghost after = cat(ps@.subrange(0, j + 1), f);
+        proof {
+            lemma_cat_prefix_step(ps@, j as int, f);
+            assert(piece_from(ps@[j as int], Some(old)));
+            assert(piece_ok(ps@[j as int], old.schema()));
+        }
+        match &ps[j] {
+            Piece::Run(_l, s, e) => {
+                if *s != at { return false; }
+                at = *e;
+                proof {
+                    assert(*_l == old);
+                    assert forall|i: int| 0 <= i < at implies #[trigger] col.val(i)
+                        == after[i].1[c as int] by {
+                        if i >= before.len() {
+                            assert(after[i] == old.entries()[i]);
+                            assert(old.entries()[i].1 == row_at(old.cols@, i));
+                        }
+                    }
+                }
+            },
+            Piece::Put(_, row) => {
+                if at >= col.len() || !same_value(col, at, &row[c]) { return false; }
+                proof {
+                    assert(row.deep_view()[c as int] == row@[c as int]@);
+                    assert(after[at as int].1 == row.deep_view());
+                }
+                at += 1;
+            },
+        }
+        j += 1;
+    }
+    assert(ps@.subrange(0, ps@.len() as int) =~= ps@);
+    true
+}
+
+fn build_column(schema: &[ColType], ps: &[Piece], c: usize, n: usize) -> (col: Column)
+    requires
+        c < schema.len(),
+        forall|i: int| 0 <= i < ps@.len() ==> piece_ok(#[trigger] ps@[i], schema@),
+    ensures
+        col.wf(), col.ty() == schema@[c as int],
+        col.spec_len() == plan_ents(ps@).len(),
+        forall|i: int| 0 <= i < col.spec_len() ==>
+            #[trigger] col.val(i) == plan_ents(ps@)[i].1[c as int],
+{
+    match schema[c] {
+        ColType::Int => build_int(Ghost(schema@), ps, c, n),
+        ColType::Text => build_text(Ghost(schema@), ps, c, n),
+    }
+}
+
+fn share_or_build(
+    schema: &[ColType], ps: &[Piece], source: Option<&Leaf>, c: usize, n: usize,
+) -> (col: Arc<Column>)
+    requires
+        c < schema.len(),
+        forall|i: int| 0 <= i < ps@.len() ==> piece_ok(#[trigger] ps@[i], schema@),
+        source matches Some(l) ==> l.schema() == schema@ && l.entries().len() == plan_ents(ps@).len(),
+        forall|i: int| 0 <= i < ps@.len() ==> piece_from(#[trigger] ps@[i], source),
+    ensures
+        col.wf(), col.ty() == schema@[c as int],
+        col.spec_len() == plan_ents(ps@).len(),
+        forall|i: int| 0 <= i < col.spec_len() ==>
+            #[trigger] col.val(i) == plan_ents(ps@)[i].1[c as int],
+{
+    if let Some(l) = source {
+        proof { use_type_invariant(l); }
+        if let LeafColumns::Shared(cols) = &l.cols {
+            let prev = &cols[c];
+            assert(**prev == l.cols@[c as int]);
+            if unchanged(Ghost(l), ps, c, prev) {
+                assert(l.schema()[c as int] == prev.ty());
+                return Arc::clone(prev);
+            }
+        }
+    }
+    Arc::new(build_column(schema, ps, c, n))
 }
 
 /// The rows a plan produces.
@@ -2023,7 +2240,7 @@ fn build_int(Ghost(sch): Ghost<Seq<ColType>>, ps: &[Piece], c: usize, n: usize) 
                     use_type_invariant(*l);
                     assert(l.cols@[c as int].ty() == l.schema()[c as int]);
                 }
-                int_push_run(&mut vals, &mut valid, &l.cols[c], *s, *e);
+                int_push_run(&mut vals, &mut valid, l.cols.at(c), *s, *e);
                 proof {
                     let after = cat(ps@.subrange(0, j + 1), f);
                     assert forall|i: int| 0 <= i < valid@.len() implies #[trigger] int_col(
@@ -2104,7 +2321,7 @@ fn build_text(Ghost(sch): Ghost<Seq<ColType>>, ps: &[Piece], c: usize, n: usize)
                     use_type_invariant(*l);
                     assert(l.cols@[c as int].ty() == l.schema()[c as int]);
                 }
-                text_push_run(&mut offsets, &mut data, &mut valid, &l.cols[c], *s, *e);
+                text_push_run(&mut offsets, &mut data, &mut valid, l.cols.at(c), *s, *e);
                 proof {
                     let after = cat(ps@.subrange(0, j + 1), f);
                     assert forall|i: int| 0 <= i < valid@.len() implies #[trigger] text_col(
@@ -2276,6 +2493,42 @@ mod tests {
             })
             .collect();
         (ints, keys, rows)
+    }
+
+    #[test]
+    fn only_aligned_unchanged_columns_are_reused() {
+        let schema = [ColType::Int, ColType::Text];
+        let (_, keys, mut data) = rows(32);
+        data[4][1] = Value::Text(vec![0, 0xff, 1, 0]);
+        data[7][1] = Value::Null;
+        let fresh = Leaf::from_rows(&schema, &keys, &data);
+        let replace = |old: &Leaf, at: usize, row: &Vec<Value>| {
+            let ps = [Piece::Run(old, 0, at), Piece::Put(&keys[at], row), Piece::Run(old, at + 1, old.len())];
+            Leaf::from_source(&schema, &ps, Some(old))
+        };
+        let a = replace(&fresh, 1, &data[1]);
+        let mut row = data[4].clone();
+        row[0] = Value::Int(123);
+        let b = replace(&a, 4, &row);
+        let c = replace(&b, 7, &data[7]);
+        let shared = |x: &Leaf, y: &Leaf, i| std::ptr::eq(x.column(i), y.column(i));
+        assert!(!shared(&a, &b, 0));
+        assert!(shared(&a, &b, 1));
+        assert!(shared(&b, &c, 0) && shared(&b, &c, 1));
+        assert_eq!(a.row(4).unwrap(), data[4]);
+        assert_eq!(b.row(4).unwrap(), row);
+        row[1] = Value::Text(vec![0, 0xfe, 1, 0]);
+        let d = replace(&c, 4, &row);
+        assert!(shared(&d, &c, 0) && !shared(&d, &c, 1));
+        assert_eq!(d.row(4).unwrap(), row);
+
+        // Equal row count and an identical put, but a shifted run.
+        let first = Key::int(-100);
+        let plan = [Piece::Put(&first, &data[0]), Piece::Run(&d, 0, d.len() - 1)];
+        let shifted = Leaf::from_source(&schema, &plan, Some(&d));
+        for i in 1..shifted.len() {
+            assert_eq!(shifted.row(i).unwrap(), d.row(i - 1).unwrap());
+        }
     }
 
     #[test]

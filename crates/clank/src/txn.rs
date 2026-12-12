@@ -63,7 +63,7 @@ pub struct Txn {
     catalog: Arc<Catalog>,
     ddl: Vec<Ddl>,
     tables: BTreeMap<u32, TxnTable>,
-    reads: Vec<KeyRange>,
+    reads: ReadLog,
     /// Whether reads are recorded: false for one autocommit query
     /// (`Txn::begin_query`).
     track: bool,
@@ -228,49 +228,51 @@ pub fn key_cmp(a: &Key, b: &Key) -> Ordering {
     }
 }
 
-/// Key `k` is not above the exclusive upper bound `hi` (`None`: above
-/// every key): a range that ends at `hi` reaches a range that starts at
-/// `k`.
-#[inline]
-fn reaches(k: &Key, hi: &Option<Key>) -> bool {
-    hi.as_ref().is_none_or(|h| !key_less(h, k))
+/// SQL sessions consume only coverage, whereas the public low-level
+/// Txn::reads API also promises insertion order.
+#[derive(Default)]
+struct ReadLog {
+    ranges: Vec<KeyRange>,
+    compact: bool,
 }
 
-/// The larger of two exclusive upper bounds.
-#[inline]
-fn max_hi(a: &mut Option<Key>, b: Option<Key>) {
-    let keep = match (&*a, &b) {
-        (None, _) => true,
-        (Some(x), Some(y)) => !key_less(x, y),
-        (Some(_), None) => false,
-    };
-    if !keep {
-        *a = b;
-    }
-}
-
-/// Record that keys `[lo, hi)` of `table` were read (`hi` `None`: no upper
-/// bound). A range that overlaps or adjoins the previous one of the same
-/// table extends it: the union is the same set of keys.
-#[inline(always)]
-fn note_read(reads: &mut Vec<KeyRange>, table: u32, lo: Key, hi: Option<Key>) {
-    if !hi.as_ref().is_none_or(|h| key_less(&lo, h)) {
-        return;
-    }
-    if let Some(last) = reads.last_mut() {
-        if last.table == table && !key_less(&lo, &last.lo) && reaches(&lo, &last.hi) {
-            max_hi(&mut last.hi, hi);
-            return;
+impl ReadLog {
+    #[cold]
+    fn grow(&mut self) -> Result<()> {
+        let v = &mut self.ranges;
+        if self.compact && !v.is_empty() {
+            v.sort_unstable_by(compare_ranges);
+            // After reserving, at least half the next full vector will be
+            // fresh inserts. Sorting costs amortized O(log peak capacity).
+            merge_sorted(v); // trust-site:reads.compact
+            v.try_reserve(v.len()).map_err(|_| Error::OutOfMemory)
+        } else {
+            v.try_reserve(1).map_err(|_| Error::OutOfMemory) // trust-site:reads.reserve
         }
     }
-    reads.push(KeyRange { table, lo, hi });
 }
 
-/// Record that key `k` of `table` was read: for a word, `[k, k + 1)`,
-/// which holds no other word.
 #[inline(always)]
-fn note_key(reads: &mut Vec<KeyRange>, table: u32, k: &Key) {
-    note_read(reads, table, k.clone_key(), k.point_hi());
+fn note_read(reads: &mut ReadLog, table: u32, lo: Key, hi: Option<Key>) -> Result<()> {
+    if !hi.as_ref().is_none_or(|h| key_less(&lo, h)) {
+        return Ok(());
+    }
+    let mut next = KeyRange { table, lo, hi };
+    if let Some(last) = reads.ranges.last_mut() {
+        if clank_txn::try_extend_range(last, &mut next) {
+            return Ok(());
+        }
+    }
+    if reads.ranges.len() == reads.ranges.capacity() {
+        reads.grow()?;
+    }
+    reads.ranges.push(next);
+    Ok(())
+}
+
+#[inline(always)]
+fn note_key(reads: &mut ReadLog, table: u32, k: &Key) -> Result<()> {
+    note_read(reads, table, k.clone_key(), k.point_hi())
 }
 
 impl Txn {
@@ -283,11 +285,17 @@ impl Txn {
             catalog,
             ddl: Vec::new(),
             tables: BTreeMap::new(),
-            reads: Vec::new(),
+            reads: ReadLog::default(),
             track: true,
             mem,
             query_mem: limits.query,
         }
+    }
+
+    pub(crate) fn begin_sql(snap: Arc<DbState>, db_mem: Option<&Arc<Budget>>, limits: MemLimits) -> Txn {
+        let mut txn = Self::begin(snap, db_mem, limits);
+        txn.reads.compact = true;
+        txn
     }
 
     /// Start the transaction of one autocommit query. A query writes
@@ -317,7 +325,7 @@ impl Txn {
     /// The key ranges read so far, in the order recorded. The commit job
     /// carries them merged, with the catalog key.
     pub fn reads(&self) -> &[KeyRange] {
-        &self.reads
+        &self.reads.ranges
     }
 
     /// A fresh budget for one statement, inside this transaction's.
@@ -395,12 +403,12 @@ impl Txn {
 
     /// An exact count observes every key and every gap, even for an
     /// empty table. Use the same version as a scan, including local writes.
-    pub(crate) fn table_count(&mut self, table: u32) -> Option<i64> {
-        let n = clank_exec::table_count(self.tree_ref(table))?;
+    pub(crate) fn table_count(&mut self, table: u32) -> Result<Option<i64>> {
+        let n = clank_exec::table_count(self.tree_ref(table));
         if self.track {
-            note_read(&mut self.reads, table, Key::empty(), None); // trust-site:count.range
+            note_read(&mut self.reads, table, Key::empty(), None)?; // trust-site:count.range
         }
-        Some(n)
+        Ok(n)
     }
 
     /// Record the full predicate range once, even if a LIMIT stops early.
@@ -425,7 +433,7 @@ impl Txn {
         let (lo, hi, rest) = scan_bounds(&**t.rows(), pred);
         let scan = Scan::start(t.rows(), &lo, &hi, pages, alloc)?;
         if self.track {
-            note_read(&mut self.reads, table, lo, hi);
+            note_read(&mut self.reads, table, lo, hi)?;
         }
         Ok((scan, rest))
     }
@@ -433,7 +441,7 @@ impl Txn {
     /// Point read. Records the key.
     pub fn get(&mut self, table: u32, key: &Key) -> Result<Option<Vec<Value>>> {
         if self.track {
-            note_key(&mut self.reads, table, key);
+            note_key(&mut self.reads, table, key)?;
         }
         Ok(self.tree_ref(table).get(key)?)
     }
@@ -471,10 +479,10 @@ impl Txn {
                 .ok_or_else(|| Error::Corrupt("missing new unique index".into()))?;
             check_unique_all(ix, &def)?;
         }
-        Arc::make_mut(&mut self.catalog).create(def.clone())?;
         if self.track {
-            note_read(&mut self.reads, table, Key::empty(), None);
+            note_read(&mut self.reads, table, Key::empty(), None)?;
         }
+        Arc::make_mut(&mut self.catalog).create(def.clone())?;
         match self.tables.entry(table) {
             btree_map::Entry::Occupied(o) => o.into_mut().cur = next,
             btree_map::Entry::Vacant(v) => {
@@ -582,7 +590,7 @@ impl Txn {
                 let Some((lo, hi)) = unique_range(ix, row) else { continue };
                 let repeated = duplicate(ix, &lo, &hi)?;
                 if self.track {
-                    note_read(&mut self.reads, ix.id, lo, hi);
+                    note_read(&mut self.reads, ix.id, lo, hi)?;
                 }
                 if repeated {
                     return Err(unique_failed(def));
@@ -606,7 +614,7 @@ impl Txn {
         if ops.is_empty() && self.is_read_only() {
             return None;
         }
-        let mut reads = self.reads;
+        let mut reads = self.reads.ranges;
         // Every writing transaction depends on the schema it saw.
         reads.push(KeyRange::point(CATALOG_TABLE, &Key::int(CATALOG_KEY)));
         let mut writes = Vec::new();
@@ -652,7 +660,7 @@ pub struct NewKeys<'t> {
     table: u32,
     tree: &'t Table,
     max: Option<Key>,
-    reads: &'t mut Vec<KeyRange>,
+    reads: &'t mut ReadLog,
 }
 
 impl NewKeys<'_> {
@@ -665,7 +673,7 @@ impl NewKeys<'_> {
         let floor = max.into_iter().chain(above).max().map_or(1, |m| i128::from(m).saturating_add(1));
         let first = ids.alloc(self.table, floor, n)?;
         let span = i64::try_from(n).unwrap_or(i64::MAX).saturating_sub(1);
-        note_read(self.reads, self.table, Key::int(first), Key::int(first.saturating_add(span)).point_hi());
+        note_read(self.reads, self.table, Key::int(first), Key::int(first.saturating_add(span)).point_hi())?;
         Ok(first)
     }
 
@@ -674,7 +682,7 @@ impl NewKeys<'_> {
     /// instructions a row (`cargo xtask perf`, load).
     #[inline(always)]
     pub fn taken(&mut self, key: &Key) -> Result<bool> {
-        note_key(self.reads, self.table, key);
+        note_key(self.reads, self.table, key)?;
         // No key is above the largest: skip the lookup.
         Ok(self.max.as_ref().is_some_and(|m| !key_less(m, key)) && self.tree.get(key)?.is_some())
     }
@@ -886,7 +894,7 @@ pub(crate) fn check_unique_all(ix: &IndexTree<Backend>, def: &TableDef) -> Resul
 /// Resolve the winning index range in primary-key order. The suffix
 /// of each index entry is a complete base key (`lemma_enc_key_order`).
 fn index_lookup<A: Allocator>(
-    mut reads: Option<&mut Vec<KeyRange>>,
+    mut reads: Option<&mut ReadLog>,
     table: u32,
     t: &Indexed<Backend>,
     range: IndexRange,
@@ -896,7 +904,7 @@ fn index_lookup<A: Allocator>(
     let rows = t.rows();
     let words = rows.key_def().is_none_or(|d| d.word());
     if let Some(r) = reads.as_deref_mut() {
-        note_read(r, id, lo, hi);
+        note_read(r, id, lo, hi)?;
     }
     let mut out = Vec::new_in(alloc);
     crate::mem::reserve(&mut out, hits)?;
@@ -915,7 +923,7 @@ fn index_lookup<A: Allocator>(
                 return Err(Error::Corrupt("an index key without its row".into()));
             }
             if let Some(r) = reads.as_deref_mut() {
-                note_key(r, table, &k);
+                note_key(r, table, &k)?;
             }
             out.extend(hit);
         }
@@ -925,18 +933,17 @@ fn index_lookup<A: Allocator>(
 
 /// Sort and coalesce overlapping/adjacent ranges per table.
 pub fn merge_ranges(mut v: Vec<KeyRange>) -> Vec<KeyRange> {
-    v.sort_by(|a, b| a.table.cmp(&b.table).then_with(|| key_cmp(&a.lo, &b.lo)));
-    let mut out: Vec<KeyRange> = Vec::with_capacity(v.len());
-    for r in v {
-        if let Some(last) = out.last_mut() {
-            if last.table == r.table && reaches(&r.lo, &last.hi) {
-                max_hi(&mut last.hi, r.hi);
-                continue;
-            }
-        }
-        out.push(r);
-    }
-    out
+    v.sort_by(compare_ranges);
+    merge_sorted(&mut v);
+    v
+}
+
+fn compare_ranges(a: &KeyRange, b: &KeyRange) -> Ordering {
+    a.table.cmp(&b.table).then_with(|| key_cmp(&a.lo, &b.lo))
+}
+
+fn merge_sorted(v: &mut Vec<KeyRange>) {
+    v.dedup_by(|next, prev| clank_txn::try_extend_range(prev, next));
 }
 
 /// Where an INSERT gets the keys of rows without one. The database uses
@@ -974,5 +981,75 @@ impl KeySource for RowIds {
         if let Some(next) = m.get_mut(&table) {
             *next = (*next).max(key as i128 + 1);
         }
+    }
+}
+
+#[test]
+fn compact_reads_match_byte_union_after_every_prefix() {
+    use crate::vfs::SimRng;
+
+    let bytes = |k: &Key| match k {
+        Key::W(w) => w.to_be_bytes().to_vec(),
+        Key::B(b) => b.clone(),
+    };
+    for seed in 0..64 {
+        let mut rng = SimRng::new(seed);
+        let mut keys = vec![vec![], vec![0], vec![255], vec![0; 8], vec![255; 8]];
+        for _ in 0..12 {
+            let b = rng.next().to_be_bytes();
+            keys.extend([b[..rng.below(8) as usize].to_vec(), b.to_vec(), [b.as_slice(), &[0]].concat()]);
+        }
+        keys.sort();
+        keys.dedup();
+        let n = keys.len();
+        let key = |i: usize, word: bool| match keys[i].as_slice().try_into() {
+            Ok(b) if word => Key::W(u64::from_be_bytes(b)),
+            _ => Key::B(keys[i].clone()),
+        };
+        // Coverage can change only at an endpoint. Check each resulting
+        // byte interval, including the tail above the largest endpoint.
+        let mut expected = [0u64; 4];
+        let mut reads = ReadLog { ranges: Vec::with_capacity(rng.below(16) as usize), compact: true };
+        for step in 0..96 {
+            let table = rng.below(4) as usize;
+            let lo = rng.below(n as u64) as usize;
+            let hi = match rng.below(8) {
+                0 => lo,                                  // equal endpoints, possibly different representations
+                1 if step >= 64 => n,                     // unbounded
+                2 => rng.below((lo + 1) as u64) as usize, // reversed or empty
+                _ => (lo + 1 + rng.below(3) as usize).min(n - 1),
+            };
+            for i in lo..hi {
+                expected[table] |= 1 << i;
+            }
+            let start = key(lo, rng.below(2) == 0);
+            let end = (hi < n).then(|| key(hi, rng.below(2) == 0));
+            note_read(&mut reads, table as u32, start, end).unwrap();
+            let merged = merge_ranges(reads.ranges.clone());
+            for ranges in [&reads.ranges, &merged] {
+                let mut actual = [0u64; 4];
+                for r in ranges {
+                    let a = keys.binary_search(&bytes(&r.lo)).unwrap();
+                    let b = r.hi.as_ref().map_or(n, |k| keys.binary_search(&bytes(k)).unwrap());
+                    assert!(a < b);
+                    actual[r.table as usize] |= (1u64 << b) - (1u64 << a);
+                }
+                assert_eq!(actual, expected, "seed {seed}, step {step}");
+            }
+        }
+    }
+}
+
+#[test]
+fn repeated_sparse_reads_bound_the_live_buffer() {
+    // All keys are disjoint, so merging just the last recorded interval
+    // would retain every visit. Check peak capacity before commit.
+    for distinct in [1, 3, 32, 127, 128, 129] {
+        let mut reads = ReadLog { ranges: Vec::new(), compact: true };
+        for i in 0..(distinct * 64) {
+            note_key(&mut reads, 1, &Key::W(2 * ((i * 131) % distinct) as u64)).unwrap();
+            assert!(reads.ranges.capacity() <= (4 * distinct).max(4));
+        }
+        assert_eq!(merge_ranges(reads.ranges).len(), distinct);
     }
 }

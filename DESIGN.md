@@ -452,6 +452,13 @@ when the two keys are equal. `lemma_index_ops` proves that the changed
 index is the index of the changed rows. The index changes join the
 transaction's write set.
 
+Explicit SQL transactions compact their recorded ranges before growing
+the vector. Sorting and folding via `try_extend_range` preserves exact
+membership. Keeping space for as many new ranges as survive amortizes
+the sort. The public `Txn::reads` retains recording order. Range storage
+still follows the peak number of disjoint ranges and key sizes outside
+the statement memory budget.
+
 A read set is a set of ranges over any tree. For a secondary lookup the
 predicate must fix all index columns to non-NULL values. `pick_access`
 compares eligible ranges in the current snapshot before fetching base
@@ -759,6 +766,18 @@ pages with the old version. It builds a changed leaf from a plan of pieces
 (row ranges of old leaves and new rows), one column at a time, with a
 builder per column type (`build_int`, `build_text`) that keeps the
 column's vectors in locals.
+
+Sparse updates to one leaf can reuse unchanged columns across snapshots.
+Fresh and decoded leaves pack their column descriptors together. The
+first eligible replacement allocates one immutable `Arc` per column.
+Subsequent replacements can share those allocations. The verified tree
+passes a source only when every retained run comes from that leaf.
+`unchanged` checks offsets of retained runs, and validity and contents
+of each replacement cell. A failed check rebuilds the column. Sharing
+retains no predecessor leaf or page handle. Eviction encodes a complete
+page in the existing format and a cold reload starts packed again.
+This trades extra allocations on the first update for fewer copies when
+modifying resident rows repeatedly.
 
 Before publishing a candidate, the tree splits it into consecutive
 pages with a 256 KiB payload target. A single oversized row stays intact.
@@ -1215,8 +1234,14 @@ compatibility and builds each surviving secondary index from the final
 rows. This adds a scan per index while avoiding repeated changes to
 scattered secondary pages during replay. `assemble` proves the resulting
 table map on success. Its storage failures are tracked in `checks/partial.txt`.
-The table spec models index contents, not enforcement of SQL uniqueness
-or non-key NOT NULL constraints on arbitrary input files.
+The table spec models index contents. The trusted driver also checks
+each decoded put against the current catalog's NOT NULL flags using
+`writes_present`. It validates each surviving UNIQUE index with a
+one-leaf-at-a-time `IndexTree::unique` pass before creating the next log.
+This checks the final state, allowing transient duplicates during swaps
+and repeated NULLs. A duplicate repaired by subsequent WAL can pass.
+An invalid required value fails even if overwritten later. Catalog flags,
+binding each check to its table, and driving the checks remain trusted.
 
 Writing these proofs found a crash bug in the old driver: a process crash
 during init or rotation, then a power loss after the restart, could leave a
@@ -1684,13 +1709,13 @@ evaluating it as a residual on all pairs.
 | crate         | verified items | what is proven                                                     |
 |---------------|---------------:|--------------------------------------------------------------------|
 | `clank-spec`  | 290 | value model, the meaning of byte keys and of plans (`clank_spec::keyenc`, `clank_spec::plan`), the rewrites of plans, each proven to keep the meaning (`clank_spec::rewrite`, `clank_spec::congr`); the key encoding keeps the order of the values and is injective (`proof_enc_keeps_order`, `proof_enc_injective`); `Key` (a word or bytes, viewed as bytes) and its order `key_less`, on slices eight bytes at a time (`bytes_less`); `KeyDef::key_of` = `row_key`; `apply_ops`, catalog and key lemmas, `apply_ops` keeps `pk_consistent` (`lemma_apply_pk`) and its check `ops_pk_ok`, fallible growth (`try_push`, `try_filled`); secondary prefix parsing and adjacent uniqueness (`clank_spec::key_split`), the content of a secondary index (`clank_spec::index`): the index key of a row determines its table key (`lemma_index_key_injective`), and the changes `index_ops` of a sorted batch, applied to the index of a table, give the index of the changed table (`lemma_index_ops`) |
-| `clank-store` | 332 | `Storage` interface over byte keys; `Keyed` (type invariant `pk_consistent`: each tree key is the encoding of its row's key columns, kept by `Keyed::apply_checked`); PAX leaf (keys as words or as byte strings in one buffer, `Keys`, `BKeys`) and COW B+tree over a page store refine `entries`/`apply_ops`/`entries_in_range`; ordered leaf loader (schema, order, key correspondence and exact concatenation on success), leaf codec (`decode` accepts exactly the encodings); buffer pool (capacity, no pinned or dirty eviction, refines a map from page to bytes) |
-| `clank-txn`   |  96 | `validate_batch` (its union of committed writes is a `WriteSet`, whose type invariant is the key order `History::push` needs), `coalesce` and `coalesce_checked`, `OpRuns` (`into_ops` = right-biased union of the batches pushed), `theorem_serializable` and its witness (`witness_serializable`) |
+| `clank-store` | 340 | sharing unchanged columns across aligned replacements, `Storage` interface over byte keys; `Keyed` (type invariant `pk_consistent`: each tree key is the encoding of its row's key columns, kept by `Keyed::apply_checked`); PAX leaf (keys as words or as byte strings in one buffer, `Keys`, `BKeys`) and COW B+tree over a page store refine `entries`/`apply_ops`/`entries_in_range`; ordered leaf loader (schema, order, key correspondence and exact concatenation on success), leaf codec (`decode` accepts exactly the encodings); buffer pool (capacity, no pinned or dirty eviction, refines a map from page to bytes) |
+| `clank-txn`   |  97 | exact range union (`try_extend_range`), `validate_batch` (its union of committed writes is a `WriteSet`, whose type invariant is the key order `History::push` needs), `coalesce` and `coalesce_checked`, `OpRuns` (`into_ops` = right-biased union of the batches pushed), `theorem_serializable` and its witness (`witness_serializable`) |
 | `clank-wal`   | 220 | incremental provisional decoding (`RecordCursor`, `RecordBuffer`), codec round-trip (keys, key definitions and index definitions included), an encoding has one record (`lemma_record_inj`), `encode_parts` = `enc_record` of the parts' operations, `into_parts` makes well-formed parts with the given operations and well-formed parts are the grouping of their operations (`lemma_into_parts_inv`), block framing, `recover` under `crash_ok` and as a function (`scan`, `lemma_scan_crash`), no block past a crash's torn tail has a mark past it (`lemma_tail_crash`, checked by `tail_witness`), superblock codec, page frame codec (`encode_page`, `decode_page`: a frame decodes iff it is the frame of some payload at its block); the tables a log gives, with the id and key columns of their indexes (`apply_log`, `replay`, `tables_of`; `lemma_apply_log_cat`, `lemma_replay_cat`) |
-| `clank-state` | 103 | `ReplayTables` projects DDL and data, `assemble` restores the logical table map; `TableLoader` installs a fresh base table with its definition and exact leaf contents, checking required columns on each push; `IndexTree::unique` checks all pairs by walking adjacent entries across leaf boundaries; `Tables` of `Indexed` table versions (type invariant: the rows keep `Keyed::inv`, and each index tree holds exactly the index of the rows, `index_holds`); `Indexed::apply` applies a batch to the rows and its index changes, derived from the old rows (`index_ops_of`), to each index in the same version; `Indexed::add_index` builds an index from the rows; `Tables::apply_parts` gives `apply_log` of the parts' operations and `Tables::replay` gives `replay` of one record and returns its parts, each fails when the spec is `None`, fails with `ReplayError::Invalid` only then, and otherwise fails only with a storage error; a sorted batch does what its writes do one by one (`lemma_writes`) |
+| `clank-state` | 107 | `writes_present` checks required values in every put, `ReplayTables` projects DDL and data, `assemble` restores the logical table map; `TableLoader` installs a fresh base table with its definition and exact leaf contents, checking required columns on each push; `IndexTree::unique` checks all pairs by walking adjacent entries across leaf boundaries; `Tables` of `Indexed` table versions (type invariant: the rows keep `Keyed::inv`, and each index tree holds exactly the index of the rows, `index_holds`); `Indexed::apply` applies a batch to the rows and its index changes, derived from the old rows (`index_ops_of`), to each index in the same version; `Indexed::add_index` builds an index from the rows; `Tables::apply_parts` gives `apply_log` of the parts' operations and `Tables::replay` gives `replay` of one record and returns its parts, each fails when the spec is `None`, fails with `ReplayError::Invalid` only then, and otherwise fails only with a storage error; a sorted batch does what its writes do one by one (`lemma_writes`) |
 | `clank-durable` | 431 | log writer, checkpointer and recovery machines (including `LogStream` and `CheckpointStream`): P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model; committer (P7, `lemma_seals`); engine machine (P8, `Engine::lemma_safe`, `cut_ok`; log GC through checkpoint plus recovery, `Engine::lemma_gc`); writer/checkpointer IO disjointness (`lemma_ckpt_keeps_writer`, `lemma_writer_keeps_ckpt`); the lift to one disk over every interleaving of their IO (P6, `Engine::lemma_lift`); recovery leaves no newer log generation or checkpoint (`Recovery::finish`); crash images of the log generations meet wal's `crash_ok` with every acknowledged payload durable (`Engine::lemma_crash`); crash images of the manifest name the start or a requested superblock, whose checkpoint survives with exactly its image (`Engine::lemma_crash_ck`); the frames carry the submitted payloads in epoch order (`Engine::lemma_safe`, `frs`, `co_frs`); recovery on a plan disk (`theorem_restart`) and on every crash image of every engine run, to the records it hands out (Theorem 1, `theorem_durable`) and to the tables they give (`theorem_durable_tables`, `images_hold`); payloads and checkpoint images framed by construction (`Payload`, `ImagePart`, `Checkpointer::stream`, `CkptImage`, `lemma_imgs_ok`); a run that meets every hypothesis of Theorem 1 (`witness::witness_durable`); the page checkpointer's safety properties and crash invariant, built to replace the checkpointer: after a crash the manifest names the current or the next superblock, and the page file holds that superblock's page image (`pager::lemma_pages_survive`); the page checkpointer machine, whose every recorded fact meets them (`Pager`, `pager_ok`) |
 | `clank-exec`  | 705 | `eval`, `select`, `pred_exec`, `eval` and `pred_exec` refine the spec's `ev` and `holds` (`lemma_eval_refines`, `lemma_pred_refines`), `split_key_range`, `scan_where` (the restricted scan selects and aggregates as the whole table; a range of word keys, or the byte range of an equality prefix of the key columns, `lemma_prefix_restricts`), aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), morsel-parallel SELECT: `select_morsels` = `select_spec`, `sel_morsels` and `project_morsels` = `sel_rows`, `filter_morsels` = `filter_spec`, `join_morsels` = `join_spec`, errors included (`lemma_chunks`, `concat_rows`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound`, the comparators `val_order`/`row_order`/`sort_order` match `val_lt`/`row_lt`/`sort_lt`, each a strict total order, and `keys_fit` checks `sort_order`'s precondition; the vector path: `vec_eval` = `eval` on every active lane, `vec_keep` = `pred_holds`, and the batch fold with direct-indexed keys = the per-row fold (`lemma_eval_list_lanes`, `lemma_dmap_keys`); the plan the executor runs (`LPlan`, a view to the spec plan) and `Planned`, which only the proven rewrites change (`Planned::apply`), so it keeps the meaning of the plan as bound; `run_plan` refines the meaning of the plan it runs (`rel_ok`; a projection at the top under a limit may stop there, `lim_ok`, `sel_limit`, `lemma_sel_limit_refines`), its filters by `filter_morsels` and its projections, with the filter below them, by `sel_morsels`, over a scanned table's rows in place (`lemma_filter_spec_refines`, `lemma_sel_refines`), its hash node by a hash join that probes in morsels on the side the node builds (`hash_rows`, `lemma_hash_rows`), its LEFT, semi and anti join node by the rows of each left row (`join_exec`), whose candidates, when ON is a key equality, are the pairs the hash build of the right rows finds (`probe_row`, `lemma_eq_keys`), its aggregate node by the morsel-parallel fold, which refines the spec's `aggregate` (`agg_rows`, `lemma_group_agg`), `sort_rows` and `par_sort_rows` (ORDER BY: a merge sort by `sort_order` that keeps the rows as a bag and leaves them sorted as the spec's `sorted`, `lemma_sorted_spec`), and `theorem_query_results` (Theorem 3) |
-| **total**     | **2177** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
+| **total**     | **2190** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
 
 `cargo xtask verify` runs Verus on each crate in the image that
 `crates/bench/Dockerfile` defines (linux/arm64 on every machine; the
@@ -2141,8 +2166,10 @@ Each partial table pays this cost until merge.
 
 **Shared integer sums.** `AffineSum` proves that each offset gives the
 same result as checked addition followed by the ordinary SUM fold.
-The SQL glue accepts only families of plain sums on the same integer
-column, with no grouping or residual predicate. It checks every argument
+The SQL glue accepts one or more plain sums on the same integer
+column, with no grouping or residual predicate. A single sum keeps the
+general fold if its window would split into multiple morsels, or if
+later windows could exploit multiple workers. It checks every argument
 in call order. A bare column has offset zero and adding an integer on
 either side has the same value and overflow condition. Checking both
 extreme offsets covers every addition before fetching the next window.

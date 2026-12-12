@@ -121,3 +121,21 @@ fn duplicate_table_batches_cannot_diverge_from_the_commit_job() {
         assert_eq!(job.ops[0].1[0].key, Key::int(2));
     }
 }
+
+#[test]
+fn public_txn_reads_keep_sparse_probe_order() {
+    let mut txn = Txn::begin(Arc::new(state(vec![1])), None, MemLimits::default());
+    // Each consecutive pair is disjoint. Repeated, out-of-order probes
+    // must stay observable across vector growth on the public API.
+    let probes = [17, -40, i64::MAX, 0, i64::MIN];
+    for key in probes.into_iter().cycle().take(512) {
+        assert_eq!(txn.get(T, &Key::int(key)).unwrap(), None);
+    }
+    assert_eq!(txn.reads().len(), 512);
+    for (range, key) in txn.reads().iter().zip(probes.into_iter().cycle()) {
+        let expected = Key::int(key);
+        assert_eq!(range.table, T);
+        assert_eq!(range.lo, expected);
+        assert_eq!(range.hi, expected.point_hi());
+    }
+}

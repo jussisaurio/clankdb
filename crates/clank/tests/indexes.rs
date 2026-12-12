@@ -786,3 +786,58 @@ fn empty_join_depends_on_left_keys_only() {
         assert_eq!(a.execute("COMMIT").map(|_| ()), expected, "{write}");
     }
 }
+
+/// Only the first statement sees the contested range. A later write on
+/// a different key makes this a validating transaction. Alternate sparse
+/// probes so merging only the last range cannot prevent repeated growth.
+#[test]
+fn compacted_sql_reads_keep_early_dependencies_and_gaps() {
+    let point = "SELECT bal FROM customer WHERE id=2";
+    let gap = "UPDATE customer SET bal=0 WHERE id BETWEEN 6 AND 8";
+    let by_name = "SELECT bal FROM customer WHERE last='b'";
+    let empty = "UPDATE customer SET bal=0 WHERE last='m'";
+    let change = "UPDATE customer SET bal=bal+1 WHERE last='b'";
+    for (first, competing, conflict) in [
+        (point, "UPDATE customer SET bal=99 WHERE id=2", true),
+        (point, "UPDATE customer SET bal=99 WHERE id=3", false),
+        (gap, "INSERT INTO customer VALUES (6,'q',99)", true),
+        (gap, "INSERT INTO customer VALUES (8,'q',99)", true),
+        (gap, "INSERT INTO customer VALUES (9,'q',99)", false),
+        (by_name, "UPDATE customer SET bal=99 WHERE id=2", true),
+        (by_name, "INSERT INTO customer VALUES (8,'b',99)", true),
+        (by_name, "INSERT INTO customer VALUES (8,'ba',99)", false),
+        (empty, "INSERT INTO customer VALUES (8,'m',99)", true),
+        (empty, "INSERT INTO customer VALUES (8,'ma',99)", false),
+        (change, "UPDATE customer SET last='b' WHERE id=3", true),
+        (change, "UPDATE customer SET last='ba' WHERE id=3", false),
+    ] {
+        let db = open(&SimVfs::new());
+        customers(&db);
+        let mut a = db.connect();
+        let mut b = db.connect();
+        a.execute("BEGIN").unwrap();
+        b.execute("BEGIN").unwrap();
+        match a.execute(first).unwrap() {
+            Output::Rows(r) => assert_eq!(r.rows, ints(&[20])),
+            Output::Affected(n) => assert_eq!(n, u64::from(first == change)),
+            Output::Ok => panic!("missing result for {first}"),
+        }
+        for i in 0..128 {
+            if i == 64 {
+                b.execute(competing).unwrap();
+                b.execute("COMMIT").unwrap();
+            }
+            assert_eq!(rows(&mut a, "SELECT id FROM customer WHERE last='c'"), ints(&[4]));
+            assert!(rows(&mut a, "SELECT id FROM customer WHERE id BETWEEN 10 AND 12").is_empty());
+            assert!(rows(&mut a, "SELECT id FROM customer WHERE last='z'").is_empty());
+            assert_eq!(rows(&mut a, "SELECT bal FROM customer WHERE id=1"), ints(&[10]));
+        }
+        a.execute("UPDATE customer SET bal=11 WHERE id=1").unwrap();
+        let expected = if conflict { Err(Error::Conflict) } else { Ok(Output::Ok) };
+        assert_eq!(a.execute("COMMIT"), expected, "{first} vs {competing}");
+        assert_eq!(rows(&mut b, "SELECT bal FROM customer WHERE id=1"), ints(&[if conflict { 10 } else { 11 }]));
+        if first == change {
+            assert_eq!(rows(&mut b, "SELECT bal FROM customer WHERE id=2"), ints(&[if conflict { 20 } else { 21 }]));
+        }
+    }
+}

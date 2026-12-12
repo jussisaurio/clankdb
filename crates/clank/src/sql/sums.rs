@@ -21,7 +21,7 @@ fn shift(expr: &Expr) -> Option<(usize, i64)> {
 // Require every expression to be covered, in call order. Skipping even
 // an unused argument could hide an evaluation error.
 fn family(q: &GroupAgg) -> Option<(usize, i64, i64)> {
-    if q.pred.is_some() || q.nkeys != 0 || q.calls.len() < 2 || q.calls.len() != q.args.len() {
+    if q.pred.is_some() || q.nkeys != 0 || q.calls.len() != q.args.len() {
         return None;
     }
     let (col, first) = shift(q.args.first()?)?;

@@ -29,6 +29,7 @@
 //! `CreateTable` of an index definition builds the index from the rows of
 //! its table (`Indexed::add_index`).
 mod assemble;
+pub mod constraints;
 #[cfg(verus_keep_ghost)]
 use assemble::assembled;
 mod rebuild;

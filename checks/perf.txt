@@ -17,28 +17,28 @@
 # line. Numbers may use `_` between digits.
 #
 # workload | instructions | allocations
-load             |   105_777_963 |   119_856
-update_bulk      |    40_971_971 |    61_687
+load             |   105_777_963 |   119_855
+update_bulk      |    40_575_542 |    61_687
 lookup           |     8_857_279 |    14_075
 join_probe       |     1_887_333 |     4_013
-scan             |       917_211 |       174
+scan             |       914_609 |       174
 group            |    10_346_165 |     7_770
 group_serial     |   162_002_710 |   233_118
 group_limit      |    32_948_311 |    36_649
 distinct_text    |     6_449_923 |       185
-distinct_int     |     4_510_193 |       173
+distinct_int     |     4_506_671 |       173
 shifted_sums     |     3_815_662 |     4_223
-range            |     7_966_519 |     9_115
-commit           |    11_900_359 |    12_571
+range            |     4_239_648 |     7_115
+commit           |    10_824_851 |    11_331
 epoch_merge_64   |     2_292_557 |       203
-epoch_merge_256  |    10_818_581 |       599
+epoch_merge_256  |    10_816_845 |       599
 epoch_merge_1024 |    51_485_807 |     2_351
-reopen           |    38_262_192 |    41_472
+reopen           |    38_211_466 |    41_458
 tpch_q1          |     7_018_827 |       511
 tpch_q6          |       710_147 |       257
 tpch_q3          |    11_523_841 |    15_253
-ycsb_a           |    81_135_113 |    70_208
-ycsb_b           |    20_147_654 |    32_232
+ycsb_a           |    47_999_990 |    50_218
+ycsb_b           |    18_054_983 |    31_091
 ycsb_c           |    11_101_148 |    27_087
-ycsb_e           |   244_901_847 |   537_211
-tpcc             |    77_577_816 |   112_441
+ycsb_e           |   243_353_839 |   537_157
+tpcc             |    75_318_188 |   109_073

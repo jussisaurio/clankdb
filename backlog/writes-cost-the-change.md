@@ -5,8 +5,10 @@ write in an explicit transaction or indexed table still copies the leaf twice, o
 transaction's private tree (`apply_checked` in
 `crates/clank/src/txn.rs`) and once at commit into the head state
 (`EpochBuilder::build`). The 256 KiB payload target limits copying on
-wide tables. A page may still hold one oversized row or a run containing a key above 4 KiB. Unchanged bytes
-within a touched page still get copied and the bulk builder can hold
+wide tables. A page may still hold one oversized row or a run containing a key above 4 KiB. On sparse replacements of an already shared leaf the verified builder
+can reuse aligned unchanged columns. Fresh or reloaded leaves first need
+a conversion. Keys, changed columns, displaced rows and encoded page
+writes still incur copying. The bulk builder can hold
 a candidate of up to 1024 rows before splitting. Measure peak memory
 during construction separately from the page cache. Keep the tests for
 edits with one load and one store, byte keys, and retained snapshots.

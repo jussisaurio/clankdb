@@ -3,9 +3,10 @@
 SQL scans and secondary index builds now use `Keyed::scan_window`.
 Checkpoint input uses `Keyed::fold_pages` and resolves one handle at a time. The eager `Storage::scan` still loads an entire
 range when used directly. Inner nodes and extent metadata remain
-resident. Checkpoint reads, writes and WAL replay stream records.
-Recovery still rebuilds every tree. A record can still be
-large, especially for wide rows.
+resident. Checkpoint reads and writes stream records. WAL replay
+streams provisional operation batches within a record. Recovery still
+rebuilds every tree. Wide operations, malformed fields and checkpoint
+groups can still require large buffers.
 Once checkpoints write
 pages (`backlog/pages-checkpoint.md`), the pages on disk hold the data,
 but open still loads every page it reaches.
