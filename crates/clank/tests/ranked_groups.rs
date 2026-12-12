@@ -61,18 +61,20 @@ fn discarded_groups_still_report_faults() {
 fn rank_selection_charges_groups_but_only_projects_winners() {
     // One handle per group fits. A second full handle array for the
     // projection or stable sort would exceed the enclosing limit.
-    for (bytes, fits) in [(4096, false), (32768, true)] {
+    // Include spare handles in the retained key vector. At 513 groups
+    // the live rows fit in 16 KiB, but the 1024-slot array does not.
+    for (count, bytes, fits) in [(1024_i64, 4096, false), (513, 16384, false), (1024, 32768, true)] {
         let db = database(MemLimits { database: bytes, ..MemLimits::default() });
         let mut c = db.connect();
         c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)").unwrap();
         c.execute("BEGIN").unwrap();
-        for i in 0..1024_i64 {
+        for i in 0..count {
             c.execute_with("INSERT INTO t VALUES (?)", &[i.into()]).unwrap();
         }
         c.execute("COMMIT").unwrap();
-        let result = c.query("SELECT id FROM t GROUP BY id ORDER BY count(*) DESC LIMIT 3 OFFSET 700", &[]);
+        let result = c.query("SELECT id FROM t GROUP BY id ORDER BY count(*) DESC LIMIT 3 OFFSET 500", &[]);
         if fits {
-            assert_eq!(result.unwrap().rows, (700..703_i64).map(|i| vec![Value::Int(i)]).collect::<Vec<_>>());
+            assert_eq!(result.unwrap().rows, (500..503_i64).map(|i| vec![Value::Int(i)]).collect::<Vec<_>>());
         } else {
             assert_eq!(result, Err(Error::OutOfMemory));
         }

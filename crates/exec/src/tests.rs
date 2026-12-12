@@ -648,6 +648,13 @@ fn group_agg_morsels_agree() {
     // (WHERE, arguments, key count, aggregates, expected error)
     type Case = (Option<Expr>, Vec<Expr>, usize, Vec<AggCall>, Option<EvalError>);
     let cases: Vec<Case> = vec![
+        (None, vec![], 0, calls(&[(CountStar, None, false)]), None),
+        (Some(boolean(false)), vec![], 0, calls(&[(CountStar, None, false)]), None),
+        (Some(bin(Ne, col(2), int(2))), vec![col(1)], 1, calls(&[(CountStar, None, false)]), None),
+        (None, vec![col(1)], 1, calls(&[(CountStar, None, false)]), None),
+        (None, vec![int(1), col(1)], 2, calls(&[(CountStar, None, false)]), None),
+        (None, vec![col(2)], 1, calls(&[(CountStar, None, false)]), None),
+        (None, vec![col(2), big(20)], 1, calls(&[(CountStar, None, false)]), Some(EvalError::Overflow)),
         (None, cols(), 0, all.clone(), None),
         (Some(bin(Ne, col(2), int(2))), cols(), 0, all.clone(), None),
         // No rows: one group without GROUP BY, none with it.

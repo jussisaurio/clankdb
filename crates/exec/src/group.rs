@@ -1598,7 +1598,7 @@ proof fn lemma_wrap(s: Seq<Val>, v: Val)
 
 /// The accumulators of one group, and (when some aggregate is DISTINCT) one
 /// value set per aggregate.
-struct Grp {
+struct GeneralGrp {
     accs: Vec<Acc>,
     sets: Vec<KeyIndex>,
 }
@@ -1618,7 +1618,7 @@ spec fn call_rep(c: AggCall, acc: Acc, sets: Seq<KeyIndex>, i: int, s: CallAbs) 
     &&& c.distinct ==> 0 <= i < sets.len() && sets[i].wf() && sets[i].kv() == wrap(s.seen)
 }
 
-spec fn grp_rep(cs: Seq<AggCall>, g: Grp, s: Seq<CallAbs>, nsets: usize) -> bool {
+spec fn general_rep(cs: Seq<AggCall>, g: GeneralGrp, s: Seq<CallAbs>, nsets: usize) -> bool {
     &&& g.accs@.len() == cs.len()
     &&& s.len() == cs.len()
     &&& g.sets@.len() == nsets
@@ -1626,11 +1626,12 @@ spec fn grp_rep(cs: Seq<AggCall>, g: Grp, s: Seq<CallAbs>, nsets: usize) -> bool
     &&& forall|i: int| 0 <= i < cs.len() ==> #[trigger] call_rep(cs[i], g.accs@[i], g.sets@, i, s[i])
 }
 
-fn grp_new(calls: &Vec<AggCall>, nsets: usize) -> (g: Grp)
+#[inline(always)]
+fn general_new(calls: &Vec<AggCall>, nsets: usize) -> (g: GeneralGrp)
     requires
         nsets_ok(calls@, nsets),
     ensures
-        grp_rep(calls@, g, grp_init(calls@), nsets),
+        general_rep(calls@, g, grp_init(calls@), nsets),
 {
     let mut accs: Vec<Acc> = Vec::with_capacity(calls.len());
     let mut i: usize = 0;
@@ -1658,7 +1659,7 @@ fn grp_new(calls: &Vec<AggCall>, nsets: usize) -> (g: Grp)
         sets.push(KeyIndex::new());
         i += 1;
     }
-    let g = Grp { accs, sets };
+    let g = GeneralGrp { accs, sets };
     proof {
         let cs = calls@;
         assert(wrap(Seq::<Val>::empty()) =~= Seq::<Seq<Val>>::empty());
@@ -1729,15 +1730,15 @@ fn distinct_step<R: RowView>(
 /// the first error wins.
 // The per-row hot path: inlined into the scan loop.
 #[inline(always)]
-fn grp_step_exec(calls: &Vec<AggCall>, g: &mut Grp, buf: &Vec<Value>, Ghost(s0): Ghost<Seq<CallAbs>>, Ghost(
+fn general_step_exec(calls: &Vec<AggCall>, g: &mut GeneralGrp, buf: &Vec<Value>, Ghost(s0): Ghost<Seq<CallAbs>>, Ghost(
     nsets,
 ): Ghost<usize>) -> (r: Result<(), EvalError>)
     requires
-        grp_rep(calls@, *old(g), s0, nsets),
+        general_rep(calls@, *old(g), s0, nsets),
         forall|i: int| 0 <= i < calls@.len() ==> call_wf(#[trigger] calls@[i], buf@.len() as int),
     ensures
         match grp_step(calls@, s0, buf.deep_view(), calls@.len() as int) {
-            Ok(s1) => r is Ok && grp_rep(calls@, *final(g), s1, nsets),
+            Ok(s1) => r is Ok && general_rep(calls@, *final(g), s1, nsets),
             Err(e) => r == Err::<(), EvalError>(e),
         },
 {
@@ -1752,7 +1753,7 @@ fn grp_step_exec(calls: &Vec<AggCall>, g: &mut Grp, buf: &Vec<Value>, Ghost(s0):
             vs == buf.deep_view(),
             i <= cs.len(),
             forall|i: int| 0 <= i < cs.len() ==> call_wf(#[trigger] cs[i], buf@.len() as int),
-            grp_rep(cs, *g, cur, nsets),
+            general_rep(cs, *g, cur, nsets),
             s0.len() == cs.len(),
             forall|j: int| i <= j < cs.len() ==> #[trigger] cur[j] == s0[j],
             grp_step(cs, s0, vs, i as int) == Ok::<Seq<CallAbs>, EvalError>(cur.take(i as int)),
@@ -1922,25 +1923,25 @@ fn distinct_merge(
 }
 
 /// Merge a later group `b` into `a`.
-fn grp_merge_exec(
+fn general_merge_exec(
     calls: &Vec<AggCall>,
-    a: &mut Grp,
-    b: &Grp,
+    a: &mut GeneralGrp,
+    b: &GeneralGrp,
     Ghost(sa): Ghost<Seq<CallAbs>>,
     Ghost(sb): Ghost<Seq<CallAbs>>,
     Ghost(m): Ghost<(int, int)>,
     Ghost(nsets): Ghost<usize>,
 )
     requires
-        grp_rep(calls@, *old(a), sa, nsets),
-        grp_rep(calls@, *b, sb, nsets),
+        general_rep(calls@, *old(a), sa, nsets),
+        general_rep(calls@, *b, sb, nsets),
         grp_inv(calls@, sa, m.0),
         grp_inv(calls@, sb, m.1),
         0 <= m.0,
         0 <= m.1,
         m.0 + m.1 <= i64::MAX,
     ensures
-        grp_rep(calls@, *final(a), grp_merge(calls@, sa, sb), nsets),
+        general_rep(calls@, *final(a), grp_merge(calls@, sa, sb), nsets),
 {
     let ghost m1 = m.0;
     let ghost m2 = m.1;
@@ -1953,8 +1954,8 @@ fn grp_merge_exec(
             cs == calls@,
             mg == grp_merge(cs, sa, sb),
             i <= cs.len(),
-            grp_rep(cs, *a, cur, nsets),
-            grp_rep(cs, *b, sb, nsets),
+            general_rep(cs, *a, cur, nsets),
+            general_rep(cs, *b, sb, nsets),
             grp_inv(cs, sa, m1),
             grp_inv(cs, sb, m2),
             0 <= m1,
@@ -2021,6 +2022,172 @@ fn grp_merge_exec(
 // Executable: the group table
 // ===================================================================
 
+
+/// A single COUNT(*) needs only its counter. Keep this choice local
+/// to the accumulator, after all grouping and argument evaluation.
+enum Grp {
+    Count(i64),
+    General(GeneralGrp),
+}
+
+spec fn count_only(cs: Seq<AggCall>) -> bool {
+    cs.len() == 1 && cs[0].f == AggFn::CountStar && !cs[0].distinct
+}
+
+spec fn counter_calls(n: i64) -> Seq<CallAbs> {
+    seq![CallAbs { st: counted(n as int), seen: Seq::empty() }]
+}
+
+spec fn grp_rep(cs: Seq<AggCall>, g: Grp, s: Seq<CallAbs>, nsets: usize) -> bool {
+    match g {
+        Grp::Count(n) => count_only(cs) && n >= 0 && s == counter_calls(n) && nsets_ok(cs, nsets),
+        Grp::General(v) => !count_only(cs) && general_rep(cs, v, s, nsets),
+    }
+}
+
+fn grp_new(calls: &Vec<AggCall>, nsets: usize) -> (g: Grp)
+    requires
+        nsets_ok(calls@, nsets),
+    ensures
+        grp_rep(calls@, g, grp_init(calls@), nsets),
+{
+    if calls.len() == 1 && matches!(calls[0].f, AggFn::CountStar) && !calls[0].distinct {
+        assert(grp_init(calls@) =~= counter_calls(0));
+        Grp::Count(0)
+    } else {
+        Grp::General(general_new(calls, nsets))
+    }
+}
+
+fn grp_merge_exec(
+    calls: &Vec<AggCall>,
+    a: &mut Grp,
+    b: &Grp,
+    Ghost(sa): Ghost<Seq<CallAbs>>,
+    Ghost(sb): Ghost<Seq<CallAbs>>,
+    Ghost(m): Ghost<(int, int)>,
+    Ghost(nsets): Ghost<usize>,
+)
+    requires
+        grp_rep(calls@, *old(a), sa, nsets),
+        grp_rep(calls@, *b, sb, nsets),
+        grp_inv(calls@, sa, m.0),
+        grp_inv(calls@, sb, m.1),
+        0 <= m.0,
+        0 <= m.1,
+        m.0 + m.1 <= i64::MAX,
+    ensures
+        grp_rep(calls@, *final(a), grp_merge(calls@, sa, sb), nsets),
+{
+    match (a, b) {
+        (Grp::Count(x), Grp::Count(y)) => {
+            assert(call_inv(calls@[0], sa[0], m.0));
+            assert(call_inv(calls@[0], sb[0], m.1));
+            *x = *x + *y;
+            assert(grp_merge(calls@, sa, sb) =~= counter_calls(*x));
+        },
+        (Grp::General(x), Grp::General(y)) => {
+            general_merge_exec(calls, x, y, Ghost(sa), Ghost(sb), Ghost(m), Ghost(nsets));
+        },
+        _ => { assert(false); },
+    }
+}
+
+fn grp_finish_exec(
+    calls: &Vec<AggCall>,
+    g: &Grp,
+    row: Vec<Value>,
+    Ghost(s): Ghost<Seq<CallAbs>>,
+    Ghost(nsets): Ghost<usize>,
+) -> (r: Result<Vec<Value>, EvalError>)
+    requires
+        grp_rep(calls@, *g, s, nsets),
+    ensures
+        match grp_finish(calls@, s) {
+            Ok(o) => r is Ok && r->Ok_0.deep_view() == row.deep_view() + o,
+            Err(e) => r == Err::<Vec<Value>, EvalError>(e),
+        },
+{
+    match g {
+        Grp::General(v) => general_finish_exec(calls, v, row, Ghost(s), Ghost(nsets)),
+        Grp::Count(n) => {
+            let ghost st = s.map_values(|c: CallAbs| c.st);
+            assert(st[0] == s[0].st);
+            assert(calls_finish(calls@, st, 0) == Ok::<Seq<Val>, EvalError>(Seq::<Val>::empty()));
+            let mut row = row;
+            let ghost before = row.deep_view();
+            row.push(Value::Int(*n));
+            assert(row.deep_view() =~= before + seq![Val::Int(*n)]);
+            Ok(row)
+        },
+    }
+}
+
+#[inline(always)]
+fn grp_step_exec(calls: &Vec<AggCall>, g: &mut Grp, buf: &Vec<Value>, Ghost(s0): Ghost<Seq<CallAbs>>, Ghost(
+    nsets,
+): Ghost<usize>) -> (r: Result<(), EvalError>)
+    requires
+        grp_rep(calls@, *old(g), s0, nsets),
+        forall|i: int| 0 <= i < calls@.len() ==> call_wf(#[trigger] calls@[i], buf@.len() as int),
+    ensures
+        match grp_step(calls@, s0, buf.deep_view(), calls@.len() as int) {
+            Ok(s1) => r is Ok && grp_rep(calls@, *final(g), s1, nsets),
+            Err(e) => r == Err::<(), EvalError>(e),
+        },
+{
+    match g {
+        Grp::General(v) => general_step_exec(calls, v, buf, Ghost(s0), Ghost(nsets)),
+        Grp::Count(x) => {
+            let ghost args = buf.deep_view();
+            assert(grp_step(calls@, s0, args, 0) == Ok::<Seq<CallAbs>, EvalError>(Seq::<CallAbs>::empty()));
+            if *x == i64::MAX {
+                return Err(EvalError::Overflow);
+            }
+            *x = *x + 1;
+            assert(grp_step(calls@, s0, args, 1)->Ok_0 =~= counter_calls(*x));
+            Ok(())
+        },
+    }
+}
+
+#[inline(always)]
+fn grp_step_lanes<'a, const DISTINCT: bool>(
+    calls: &Vec<AggCall>,
+    g: &mut Grp,
+    vs: &Vec<Vect<'a>>,
+    i: usize,
+    Ghost(n): Ghost<usize>,
+    Ghost(s0): Ghost<Seq<CallAbs>>,
+    Ghost(nsets): Ghost<usize>,
+) -> (r: Result<(), EvalError>)
+    requires
+        DISTINCT || nsets == 0,
+        grp_rep(calls@, *old(g), s0, nsets),
+        forall|c: int| 0 <= c < calls@.len() ==> call_wf(#[trigger] calls@[c], vs@.len() as int),
+        i < n <= BATCH,
+        forall|k: int| 0 <= k < vs@.len() ==> vect_wf(#[trigger] vs@[k], n as int),
+    ensures
+        match grp_step(calls@, s0, lane_row(vs@, i as int), calls@.len() as int) {
+            Ok(s1) => r is Ok && grp_rep(calls@, *final(g), s1, nsets),
+            Err(e) => r == Err::<(), EvalError>(e),
+        },
+{
+    match g {
+        Grp::General(v) => general_step_lanes::<DISTINCT>(calls, v, vs, i, Ghost(n), Ghost(s0), Ghost(nsets)),
+        Grp::Count(x) => {
+            let ghost args = lane_row(vs@, i as int);
+            assert(grp_step(calls@, s0, args, 0) == Ok::<Seq<CallAbs>, EvalError>(Seq::<CallAbs>::empty()));
+            if *x == i64::MAX {
+                return Err(EvalError::Overflow);
+            }
+            *x = *x + 1;
+            assert(grp_step(calls@, s0, args, 1)->Ok_0 =~= counter_calls(*x));
+            Ok(())
+        },
+    }
+}
+
 /// The groups. With GROUP BY: the keys in first-occurrence order (indexed),
 /// and the aggregates of each, at the same position. Without: the one group
 /// (key `[]`) in `one`, and `idx` and `groups` stay empty, so a query
@@ -2076,7 +2243,7 @@ fn tbl_new(plan: &GroupAgg, nsets: usize) -> (t: GroupTable)
             assert(idx.kv() =~= tbl_init(q).keys);
         }
         // Unused with GROUP BY; allocates nothing.
-        GroupTable { idx, groups, one: Grp { accs: Vec::new(), sets: Vec::new() } }
+        GroupTable { idx, groups, one: Grp::Count(0) }
     }
 }
 
@@ -2359,12 +2526,12 @@ impl<'a, 'b> RowView for LaneArg<'a, 'b> {
     }
 }
 
-/// `grp_step_exec` on lane `i` of the argument batch `vs`. Keep the
+/// `general_step_exec` on lane `i` of the argument batch `vs`. Keep the
 /// plain loop specialized so it never probes the sets or inspects flags.
 #[inline(always)]
-fn grp_step_lanes<'a, const DISTINCT: bool>(
+fn general_step_lanes<'a, const DISTINCT: bool>(
     calls: &Vec<AggCall>,
-    g: &mut Grp,
+    g: &mut GeneralGrp,
     vs: &Vec<Vect<'a>>,
     i: usize,
     Ghost(n): Ghost<usize>,
@@ -2373,13 +2540,13 @@ fn grp_step_lanes<'a, const DISTINCT: bool>(
 ) -> (r: Result<(), EvalError>)
     requires
         DISTINCT || nsets == 0,
-        grp_rep(calls@, *old(g), s0, nsets),
+        general_rep(calls@, *old(g), s0, nsets),
         forall|c: int| 0 <= c < calls@.len() ==> call_wf(#[trigger] calls@[c], vs@.len() as int),
         i < n <= BATCH,
         forall|k: int| 0 <= k < vs@.len() ==> vect_wf(#[trigger] vs@[k], n as int),
     ensures
         match grp_step(calls@, s0, lane_row(vs@, i as int), calls@.len() as int) {
-            Ok(s1) => r is Ok && grp_rep(calls@, *final(g), s1, nsets),
+            Ok(s1) => r is Ok && general_rep(calls@, *final(g), s1, nsets),
             Err(e) => r == Err::<(), EvalError>(e),
         },
 {
@@ -2397,7 +2564,7 @@ fn grp_step_lanes<'a, const DISTINCT: bool>(
             i < n <= BATCH,
             forall|k: int| 0 <= k < vs@.len() ==> vect_wf(#[trigger] vs@[k], n as int),
             forall|q: int| 0 <= q < cs.len() ==> call_wf(#[trigger] cs[q], vs@.len() as int),
-            grp_rep(cs, *g, cur, nsets),
+            general_rep(cs, *g, cur, nsets),
             s0.len() == cs.len(),
             forall|j: int| c <= j < cs.len() ==> #[trigger] cur[j] == s0[j],
             grp_step(cs, s0, row, c as int) == Ok::<Seq<CallAbs>, EvalError>(cur.take(c as int)),
@@ -3567,7 +3734,7 @@ fn tbl_merge_exec(
                 }
                 let mut key: Vec<Value> = Vec::new();
                 std::mem::swap(&mut bkeys[j], &mut key);
-                let mut g = Grp { accs: Vec::new(), sets: Vec::new() };
+                let mut g = Grp::Count(0);
                 std::mem::swap(&mut bgroups[j], &mut g);
                 a.idx.push(key, h);
                 a.groups.push(g);
@@ -3609,15 +3776,16 @@ fn tbl_merge_exec(
 }
 
 /// Append the finished aggregates of one group to `row` (its key).
-fn grp_finish_exec(
+#[inline(always)]
+fn general_finish_exec(
     calls: &Vec<AggCall>,
-    g: &Grp,
+    g: &GeneralGrp,
     row: Vec<Value>,
     Ghost(s): Ghost<Seq<CallAbs>>,
     Ghost(nsets): Ghost<usize>,
 ) -> (r: Result<Vec<Value>, EvalError>)
     requires
-        grp_rep(calls@, *g, s, nsets),
+        general_rep(calls@, *g, s, nsets),
     ensures
         match grp_finish(calls@, s) {
             Ok(o) => r is Ok && r->Ok_0.deep_view() == row.deep_view() + o,
@@ -3637,7 +3805,7 @@ fn grp_finish_exec(
         invariant
             c <= cs.len(),
             cs == calls@,
-            grp_rep(cs, *g, s, nsets),
+            general_rep(cs, *g, s, nsets),
             st == s.map_values(|c: CallAbs| c.st),
             calls_finish(cs, st, c as int) is Ok,
             row.deep_view() == key + calls_finish(cs, st, c as int)->Ok_0,
@@ -3709,8 +3877,9 @@ fn tbl_finish_exec(plan: &GroupAgg, Ghost(nsets): Ghost<usize>, t: GroupTable, G
             assert(keys.deep_view()[i] == keys@[i].deep_view());
         }
     }
-    let mut out: Vec<Vec<Value>> = Vec::with_capacity(n);
-    assert(out.deep_view() =~= Seq::<Seq<Val>>::empty());
+    // The index owns these rows in first-occurrence order. Finish the
+    // prefix in place instead of allocating a second array of handles.
+    assert(keys.deep_view().take(0) =~= Seq::<Seq<Val>>::empty());
     let mut i: usize = 0;
     while i < n
         invariant
@@ -3721,9 +3890,10 @@ fn tbl_finish_exec(plan: &GroupAgg, Ghost(nsets): Ghost<usize>, t: GroupTable, G
             groups@.len() == n,
             forall|j: int| i <= j < n ==> (#[trigger] keys@[j]).deep_view() == a.keys[j],
             forall|j: int| 0 <= j < n ==> grp_rep(cs, #[trigger] groups@[j], a.grp[a.keys[j]], nsets),
-            tbl_finish(cs, a, i as int) == Ok::<Seq<Seq<Val>>, EvalError>(out.deep_view()),
+            tbl_finish(cs, a, i as int) == Ok::<Seq<Seq<Val>>, EvalError>(keys.deep_view().take(i as int)),
         decreases n - i,
     {
+        let ghost prefix = keys.deep_view().take(i as int);
         let mut key: Vec<Value> = Vec::new();
         std::mem::swap(&mut keys[i], &mut key);
         let ghost s = a.grp[a.keys[i as int]];
@@ -3736,14 +3906,14 @@ fn tbl_finish_exec(plan: &GroupAgg, Ghost(nsets): Ghost<usize>, t: GroupTable, G
             }
         }
         let row = row?;
-        let ghost old_out = out.deep_view();
-        out.push(row);
+        keys.set(i, row);
         proof {
-            assert(out.deep_view() =~= old_out.push(k + grp_finish(cs, s)->Ok_0));
+            assert(keys.deep_view().take(i + 1) =~= prefix.push(k + grp_finish(cs, s)->Ok_0));
         }
         i += 1;
     }
-    Ok(out)
+    assert(keys.deep_view().take(i as int) =~= keys.deep_view());
+    Ok(keys)
 }
 
 /// One DISTINCT value set per aggregate if any aggregate is DISTINCT, else

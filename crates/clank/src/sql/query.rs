@@ -1043,9 +1043,9 @@ impl QueryPlan {
                 if a.nkeys > 0 {
                     let range = result_range(groups.len(), limit, offset);
                     if !sorted && !self.distinct && having.is_none() && limit.is_some() && range.len() < groups.len() {
-                        // Charge the finished handles in place instead of
-                        // copying them all into a metered vector.
-                        let _held = budget.hold(size_of_val(groups.as_slice()))?;
+                        // The fold reuses its key array, including spare slots.
+                        let bytes = groups.capacity().checked_mul(size_of::<Vec<Value>>()).ok_or(Error::OutOfMemory)?;
+                        let _held = budget.hold(bytes)?;
                         if let Some(winners) = rank_groups(&mut groups, &proj, &self.keys, range, alloc)? {
                             let n = winners.len();
                             let selected =
