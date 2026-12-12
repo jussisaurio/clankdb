@@ -1722,3 +1722,51 @@ fn join_node_matches_definition() {
         assert_eq!(run(&pl, w).ok(), want, "kind {k}, marked");
     }
 }
+
+/// Shared group, join and DISTINCT hashes read complete words and any
+/// trailing bytes. Cross-check all lengths and offsets with SQL equality.
+#[test]
+fn text_groups_across_word_boundaries() {
+    use std::collections::BTreeMap;
+    let mut ids = BTreeMap::new();
+    let mut expected = Vec::<Vec<Value>>::new();
+    let mut slices = Vec::new();
+    for window in 0..5usize {
+        let mut keys = Vec::new();
+        let mut rows = Vec::new();
+        for i in 0..512usize {
+            let j = (i * 197 + window * 37) % 512;
+            let mut s = vec![0; j % 64];
+            if let Some(b) = s.last_mut() {
+                *b = (j / 64) as u8;
+            }
+            if s.len() > 1 {
+                s[0] = 255;
+            }
+            let pos = *ids.entry(s.clone()).or_insert_with(|| {
+                expected.push(vec![Value::Text(s.clone()), Value::Int(0)]);
+                expected.len() - 1
+            });
+            if let Value::Int(c) = &mut expected[pos][1] {
+                *c += 1;
+            }
+            keys.push(Key::int(i as i64));
+            rows.push(vec![Value::Text(s)]);
+        }
+        let leaf = Arc::new(Leaf::from_rows(&[ColType::Text], &keys, &rows));
+        slices.push(whole(&leaf));
+    }
+    let plan = || GroupAgg {
+        pred: None,
+        nkeys: 1,
+        args: vec![col(0)],
+        calls: vec![AggCall { f: AggFn::CountStar, arg: None, distinct: false }],
+    };
+    for morsel in [1, 2, 5] {
+        let mut fold = GroupFold::start(plan()).unwrap();
+        for window in slices.chunks(3) {
+            fold = fold.feed(window, morsel).unwrap();
+        }
+        assert_eq!(fold.finish().unwrap(), expected);
+    }
+}

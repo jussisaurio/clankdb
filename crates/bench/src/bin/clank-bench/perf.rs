@@ -24,7 +24,7 @@ const RECORDS: i64 = 5_000;
 const OPS: usize = 1_000;
 
 /// The workloads.
-pub const WORKLOADS: [&str; 21] = [
+pub const WORKLOADS: [&str; 22] = [
     "load",
     "lookup",
     "join_probe",
@@ -32,6 +32,7 @@ pub const WORKLOADS: [&str; 21] = [
     "group",
     "group_limit",
     "distinct_text",
+    "shifted_sums",
     "range",
     "commit",
     "epoch_merge_64",
@@ -164,6 +165,16 @@ pub fn run(name: &str) -> bool {
                     let sql = "SELECT name, count(*) AS n FROM t GROUP BY name ORDER BY n DESC LIMIT 10 OFFSET 7";
                     assert_eq!(c.scan(sql, &[]).expect("group limit"), 10);
                 }),
+                "shifted_sums" => {
+                    let cols = (0..90).map(|k| format!("sum(id+{k})")).collect::<Vec<_>>().join(",");
+                    let sql = format!("SELECT {cols} FROM t");
+                    let expected: Vec<_> =
+                        (0..90).map(|k| crate::engine::V::Int(ROWS * (ROWS - 1) / 2 + k * ROWS)).collect();
+                    measured(|| {
+                        let result = c.rows(&sql, &[]).expect("shifted sums");
+                        assert_eq!(result, vec![expected]);
+                    });
+                },
                 "range" => measured(|| w::t_ranges(c, ROWS, 500, None)),
                 "commit" => measured(|| w::t_commits(c, ROWS, 200, 76, None)),
                 _ => {

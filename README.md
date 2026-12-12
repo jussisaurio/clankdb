@@ -33,14 +33,15 @@ status, benchmarks and the trust ledger.
 The four top-level theorems, and how each hypothesis is covered: proven in
 Verus, checked at run time, argued in DESIGN.md or tested, or open.
 `cargo xtask lint` generates this table from `checks/hypotheses.txt` and
-fails when it differs.
+fails when it differs. Mixed evidence counts under the weakest category.
+A proof of a kernel plus a test of its caller counts as tested.
 
 <!-- theorems: generated from checks/hypotheses.txt; `cargo xtask lint` prints it -->
 | Top-level theorem | Stated in Verus as | Hypotheses proven | checked at run time | argued or tested | open |
 |---|---|---|---|---|---|
 | Durability | `theorem_durable_tables` | 2 | 0 | 5 | 0 |
 | Serializability | `theorem_serializable` | 2 | 0 | 2 | 0 |
-| Query results | `theorem_query_results` | 2 | 1 | 4 | 0 |
+| Query results | `theorem_query_results` | 0 | 1 | 7 | 0 |
 | Resources | not yet: a theorem per kernel (the spec result or `OutOfMemory`); the bound itself is open | 0 | 0 | 3 | 1 |
 <!-- /theorems -->
 
@@ -128,6 +129,13 @@ cargo xtask all       # lint, verify, test
 cargo xtask bench     # ClankDB, SQLite and DuckDB; writes crates/bench/results.json
 cargo xtask perf      # instruction and allocation gate (Docker), checks/perf.txt
 ```
+
+Run a focused suite with `cargo test -p clank --test integration pages::`
+or run `cargo test -p clank --test concurrency` for the subprocess tests.
+Most Clank integration tests share one binary to amortize release linking.
+Register each new test file in `crates/clank/tests/integration.rs`.
+`cargo xtask lint` checks the module list, and coverage still runs each
+cited test separately by its exact name.
 
 `cargo xtask verify` and `cargo xtask perf` run in a pinned linux/arm64
 Docker image (`crates/bench/Dockerfile`), so they need Docker. For a quick

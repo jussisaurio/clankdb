@@ -168,7 +168,8 @@ fn agg_morsel(slices: usize) -> usize {
 /// Run an aggregation: one output row per group, `[group keys.., aggs..]`,
 /// in first-occurrence order. Without GROUP BY there is exactly one output row.
 ///
-/// The rows and the error come from the verified driver
+/// Eligible sums share an exact summary (`sums::try_sums`). Otherwise
+/// the rows and the error come from the verified driver
 /// (`clank_exec::group`): proven equal to `group_agg_spec`, the left fold
 /// over the scanned rows, for every morsel size. It checks `GroupAgg::wf`
 /// (argument indices in range) at run time and refuses an ill-formed plan.
@@ -179,6 +180,9 @@ fn aggregate(src: Source, args: Vec<Expr>, nkeys: usize, calls: &[AggCall]) -> R
     let out = match src {
         Source::Leaves { mut scan, pred } => {
             let q = GroupAgg { pred, args, nkeys, calls };
+            if let Some(rows) = super::sums::try_sums(&mut scan, &q)? {
+                return Ok(rows);
+            }
             let multi = scan.more();
             // The prefix already holds all earlier groups. Limit extra
             // tables to one per worker and keep a single DISTINCT set

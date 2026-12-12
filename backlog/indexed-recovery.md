@@ -15,7 +15,7 @@ in descending ranges can leave a long chain if the scheduler collapses
 only equal sizes. `descending_runs_keep_geometric_spacing` tests that
 case. These are workload measurements, not general I/O bounds.
 
-Measure with `cargo test --release -p clank --test pages indexed_reopen_page_traffic -- --ignored --nocapture`.
+Measure with `cargo test --release -p clank --test integration pages::indexed_reopen_page_traffic -- --ignored --nocapture`.
 It reopens the same rows with and without an index, with zero cache frames.
 Compare ordered and scattered keys. Count all page-file requests, including
 repeated writes at reused offsets. The numbers exclude WAL and checkpoint

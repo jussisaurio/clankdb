@@ -270,6 +270,9 @@ impl Cx {
     fn lint(&mut self, bless: bool) -> Vec<hyp::Obligation> {
         let sources = self.scan_all();
         self.sources(&sources);
+        if let Err(e) = hyp::check_suite(&sources) {
+            self.fail(e);
+        }
         self.deps();
         self.design_counts();
         self.readme_layout();

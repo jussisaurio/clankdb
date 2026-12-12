@@ -110,6 +110,11 @@ fn tools(cx: &mut Cx) -> Option<Tools> {
     }
 }
 
+// Build scripts and test enumeration are instrumented but provide no
+// evidence. Discard their profiles. Only an isolated test writes data
+// for llvm-profdata, including any children it launches.
+const DISCARD: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
 /// Run the coverage step for `obligations`.
 pub fn run(cx: &mut Cx, obligations: &[Obligation]) {
     if obligations.is_empty() {
@@ -132,10 +137,7 @@ pub fn run(cx: &mut Cx, obligations: &[Obligation]) {
                 None => cmd.arg("--lib"),
             };
         }
-        // Build scripts are instrumented too; their profiles go here.
-        cmd.env("CARGO_TARGET_DIR", &dir)
-            .env("RUSTFLAGS", "-C instrument-coverage")
-            .env("LLVM_PROFILE_FILE", dir.join("build/%p-%m.profraw"));
+        cmd.env("CARGO_TARGET_DIR", &dir).env("RUSTFLAGS", "-C instrument-coverage").env("LLVM_PROFILE_FILE", DISCARD);
         eprintln!("xtask: covers: build the tests of {krate} with coverage");
         match cmd.stderr(Stdio::inherit()).output() {
             Ok(o) if o.status.success() => exes.extend(executables(&o.stdout)),
@@ -144,6 +146,7 @@ pub fn run(cx: &mut Cx, obligations: &[Obligation]) {
     }
     // A single isolated run can witness several sites, including sites
     // in different files. Never share profiles across binaries or tests.
+    let mut listings = BTreeMap::new();
     let mut profiles = BTreeMap::new();
     for (id, o) in obligations.iter().enumerate() {
         let src = match &o.target {
@@ -155,7 +158,11 @@ pub fn run(cx: &mut Cx, obligations: &[Obligation]) {
             cx.fail(format!("{at}: cargo built no test binary for {}", src.display()));
             continue;
         };
-        let data = profiles.entry((exe, &o.test)).or_insert_with(|| run_one(cx, &tools, Path::new(exe), o, id));
+        let listing = listings.entry(exe).or_insert_with(|| list_tests(cx, Path::new(exe), o));
+        let data = profiles.entry((exe, &o.test)).or_insert_with(|| {
+            let name = pick(listing.as_ref().map_err(Clone::clone)?, &o.test)?;
+            run_one(cx, &tools, Path::new(exe), o, id, &name)
+        });
         let result = match data {
             Ok(path) => check_sites(cx, &tools, Path::new(exe), o, path),
             Err(e) => Err(e.clone()),
@@ -167,15 +174,22 @@ pub fn run(cx: &mut Cx, obligations: &[Obligation]) {
     }
 }
 
-/// Run one test alone and return its merged profile.
-fn run_one(cx: &Cx, tools: &Tools, exe: &Path, o: &Obligation, id: usize) -> Result<PathBuf, String> {
-    let cwd = cx.root.join(&o.krate);
-    let listing = Command::new(exe)
+fn list_tests(cx: &Cx, exe: &Path, o: &Obligation) -> Result<String, String> {
+    let output = Command::new(exe)
         .args(["--list", "--format", "terse"])
-        .current_dir(&cwd)
+        .current_dir(cx.root.join(&o.krate))
+        .env("LLVM_PROFILE_FILE", DISCARD)
         .output()
         .map_err(|e| format!("cannot list the tests: {e}"))?;
-    let name = pick(&String::from_utf8_lossy(&listing.stdout), &o.test)?;
+    if !output.status.success() {
+        return Err(format!("cannot list the tests: {}", String::from_utf8_lossy(&output.stderr)));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Run one test alone and return its merged profile.
+fn run_one(cx: &Cx, tools: &Tools, exe: &Path, o: &Obligation, id: usize, name: &str) -> Result<PathBuf, String> {
+    let cwd = cx.root.join(&o.krate);
     let prof = cx.root.join("target/covers/profiles").join(id.to_string());
     if let Err(e) = std::fs::remove_dir_all(&prof) {
         if e.kind() != std::io::ErrorKind::NotFound {
@@ -184,7 +198,7 @@ fn run_one(cx: &Cx, tools: &Tools, exe: &Path, o: &Obligation, id: usize) -> Res
     }
     std::fs::create_dir_all(&prof).map_err(|e| format!("{}: {e}", prof.display()))?;
     let mut cmd = Command::new(exe);
-    cmd.args(["--exact", name.as_str(), "--test-threads", "1"])
+    cmd.args(["--exact", name, "--test-threads", "1"])
         .current_dir(&cwd)
         .env("LLVM_PROFILE_FILE", prof.join("%p-%m.profraw"));
     for (k, _) in std::env::vars_os() {

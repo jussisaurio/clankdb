@@ -50,15 +50,14 @@
 //!     detection of a corrupt read in each kind of file the database opens;
 //!   * the same seed gives the same run.
 #![expect(clippy::disallowed_methods, reason = "test driver")]
-mod common;
 
+use crate::common::{gen_op, is_io, read_all, rows_of, Model, Op, SELECT_ALL};
 use clank::durability::{file_id, FileKind};
 use clank::error::PAGE_CORRUPT;
 use clank::vfs::{SimRng, SimVfs, VFile, Vfs};
 use clank::{Connection, Database, Error, Options, Output, PendingCommit};
 use clank_durable::recovery::pick;
 use clank_durable::FileId;
-use common::{gen_op, is_io, read_all, rows_of, Model, Op, SELECT_ALL};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::sync::{Arc, Mutex, Once};

@@ -299,13 +299,49 @@ fn tests_named<'a>(sources: &'a [Source], target: &str) -> Vec<(&'a Source, &'a 
         .collect()
 }
 
+const SUITE: &str = "crates/clank/tests/integration.rs";
+
+/// Clank disables Cargo's automatic integration targets so that the engine
+/// goes through ThinLTO only once for all non-subprocess tests. A new test
+/// file must be included directly, unconditionally and exactly once.
+pub fn check_suite(sources: &[Source]) -> Result<(), String> {
+    let suite = sources.iter().find(|s| s.rel == SUITE).ok_or_else(|| format!("{SUITE}: missing test suite"))?;
+    let mut expected = Vec::new();
+    for file in sources {
+        let Some(name) = file.rel.strip_prefix("crates/clank/tests/").and_then(|f| f.strip_suffix(".rs")) else {
+            continue;
+        };
+        if name.ends_with("/main") {
+            return Err(format!("{}: register this test as a top-level module in {SUITE}", file.rel));
+        }
+        if !name.contains('/') && !matches!(name, "concurrency" | "integration") {
+            expected.push(format!("mod {name};"));
+        }
+    }
+    expected.push("mod common;".into());
+    expected.sort();
+    let mut actual: Vec<_> =
+        suite.text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("//")).collect();
+    actual.sort();
+    if actual != expected {
+        return Err(format!("{SUITE}: expected exactly these test modules: {}", expected.join(" ")));
+    }
+    Ok(())
+}
+
 /// The test target that runs the tests of the file `rel`: the crate's
-/// directory, and the name of the integration test
-/// (`crates/clank/tests/crash.rs` is `crash`) or `None` for the library.
+/// directory, and the name of the integration test or `None` for the library.
 pub fn test_target(sources: &[Source], rel: &str) -> Option<(String, Option<String>)> {
     let (dir, in_crate) = rel.strip_prefix("crates/")?.split_once('/')?;
     let krate = format!("crates/{dir}");
     if let Some(name) = in_crate.strip_prefix("tests/").and_then(|f| f.strip_suffix(".rs")) {
+        let name =
+            if dir == "clank" && !name.contains('/') && name != "concurrency" && sources.iter().any(|s| s.rel == SUITE)
+            {
+                "integration"
+            } else {
+                name
+            };
         return (!name.contains('/')).then(|| (krate, Some(name.to_string())));
     }
     let lib = format!("{krate}/src/lib.rs");
@@ -957,10 +993,8 @@ pub const README_END: &str = "<!-- /theorems -->";
 /// The status block README.md must hold, from the `statement` and `theorem`
 /// lines: for each top-level theorem, the function that states it in Verus
 /// (or what is missing), and its hypotheses by how they are covered. A
-/// hypothesis marked `(open)` is open; otherwise one covered by `ensures`
-/// or `invariant` with no `design` item is proven, one covered by `check`
-/// with no `design` item is checked at run time, and the rest are argued
-/// in DESIGN.md or tested.
+/// hypothesis marked `(open)` is open. Use the weakest evidence cited:
+/// a kernel postcondition cannot prove a caller's tested dispatch rule.
 pub fn readme_block(list: &str, design: &str) -> String {
     let stated: BTreeMap<String, Statement> = statements(list).into_iter().map(|s| (s.theorem.clone(), s)).collect();
     let mut hyps: BTreeMap<String, [usize; 4]> = BTreeMap::new();
@@ -972,12 +1006,12 @@ pub fn readme_block(list: &str, design: &str) -> String {
                 let has = |k: &str| kinds.contains(&k);
                 let bucket = if hyp.ends_with("(open)") {
                     3
-                } else if has("design") {
+                } else if has("design") || has("test") || has("exercise") {
                     2
-                } else if has("ensures") || has("invariant") {
-                    0
                 } else if has("check") {
                     1
+                } else if has("ensures") || has("invariant") {
+                    0
                 } else {
                     2
                 };
@@ -1676,6 +1710,22 @@ theorem | Durability | the disk works | design Trust ledger (a comment); check f
     }
 
     #[test]
+    fn grouped_tests_use_the_suite_and_cannot_disappear() {
+        let mut s = sources();
+        let concurrency = "crates/clank/tests/concurrency.rs";
+        s.push(source(concurrency, "clank", false, "#[test] fn spawns() {}"));
+        s.push(source(SUITE, "clank", false, "mod common;\nmod pool;"));
+        check_suite(&s).unwrap();
+        assert_eq!(test_target(&s, concurrency).unwrap().1.as_deref(), Some("concurrency"));
+        assert_eq!(test_target(&s, "crates/clank/tests/pool.rs").unwrap().1.as_deref(), Some("integration"));
+        s.push(source("crates/clank/tests/new.rs", "clank", false, "#[test] fn new() {}"));
+        assert!(check_suite(&s).unwrap_err().contains("mod new;"));
+        s.pop();
+        s.push(source("crates/clank/tests/new/main.rs", "clank", false, "#[test] fn hidden() {}"));
+        assert!(check_suite(&s).unwrap_err().contains("new/main.rs"));
+    }
+
+    #[test]
     fn a_test_must_run_and_be_one() {
         let mut s = sources();
         let more = "#[test]\n#[ignore]\nfn slow() {}\n#[test]\nfn twice() {}\nfn helper() {}\n";
@@ -1924,14 +1974,16 @@ theorem | Durability | b | invariant T::wf; test t
 theorem | Durability | c | check g
 theorem | Durability | d | check g; design X
 theorem | Durability | e | test t
+theorem | Durability | f | ensures f; exercise actual_path at caller.branch
+theorem | Durability | g | ensures f; check g
 theorem | Resources | f (open) | design X
 ";
         let b = readme_block(list, design);
         assert!(b.starts_with(README_BEGIN) && b.ends_with(README_END), "{b}");
-        assert!(b.contains("| Durability | `theorem_main` | 2 | 1 | 2 | 0 |"), "{b}");
+        assert!(b.contains("| Durability | `theorem_main` | 1 | 2 | 4 | 0 |"), "{b}");
         assert!(b.contains("| Resources | not yet: the bound | 0 | 0 | 0 | 1 |"), "{b}");
         assert!(readme_errors(list, design, &format!("# R\n\n{b}\n\nmore\n")).is_empty());
-        let stale = b.replace("| 2 | 1 |", "| 1 | 1 |");
+        let stale = b.replace("| 1 | 2 |", "| 1 | 1 |");
         assert_eq!(readme_errors(list, design, &stale).len(), 1);
         assert_eq!(readme_errors(list, design, "no block").len(), 1);
     }

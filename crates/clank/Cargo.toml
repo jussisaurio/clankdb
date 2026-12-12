@@ -5,6 +5,14 @@ edition.workspace = true
 license.workspace = true
 description = "ClankDB: a proof-first in-process SQL database"
 
+autotests = false
+
+[[test]]
+name = "integration"
+
+[[test]]
+name = "concurrency"
+
 [lib]
 path = "src/lib.rs"
 

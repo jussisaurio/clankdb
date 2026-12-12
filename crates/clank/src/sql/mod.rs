@@ -9,6 +9,7 @@ pub mod bind;
 pub mod dml;
 pub mod join;
 pub mod query;
+mod sums;
 
 use crate::error::{Error, Result};
 use crate::txn::{KeySource, Txn};

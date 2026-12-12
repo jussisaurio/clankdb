@@ -10,11 +10,10 @@
 //!     flight when power failed - possibly that commit's state,
 //!
 //! and the recovered database must keep working through further crashes.
-mod common;
 
+use crate::common::{gen_op, is_io, read_all, Model};
 use clank::vfs::{SimRng, SimVfs, Vfs};
 use clank::{Database, Error, Options, Output};
-use common::{gen_op, is_io, read_all, Model};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 

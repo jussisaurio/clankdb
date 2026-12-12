@@ -1145,6 +1145,18 @@ impl Leaf {
         &self.keys
     }
 
+    /// Checked access for callers outside the verified scan kernels.
+    pub fn get_column(&self, c: usize) -> (r: Option<&Column>)
+        ensures
+            r is Some <==> c < self.schema().len(),
+            r matches Some(col) ==> col.wf() && col.ty() == self.schema()[c as int]
+                && col.spec_len() == self.entries().len()
+                && forall|i: int| 0 <= i < self.entries().len() ==>
+                    #[trigger] col.val(i) == self.entries()[i].1[c as int],
+    {
+        if c < self.ncols() { Some(self.column(c)) } else { None }
+    }
+
     /// Raw access to column `c`, for vectorized kernels.
     pub fn column(&self, c: usize) -> (r: &Column)
         requires

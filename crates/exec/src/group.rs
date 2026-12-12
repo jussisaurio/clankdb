@@ -1721,7 +1721,7 @@ fn distinct_step<R: RowView>(
         return Ok(());
     }
     acc.update_ref(&x)?;
-    set.push(view_vals(v), h);
+    set.push(view_vals(v, 0), h);
     Ok(())
 }
 
@@ -2307,14 +2307,18 @@ spec fn batch_rows<'a>(b: Batch<'a>) -> Seq<Seq<Val>> {
 }
 
 /// A copy of a row read through a view.
-fn view_vals<R: RowView>(r: &R) -> (o: Vec<Value>)
+fn view_vals<R: RowView>(r: &R, extra: usize) -> (o: Vec<Value>)
     requires
         r.wf(),
     ensures
         o.deep_view() == r.row(),
 {
     let n = r.ncols();
-    let mut o: Vec<Value> = Vec::with_capacity(n);
+    // The fold moves this key into its output row. Reserve result
+    // columns alongside the key, bounded by the key width so wide
+    // aggregate lists cannot dominate transient morsel memory.
+    let cap = if extra <= n && extra <= usize::MAX - n { n + extra } else { n };
+    let mut o: Vec<Value> = Vec::with_capacity(cap);
     let mut k: usize = 0;
     while k < n
         invariant
@@ -2712,7 +2716,7 @@ fn tbl_lane_new<'a>(
             }
             let mut g = grp_new(&plan.calls, 0);
             grp_step_lanes::<false>(&plan.calls, &mut g, vs, i, kr.n, Ghost(grp_init(cs)), Ghost(0))?;
-            let kv = view_vals(kr);
+            let kv = view_vals(kr, plan.calls.len());
             let gi = t.groups.len();
             t.idx.push(kv, h);
             t.groups.push(g);

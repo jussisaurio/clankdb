@@ -23,7 +23,8 @@
 //!
 //! The reports give each function's count. The xtask prints the heaviest
 //! functions of each crate as a share of the default limit and writes all
-//! of them to `target/verify/rlimit.txt`.
+//! of them to `target/verify/rlimit.txt`. Report elapsed time separately
+//! when Verus supplies it. No time measurement is a pass criterion.
 use crate::{gate, Cx};
 use serde_json::Value;
 
@@ -39,6 +40,7 @@ pub struct Report {
     pub success: bool,
     pub verified: u64,
     pub errors: u64,
+    pub timing: Option<String>,
     /// `(rlimit count, function)`, heaviest first.
     pub functions: Vec<(u64, String)>,
 }
@@ -89,10 +91,40 @@ fn parse(reports: &[Value], krate: &str) -> Result<Report, String> {
             success: whole && res.get("success").and_then(Value::as_bool) == Some(true),
             verified: num("verified")?,
             errors: num("errors")?,
+            timing: timing(r),
             functions,
         });
     }
     Err(format!("no report for {krate} in Verus's output"))
+}
+
+/// Verus rust_verify/src/main.rs emits elapsed time for the crate and
+/// a duration per verification bucket. Several buckets can share a
+/// module and can run concurrently. The sum represents cumulative work.
+fn timing(report: &Value) -> Option<String> {
+    let times = report.get("times-ms")?;
+    let mut parts = Vec::new();
+    if let Some(ms) = times.get("total").and_then(Value::as_u64) {
+        parts.push(format!("Verus {ms} ms elapsed"));
+    }
+    if let Some(ms) = times.pointer("/verification/total").and_then(Value::as_u64) {
+        parts.push(format!("verification {ms} ms elapsed"));
+    }
+    let mut modules = std::collections::BTreeMap::new();
+    if let Some(buckets) = times.get("total-verify-module-times").and_then(Value::as_array) {
+        for bucket in buckets {
+            let Some(name) = bucket.get("module").and_then(Value::as_str) else { continue };
+            let Some(ms) = bucket.get("time").and_then(Value::as_u64) else { continue };
+            *modules.entry(if name.is_empty() { "<root>" } else { name }).or_insert(0_u128) += u128::from(ms);
+        }
+    }
+    if !modules.is_empty() {
+        let mut work: Vec<_> = modules.into_iter().collect();
+        work.sort_by_key(|(_, ms)| std::cmp::Reverse(*ms));
+        let top: Vec<_> = work.iter().take(SHOW).map(|(name, ms)| format!("{name} {ms} ms")).collect();
+        parts.push(format!("module work {}", top.join(", ")));
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
 }
 
 fn short(n: u64) -> String {
@@ -149,6 +181,9 @@ pub fn in_image(cx: &mut Cx, user: &str) {
                     })
                     .collect();
                 eprintln!("xtask:   {}: {} verified; heaviest: {}", v.name, r.verified, top.join(", "));
+                if let Some(timing) = &r.timing {
+                    eprintln!("xtask:   {}: {timing}", v.name);
+                }
                 for (n, f) in &r.functions {
                     table.push_str(&format!("{n:>11} {f}\n"));
                 }
@@ -183,6 +218,28 @@ mod tests {
         assert_eq!(r.functions, [(30, "my_crate::m::g".to_string()), (7, "my_crate::m::f".to_string())]);
         assert!(parse(&reports(DEP), "my-crate").is_err());
         assert!(parse(&[], "my-crate").is_err());
+    }
+
+    #[test]
+    fn timing_is_optional_and_belongs_to_the_selected_report() {
+        let mut all = reports(&format!("{OWN}\n{DEP}"));
+        assert_eq!(parse(&all, "my-crate").unwrap().timing, None);
+        let times = &mut all[0]["times-ms"];
+        times["total"] = serde_json::json!(40);
+        times["verification"] = serde_json::json!({"total": 35});
+        times["total-verify-module-times"] = serde_json::json!([
+            {"module": "a", "time": 21}, {"module": "b", "time": 28},
+            {"module": "a", "time": 10}, {"module": "", "time": 7},
+            {"module": "c", "time": 6}, {"module": "bad", "time": null}
+        ]);
+        assert_eq!(
+            parse(&all, "my-crate").unwrap().timing.as_deref(),
+            Some("Verus 40 ms elapsed, verification 35 ms elapsed, module work a 31 ms, b 28 ms, <root> 7 ms"),
+        );
+        assert_eq!(parse(&all, "dep").unwrap().timing, None);
+        all[0]["times-ms"]["total"] = serde_json::json!("unavailable");
+        all[0]["times-ms"]["total-verify-module-times"] = Value::Null;
+        assert_eq!(parse(&all, "my-crate").unwrap().timing.as_deref(), Some("verification 35 ms elapsed"));
     }
 
     #[test]

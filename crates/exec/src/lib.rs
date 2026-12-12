@@ -67,6 +67,7 @@
     clippy::ptr_arg,
     clippy::collapsible_match
 )]
+pub mod affine;
 pub mod agg;
 pub mod expr;
 pub mod group;

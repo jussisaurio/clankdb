@@ -261,6 +261,41 @@ spec fn fnv_spec(x: u64, t: Seq<u8>) -> u64
     }
 }
 
+// A MurmurHash64A round on each full word. This hash is local to
+// in-memory probes; equality still compares complete values.
+spec fn text_round(x: u64, w: u64) -> u64 {
+    let m = 0xc6a4_a793_5bd1_e995u64;
+    let a = w.wrapping_mul(m);
+    let b = (a ^ (a >> 47u64)).wrapping_mul(m);
+    (x ^ b).wrapping_mul(m)
+}
+
+#[inline(always)]
+fn round_word(x: u64, w: u64) -> (r: u64)
+    ensures r == text_round(x, w),
+{
+    let m = 0xc6a4_a793_5bd1_e995u64;
+    let a = w.wrapping_mul(m);
+    let b = (a ^ (a >> 47u64)).wrapping_mul(m);
+    (x ^ b).wrapping_mul(m)
+}
+
+spec fn text_words(x: u64, t: Seq<u8>, n: int) -> u64
+    decreases n,
+{
+    if n < 8 {
+        x
+    } else {
+        text_round(text_words(x, t, n - 8), vstd::bytes::spec_u64_from_le_bytes(t.subrange(n - 8, n)))
+    }
+}
+
+spec fn text_hash(h: u64, t: Seq<u8>) -> u64 {
+    let n = t.len() - t.len() % 8;
+    let x = text_words(h ^ 0xcbf2_9ce4_8422_2325u64, t, n);
+    mix_spec(fnv_spec(x, t.skip(n)) ^ (t.len() as u64))
+}
+
 pub(crate) closed spec fn hash_val_spec(v: Val, h: u64) -> u64 {
     match v {
         Val::Null => mix_spec(h ^ 0x6e75_6c6cu64),
@@ -272,7 +307,7 @@ pub(crate) closed spec fn hash_val_spec(v: Val, h: u64) -> u64 {
             }),
         ),
         Val::Int(i) => mix_spec(h ^ (i as u64)).wrapping_add(1u64),
-        Val::Text(t) => mix_spec(fnv_spec(h ^ 0xcbf2_9ce4_8422_2325u64, t) ^ (t.len() as u64)),
+        Val::Text(t) => text_hash(h, t),
     }
 }
 
@@ -286,30 +321,78 @@ pub(crate) closed spec fn hash_vals_spec(vs: Seq<Val>, seed: u64) -> u64
     }
 }
 
-/// The hash of a text value.
-fn hash_bytes(t: &[u8], h: u64) -> (r: u64)
-    ensures
-        r == hash_val_spec(Val::Text(t@), h),
+#[inline(always)]
+fn hash_words(t: &[u8], x0: u64, n: usize) -> (r: u64)
+    requires n <= t.len(), n % 8 == 0,
+    ensures r == text_words(x0, t@, n as int),
 {
-    let x0 = h ^ 0xcbf2_9ce4_8422_2325u64;
     let mut x = x0;
     let mut k: usize = 0;
-    while k < t.len()
+    while k < n
         invariant
-            0 <= k <= t@.len(),
-            x == fnv_spec(x0, t@.take(k as int)),
-        decreases t@.len() - k,
+            k <= n <= t.len(),
+            k % 8 == 0,
+            n % 8 == 0,
+            x == text_words(x0, t@, k as int),
+        decreases n - k,
     {
-        proof {
-            assert(t@.take(k as int + 1).drop_last() =~= t@.take(k as int));
-        }
-        x = (x ^ (t[k] as u64)).wrapping_mul(0x0100_0000_01b3u64);
+        assert(k + 8 <= n);
+        let word = vstd::bytes::u64_from_le_bytes(vstd::slice::slice_subrange(t, k, k + 8));
+        x = round_word(x, word);
+        k += 8;
+    }
+    x
+}
+
+/// The hash of a text value.
+#[inline(always)]
+fn hash_bytes(t: &[u8], h: u64) -> (r: u64)
+    ensures r == hash_val_spec(Val::Text(t@), h),
+{
+    // Empty and single-byte fields are common in categorical keys.
+    // Keep multi-byte loops out of the surrounding group probe.
+    if t.len() <= 1 {
+        assert(t@.skip(0) =~= t@);
+        let x = h ^ 0xcbf2_9ce4_8422_2325u64;
+        if t.is_empty() { return mix(x ^ (t.len() as u64)); }
+        assert(t@.drop_last().len() == 0);
+        reveal_with_fuel(fnv_spec, 2);
+        let one = (x ^ (t[0] as u64)).wrapping_mul(0x0100_0000_01b3u64);
+        return mix(one ^ 1u64);
+    }
+    hash_long(t, h)
+}
+
+#[inline(never)]
+fn hash_long(t: &[u8], h: u64) -> (r: u64)
+    ensures r == hash_val_spec(Val::Text(t@), h),
+{
+    let initial = h ^ 0xcbf2_9ce4_8422_2325u64;
+    let n = t.len() - t.len() % 8;
+    let seed = hash_words(t, initial, n);
+    let tail = vstd::slice::slice_subrange(t, n, t.len());
+    assert(tail@ =~= t@.skip(n as int));
+    mix(hash_tail(tail, seed) ^ (t.len() as u64))
+}
+
+#[inline(always)]
+fn hash_tail(tail: &[u8], seed: u64) -> (r: u64)
+    ensures r == fnv_spec(seed, tail@),
+{
+    let mut x = seed;
+    let mut k: usize = 0;
+    while k < tail.len()
+        invariant
+            k <= tail@.len(),
+            x == fnv_spec(seed, tail@.take(k as int)),
+        decreases tail@.len() - k,
+    {
+        assert(tail@.take(k as int + 1).drop_last() =~= tail@.take(k as int));
+        x = (x ^ (tail[k] as u64)).wrapping_mul(0x0100_0000_01b3u64);
         k += 1;
     }
-    proof {
-        assert(t@.take(t@.len() as int) =~= t@);
-    }
-    mix(x ^ (t.len() as u64))
+    assert(tail@.take(k as int) =~= tail@);
+    x
 }
 
 pub(crate) fn hash_value(v: &Value, h: u64) -> (r: u64)

@@ -3,9 +3,9 @@
 # `cargo xtask lint` checks that DESIGN.md's verification table matches.
 # dir | crate | verified items
 crates/spec  | clank-spec  | 290
-crates/store | clank-store | 326
+crates/store | clank-store | 327
 crates/txn   | clank-txn   | 96
 crates/wal   | clank-wal   | 210
 crates/state | clank-state | 84
-crates/exec  | clank-exec  | 678
+crates/exec  | clank-exec  | 696
 crates/durable | clank-durable | 431
