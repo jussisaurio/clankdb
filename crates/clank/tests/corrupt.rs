@@ -106,6 +106,7 @@ enum Fault {
     Interrupted,
     Short,
     Overcount,
+    Length(u64),
     Omit(usize),
 }
 
@@ -123,6 +124,10 @@ struct BadFile {
 }
 
 impl VFile for BadFile {
+    fn read_all(&self) -> io::Result<Vec<u8>> {
+        panic!("recovery delegated whole-file validation to the backend");
+    }
+
     fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
         if !self.armed.load(Ordering::SeqCst) {
             return self.f.read_at(off, buf);
@@ -148,7 +153,7 @@ impl VFile for BadFile {
             Fault::Interrupted => Err(io::ErrorKind::Interrupted.into()),
             Fault::Short => self.f.read_at(off, &mut buf[..1]),
             Fault::Overcount => Ok(buf.len() + 1),
-            Fault::Flip(_) | Fault::Omit(_) => unreachable!(),
+            Fault::Length(_) | Fault::Flip(_) | Fault::Omit(_) => unreachable!(),
         }
     }
     fn write_at(&self, off: u64, data: &[u8]) -> io::Result<()> {
@@ -158,6 +163,11 @@ impl VFile for BadFile {
         self.f.sync()
     }
     fn len(&self) -> io::Result<u64> {
+        if let Fault::Length(n) = self.fault {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                return Ok(n);
+            }
+        }
         self.f.len()
     }
 }
@@ -426,4 +436,31 @@ fn exclusive_creation_preserves_existing_disk_file() {
     vfs.create_new(MANIFEST).unwrap().write_at(0, b"saved").unwrap();
     assert!(matches!(vfs.create_new(MANIFEST), Err(e) if e.kind() == io::ErrorKind::AlreadyExists));
     assert_eq!(vfs.open(MANIFEST).unwrap().read_all().unwrap(), b"saved");
+}
+
+#[test]
+fn recovery_checks_length_against_observed_eof() {
+    let vfs = SimVfs::new();
+    let db = create(&vfs);
+    insert(&db, 1..=4);
+    db.checkpoint().unwrap();
+    insert(&db, 5..=8);
+    drop(db);
+    let ckpt = ckpt_name(pick(&read(&vfs, MANIFEST)).unwrap().ckpt_id);
+    for name in [MANIFEST.to_owned(), ckpt, logs(&vfs).pop().unwrap()] {
+        let bytes = read(&vfs, &name);
+        let len = bytes.len();
+        assert!(len >= BLOCK);
+        // Every shorter block-aligned prefix, plus off-by-one in both directions.
+        for n in (0..len).step_by(BLOCK).chain([len - 1, len + 1]) {
+            let armed = Arc::new(AtomicBool::new(true));
+            let bad =
+                BadRead { name: name.clone(), vfs: vfs.clone(), fault: Fault::Length(n as u64), armed: armed.clone() };
+            let result = Database::open_with(Arc::new(bad), Options::default());
+            assert!(!armed.load(Ordering::SeqCst));
+            assert!(matches!(result, Err(Error::Io(_))), "{name} length {n} instead of {len}");
+            assert_eq!(read(&vfs, &name), bytes);
+        }
+    }
+    assert_eq!(keys(&open(&vfs).unwrap()), (1..=8).collect::<Vec<_>>());
 }

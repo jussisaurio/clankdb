@@ -101,6 +101,9 @@ const MUST_REACH: &[&str] = &[
     "eof.manifest",
     "eof.log",
     "eof.ckpt",
+    "length.manifest",
+    "length.log",
+    "length.ckpt",
     "fault.panic",
     // Each kind of corrupt read (counted by this test).
     "fault.flip",
@@ -222,6 +225,9 @@ struct Faults {
     /// Fail one nonempty recovery read without changing the file size.
     eof: Option<FileKind>,
     early_end: Option<FileKind>,
+    /// Understate a nonempty file's length while reads remain truthful.
+    short_len: Option<FileKind>,
+    understated: Option<FileKind>,
     /// The corrupt read to return.
     corrupt: Option<Corrupt>,
     /// The kind of file a corrupt read was returned from.
@@ -474,14 +480,14 @@ impl FaultFile {
 impl VFile for FaultFile {
     fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
         tick(&self.f, Kind::Read)?;
+        let n = self.inner.read_at(off, buf)?;
         {
             let mut g = self.f.lock().unwrap();
-            if g.eof == Some(self.kind) && !buf.is_empty() {
+            if g.eof == Some(self.kind) && n > 0 {
                 g.early_end = g.eof.take();
                 return Ok(0);
             }
         }
-        let n = self.inner.read_at(off, buf)?;
         if let Some(c) = self.planned(n) {
             self.corrupt(c, off, &mut buf[..n]);
         }
@@ -500,7 +506,13 @@ impl VFile for FaultFile {
         self.inner.sync()
     }
     fn len(&self) -> io::Result<u64> {
-        self.inner.len()
+        let n = self.inner.len()?;
+        let mut g = self.f.lock().unwrap();
+        if n > 0 && g.short_len == Some(self.kind) {
+            g.understated = g.short_len.take();
+            return Ok(n.saturating_sub(4096));
+        }
+        Ok(n)
     }
 }
 
@@ -845,6 +857,21 @@ fn open(seed: u64, cycle: u64, fv: &FaultVfs, opts: &Options, st: &mut Stats) ->
     loop {
         let before = counts();
         let r = Database::open_info(Arc::new(fv.clone()), opts.clone());
+        let understated = fv.f.lock().unwrap().understated.take();
+        if let Some(kind) = understated {
+            assert!(
+                matches!(r, Err(Error::Io(_))),
+                "seed {seed} cycle {cycle}: short length on {kind:?} must fail open"
+            );
+            let counter = match kind {
+                FileKind::Log => "length.log",
+                FileKind::Manifest => "length.manifest",
+                FileKind::Ckpt => "length.ckpt",
+                FileKind::Pages => unreachable!(),
+            };
+            *st.counts.entry(counter).or_default() += 1;
+            continue;
+        }
         let early_end = fv.f.lock().unwrap().early_end.take();
         if let Some(kind) = early_end {
             assert!(matches!(r, Err(Error::Io(_))), "seed {seed} cycle {cycle}: EOF on {kind:?} must fail open");
@@ -942,7 +969,14 @@ fn cycles(seed: u64, st: &mut Stats, past: &Arc<Mutex<Past>>) -> u64 {
         // Preserve the seeded workload and existing corrupt-read schedule.
         // Retry the same intact disk and check the recovered model below.
         if created && faults.lock().unwrap().corrupt.is_none() {
-            faults.lock().unwrap().eof = match (seed.wrapping_add(cycle)) % 9 {
+            let slot = seed.wrapping_add(cycle) % 9;
+            faults.lock().unwrap().short_len = match slot {
+                3 => Some(FileKind::Manifest),
+                4 => Some(FileKind::Log),
+                5 => Some(FileKind::Ckpt),
+                _ => None,
+            };
+            faults.lock().unwrap().eof = match slot {
                 0 => Some(FileKind::Manifest),
                 1 => Some(FileKind::Log),
                 2 => Some(FileKind::Ckpt),
@@ -951,6 +985,7 @@ fn cycles(seed: u64, st: &mut Stats, past: &Arc<Mutex<Past>>) -> u64 {
         }
         let (db, replayed) = open(seed, cycle, &fvfs, &opts, st);
         faults.lock().unwrap().eof = None;
+        faults.lock().unwrap().short_len = None;
         faults.lock().unwrap().corrupt = None;
         tr.note(replayed);
         if created {

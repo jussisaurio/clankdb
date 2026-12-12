@@ -30,31 +30,57 @@ pub trait VFile: Send + Sync {
     /// Recovery needs the entire file. A prefix can itself be a valid
     /// shorter log, so a failed read must never look like a shorter file.
     fn read_all(&self) -> io::Result<Vec<u8>> {
-        let n = usize::try_from(self.len()?).map_err(|_| io::ErrorKind::FileTooLarge)?;
-        let mut buf = Vec::new();
-        buf.try_reserve_exact(n).map_err(|_| io::ErrorKind::OutOfMemory)?;
-        buf.resize(n, 0);
-        read_exact_at(self, 0, &mut buf)?;
-        Ok(buf)
+        read_whole_file(self)
     }
 }
 
-/// Read exactly the promised extent from a stable file. Validate progress
-/// before advancing so a faulty backend cannot skip the end of the buffer.
-pub(crate) fn read_exact_at<F: VFile + ?Sized>(file: &F, mut off: u64, mut buf: &mut [u8]) -> io::Result<()> {
-    while !buf.is_empty() {
-        let n = match file.read_at(off, buf) {
+/// Keep recovery independent of backend overrides of the convenience
+/// method. A stale length can hide a suffix of acknowledged commits.
+pub(crate) fn read_whole_file<F: VFile + ?Sized>(file: &F) -> io::Result<Vec<u8>> {
+    let n = usize::try_from(file.len()?).map_err(|_| io::ErrorKind::FileTooLarge)?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(n).map_err(|_| io::ErrorKind::OutOfMemory)?;
+    buf.resize(n, 0);
+    read_extent(file, 0, &mut buf, true)?;
+    Ok(buf)
+}
+
+/// A page is an extent inside a file. More data after it is expected.
+pub(crate) fn read_exact_at<F: VFile + ?Sized>(file: &F, off: u64, buf: &mut [u8]) -> io::Result<()> {
+    read_extent(file, off, buf, false)
+}
+
+fn read_extent<F: VFile + ?Sized>(file: &F, base: u64, buf: &mut [u8], check_end: bool) -> io::Result<()> {
+    use clank_durable::model::{read_progress, ReadProgress};
+    let mut filled = 0;
+    let mut probe = [0];
+    loop {
+        let expected = buf.len();
+        let tail = buf.get_mut(filled..).ok_or(io::ErrorKind::InvalidData)?;
+        let dst = if !tail.is_empty() {
+            tail
+        } else if check_end {
+            &mut probe[..]
+        } else {
+            return Ok(());
+        };
+        let delta = u64::try_from(filled).map_err(|_| io::ErrorKind::InvalidData)?;
+        let off = base.checked_add(delta).ok_or(io::ErrorKind::InvalidData)?;
+        let n = match file.read_at(off, dst) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Ok(0) => {
-                return Err(io::ErrorKind::UnexpectedEof.into()); // trust-site:read.eof
-            },
             r => r?,
         };
-        buf = buf.get_mut(n..).ok_or(io::ErrorKind::InvalidData)?;
-        let step = u64::try_from(n).map_err(|_| io::ErrorKind::InvalidData)?;
-        off = off.checked_add(step).ok_or(io::ErrorKind::InvalidData)?;
+        match read_progress(expected, filled, n) {
+            ReadProgress::More(next) => filled = next,
+            ReadProgress::Complete => return Ok(()),
+            ReadProgress::EarlyEnd => {
+                return Err(io::ErrorKind::UnexpectedEof.into()); // trust-site:read.eof
+            },
+            ReadProgress::Invalid => {
+                return Err(io::ErrorKind::InvalidData.into()); // trust-site:read.extent
+            },
+        }
     }
-    Ok(())
 }
 
 /// Dropping the guard releases exclusive access to this database.

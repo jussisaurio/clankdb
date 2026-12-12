@@ -203,7 +203,7 @@ impl Files {
             Io::Open(f) => self.install(f, self.vfs.open(&file_name(f))),
             Io::CreateNew(f) => self.install(f, self.vfs.create_new(&file_name(f))), // trust-site:recovery.create
             Io::Create(f) => self.install(f, self.vfs.create(&file_name(f))),
-            Io::Read(f) => match self.handle(f).and_then(|h| h.read_all()) {
+            Io::Read(f) => match self.handle(f).and_then(|h| crate::vfs::read_whole_file(h.as_ref())) {
                 Ok(v) => Res::Data(v),
                 Err(e) => self.done(Err(e)),
             },

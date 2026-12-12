@@ -41,6 +41,35 @@ pub enum FileId {
     Pages,
 }
 
+/// A whole-file read continues through a final one-byte probe at the
+/// advertised end. A short positive read is progress, never completion.
+pub enum ReadProgress {
+    More(usize),
+    Complete,
+    EarlyEnd,
+    Invalid,
+}
+
+/// Decide from an observed byte count alone. The driver supplies the
+/// actual bytes and retries interrupted calls without moving the cursor.
+pub fn read_progress(expected: usize, filled: usize, count: usize) -> (r: ReadProgress)
+    ensures
+        r is Complete <==> filled == expected && count == 0,
+        r is EarlyEnd <==> filled < expected && count == 0,
+        r is Invalid <==> filled + count > expected,
+        r is More ==> filled < r->More_0 <= expected && r->More_0 == filled + count,
+{
+    if filled > expected || count > expected - filled {
+        ReadProgress::Invalid
+    } else if count > 0 {
+        ReadProgress::More(filled + count)
+    } else if filled == expected {
+        ReadProgress::Complete
+    } else {
+        ReadProgress::EarlyEnd
+    }
+}
+
 /// One IO command for the driver to execute.
 pub enum Io {
     /// List the directory (result: the canonical file ids present).
