@@ -1450,7 +1450,11 @@ impl<K: StoredKey> KeyIndex<K> {
         &&& self.hashes@.len() == self.keys@.len()
         &&& self.kv().no_duplicates()
         &&& forall|i: int| 0 <= i < self.hashes@.len() ==> #[trigger] self.hashes@[i] == key_hash(self.kv()[i])
-        &&& chains_ok(self.hashes@, self.heads@, self.next@)
+        &&& if self.heads@.len() == 0 {
+            self.keys@.len() <= 1 && self.next@.len() == 0
+        } else {
+            chains_ok(self.hashes@, self.heads@, self.next@)
+        }
     }
 
     fn new() -> (r: KeyIndex<K>)
@@ -1461,6 +1465,34 @@ impl<K: StoredKey> KeyIndex<K> {
         let r: KeyIndex<K> = KeyIndex { keys: Vec::new(), hashes: Vec::new(), heads: Vec::new(), next: Vec::new() };
         assert(r.kv() =~= Seq::<Seq<Val>>::empty());
         r
+    }
+
+    /// Keep singleton comparison code out of the bucket probe loop.
+    #[inline(never)]
+    fn find_single<R: RowView>(&self, key: &R, h: u64) -> (r: Option<usize>)
+        requires
+            self.wf(),
+            self.heads@.len() == 0,
+            key.wf(),
+            h == key_hash(key.row()),
+        ensures
+            match r {
+                Some(i) => i < self.kv().len() && self.kv()[i as int] == key.row(),
+                None => !self.kv().contains(key.row()),
+            },
+    {
+        let ghost probe = key.row();
+        if self.keys.len() == 1 {
+            if self.hashes[0] == h && row_eq_view(self.keys[0].as_values(), key) {
+                return Some(0);
+            }
+            proof {
+                assert(self.kv()[0] != probe);
+                assert(self.kv() =~= seq![self.kv()[0]]);
+                lemma_push_contains(Seq::empty(), self.kv()[0], probe);
+            }
+        }
+        None
     }
 
     /// The position of `key`, if present. One bucket walk; a full compare
@@ -1481,7 +1513,7 @@ impl<K: StoredKey> KeyIndex<K> {
         let ghost n = self.keys@.len() as int;
         let ghost probe = key.row();
         if nb == 0 {
-            return None;
+            return self.find_single(key, h);
         }
         let mask = nb - 1;
         let ghost kb = kbs(self.hashes@, mask);
@@ -1560,6 +1592,11 @@ impl<K: StoredKey> KeyIndex<K> {
         }
         let nb = self.heads.len();
         if n1 > nb {
+            // No buckets or chain links for an empty or singleton set.
+            // There is only one possible match and its hash is stored.
+            if n1 == 1 {
+                return;
+            }
             let nb2 = if nb < 8 {
                 8
             } else if nb <= usize::MAX / 4 {
@@ -1683,7 +1720,7 @@ fn general_new(calls: &Vec<AggCall>, nsets: usize) -> (g: GeneralGrp)
         accs.push(Acc::new(calls[i].f));
         i += 1;
     }
-    let mut sets: Vec<KeyIndex<[Value; 1]>> = Vec::new();
+    let mut sets: Vec<KeyIndex<[Value; 1]>> = Vec::with_capacity(nsets);
     let mut i: usize = 0;
     while i < nsets
         invariant

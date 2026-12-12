@@ -1506,6 +1506,9 @@ impl<'a, 'b> RowView for LaneRow<'a, 'b> {
         self.nk
     }
 
+    // A group lookup reads each key lane for the hash and again for
+    // equality. Let both loops access the borrowed lane directly.
+    #[inline(always)]
     fn col(&self, c: usize) -> (v: ValRef<'_>) {
         lane_ref(&self.vs[c], self.i, self.n)
     }

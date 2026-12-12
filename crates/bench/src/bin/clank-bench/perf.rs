@@ -24,7 +24,7 @@ const RECORDS: i64 = 5_000;
 const OPS: usize = 1_000;
 
 /// The workloads.
-pub const WORKLOADS: [&str; 27] = [
+pub const WORKLOADS: [&str; 28] = [
     "load",
     "update_bulk",
     "lookup",
@@ -33,6 +33,7 @@ pub const WORKLOADS: [&str; 27] = [
     "group",
     "group_serial",
     "group_limit",
+    "group_distinct",
     "distinct_text",
     "distinct_int",
     "shifted_sums",
@@ -201,6 +202,23 @@ pub fn run(name: &str) -> bool {
                     let sql = "SELECT count(DISTINCT id % 10000) FROM t";
                     assert_eq!(c.rows(sql, &[]).unwrap(), vec![vec![crate::engine::V::Int(10_000)]]);
                 }),
+                "group_distinct" => {
+                    // The fixed load has 18,201 names. 16,500 see only one
+                    // distinct grp, the rest exercise growth beyond one.
+                    let sql =
+                        "SELECT name, count(DISTINCT grp) AS n FROM t GROUP BY name ORDER BY n DESC, name LIMIT 10";
+                    let expected = [51647, 56232, 99954, 10611, 12162, 14159, 14473, 1511, 15309, 18135]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, k)| {
+                            vec![
+                                crate::engine::V::Text(format!("name-{k}").into_bytes()),
+                                crate::engine::V::Int(if i < 3 { 4 } else { 3 }),
+                            ]
+                        })
+                        .collect::<Vec<_>>();
+                    measured(|| assert_eq!(c.rows(sql, &[]).expect("grouped distinct"), expected));
+                },
                 "group_limit" => measured(|| {
                     // High cardinality, repeated text and ties at both boundaries.
                     let sql = "SELECT name, count(*) AS n FROM t GROUP BY name ORDER BY n DESC LIMIT 10 OFFSET 7";

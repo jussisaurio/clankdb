@@ -1136,6 +1136,46 @@ fn vector_select_agrees() {
     assert_eq!(select(&slices, &p, Global), Err(EvalError::DivByZero));
 }
 
+/// A DISTINCT set starts empty, repeats one value across windows, then
+/// promotes on a different value. Each morsel also sees singleton groups
+/// that merge into both empty and previously promoted sets.
+#[test]
+fn grouped_distinct_singletons() {
+    let rows = [None, Some(b"a".as_slice()), Some(b"a"), Some(b""), Some(b"\0\xff"), Some(b"a")];
+    let mut slices = Vec::new();
+    for x in rows {
+        let vals = vec![
+            vec![Value::Int(1), x.map_or(Value::Null, |v| Value::Text(v.to_vec()))],
+            vec![Value::Int(2), Value::Text(vec![0, 255])],
+            vec![Value::Int(3), Value::Null],
+        ];
+        let leaf =
+            Arc::new(Leaf::from_rows(&[ColType::Int, ColType::Text], &[Key::int(0), Key::int(1), Key::int(2)], &vals));
+        slices.push(whole(&leaf));
+    }
+    let plan = || GroupAgg {
+        pred: None,
+        args: vec![col(0), col(1)],
+        nkeys: 1,
+        calls: vec![AggCall { f: AggFn::Count, arg: Some(1), distinct: true }],
+    };
+    let rows = slice_rows(&slices);
+    let want = group_ref(&rows, &plan()).unwrap();
+    assert_eq!(
+        want.iter().map(|r| r[1].clone()).collect::<Vec<_>>(),
+        vec![Value::Int(3), Value::Int(1), Value::Int(0)]
+    );
+    for m in [1, 2, 5, 6] {
+        assert_eq!(group_agg_rows(&rows, &plan(), m).unwrap(), want);
+        assert_eq!(group_agg_leaves(&slices, &plan(), m).unwrap(), want);
+        let mut fold = GroupFold::start(plan()).unwrap();
+        for window in slices.chunks(2) {
+            fold = fold.feed(window, m).unwrap();
+        }
+        assert_eq!(fold.finish().unwrap(), want);
+    }
+}
+
 /// Text duplicates and NULLs recur across vector batches, morsels and
 /// windows. Once a window is released, earlier values must still compare.
 #[test]
