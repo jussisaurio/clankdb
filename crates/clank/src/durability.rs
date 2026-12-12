@@ -262,6 +262,36 @@ fn recovery_error(why: RFail, files: &mut Files) -> Error {
     }
 }
 
+/// Feed every whole block once, in order, and return the exact partial
+/// suffix. Probe EOF even on an empty file. Only the last window can
+/// contain a partial block.
+fn read_blocks<S>(
+    file: &dyn VFile,
+    len: u64,
+    mut stream: S,
+    mut feed: impl FnMut(S, &[u8]) -> Result<S>,
+) -> Result<(S, Vec<u8>)> {
+    const WINDOW: usize = 16 * BLOCK_SIZE;
+    let invalid = || Error::Io("invalid recovery window".into());
+    let mut buf = vec![0; usize::try_from(len).unwrap_or(usize::MAX).min(WINDOW)];
+    let mut offset = 0u64;
+    loop {
+        let remaining = len.checked_sub(offset).ok_or_else(invalid)?;
+        let n = usize::try_from(remaining).unwrap_or(usize::MAX).min(buf.len());
+        let window = buf.get_mut(..n).ok_or_else(invalid)?;
+        let end = offset.checked_add(u64::try_from(n).map_err(|_| invalid())?).ok_or_else(invalid)?;
+        crate::vfs::read_extent(file, offset, window, end == len)?;
+        let (blocks, tail) = window.as_chunks::<BLOCK_SIZE>();
+        for block in blocks {
+            stream = feed(stream, block)?;
+        }
+        if end == len {
+            return Ok((stream, tail.to_vec()));
+        }
+        offset = end;
+    }
+}
+
 /// Stage one record at a time in the private, disposable state. The file
 /// is immutable. A stale size, a bad suffix or a failed sync aborts open
 /// before publishing any rows or cleaning up the previous generation.
@@ -273,7 +303,6 @@ fn stage_checkpoint(
     blocks: u64,
 ) -> Result<CheckpointStream> {
     use crate::vfs::read_extent;
-    const WINDOW: usize = 16 * BLOCK_SIZE;
     let invalid =
         || Error::Corrupt(format!("checkpoint {id} must contain exactly {blocks} valid blocks at epoch {epoch}"));
     let len = file.len()?;
@@ -286,27 +315,13 @@ fn stage_checkpoint(
         }
         return Err(invalid());
     }
-    let mut stream = CheckpointStream::new(id, epoch);
-    let mut buf = vec![0; usize::try_from(len).unwrap_or(usize::MAX).min(WINDOW)];
-    let mut offset = 0u64;
-    loop {
-        let remaining = len.checked_sub(offset).ok_or_else(invalid)?;
-        let n = usize::try_from(remaining).unwrap_or(usize::MAX).min(buf.len());
-        let window = buf.get_mut(..n).ok_or_else(invalid)?;
-        let end = offset.checked_add(u64::try_from(n).map_err(|_| invalid())?).ok_or_else(invalid)?;
-        read_extent(file, offset, window, end == len)?;
-        for block in window.as_chunks::<BLOCK_SIZE>().0 {
-            let (next, record) = stream.feed(block).ok_or_else(invalid)?;
-            stream = next;
-            if let Some(rec) = record {
-                replay_records(state, [rec])?; // trust-site:recovery.stream
-            }
+    let (stream, _) = read_blocks(file, len, CheckpointStream::new(id, epoch), |stream, block| {
+        let (next, record) = stream.feed(block).ok_or_else(invalid)?;
+        if let Some(rec) = record {
+            replay_records(state, [rec])?; // trust-site:recovery.stream
         }
-        if end == len {
-            break;
-        }
-        offset = end;
-    }
+        Ok(next)
+    })?;
     if !stream.complete(id, epoch, blocks) {
         return Err(invalid());
     }
@@ -319,7 +334,8 @@ fn stage_checkpoint(
 pub fn open_and_recover(vfs: &Arc<dyn Vfs>, mut state: DbState, sim: bool) -> Result<Recovered> {
     let mut files = Files::new(vfs.clone());
     let mut m = Recovery::start();
-    let mut replayed = 0;
+    let mut replayed = 0u64;
+    let mut staged_file = None;
     let mut c = m.step();
     let gen = loop {
         c = match c {
@@ -336,17 +352,38 @@ pub fn open_and_recover(vfs: &Arc<dyn Vfs>, mut state: DbState, sim: bool) -> Re
                 }
                 m.checkpoint_read(staged?)
             },
+            RCmd::Io(Io::Read(f @ FileId::Log(_))) => {
+                let file = files.handle(f)?.as_ref();
+                let mut failed = None;
+                let (stream, tail) = read_blocks(file, file.len()?, m.log_stream(), |stream, block| {
+                    let (next, record) = stream.feed(block).ok_or_else(|| Error::Io("invalid log block".into()))?;
+                    if let Some(rec) = record {
+                        // Keep reading after a replay error so a bad durable
+                        // prefix, epoch gap or short read still takes priority.
+                        if failed.is_none() {
+                            failed = replay_records(&mut state, [rec]).err(); // trust-site:recovery.replay
+                        }
+                        replayed = replayed.checked_add(1).ok_or_else(|| Error::Corrupt("too many records".into()))?;
+                    }
+                    Ok(next)
+                })?;
+                let cmd = m.log_read(stream, &tail);
+                if !matches!(cmd, RCmd::Fail(_)) {
+                    if let Some(err) = failed {
+                        return Err(err);
+                    }
+                    staged_file = Some(f);
+                }
+                cmd
+            },
             RCmd::Io(io) => {
                 let r = files.run(io);
+                if let Some(f) = staged_file.take() {
+                    files.close(f);
+                }
                 m.io_done(r)
             },
-            RCmd::Replay(f, recs) => {
-                if matches!(f, FileId::Log(_)) {
-                    replayed += recs.len() as u64;
-                }
-                replay_records(&mut state, recs)?; // trust-site:recovery.replay
-                m.step()
-            },
+            RCmd::Replay(..) => return Err(recovery_error(RFail::Protocol, &mut files)),
             RCmd::Done(_, gen, epoch) => {
                 state.epoch = epoch;
                 break gen;

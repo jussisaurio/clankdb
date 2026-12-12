@@ -33,8 +33,10 @@
 //! 7. `Done(sb, gen, epoch)`; `finish` hands out the log writer (on the new
 //!    generation) and the checkpointer (on the superblock).
 //!
-//! The driver applies `Replay(file, records)` in order and calls `next`.
+//! The streaming driver stages records privately before sync. The buffered
+//! driver applies `Replay(file, records)` in order and calls `step`.
 use crate::ckpt::*;
+use crate::log_stream::LogStream;
 use crate::model::*;
 use crate::stream::CheckpointStream;
 use crate::writer::*;
@@ -1022,8 +1024,8 @@ pub struct Recovery {
     epoch: u64,
     /// Records read, until handed out.
     recs: Vec<EpochRecord>,
-    /// Some when the driver has staged the checkpoint in a private state.
-    staged: Option<Ghost<Seq<RecordV>>>,
+    /// Some when the driver has staged records in private state, with their final epoch.
+    staged: Option<(u64, Ghost<Seq<RecordV>>)>,
     /// Files to remove, and the next one.
     dead: Vec<FileId>,
     idx: usize,
@@ -1122,9 +1124,9 @@ impl Recovery {
         &&& self.sb.ckpt_id != 0 ==> d.dnames.contains(FileId::Ckpt(self.sb.ckpt_id))
     }
 
-    closed spec fn checkpoint_records(&self) -> Seq<RecordV> {
+    closed spec fn pending_records(&self) -> Seq<RecordV> {
         match self.staged {
-            Some(rs) => rs@,
+            Some((_, rs)) => rs@,
             None => records_view(self.recs@),
         }
     }
@@ -1137,7 +1139,7 @@ impl Recovery {
         let sb = self.sb;
         let lg = FileId::Log(self.gen);
         let ck = FileId::Ckpt(sb.ckpt_id);
-        let rv = records_view(self.recs@);
+        let rv = self.pending_records();
         &&& (!(self.phase is List) ==> s.listed == Some(self.names@) && s.other == self.other)
         &&& (!(self.phase is List) && !(self.phase is LSyncDir) ==> s.dsync)
         &&& (self.phase is List ==> t.len() == 1 && t[0] == Fact::Issue(IoV::List))
@@ -1179,7 +1181,7 @@ impl Recovery {
                 &&& d.files[mf].pending.len() == 0
             },
             RPhase::CkSync => {
-                let rv = self.checkpoint_records();
+                let rv = self.pending_records();
                 &&& d.files.contains_key(ck)
                 &&& d.files[ck].data == self.bytes@
                 &&& recovered_from(sb.ckpt_id, self.bytes@, rv, sb.ckpt_blocks)
@@ -1193,6 +1195,7 @@ impl Recovery {
                 &&& d.files.contains_key(lg)
                 &&& d.files[lg].data == self.bytes@
                 &&& recovered_from(self.gen, self.bytes@, rv, self.nb@)
+                &&& (self.staged matches Some((e, _)) ==> e == self.epoch + rv.len())
                 &&& blocks_tail_ok(self.gen, disk_blocks(self.bytes@))
                 &&& forall|j: int| 0 <= j < rv.len() ==> (#[trigger] rv[j]).0 == self.epoch + 1 + j
             },
@@ -1868,7 +1871,7 @@ impl Recovery {
                         lemma_keep(d, IoV::Read(ck), rv, FileId::Manifest);
                         lemma_kept_newer(self.d0@, d, io, rv, self.sb, self.gen);
                     }
-                    self.staged = Some(Ghost(stream.records()));
+                    self.staged = Some((self.sb.ckpt_epoch, Ghost(stream.records())));
                     self.bytes = Ghost(stream.bytes());
                     self.issue(Io::Sync(ck), RPhase::CkSync)
                 } else {
@@ -1953,7 +1956,7 @@ impl Recovery {
                         lemma_kept_newer(self.d0@, d0, io, rv, self.sb, self.gen);
                     }
                     let ghost t1 = self.trace@;
-                    let ghost x = Fact::Replay(ck, self.checkpoint_records());
+                    let ghost x = Fact::Replay(ck, self.pending_records());
                     proof {
                         lemma_rpush(self.d0@, t1, x);
                     }
@@ -2035,7 +2038,7 @@ impl Recovery {
                         lemma_kept_newer(self.d0@, d0, io, rv, self.sb, self.gen);
                     }
                     let ghost t1 = self.trace@;
-                    let ghost recv = records_view(self.recs@);
+                    let ghost recv = self.pending_records();
                     let ghost x = Fact::Replay(lg, recv);
                     proof {
                         let d1 = disk_of(self.d0@, t1);
@@ -2057,6 +2060,13 @@ impl Recovery {
                         lemma_rpush(self.d0@, t1, x);
                     }
                     self.trace = Ghost(t1.push(x));
+                    if let Some((e, _)) = self.staged {
+                        self.epoch = e;
+                        self.gen = g + 1;
+                        self.phase = RPhase::Apply;
+                        proof { if recv.len() > 0 { assert(recv[recv.len() - 1].0 == e); } }
+                        return self.logs();
+                    }
                     let k = self.recs.len();
                     if k > 0 {
                         self.epoch = self.recs[k - 1].epoch;
@@ -2072,6 +2082,83 @@ impl Recovery {
                 _ => self.fail_done(Ghost(rv), RFail::Protocol),
             },
         }
+    }
+
+    pub closed spec fn log_target(&self) -> (u64, u64) { (self.gen, self.epoch) }
+
+    pub fn log_stream(&self) -> (s: LogStream)
+        ensures s.target() == self.log_target(), s.records().len() == 0, s.bytes().len() == 0,
+    {
+        LogStream::new(self.gen, self.epoch)
+    }
+
+    /// The records have been privately staged. Record exactly one logical
+    /// read (including the partial final block) before syncing the file.
+    pub fn log_read(&mut self, stream: LogStream, tail: &[u8]) -> (c: RCmd)
+        requires old(self).inv(),
+        ensures
+            final(self).inv(),
+            old(self).trace().is_prefix_of(final(self).trace()),
+            final(self).d0() == old(self).d0(),
+            r_cmd_ok(final(self).d0(), final(self).trace(), c),
+            grows(old(self).trace(), final(self).trace()),
+            c is Io ==> final(self).owed() == Some(c->Io_0@),
+            c is Io ==> dones(final(self).trace()) == dones(old(self).trace()).push(
+                Fact::Done(IoV::Read(FileId::Log(stream.target().0)), ResV::Data(stream.bytes() + tail@))),
+    {
+        let ghost t = self.trace@;
+        let ghost d = disk_of(self.d0@, t);
+        let ghost io = self.pio();
+        let g = self.gen;
+        let lg = FileId::Log(g);
+        let c = match self.phase {
+            RPhase::LogRead => {
+                if !stream.matches(g, self.epoch) || tail.len() >= BLOCK_SIZE {
+                    self.fail_done(Ghost(ResV::Err), RFail::Protocol)
+                } else {
+                    let ghost bytes = stream.bytes() + tail@;
+                    let ghost rv = ResV::Data(bytes);
+                    self.record(Ghost(rv));
+                    proof {
+                        lemma_keep(d, IoV::Read(lg), rv, FileId::Manifest);
+                        lemma_kept_newer(self.d0@, d, io, rv, self.sb, self.gen);
+                        reveal(blocks_tail_ok);
+                    }
+                    if g == u64::MAX {
+                        self.fail(RFail::Overflow)
+                    } else {
+                        match stream.finish(tail) {
+                            Err(why) => {
+                                proof {
+                                    let disk = disk_of(self.d0@, self.trace@);
+                                    assert(log_recs(disk, g) == stream.records());
+                                    if why is LogCut {
+                                        assert(!log_tail_ok(disk, g)) by { reveal(blocks_tail_ok); }
+                                    }
+                                    if why is EpochGap {
+                                        assert(exists|j: int| 0 <= j < stream.records().len()
+                                            && (#[trigger] stream.records()[j]).0 != self.epoch + 1 + j);
+                                    }
+                                }
+                                self.fail(why)
+                            },
+                            Ok((_n, last)) => {
+                                self.staged = Some((last, Ghost(stream.records())));
+                                self.bytes = Ghost(bytes);
+                                self.nb = Ghost(_n);
+                                self.issue(Io::Sync(lg), RPhase::LogSync)
+                            },
+                        }
+                    }
+                }
+            },
+            _ => self.fail(RFail::Protocol),
+        };
+        proof {
+            lemma_grows_prefix(t, self.trace@);
+            self.lemma_owed_cmd(c);
+        }
+        c
     }
 
     /// The log generation was read: recover its records, and fail if a
@@ -2121,6 +2208,7 @@ impl Recovery {
                 if let Some(why) = next_epochs(&recs, self.epoch) {
                     return self.fail(why);
                 }
+                self.staged = None;
                 self.recs = recs;
                 self.bytes = Ghost(v@);
                 self.nb = Ghost(n);

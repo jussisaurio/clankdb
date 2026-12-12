@@ -1,7 +1,7 @@
 # Restriction-lint counts in the unverified glue (`clank` library).
 # Each may only go down. `cargo xtask lint --bless` writes lower counts.
-clippy::arithmetic_side_effects | 24
-clippy::as_conversions | 13
+clippy::arithmetic_side_effects | 23
+clippy::as_conversions | 12
 clippy::cast_possible_truncation | 3
 clippy::cast_possible_wrap | 0
 clippy::cast_sign_loss | 0

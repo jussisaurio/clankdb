@@ -678,6 +678,20 @@ impl Sess {
                         }
                         assert!(stream.complete(id, epoch, blocks));
                         m.checkpoint_read(stream)
+                    } else if let (Some(_), Io::Read(FileId::Log(g)), Res::Data(bytes)) = (&self.snaps, &io, &r) {
+                        assert!(last_log.is_none_or(|h| *g > h), "P5: logs replayed out of order");
+                        last_log = Some(*g);
+                        let mut stream = m.log_stream();
+                        let (input, rest) = bytes.as_chunks::<BLOCK_SIZE>();
+                        for block in input {
+                            let (next, record) = stream.feed(block).expect("log block");
+                            stream = next;
+                            if let Some(record) = record {
+                                epochs.push((true, record.epoch));
+                                apply(&mut state, record.ops);
+                            }
+                        }
+                        m.log_read(stream, rest)
                     } else {
                         m.io_done(r)
                     }
@@ -1369,4 +1383,72 @@ fn streamed_checkpoint_rejects_bad_parts_before_manifest_io() {
         assert!(matches!(c.stream(6, 0, 1, append(6, 0, 0)), CCmd::Fail(CFail::Protocol)));
         assert!(c.is_idle());
     }
+}
+
+#[test]
+fn log_stream_matches_buffered_recovery_and_damage_witness() {
+    use clank_durable::log_stream::LogStream;
+    use clank_wal::{recover, tail_witness};
+    let check = |bytes: &[u8], start: u64| {
+        let (want, n) = recover(7, bytes);
+        let mut stream = LogStream::new(7, start);
+        let (blocks, tail) = bytes.as_chunks::<BLOCK_SIZE>();
+        let mut seen = 0;
+        for block in blocks {
+            let (next, rec) = stream.feed(block).unwrap();
+            stream = next;
+            if let Some(rec) = rec {
+                let mut a = vec![];
+                let mut b = vec![];
+                encode_record(&rec, &mut a);
+                encode_record(&want[seen], &mut b);
+                assert_eq!(a, b);
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, want.len());
+        let expected = if let Some((j, m)) = tail_witness(7, bytes, n) {
+            Err(RFail::LogCut(7, n, j, m))
+        } else {
+            want.iter()
+                .try_fold(start, |last, r| {
+                    let e = last.checked_add(1).ok_or(RFail::Overflow)?;
+                    if r.epoch == e {
+                        Ok(e)
+                    } else {
+                        Err(RFail::EpochGap(r.epoch, e))
+                    }
+                })
+                .map(|e| (n, e))
+        };
+        assert_eq!(stream.finish(tail).map_err(|e| rfail(&e)), expected.map_err(|e| rfail(&e)));
+    };
+    let mut image = vec![];
+    for e in 1..=12 {
+        let i = (image.len() / BLOCK_SIZE) as u64;
+        frame_record(7, i, i, &payload(e), &mut image);
+    }
+    for i in (0..=image.len()).step_by(SECTOR) {
+        check(&image[..i], 0);
+        if i < image.len() {
+            image[i] ^= 1;
+            check(&image, 0);
+            image[i] ^= 1;
+        }
+    }
+    check(&image, 3);
+    check(&image, u64::MAX);
+    // A witness inside a still-incomplete group must be remembered,
+    // then forgotten if the group does complete.
+    let mut group = vec![];
+    frame_record(7, 0, 1, &payload(4), &mut group);
+    assert!(group.len() > BLOCK_SIZE);
+    check(&group[..BLOCK_SIZE], 3);
+    check(&group, 3);
+    // A valid envelope with an undecodable record also ends the scan.
+    let mut bad = vec![];
+    frame_record(7, 0, 0, &[0xff], &mut bad);
+    check(&bad, 0);
+    frame_record(7, 1, 1, &payload(2), &mut bad);
+    check(&bad, 0);
 }

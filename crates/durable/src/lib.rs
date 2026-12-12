@@ -37,6 +37,7 @@ pub mod ckpt;
 pub mod committer;
 pub mod compose;
 pub mod engine;
+pub mod log_stream;
 pub mod model;
 pub mod pager;
 pub mod rebuild;

@@ -106,7 +106,7 @@ enum Fault {
     Interrupted,
     Short,
     Overcount,
-    CheckpointSync,
+    RecoverySync,
     PartialCheckpoint,
     Length(u64),
     Omit(usize),
@@ -137,8 +137,8 @@ impl VFile for BadFile {
         let start = off as usize;
         match self.fault {
             Fault::PartialCheckpoint => return self.f.read_at(off, buf),
-            Fault::CheckpointSync => {
-                assert!(buf.len() <= 16 * BLOCK, "read the entire checkpoint");
+            Fault::RecoverySync => {
+                assert!(buf.len() <= 16 * BLOCK, "oversized recovery read");
                 return self.f.read_at(off, buf);
             },
             Fault::Eof(at) if start < at => {
@@ -160,7 +160,7 @@ impl VFile for BadFile {
             Fault::Interrupted => Err(io::ErrorKind::Interrupted.into()),
             Fault::Short => self.f.read_at(off, &mut buf[..1]),
             Fault::Overcount => Ok(buf.len() + 1),
-            Fault::PartialCheckpoint | Fault::CheckpointSync | Fault::Length(_) | Fault::Flip(_) | Fault::Omit(_) => {
+            Fault::PartialCheckpoint | Fault::RecoverySync | Fault::Length(_) | Fault::Flip(_) | Fault::Omit(_) => {
                 unreachable!()
             },
         }
@@ -176,8 +176,8 @@ impl VFile for BadFile {
         self.f.write_at(off, data)
     }
     fn sync(&self) -> io::Result<()> {
-        if matches!(self.fault, Fault::CheckpointSync) && self.armed.swap(false, Ordering::SeqCst) {
-            return Err(io::Error::other("late checkpoint sync failure"));
+        if matches!(self.fault, Fault::RecoverySync) && self.armed.swap(false, Ordering::SeqCst) {
+            return Err(io::Error::other("late recovery sync failure"));
         }
         self.f.sync()
     }
@@ -511,7 +511,7 @@ fn checkpoint_recovery_streams_and_discards_failed_staging() {
     let log_names = logs(&vfs);
     // The final block holds the index definition. All table rows have
     // already been staged when validation of that block or sync fails.
-    for fault in [Fault::Flip(image.len() - 1), Fault::Eof(image.len() - 1), Fault::CheckpointSync] {
+    for fault in [Fault::Flip(image.len() - 1), Fault::Eof(image.len() - 1), Fault::RecoverySync] {
         let armed = Arc::new(AtomicBool::new(true));
         let bad = BadRead { name: name.clone(), vfs: vfs.clone(), fault, armed: armed.clone() };
         let result = Database::open_with(Arc::new(bad), Options { pool_pages: 2, ..Options::default() });
@@ -571,4 +571,56 @@ fn failed_streamed_checkpoint_preserves_the_previous_cut() {
     drop(c);
     drop(db);
     assert_eq!(keys(&open(&vfs).unwrap()), (1..=1201).collect::<Vec<_>>());
+}
+
+#[test]
+fn log_stream_discards_staging_on_late_damage_eof_and_sync_failure() {
+    let vfs = SimVfs::new();
+    let db = create(&vfs);
+    let mut c = db.connect();
+    c.execute("CREATE INDEX ix ON t(a)").unwrap();
+    db.checkpoint().unwrap();
+    insert(&db, 1..=35);
+    // One record crosses several read windows. A subsequent commit
+    // witnesses the entire record, even if its first block is damaged.
+    c.execute("BEGIN").unwrap();
+    let text = Value::from("x".repeat(1024));
+    for id in 36..=196i64 {
+        c.execute_with("INSERT INTO t VALUES(?,?,?)", &[id.into(), id.into(), text.clone()]).unwrap();
+    }
+    c.execute("COMMIT").unwrap();
+    c.execute("UPDATE t SET a=999 WHERE id=2").unwrap();
+    drop(c);
+    drop(db);
+    let names = logs(&vfs);
+    let name = names.last().unwrap();
+    let image = read(&vfs, name);
+    let manifest = read(&vfs, MANIFEST);
+    assert!(image.len() > 4 * 16 * BLOCK);
+    for fault in [
+        Fault::Flip(35 * BLOCK + 100),
+        Fault::Flip(image.len() - BLOCK - 1),
+        Fault::Eof(image.len() - 1),
+        Fault::Length((image.len() - BLOCK) as u64),
+        Fault::RecoverySync,
+    ] {
+        let armed = Arc::new(AtomicBool::new(true));
+        let bad = BadRead { name: name.clone(), vfs: vfs.clone(), fault, armed: armed.clone() };
+        let result = Database::open_with(Arc::new(bad), Options { pool_pages: 2, ..Options::default() });
+        assert!(!armed.load(Ordering::SeqCst));
+        match fault {
+            Fault::Flip(_) => assert!(matches!(result,Err(Error::Corrupt(m)) if m.contains("stops at block 35"))),
+            _ => assert!(matches!(result, Err(Error::Io(_)))),
+        }
+        assert_eq!(read(&vfs, MANIFEST), manifest);
+        assert_eq!(read(&vfs, name), image);
+        assert_eq!(logs(&vfs), names);
+    }
+    let (db, info) =
+        Database::open_info(Arc::new(vfs.clone()), Options { pool_pages: 2, ..Options::default() }).unwrap();
+    assert_eq!(info.replayed_records, 37);
+    assert_eq!(keys(&db), (1..=196).collect::<Vec<_>>());
+    let mut c = db.connect();
+    assert_eq!(c.query("SELECT id FROM t WHERE a=999", &[]).unwrap().rows, vec![vec![Value::Int(2)]]);
+    assert!(c.query("SELECT id FROM t WHERE a=2", &[]).unwrap().rows.is_empty());
 }

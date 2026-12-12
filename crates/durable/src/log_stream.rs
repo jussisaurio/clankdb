@@ -1,0 +1,337 @@
+//! Incremental WAL recovery. Every extension of the input must agree on
+//! the completed records. After a gap, keep checking sync marks to EOF.
+use crate::recovery::*;
+use clank_wal::*;
+use vstd::prelude::*;
+use vstd::slice::*;
+
+verus! {
+
+pub struct LogStream {
+    gen: u64,
+    start: u64,
+    last: u64,
+    gap: Option<(u64, u64)>,
+    no: u64,
+    first: u64,
+    stopped: bool,
+    witness: Option<(u64, u64)>,
+    payload: Vec<u8>,
+    scratch: Vec<u8>,
+    blocks: Ghost<Seq<Seq<u8>>>,
+    recs: Ghost<Seq<RecordV>>,
+}
+
+// A partial group is not known to be a torn tail until EOF. Quantify
+// over every continuation so that each completed group can be forgotten.
+spec fn progress(g: u64, d: Seq<Seq<u8>>, j: int, i: int, rs: Seq<RecordV>,
+    p: Seq<u8>, stopped: bool) -> bool {
+    if stopped {
+        scan(g, d, 0, Seq::empty()) == (rs, i)
+    } else {
+        &&& scan(g, d, 0, Seq::empty()) == scan(g, d, i, rs)
+        &&& run_ok(g, d, i, j)
+        &&& p == group_payload(d, i, (j - i) as nat)
+    }
+}
+
+proof fn step(g: u64, d: Seq<Seq<u8>>, j: int, i: int, rs: Seq<RecordV>, p: Seq<u8>)
+    requires
+        0 <= i <= j < d.len(),
+        progress(g, d, j, i, rs, p, false),
+    ensures
+        ({
+            let b = d[j];
+            let q = p + blk_chunk(b);
+            if !blk_ok_at(g, d, i, j) {
+                progress(g, d, j + 1, i, rs, p, true)
+            } else if !has_last(blk_flags(b)) {
+                progress(g, d, j + 1, i, rs, q, false)
+            } else {
+                match dec(q) {
+                    None => progress(g, d, j + 1, i, rs, q, true),
+                    Some(r) => progress(g, d, j + 1, j + 1, rs.push(r), Seq::empty(), false),
+                }
+            }
+        }),
+{
+    if !blk_ok_at(g, d, i, j) {
+        assert forall|k: int| !grp(g, d, i, k) by {
+            if grp(g, d, i, k) {
+                if k - 1 < j {
+                    assert(blk_ok_at(g, d, i, k - 1));
+                } else if j < k - 1 {
+                    assert(blk_ok_at(g, d, i, j));
+                }
+            }
+        }
+    } else {
+        assert(group_payload(d, i, (j + 1 - i) as nat) == p + blk_chunk(d[j]));
+        if has_last(blk_flags(d[j])) {
+            assert(grp(g, d, i, j + 1));
+            let k = choose|k: int| grp(g, d, i, k);
+            if k - 1 < j { assert(blk_ok_at(g, d, i, k - 1)); }
+            if k - 1 > j { assert(blk_ok_at(g, d, i, j)); }
+            assert(k == j + 1);
+        } else {
+            assert forall|t: int| i <= t < j + 1 implies #[trigger] blk_ok_at(g, d, i, t)
+                && !has_last(blk_flags(d[t])) by {
+                if t < j { assert(blk_ok_at(g, d, i, t)); }
+            }
+        }
+    }
+}
+
+spec fn frontier(gen: u64, d: Seq<Seq<u8>>, no: u64, first: u64, rs: Seq<RecordV>, payload: Seq<u8>, stopped: bool) -> bool {
+    forall|a: Seq<Seq<u8>>| #[trigger] d.is_prefix_of(a) ==>
+        progress(gen, a, no as int, first as int, rs, payload, stopped)
+}
+
+spec fn marks(gen: u64, d: Seq<Seq<u8>>, first: u64, witness: Option<(u64, u64)>) -> bool {
+    match witness {
+        None => tail_ok(gen, d, first as int),
+        Some((j, m)) => first <= j < d.len() && block_valid(gen, j, d[j as int])
+            && m == blk_mark(d[j as int]) && m > first,
+    }
+}
+
+spec fn epochs(start: u64, last: u64, rs: Seq<RecordV>, gap: Option<(u64, u64)>) -> bool {
+    match gap {
+        None => last == start + rs.len() && (forall|j: int|
+            0 <= j < rs.len() ==> (#[trigger] rs[j]).0 == start + 1 + j),
+        Some(_) => exists|j: int| 0 <= j < rs.len() && (#[trigger] rs[j]).0 != start + 1 + j,
+    }
+}
+
+impl LogStream {
+    #[verifier::type_invariant]
+    spec fn wf(&self) -> bool {
+        let d = self.blocks@;
+        let rs = self.recs@;
+        &&& crate::model::all_blocks(d)
+        &&& self.first <= self.no == d.len()
+        &&& frontier(self.gen, d, self.no, self.first, rs, self.payload@, self.stopped)
+        &&& marks(self.gen, d, self.first, self.witness)
+        &&& epochs(self.start, self.last, rs, self.gap)
+    }
+
+    pub closed spec fn target(&self) -> (u64, u64) { (self.gen, self.start) }
+    pub closed spec fn position(&self) -> u64 { self.no }
+    pub closed spec fn bytes(&self) -> Seq<u8> { flatten(self.blocks@) }
+    pub closed spec fn records(&self) -> Seq<RecordV> { self.recs@ }
+
+    pub fn matches(&self, gen: u64, start: u64) -> (ok: bool)
+        ensures ok == (self.target() == (gen, start)),
+    {
+        self.gen == gen && self.start == start
+    }
+
+    pub fn new(gen: u64, start: u64) -> (s: Self)
+        ensures s.target() == (gen, start), s.bytes().len() == 0, s.records().len() == 0,
+    {
+        Self { gen, start, last: start, gap: None, no: 0, first: 0, stopped: false, witness: None,
+            payload: Vec::new(), scratch: Vec::new(), blocks: Ghost(Seq::empty()), recs: Ghost(Seq::empty()) }
+    }
+
+    pub fn feed(self, b: &[u8]) -> (r: Option<(Self, Option<EpochRecord>)>)
+        ensures
+            r is Some <==> b.len() == BLOCK_SIZE && self.position() < u64::MAX,
+            r matches Some((s, rec)) ==> {
+                &&& s.target() == self.target()
+                &&& s.bytes() == self.bytes() + b@
+                &&& s.records() == match rec {
+                    Some(v) => self.records().push(v@),
+                    None => self.records(),
+                }
+            },
+    {
+        proof { use_type_invariant(&self); }
+        let ghost d = self.blocks@;
+        let ghost ds = d.push(b@);
+        let ghost rs = self.recs@;
+        let ghost p = self.payload@;
+        let gen = self.gen;
+        let start = self.start;
+        let mut last = self.last;
+        let mut gap = self.gap;
+        let mut witness = self.witness;
+        let mut stopped = self.stopped;
+        let no = self.no;
+        let mut first = self.first;
+        let mut payload = self.payload;
+        let mut scratch = self.scratch;
+        let _d = self.blocks;
+        let _r = self.recs;
+        if b.len() != BLOCK_SIZE || no == u64::MAX { return None; }
+        let next = no + 1;
+        let checked = check_block(gen, no, b, &mut scratch);
+        proof {
+            assert(ds.drop_last() =~= d);
+            assert(ds.last() == b@);
+            assert(ds[no as int] == b@);
+            assert(flatten(ds) == flatten(d) + b@);
+            assert(crate::model::all_blocks(ds));
+        }
+        if let Some((_, _, m)) = checked {
+            if m > first && witness.is_none() { witness = Some((no, m)); }
+        }
+        proof {
+            if witness is None {
+                assert forall|k: int| first <= k < ds.len() && block_valid(gen, k as u64,
+                    #[trigger] ds[k]) implies blk_mark(ds[k]) <= first by {
+                    if k < no { assert(ds[k] == d[k]); }
+                }
+            }
+        }
+        let mut rec = None;
+        if !stopped {
+            match checked {
+                Some((f, n, _)) if (f == 1 || f == 3) == (no == first) => {
+                    payload.extend_from_slice(slice_subrange(b, HEADER_SIZE, HEADER_SIZE + n));
+                    assert(payload@ == p + blk_chunk(b@));
+                    if f >= 2 {
+                        rec = decode_record(payload.as_slice());
+                        proof {
+                            if let Some(v) = &rec {
+                                let w = choose|w: RecordV| record_encodable(w) && #[trigger] enc_record(w) == payload@;
+                                assert(record_encodable(v@) && enc_record(v@) == payload@);
+                                assert(dec(payload@) == Some(v@));
+                            } else {
+                                assert(dec(payload@) is None);
+                            }
+                        }
+                        if let Some(v) = &rec {
+                            if gap.is_none() {
+                                if last == u64::MAX {
+                                    gap = Some((v.epoch, 0));
+                                } else if v.epoch != last + 1 {
+                                    gap = Some((v.epoch, last + 1));
+                                } else {
+                                    last += 1;
+                                }
+                            }
+                            first = next;
+                            witness = None;
+                            payload.clear();
+                        } else { stopped = true; }
+                    }
+                },
+                _ => { stopped = true; },
+            }
+        }
+        let ghost more = if rec is Some { rs.push(rec->Some_0@) } else { rs };
+        proof {
+            if more.len() > rs.len() {
+                assert(more[rs.len() as int] == rec->Some_0@);
+                if gap is None {
+                    assert forall|j: int| 0 <= j < more.len() implies (#[trigger] more[j]).0 == start + 1 + j by {
+                        if j < rs.len() { assert(more[j] == rs[j]); }
+                    }
+                } else if self.gap is Some {
+                    let k = choose|k: int| 0 <= k < rs.len() && (#[trigger] rs[k]).0 != start + 1 + k;
+                    assert(more[k] == rs[k]);
+                }
+            }
+            if let Some((j, m)) = witness {
+                if j < no { assert(ds[j as int] == d[j as int]); }
+                assert(first <= j < ds.len() && block_valid(gen, j, ds[j as int])
+                    && m == blk_mark(ds[j as int]) && m > first);
+            } else {
+                assert(tail_ok(gen, ds, first as int));
+            }
+            if gap is None {
+                assert(last == start + more.len());
+                assert(forall|j: int| 0 <= j < more.len() ==> (#[trigger] more[j]).0 == start + 1 + j);
+            } else {
+                assert(exists|j: int| 0 <= j < more.len() && (#[trigger] more[j]).0 != start + 1 + j);
+            }
+            assert forall|a: Seq<Seq<u8>>| #[trigger] ds.is_prefix_of(a) implies
+                progress(gen, a, next as int, first as int, more, payload@, stopped) by {
+                assert(d.is_prefix_of(a));
+                assert(a[no as int] == b@);
+                if !self.stopped { step(gen, a, no as int, self.first as int, rs, p); }
+            }
+        }
+        assert(first <= next == ds.len());
+        assert(frontier(gen, ds, next, first, more, payload@, stopped));
+        assert(marks(gen, ds, first, witness));
+        assert(epochs(start, last, more, gap));
+        Some((Self { gen, start, last, gap, no: next, first, stopped, witness, payload, scratch,
+            blocks: Ghost(ds), recs: Ghost(more) }, rec))
+    }
+
+    /// EOF ignores a partial physical block. A complete block in an
+    /// unfinished group still counts as a possible witness of data loss.
+    pub fn finish(&self, tail: &[u8]) -> (r: Result<(u64, u64), RFail>)
+        ensures
+            tail.len() < BLOCK_SIZE ==> {
+                let g = self.target().0;
+                let start = self.target().1;
+                let bytes = self.bytes() + tail@;
+                let d = disk_blocks(bytes);
+                let rs = self.records();
+                &&& rs == scan(g, d, 0, Seq::empty()).0
+                &&& match r {
+                    Ok((n, e)) => {
+                        &&& recovered_from(g, bytes, rs, n)
+                        &&& tail_ok(g, d, n as int)
+                        &&& e == start + rs.len()
+                        &&& forall|j: int| 0 <= j < rs.len() ==> (#[trigger] rs[j]).0 == start + 1 + j
+                    },
+                    Err(RFail::LogCut(_, _, _, _)) => !tail_ok(g, d, scan(g, d, 0, Seq::empty()).1),
+                    Err(RFail::EpochGap(_, _)) | Err(RFail::Overflow) => {
+                        &&& tail_ok(g, d, scan(g, d, 0, Seq::empty()).1)
+                        &&& exists|j: int| 0 <= j < rs.len() && (#[trigger] rs[j]).0 != start + 1 + j
+                    },
+                    _ => false,
+                }
+            },
+    {
+        if tail.len() >= BLOCK_SIZE { return Err(RFail::Protocol); }
+        proof {
+            use_type_invariant(self);
+            let d = self.blocks@;
+            let g = self.gen;
+            let rs = self.recs@;
+            let i = self.first as int;
+            let b = flatten(d) + tail@;
+            crate::model::lemma_flatten_len(d);
+            assert(b.len() / 4096 == d.len()) by {
+                vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(
+                    b.len() as int, 4096, d.len() as int, tail.len() as int);
+            }
+            assert forall|k: int| 0 <= k < d.len() implies #[trigger] disk_blocks(b)[k] == d[k] by {
+                crate::model::lemma_flatten_page(d, k);
+                assert(crate::model::pg(flatten(d), k) =~= b.subrange(k * 4096, (k + 1) * 4096));
+            }
+            assert(disk_blocks(b) =~= d);
+            assert(d.is_prefix_of(d));
+            if !self.stopped {
+                assert forall|k: int| !grp(g, d, i, k) by {
+                    if grp(g, d, i, k) { assert(blk_ok_at(g, d, i, k - 1)); }
+                }
+            }
+            assert(scan(g, d, 0, Seq::empty()) == (rs, i));
+            assert forall|w: Seq<RecordV>, ms: Seq<u64>, k: nat| #[trigger]
+                crash_ok(g, w, ms, k, d) implies exists|m: nat| #![trigger w.take(m as int)]
+                    k <= m <= w.len() && rs == w.take(m as int)
+                    && i == log_blocks(g, w.take(m as int), ms).len() by {
+                lemma_scan_crash(g, w, ms, k, d);
+                let j = choose|j: int| #![trigger w.take(j)] k <= j <= w.len()
+                    && rs == w.take(j) && i == log_blocks(g, w.take(j), ms).len();
+                assert(w.take((j as nat) as int) == rs);
+            }
+        }
+        if let Some((j, m)) = self.witness {
+            assert(block_valid(self.gen, j, self.blocks@[j as int]));
+            return Err(RFail::LogCut(self.gen, self.first, j, m));
+        }
+        if let Some((got, want)) = self.gap {
+            if want == 0 { return Err(RFail::Overflow); }
+            return Err(RFail::EpochGap(got, want));
+        }
+        Ok((self.first, self.last))
+    }
+}
+
+}
