@@ -419,7 +419,12 @@ supplies the relative seek prices. The initial candidate is the primary
 scan. Its estimated visits are capped by the snapshot row count and by
 the span of an integer range or a fully bound unique primary key. Charge
 at least the initial seek. Charging a seek per potential row overprices
-sequential scans, especially sparse ranges and partial composite keys.
+sequential scans, especially sparse ranges. For a partially bound composite
+key the planner can refine the table-count estimate one leaf at a time
+when the winning secondary path costs more than a table seek. A complete
+prefix can win. Probing stops once the observed cost reaches the incumbent.
+If the secondary equality range already fixes every column of the primary
+prefix, its hits bound the primary count from below and no probe is needed.
 These estimates only rank alternatives. The primary path always gets
 its actual bounds and residual predicate from `scan_bounds`.
 Incomplete or over-budget ranges cannot win. The search keeps at most

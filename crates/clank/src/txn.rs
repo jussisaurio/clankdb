@@ -582,13 +582,17 @@ fn pick_index(
     // A longer list of equality columns says nothing about relative
     // fanout. An exact primary key spans at most one row, for every
     // encoding. Integer ranges also give a bound for inequalities.
-    let span = t.rows().key_def().and_then(|d| {
-        if d.idx.iter().all(|&c| value(c).is_some()) {
-            Some(1)
-        } else {
-            d.word_col().map(|col| integer_span(clank_exec::extract_key_range(pred, col)))
-        }
-    });
+    let (span, prefix): (_, &[usize]) = match t.rows().key_def() {
+        Some(d) if d.idx.iter().all(|&c| value(c).is_some()) => (Some(1), &[]),
+        Some(d) => match d.word_col() {
+            Some(col) => (Some(integer_span(clank_exec::extract_key_range(pred, col))), &[]),
+            None => {
+                let n = d.idx.iter().take_while(|&&c| value(c).is_some()).count();
+                (None, d.idx.get(..n).unwrap_or_default())
+            },
+        },
+        None => (None, &[]),
+    };
     let width = t.rows().schema_exec().len();
     let costs = policy.map_or_else(CostModel::default, ScanPolicy::cost_model);
     // None selects the ordinary verified scan_bounds path.
@@ -621,10 +625,37 @@ fn pick_index(
         let hits = found.iter().map(|s| s.end.saturating_sub(s.start)).sum::<usize>();
         if hits <= pages {
             let path = IndexRange { id: ix.id, lo, hi, prefix_len, found, hits };
-            search.offer(costs.table_lookups(hits), Some(path)); // trust-site:planner.access
+            search.offer(costs.table_lookups(hits), Some((&ix.def.idx, path))); // trust-site:planner.access
         }
     }
-    Ok(search.finish())
+    // A partial byte-key prefix has no numeric span. The table count
+    // can overprice it by the entire size of the table. Refine only
+    // if a primary seek can still pay for itself. Probe a leaf at a
+    // time until the observed cost rules out switching. These slices
+    // supply estimates only. Execution records its own dependencies.
+    // When the winning equality range fixes the entire primary
+    // prefix, every one of its hits also belongs to that prefix. Its
+    // hit count already bounds the primary cost from below.
+    let can_improve = search.incumbent().as_ref().is_some_and(|(cols, _)| prefix.iter().any(|c| !cols.contains(c)));
+    if can_improve && search.worth_exploring(u128::from(costs.table_seek)) {
+        let (lo, hi, _) = scan_bounds(&**t.rows(), Some(pred.clone()));
+        let mut scan = Scan::start(t.rows(), &lo, &hi, 1, Global)?;
+        let mut seen = 0usize;
+        loop {
+            for s in &scan.slices {
+                seen = seen.saturating_add(s.end.saturating_sub(s.start));
+            }
+            let bound = costs.primary_range(seen, None);
+            if !search.worth_exploring(bound) {
+                break;
+            }
+            if !scan.advance()? {
+                search.offer(bound, None); // trust-site:planner.prefix
+                break;
+            }
+        }
+    }
+    Ok(search.finish().map(|(_, path)| path))
 }
 
 /// The range of the index `ix` that holds the keys of rows with the index

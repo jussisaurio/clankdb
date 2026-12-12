@@ -659,3 +659,23 @@ fn selective_secondary_can_beat_a_composite_primary_prefix() {
     a.execute("UPDATE t SET v=6 WHERE k='b' AND id=4").unwrap();
     a.execute("COMMIT").unwrap();
 }
+
+#[test]
+fn narrow_composite_prefix_beats_a_broad_secondary_range() {
+    let db = open(&SimVfs::new());
+    let mut a = db.connect();
+    a.execute("CREATE TABLE t(k TEXT, id INTEGER, x INTEGER, v INTEGER, PRIMARY KEY(k,id))").unwrap();
+    a.execute("CREATE INDEX ix ON t(x)").unwrap();
+    a.execute("INSERT INTO t VALUES ('a',1,1,1),('aa',2,1,2),('ab',3,1,3),('b',4,4,4)").unwrap();
+    let sql = "SELECT id FROM t WHERE k=? AND x=1";
+    a.execute("BEGIN").unwrap();
+    assert_eq!(a.query(sql, &[text("a")]).unwrap().rows, ints(&[1]));
+    db.connect().execute("UPDATE t SET v=5 WHERE k='aa' AND id=2").unwrap();
+    a.execute("UPDATE t SET v=6 WHERE k='b' AND id=4").unwrap();
+    a.execute("COMMIT").unwrap();
+    a.execute("BEGIN").unwrap();
+    assert!(a.query(sql, &[text("z")]).unwrap().rows.is_empty());
+    db.connect().execute("INSERT INTO t VALUES ('z',5,1,1)").unwrap();
+    a.execute("UPDATE t SET v=7 WHERE k='b' AND id=4").unwrap();
+    assert_eq!(a.execute("COMMIT").unwrap_err(), Error::Conflict);
+}

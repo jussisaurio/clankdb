@@ -61,10 +61,14 @@ impl<T> Search<T> {
         Self { cost, winner }
     }
 
-    /// The best possible challenger would have zero remaining work.
-    /// Stop if even that saving cannot pay for inspecting it.
-    pub(crate) fn worth_exploring(&self, inspection: u128) -> bool {
-        inspection < self.cost
+    pub(crate) fn incumbent(&self) -> &T {
+        &self.winner
+    }
+
+    /// A challenger must be able to beat the incumbent even after
+    /// paying for inspection or the rows already seen in its range.
+    pub(crate) fn worth_exploring(&self, lower_bound: u128) -> bool {
+        lower_bound < self.cost
     }
 
     pub(crate) fn offer(&mut self, cost: u128, plan: T) {
