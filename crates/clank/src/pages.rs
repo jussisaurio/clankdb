@@ -29,6 +29,7 @@
 //! the file. The checks above turn a wrong read into `Corrupt`; the rest is
 //! trusted.
 #![expect(clippy::disallowed_methods, reason = "driver: listed in checks/effects.txt")]
+pub mod image;
 use crate::durability::FileKind;
 use crate::vfs::{VFile, Vfs};
 use clank_store::{Leaf, LeafRef, Pages, Pool, StorageError};

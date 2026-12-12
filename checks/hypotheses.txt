@@ -209,3 +209,7 @@ theorem | Resources | the glue charges each kernel's allocations to the statemen
 theorem | Resources | `Vec` allocates nothing in `push` after a successful `try_reserve(1)`, nor in `append` after a successful `try_reserve_exact` of the total | design Trust ledger (Library behavior the memory proofs rely on); test metered_kernels_fail_cleanly
 theorem | Resources | `Metered` charges its meter for each block it takes from `Global` and refunds it on free | design Trust ledger (the allocator shim); test metered_kernels_fail_cleanly
 theorem | Resources | rows, text and aggregation state, the write path, and the bound itself (open) | design Memory limits; test failed_write_changes_nothing
+requires | clank_wal::page::encode_page | old(out)@.len() + PAGE_HDR + payload@.len() + BLOCK_SIZE <= usize::MAX
+call | crates/clank/src/pages/image.rs | append | clank_store::keyed::Keyed::fold_pages | test incremental_tree_roundtrip
+call | crates/clank/src/pages/image.rs | restore | clank_store::keyed::Keyed::fold_pages | test incremental_tree_roundtrip
+call | crates/clank/src/pages/image.rs | write | clank_wal::page::encode_page | check check_frame_size (frame cleared immediately before encoding); test incremental_tree_roundtrip

@@ -13,6 +13,16 @@ images. The database driver still runs the file checkpointer. Keep the
 two formats separate until a root can be read back and interpreted as
 the committed tables, including indexes, under fault injection.
 
+The single-tree prototype in `pages/image.rs` appends changed leaves and
+a flat ordered directory. It restores through the verified `TreeLoader`
+and reuses unchanged frames after reopen. Its directory and reuse map
+still scale with leaf count. It rereads every leaf into the scratch
+store. The root is held by the caller. Before switching SQL to pages,
+connect a durable catalog to the pager, validate index contents against
+base rows, stream the writes without buffering a whole dirty set, and
+test manifest selection plus log suffix replay across power cuts.
+The current power-cut test covers a caller retaining the old root.
+
 Give each node of the copy-on-write tree a page. A checkpoint writes the
 pages changed since the last one, syncs, then writes a superblock that
 names the roots into the older manifest slot. The log keeps only the

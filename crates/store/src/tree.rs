@@ -23,6 +23,9 @@ use std::alloc::Allocator;
 use std::sync::Arc;
 use vstd::prelude::*;
 
+mod restore;
+pub use restore::TreeLoader;
+
 verus! {
 
 broadcast use {group_bytes_lt, lemma_lt_succ};

@@ -31,6 +31,18 @@ pub struct Keyed<S: Storage> {
 }
 
 impl<P: Pages> Keyed<Tree<P>> {
+    /// Install only a fully validated, ordered run of leaves.
+    pub fn from_pages(loader: TreeLoader<P>) -> (r: Self)
+        ensures
+            r.entries() == loader.entries(),
+            r.schema() == loader.schema(),
+            r.key_view() == loader.key_view(),
+            r.inv(),
+    {
+        let (tree, key) = loader.finish();
+        Keyed { tree, key }
+    }
+
     /// Snapshot cardinality without page reads, saturated at `usize::MAX`.
     pub fn row_count(&self) -> (rows: usize)
         ensures

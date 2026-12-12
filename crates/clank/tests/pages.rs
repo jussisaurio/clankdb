@@ -349,3 +349,153 @@ fn competing_indexes_avoid_full_scan_after_wide_match() {
     assert!(chosen < first);
     assert!(chosen <= 3); // one page from each index, one base page
 }
+
+#[test]
+fn incremental_tree_roundtrip() {
+    use clank::pages::{image::TreeFile, PageCache};
+    use clank::vfs::StdVfs;
+    use clank_spec::{ColType::*, KeyCol, KeyDef, KeyOp};
+    use clank_store::{Keyed, Tree};
+    let dir = tempfile::tempdir().unwrap();
+    let vfs: Arc<dyn Vfs> = Arc::new(StdVfs::new(dir.path()).unwrap());
+    let schema = || vec![Int, Int, Text];
+    let pk = KeyDef {
+        cols: vec![KeyCol { ty: Text, desc: true, nullable: false }, KeyCol { ty: Int, desc: false, nullable: false }],
+        idx: vec![2, 0],
+    };
+    let op = |i, value| {
+        let row = vec![Value::Int(i), Value::Int(value), Value::Text(vec![0, 255, 1])];
+        KeyOp { key: pk.key_of(&row).unwrap(), row: Some(row) }
+    };
+    let (old, full) = {
+        let cache = Arc::new(PageCache::open(&vfs, 0, false).unwrap());
+        let tree = Keyed::<Tree<PageCache>>::new(&cache, schema(), Some(pk.clone())).unwrap();
+        let ops: Vec<_> = (0..40000).map(|i| op(i, i)).collect();
+        let tree = tree.apply_checked(&ops).unwrap().unwrap();
+        let f = vfs.create("images").unwrap();
+        let mut images = TreeFile::new(f.clone());
+        let root = images.append(&cache, &tree, 1).unwrap();
+        vfs.sync_dir().unwrap();
+        (root, f.len().unwrap())
+    };
+    let f = vfs.open("images").unwrap();
+    let mut images = TreeFile::new(f.clone());
+    let cache = Arc::new(PageCache::open(&vfs, 0, false).unwrap());
+    let read = |images: &mut TreeFile, root| images.restore(root, cache.clone(), schema(), Some(pk.clone()));
+    let tree = read(&mut images, old).unwrap();
+    assert_eq!(tree.row_count(), 40000);
+    for i in [0, 511, 512, 1024, 21567, 39999] {
+        assert_eq!(tree.get(&op(i, i).key).unwrap(), op(i, i).row);
+    }
+    images.append(&cache, &tree, 2).unwrap();
+    let before = f.len().unwrap();
+    assert_eq!(before - full, 4096);
+    let edit = op(21567, -1);
+    let updated = tree.apply_checked(&[edit]).unwrap().unwrap();
+    let new = images.append(&cache, &updated, 3).unwrap();
+    let delta = f.len().unwrap() - before;
+    eprintln!("full {full}, one edit {delta}");
+    assert!(delta < full / 16);
+    let key = op(21567, 0).key;
+    assert_eq!(read(&mut images, new).unwrap().get(&key).unwrap(), op(21567, -1).row);
+    assert_eq!(read(&mut images, old).unwrap().get(&key).unwrap(), op(21567, 21567).row);
+    let mut wrong = pk.clone();
+    wrong.idx[1] = 1;
+    assert!(matches!(images.restore(new, cache.clone(), schema(), Some(wrong)), Err(Error::Corrupt(_))));
+    assert!(matches!(images.restore(old, cache.clone(), vec![Text, Int, Int], None), Err(Error::Corrupt(_))));
+    f.write_at(before, &[0]).unwrap();
+    assert!(matches!(read(&mut images, new), Err(Error::Corrupt(_))));
+    assert_eq!(read(&mut images, old).unwrap().get(&key).unwrap(), op(21567, 21567).row);
+    f.write_at(full - 4096, &[0]).unwrap();
+    assert!(matches!(read(&mut images, old), Err(Error::Corrupt(_))));
+}
+
+#[test]
+fn index_tree_roundtrip() {
+    use clank::pages::{image::TreeFile, PageCache};
+    use clank_spec::{Key, KeyOp};
+    use clank_store::{Keyed, Tree};
+    let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new());
+    let cache = Arc::new(PageCache::open(&vfs, 1, false).unwrap());
+    let mut images = TreeFile::new(vfs.create("images").unwrap());
+    let tree = Keyed::<Tree<PageCache>>::new(&cache, vec![], None).unwrap();
+    let empty = images.append(&cache, &tree, 1).unwrap();
+    let ops: Vec<_> =
+        (0u32..2049).map(|i| KeyOp { key: Key::B(i.to_be_bytes().to_vec()), row: Some(vec![]) }).collect();
+    let tree = tree.apply_checked(&ops).unwrap().unwrap();
+    let root = images.append(&cache, &tree, 2).unwrap();
+    let restored = images.restore(root, cache.clone(), vec![], None).unwrap();
+    assert_eq!(restored.row_count(), ops.len());
+    for op in ops {
+        assert_eq!(restored.get(&op.key).unwrap(), op.row);
+    }
+    assert_eq!(images.restore(empty, cache, vec![], None).unwrap().row_count(), 0);
+}
+
+#[test]
+fn tree_append_power_cuts() {
+    use clank::pages::{image::TreeFile, PageCache};
+    use clank_spec::{ColType, Key, KeyOp};
+    use clank_store::{Keyed, Tree};
+
+    let scratch: Arc<dyn Vfs> = Arc::new(SimVfs::new());
+    let cache = Arc::new(PageCache::open(&scratch, 0, false).unwrap());
+    let schema = || vec![ColType::Int];
+    let op = |i, v| KeyOp { key: Key::int(i), row: Some(vec![Value::Int(v)]) };
+    let tree = Keyed::<Tree<PageCache>>::new(&cache, schema(), None).unwrap();
+    let rows: Vec<_> = (0..2048).map(|i| op(i, i)).collect();
+    let tree = tree.apply_checked(&rows).unwrap().unwrap();
+    let changed = tree.apply_checked(&[op(0, -1), op(2047, -2)]).unwrap().unwrap();
+    let sim = SimVfs::new();
+    let mut image = TreeFile::new(sim.create("data").unwrap());
+    let old = image.append(&cache, &tree, 1).unwrap();
+    sim.sync_dir().unwrap();
+    let start = sim.ops();
+    image.append(&cache, &changed, 2).unwrap();
+    let steps = sim.ops() - start;
+    assert!(steps >= 4);
+    for cut in 0..=steps {
+        let disk = SimVfs::new();
+        let mut writer = TreeFile::new(disk.create("data").unwrap());
+        let first = writer.append(&cache, &tree, 1).unwrap();
+        disk.sync_dir().unwrap();
+        disk.fail_after(cut);
+        let last = writer.append(&cache, &changed, 2);
+        assert_eq!(last.is_ok(), cut == steps);
+        for seed in 0..8 {
+            let after = disk.crash_image(seed);
+            let mut reader = TreeFile::new(after.open("data").unwrap());
+            let prior = reader.restore(first, cache.clone(), schema(), None).unwrap();
+            assert_eq!(prior.get(&Key::int(0)).unwrap(), op(0, 0).row);
+            assert_eq!(prior.get(&Key::int(2047)).unwrap(), op(2047, 2047).row);
+            if let Ok(root) = last {
+                let current = reader.restore(root, cache.clone(), schema(), None).unwrap();
+                assert_eq!(current.get(&Key::int(0)).unwrap(), op(0, -1).row);
+                assert_eq!(current.get(&Key::int(2047)).unwrap(), op(2047, -2).row);
+            }
+        }
+    }
+    assert_eq!(image.restore(old, cache, schema(), None).unwrap().row_count(), 2048);
+}
+
+#[test]
+fn loader_rejects_bad_page_boundaries() {
+    use clank::pages::PageCache;
+    use clank_spec::Key;
+    use clank_store::{Leaf, StorageError, TreeLoader, LEAF_MAX};
+    let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new());
+    let cache = Arc::new(PageCache::open(&vfs, 0, false).unwrap());
+    let loader = || TreeLoader::new(cache.clone(), vec![], None);
+    let leaf = |start, n| {
+        let keys: Vec<_> = (start..).take(n).map(Key::int).collect();
+        Arc::new(Leaf::from_rows(&[], &keys, &vec![vec![]; n]))
+    };
+    for bad in [leaf(0, 0), leaf(0, LEAF_MAX + 1)] {
+        assert!(matches!(loader().push(bad), Err(StorageError::Corrupt)));
+    }
+    for start in [-2, 0, 1] {
+        let left = loader().push(leaf(0, 2)).unwrap();
+        assert!(matches!(left.push(leaf(start, 2)), Err(StorageError::Corrupt)));
+    }
+    assert!(loader().push(leaf(0, LEAF_MAX)).unwrap().push(leaf(1024, 1)).is_ok());
+}
