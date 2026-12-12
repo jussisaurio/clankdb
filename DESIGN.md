@@ -1438,15 +1438,18 @@ single left row this takes one scan either way. For multiple rows,
 table for the whole right input. It uses the number of left rows with
 usable keys and the right snapshot count, including local writes.
 `ScanPolicy::join_cost` can replace the formula. Its inputs describe
-the right table, frame capacity and candidate work. The default models
-uniform random probes against leaves at the split target. Scans pay
-for base leaves beyond capacity. Secondary probes compete for frames
-in both trees. The page price approximates the extra read and decode
-time in `join_prices` with zero frames versus a warm pool. It is local
-calibration. It ignores correlated keys, pinned frames and competing
-tables. Compare the model with the forced alternatives using
-`cargo run --release -p clank-bench --example join_prices -- 0` and
-repeat with a larger frame count. A cost comparison cannot choose a
+the right table, frame capacity and candidate work. The default charges scans for estimated
+base leaves beyond capacity. With no frames each probe pays for its
+tree descents. With a cache, the first binding can warm the path.
+After that, observed page reads per probe price the unopened suffix.
+The driver counts successful page file reads on the current thread
+around the synchronous scan. Eviction by other queries can change
+this estimate. A nested scan can inflate it. The counter supplies
+no rows, key bounds or validation decisions. The default page price
+comes from local measurements of read and decode time in `join_prices`
+with zero frames versus a warm pool. See
+[the comparison procedure](backlog/plan-in-glue.md#join-pricing-experiment).
+A cost comparison cannot choose a
 build whose outer row vector alone exceeds a configured memory limit.
 Actual allocation checks still apply, including on mandatory fallbacks.
 

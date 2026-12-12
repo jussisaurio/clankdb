@@ -24,9 +24,8 @@ what to do about it.
 
 ## Now
 
-- [The glue runs the logical plan](backlog/plan-in-glue.md). Owner: query agent.
-- [Byte keys at the cost of word keys](backlog/byte-keys-cost.md). Owner: storage agent.
-- [Checkpoints write pages](backlog/pages-checkpoint.md). Owner: durability agent.
+- [The glue runs the logical plan](backlog/plan-in-glue.md). Owner: Codex. Validate join pricing across cache sizes and key distributions.
+- [Checkpoints write pages](backlog/pages-checkpoint.md). Owner: Codex. Connect single-tree images to durable catalog recovery.
 
 ## Next
 
@@ -36,6 +35,7 @@ what to do about it.
 4. [A failed sync leaves the file unknown](backlog/failed-sync.md)
 5. [Floating point and AVG](backlog/real-and-avg.md)
 6. [One value order](backlog/one-value-order.md)
+7. [Byte keys at the cost of word keys](backlog/byte-keys-cost.md)
 
 ## Pool
 

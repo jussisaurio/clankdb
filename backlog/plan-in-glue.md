@@ -52,7 +52,36 @@ secondary indexes. Keep a single place for calibrated costs and expose
 estimation errors alongside actual operator work. Include cached queries
 whose best plan changes after writes or rebinding.
 
+## Join pricing experiment
+
+Run `cargo run --release -p clank-bench --example join_prices -- 8 shuffled`.
+Repeat with `ordered` and `repeated`, then with 0 and 65536 frames. Each
+case checks every result and compares median end-to-end times against
+forced hash and probe execution on the same simulated storage. Stdout
+has the per-plan CSV. Stderr reports the median and worst ratio to the
+faster alternative. Check absolute times for outliers. Scheduling noise
+dominates some microsecond queries.
+
+At `7bf52a9`, a uniform miss estimate picked a scan for 256 ordered or
+repeated secondary lookups into 50,000 rows with eight frames. On a
+local release build the repeated case took 3.92 ms against 0.25 ms for
+forced probes. Feedback reduced it to 0.27 ms. The regression test
+`join_feedback_distinguishes_local_and_scattered_probes` measures file
+reads independently of the optimizer. Test changing locality mid-query
+and skewed fanout next. One early miss can still overprice the suffix.
+Track the worst missed opportunities alongside the aggregate ratio.
+
 ## Design basis and integration order
+
+Keep possible PostgreSQL dialect compatibility at the grammar, binding
+and semantics boundaries. Evaluate the separation of canonicalization
+and cost-based physical mapping in the
+[Umbra optimizer](https://db.in.tum.de/people/sites/fent/papers/Umbra%20Optimizer%20Deep%20Dive.pdf#page=13).
+For adaptive join ordering compare
+[POLAR](https://hpi.de/oldsite/fileadmin/user_upload/fachgebiete/rabl/publications/2024/polar_vldb24.pdf)
+against static choices on the same data. The live feedback loop only
+chooses between probes and a build at one join in fixed SQL order.
+
 
 1. Keep the existing binder and `Planned::apply` as the checked entry for
    transformations. A proposer may name a step, never assert equivalence.

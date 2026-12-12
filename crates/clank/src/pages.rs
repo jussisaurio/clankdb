@@ -38,6 +38,18 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
+// A synchronous scan can observe cache misses without a shared hot
+// counter or a clock. Only deltas across that scan feed the optimizer.
+// Nested work on the same thread can overestimate cost. Neither the
+// count nor its availability affects which rows are returned.
+thread_local! {
+    static READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn page_reads() -> u64 {
+    READS.try_with(std::cell::Cell::get).unwrap_or(0)
+}
+
 /// The page file in the database directory.
 pub const PAGE_FILE: &str = "pages";
 
@@ -288,6 +300,7 @@ impl Pages for PageCache {
         }
         let e = *s.at.get(&pno).ok_or(StorageError::Corrupt)?;
         let leaf = Arc::new(c.read(r, e).map_err(|e| c.detected(e))?);
+        let _ = READS.try_with(|n| n.set(n.get().saturating_add(1)));
         // A failed write-back leaves the victim dirty in its frame; the
         // leaf is then returned without a frame, so a read never fails
         // for want of room.

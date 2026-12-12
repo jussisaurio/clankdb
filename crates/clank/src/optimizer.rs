@@ -118,7 +118,15 @@ pub struct JoinInputs {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JoinWork {
     Build,
-    Probe { primary: bool, probes: usize, hits_per_probe: usize },
+    Probe {
+        primary: bool,
+        probes: usize,
+        hits_per_probe: usize,
+        /// Completed physical probes, including the current range if open.
+        scanned: usize,
+        /// Buffer misses after the initial binding warmed its path.
+        rereads: u64,
+    },
 }
 
 fn wide(n: usize) -> u128 {
@@ -126,10 +134,10 @@ fn wide(n: usize) -> u128 {
 }
 
 impl JoinCosts {
-    /// Estimate steady-state page misses under uniform independent accesses.
-    /// Approximate leaf occupancy by the tree's split target. Scans visit
-    /// each base leaf once. Secondary probes compete for frames across both
-    /// trees. This ignores key locality, sharding and other queries.
+    /// Scans visit each base leaf once at the tree's target occupancy.
+    /// Start with the price of reaching a page, then use measured page
+    /// reads to price the suffix. This allows adjacent and repeated probes
+    /// to keep their locality even when the whole table exceeds capacity.
     pub fn price(self, input: JoinInputs, work: JoinWork, page_read: u64) -> u128 {
         let leaves = input.rows.div_ceil(clank_store::LEAF_TARGET);
         let read = u128::from(page_read);
@@ -138,18 +146,28 @@ impl JoinCosts {
                 let cpu = wide(input.rows).saturating_mul(u128::from(self.build_row));
                 cpu.saturating_add(wide(leaves.saturating_sub(input.frames)).saturating_mul(read))
             },
-            JoinWork::Probe { primary, probes, hits_per_probe } => {
+            JoinWork::Probe { primary, probes, hits_per_probe, scanned, rereads } => {
                 let descents = if primary { 1 } else { 2 };
-                let working = leaves.saturating_mul(descents);
-                let miss = read
-                    .saturating_mul(wide(working.saturating_sub(input.frames)))
-                    .checked_div(wide(working))
-                    .unwrap_or(0);
                 let cpu = if primary { self.primary_probe } else { self.secondary_probe };
-                let seek = u128::from(cpu).saturating_add(wide(descents).saturating_mul(miss));
-                let extra_hit = u128::from(self.extra_hit).saturating_add(miss);
-                let extra = wide(hits_per_probe.saturating_sub(1)).saturating_mul(extra_hit);
-                wide(probes).saturating_mul(seek.saturating_add(extra))
+                let extra = wide(hits_per_probe.saturating_sub(1)).saturating_mul(u128::from(self.extra_hit));
+                let work = wide(probes).saturating_mul(u128::from(cpu).saturating_add(extra));
+                // After opening a range, its I/O is sunk. We can still
+                // discard it before projection and hash the same suffix.
+                let pending = probes.saturating_sub(usize::from(scanned > 0));
+                let io = if input.frames == 0 {
+                    wide(pending).saturating_mul(wide(descents)).saturating_mul(read)
+                } else if scanned == 0 && leaves.saturating_mul(descents) > input.frames {
+                    wide(descents).saturating_mul(read)
+                } else {
+                    // One scan alone says nothing about reuse. The mean
+                    // after warmup accounts for both index and table I/O.
+                    let per_probe = u128::from(rereads)
+                        .saturating_mul(read)
+                        .checked_div(wide(scanned.saturating_sub(1)))
+                        .unwrap_or(0);
+                    wide(pending).saturating_mul(per_probe)
+                };
+                work.saturating_add(io)
             },
         }
     }
@@ -161,6 +179,8 @@ pub(crate) struct JoinEstimate {
     input: JoinInputs,
     primary: bool,
     build: Option<u128>,
+    scanned: usize,
+    rereads: u64,
     policy: Option<std::sync::Arc<dyn crate::ScanPolicy>>,
 }
 
@@ -171,7 +191,7 @@ impl JoinEstimate {
         budget: usize,
         policy: Option<std::sync::Arc<dyn crate::ScanPolicy>>,
     ) -> Self {
-        let mut estimate = Self { input, primary, build: None, policy };
+        let mut estimate = Self { input, primary, build: None, scanned: 0, rereads: 0, policy };
         let bytes = input.rows.checked_mul(std::mem::size_of::<Vec<clank_spec::Value>>());
         if bytes.is_some_and(|n| n <= budget) {
             estimate.build = Some(estimate.price(JoinWork::Build));
@@ -186,12 +206,26 @@ impl JoinEstimate {
         }
     }
 
+    pub(crate) fn observe(&mut self, reads: u64) {
+        if self.scanned > 0 {
+            self.rereads = self.rereads.saturating_add(reads);
+        }
+        self.scanned = self.scanned.saturating_add(1);
+    }
+
     pub(crate) fn full_scan(&self, hits: usize) -> bool {
         hits == self.input.rows
     }
 
     pub(crate) fn prefer_probes(&self, probes: usize, hits_per_probe: usize) -> bool {
-        self.build
-            .is_none_or(|build| self.price(JoinWork::Probe { primary: self.primary, probes, hits_per_probe }) < build)
+        self.build.is_none_or(|build| {
+            self.price(JoinWork::Probe {
+                primary: self.primary,
+                probes,
+                hits_per_probe,
+                scanned: self.scanned,
+                rereads: self.rereads,
+            }) < build
+        })
     }
 }

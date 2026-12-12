@@ -223,7 +223,7 @@ fn probe_join<'q>(
     let mut out = Vec::new_in(alloc);
     let primary =
         !def.pk.is_empty() && def.pk.iter().all(|c| usize::try_from(*c).is_ok_and(|i| plan.right_keys.contains(&i)));
-    let prices = txn.join_inputs(def.id, primary);
+    let mut prices = txn.join_inputs(def.id, primary);
     let mut remaining = left;
     if !prices.prefer_probes(probes, 1) {
         let all = materialize(txn, def, None, alloc)?;
@@ -239,7 +239,9 @@ fn probe_join<'q>(
             continue;
         }
         let Some(pred) = singleton_probe(one, plan, types) else { break };
+        let before = crate::pages::page_reads();
         let src = scan_source(txn, def, Some(pred), alloc)?;
+        prices.observe(crate::pages::page_reads().saturating_sub(before));
         if let Source::Leaves { scan, .. } = &src {
             let hits = scan.slices.iter().map(|s| s.end.saturating_sub(s.start)).sum();
             if scan.more() || prices.full_scan(hits) || !prices.prefer_probes(probes, hits) {

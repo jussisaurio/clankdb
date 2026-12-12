@@ -543,3 +543,38 @@ fn join_cost_avoids_repeated_page_decodes() {
         assert!(small < priced);
     }
 }
+
+#[test]
+fn join_feedback_distinguishes_local_and_scattered_probes() {
+    let lies = Arc::new(Lies::default());
+    let vfs = LyingVfs { inner: SimVfs::new(), lies: lies.clone() };
+    let db = Database::open_with(Arc::new(vfs), Options { pool_pages: 8, ..Options::default() }).unwrap();
+    let mut c = db.connect();
+    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, target INTEGER)").unwrap();
+    let permute = |i: i64| i * 7919 % 10000;
+    for start in (0..10000).step_by(500) {
+        let values: Vec<_> = (start..start + 500).map(|i| format!("({i},{})", permute(i))).collect();
+        c.execute(&format!("INSERT INTO t VALUES {}", values.join(","))).unwrap();
+    }
+    // Same prepared statement, different input order. Observe page I/O
+    // through the file, independently of the optimizer's counters.
+    c.execute("CREATE TABLE l(id INTEGER PRIMARY KEY, target INTEGER)").unwrap();
+    let sql = "SELECT l.id,t.target FROM l JOIN t ON l.target=t.id ORDER BY l.id";
+    for stride in [1, 7919, 0] {
+        let key = |i: i64| i * stride % 10000;
+        c.execute("DELETE FROM l").unwrap();
+        let rows: Vec<_> = (0..512).map(|i| format!("({i},{})", key(i))).collect();
+        c.execute(&format!("INSERT INTO l VALUES {}", rows.join(","))).unwrap();
+        lies.reads.store(0, Ordering::SeqCst);
+        let got = c.query(sql, &[]).unwrap().rows;
+        let want: Vec<_> = (0..512).map(|i| vec![Value::Int(i), Value::Int(permute(key(i)))]).collect();
+        assert_eq!(got, want);
+        let reads = lies.reads.load(Ordering::SeqCst);
+        eprintln!("stride {stride}: {reads} page reads");
+        if stride == 7919 {
+            assert!(reads < 40, "expected one scan after initial probes");
+        } else {
+            assert!(reads <= 4, "expected reuse without a full scan");
+        }
+    }
+}
