@@ -98,28 +98,57 @@ impl Vfs for NoCheckpoint {
     }
 }
 
-/// A `Vfs` whose first read of the manifest that covers byte `at` gets it
-/// with one bit flipped: a bad read of a good disk.
+/// A one-shot bad read of a good disk.
+#[derive(Clone, Copy)]
+enum Fault {
+    Flip(usize),
+    Eof(usize),
+    Interrupted,
+    Short,
+    Overcount,
+}
+
 struct BadRead {
+    name: String,
     vfs: SimVfs,
-    at: usize,
+    fault: Fault,
     armed: Arc<AtomicBool>,
 }
 
 struct BadFile {
     f: Arc<dyn VFile>,
-    at: usize,
+    fault: Fault,
     armed: Arc<AtomicBool>,
 }
 
 impl VFile for BadFile {
     fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.f.read_at(off, buf)?;
-        let off = off as usize;
-        if off <= self.at && self.at < off + n && self.armed.swap(false, Ordering::SeqCst) {
-            buf[self.at - off] ^= 1;
+        if !self.armed.load(Ordering::SeqCst) {
+            return self.f.read_at(off, buf);
         }
-        Ok(n)
+        let start = off as usize;
+        match self.fault {
+            Fault::Eof(at) if start < at => {
+                let n = buf.len().min(at - start);
+                return self.f.read_at(off, &mut buf[..n]);
+            },
+            Fault::Flip(at) => {
+                let n = self.f.read_at(off, buf)?;
+                if start <= at && at < start + n && self.armed.swap(false, Ordering::SeqCst) {
+                    buf[at - start] ^= 1;
+                }
+                return Ok(n);
+            },
+            _ => {},
+        }
+        self.armed.store(false, Ordering::SeqCst);
+        match self.fault {
+            Fault::Eof(_) => Ok(0),
+            Fault::Interrupted => Err(io::ErrorKind::Interrupted.into()),
+            Fault::Short => self.f.read_at(off, &mut buf[..1]),
+            Fault::Overcount => Ok(buf.len() + 1),
+            Fault::Flip(_) => unreachable!(),
+        }
     }
     fn write_at(&self, off: u64, data: &[u8]) -> io::Result<()> {
         self.f.write_at(off, data)
@@ -139,10 +168,10 @@ impl Vfs for BadRead {
 
     fn open(&self, name: &str) -> io::Result<Arc<dyn VFile>> {
         let f = self.vfs.open(name)?;
-        if name != MANIFEST {
+        if name != self.name {
             return Ok(f);
         }
-        Ok(Arc::new(BadFile { f, at: self.at, armed: self.armed.clone() }))
+        Ok(Arc::new(BadFile { f, fault: self.fault, armed: self.armed.clone() }))
     }
     fn create(&self, name: &str) -> io::Result<Arc<dyn VFile>> {
         self.vfs.create(name)
@@ -279,7 +308,12 @@ fn manifest_rollback_keeps_the_newer_checkpoint() {
     let newer = pick(&read(&vfs, MANIFEST)).unwrap();
     assert!(vfs.exists(&ckpt_name(newer.ckpt_id)));
     let armed = Arc::new(AtomicBool::new(true));
-    let bad = BadRead { vfs: vfs.clone(), at: (newer.seq % 2) as usize * BLOCK + 8, armed: armed.clone() };
+    let bad = BadRead {
+        name: MANIFEST.into(),
+        vfs: vfs.clone(),
+        fault: Fault::Flip((newer.seq % 2) as usize * BLOCK + 8),
+        armed: armed.clone(),
+    };
     let all: Vec<i64> = (1..=9).collect();
     let db = Database::open_with(Arc::new(bad), Options::default()).unwrap();
     assert!(!armed.load(Ordering::SeqCst), "the newer slot was read bad");
@@ -291,4 +325,32 @@ fn manifest_rollback_keeps_the_newer_checkpoint() {
     assert!(!vfs.exists(&ckpt_name(newer.ckpt_id)), "the newer checkpoint is garbage");
     let db = open(&vfs).unwrap_or_else(|e| panic!("after the rollback: {e}"));
     assert_eq!(keys(&db), all);
+}
+
+#[test]
+fn recovery_never_treats_an_incomplete_read_as_a_torn_log() {
+    let vfs = SimVfs::new();
+    let db = create(&vfs);
+    insert(&db, 1..=4);
+    drop(db);
+    let name = logs(&vfs).pop().unwrap();
+    let bytes = read(&vfs, &name);
+    assert!(bytes.len() > BLOCK);
+    for fault in [Fault::Eof(BLOCK), Fault::Eof(0), Fault::Overcount, Fault::Short, Fault::Interrupted] {
+        let armed = Arc::new(AtomicBool::new(true));
+        let bad = BadRead { name: name.clone(), vfs: vfs.clone(), fault, armed: armed.clone() };
+        let result = Database::open_with(Arc::new(bad), Options::default());
+        assert!(!armed.load(Ordering::SeqCst));
+        match fault {
+            Fault::Short | Fault::Interrupted => assert_eq!(keys(&result.unwrap()), vec![1, 2, 3, 4]),
+            _ => {
+                if let Ok(db) = &result {
+                    panic!("opened with keys {:?}", keys(db));
+                }
+                assert!(matches!(result, Err(Error::Io(_))));
+                assert_eq!(read(&vfs, &name), bytes);
+            },
+        }
+    }
+    assert_eq!(keys(&open(&vfs).unwrap()), vec![1, 2, 3, 4]);
 }

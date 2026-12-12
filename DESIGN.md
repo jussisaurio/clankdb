@@ -1064,6 +1064,17 @@ each corrupt read that the page cache or recovery detects.
 
 ### Corrupt reads
 
+The restart theorem requires `truthful` through `tq`. In particular a
+successful read must deliver the entire file. A prefix ending on a valid
+record boundary can silently lose acknowledged commits. `read_exact_at`
+retries interrupts and positive short reads and rejects zero progress
+or an impossible byte count. The `read.eof` marker ties the error return
+to a test in `checks/hypotheses.txt` under LLVM coverage. The simulator
+injects early EOF on intact manifests, checkpoints and logs, requires
+open to fail, then retries and checks the recovered model. These checks
+still rely on an accurate file length and truthful bytes from the VFS.
+Coverage establishes execution only and cannot establish the contract.
+
 The proofs assume that a synced block reads back exactly (environment
 assumption 1 in the trust ledger). A real device can break this: a
 flipped bit, a read of another offset, or a lost write that leaves an

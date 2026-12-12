@@ -1,7 +1,7 @@
 //! The coverage step of the hypotheses rule, in `cargo xtask test` (and
 //! `cargo xtask covers`): each `test` item of a `call` or `impl` line in
 //! `checks/hypotheses.txt` must run the guarded call or the glue's method
-//! (`hyp::obligations`).
+//! (`hyp::obligations`). An `exercise` item must run the marked production line.
 //!
 //! The step builds the named tests' targets with `-C instrument-coverage`
 //! in `target/covers`, runs each test alone (`--exact`, one thread, without

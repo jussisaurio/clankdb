@@ -26,20 +26,34 @@ pub trait VFile: Send + Sync {
     fn sync(&self) -> io::Result<()>;
     fn len(&self) -> io::Result<u64>;
 
+    /// Recovery needs the entire file. A prefix can itself be a valid
+    /// shorter log, so a failed read must never look like a shorter file.
     fn read_all(&self) -> io::Result<Vec<u8>> {
-        let n = self.len()? as usize;
-        let mut buf = vec![0u8; n];
-        let mut off = 0;
-        while off < n {
-            let k = self.read_at(off as u64, &mut buf[off..])?;
-            if k == 0 {
-                buf.truncate(off);
-                break;
-            }
-            off += k;
-        }
+        let n = usize::try_from(self.len()?).map_err(|_| io::ErrorKind::FileTooLarge)?;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(n).map_err(|_| io::ErrorKind::OutOfMemory)?;
+        buf.resize(n, 0);
+        read_exact_at(self, 0, &mut buf)?;
         Ok(buf)
     }
+}
+
+/// Read exactly the promised extent from a stable file. Validate progress
+/// before advancing so a faulty backend cannot skip the end of the buffer.
+pub(crate) fn read_exact_at<F: VFile + ?Sized>(file: &F, mut off: u64, mut buf: &mut [u8]) -> io::Result<()> {
+    while !buf.is_empty() {
+        let n = match file.read_at(off, buf) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Ok(0) => {
+                return Err(io::ErrorKind::UnexpectedEof.into()); // trust-site:read.eof
+            },
+            r => r?,
+        };
+        buf = buf.get_mut(n..).ok_or(io::ErrorKind::InvalidData)?;
+        let step = u64::try_from(n).map_err(|_| io::ErrorKind::InvalidData)?;
+        off = off.checked_add(step).ok_or(io::ErrorKind::InvalidData)?;
+    }
+    Ok(())
 }
 
 /// Dropping the guard releases exclusive access to this database.

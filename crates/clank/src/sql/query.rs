@@ -99,12 +99,12 @@ fn select_window<A: Allocator + Copy + Send + Sync>(
 /// rows, so an empty window does not exhaust the scan.
 fn project_windows<A: Allocator + Copy + Send + Sync>(
     mut scan: Scan<Metered<'_>>,
-    mut plan: SelectPlan,
+    plan: &mut SelectPlan,
     alloc: A,
     mut emit: impl FnMut(Vec<Vec<Value>, A>) -> Result<()>,
 ) -> Result<()> {
     loop {
-        let batch = select_window(&scan, &plan, alloc)?;
+        let batch = select_window(&scan, plan, alloc)?;
         plan.limit = plan.limit.map(|n| n.saturating_sub(u64::try_from(batch.len()).unwrap_or(u64::MAX)));
         emit(batch)?;
         if plan.limit == Some(0) || !scan.advance()? {
@@ -115,11 +115,11 @@ fn project_windows<A: Allocator + Copy + Send + Sync>(
 
 fn collect_windows<A: Allocator + Copy + Send + Sync>(
     scan: Scan<Metered<'_>>,
-    plan: SelectPlan,
+    plan: &mut SelectPlan,
     alloc: A,
 ) -> Result<Vec<Vec<Value>, A>> {
     if !scan.more() {
-        return select_window(&scan, &plan, alloc);
+        return select_window(&scan, plan, alloc);
     }
     let mut out = Vec::new_in(alloc);
     project_windows(scan, plan, alloc, |batch| {
@@ -141,7 +141,7 @@ fn collect_windows<A: Allocator + Copy + Send + Sync>(
 /// scan runs sequentially and stops early.
 pub fn project<'q>(src: Source<'q>, proj: Vec<Expr>, limit: Option<u64>, alloc: Metered<'q>) -> Result<Rows<'q>> {
     match src {
-        Source::Leaves { scan, pred } => collect_windows(scan, SelectPlan { pred, proj, limit }, alloc),
+        Source::Leaves { scan, pred } => collect_windows(scan, &mut SelectPlan { pred, proj, limit }, alloc),
         Source::Rows(rows) => {
             // The rows that the limit keeps decide the parallelism.
             let n = limit.and_then(|l| usize::try_from(l).ok()).map_or(rows.len(), |l| l.min(rows.len()));
@@ -393,12 +393,22 @@ pub fn run_query(txn: &mut Txn, q: &ast::Query, params: &[Value]) -> Result<Quer
     }
 }
 
+fn lower_projection(es: &[PExpr], scratch: &mut Vec<Expr>, params: &[Value]) -> Result<Vec<Expr>> {
+    let mut out = std::mem::take(scratch);
+    out.reserve(es.len());
+    for e in es {
+        out.push(super::bind::lower(e, params)?);
+    }
+    Ok(out)
+}
+
 /// Stream a single ordered scan. Reject blocking operators before emitting
 /// any rows. No retries after delivery, even if a later page fails.
 pub(crate) fn stream(
     txn: &mut Txn,
-    sql: &str,
+    stmts: &mut [super::Prepared],
     params: &[Value],
+    built: &mut u64,
     mut visit: impl FnMut(&[Value]) -> Result<()>,
 ) -> Result<()> {
     let unsupported = || {
@@ -406,10 +416,9 @@ pub(crate) fn stream(
             "streaming requires a single-table SELECT in scan order without DISTINCT or aggregation".into(),
         )
     };
-    let statements = super::parse(sql)?;
-    let [ast::Statement::Query(q)] = statements.as_slice() else { return Err(unsupported()) };
-    let Body::Select(s, q) = body(q)? else { return Err(unsupported()) };
-    let p = plan_select(txn, s, q)?;
+    let [stmt] = stmts else { return Err(unsupported()) };
+    let ast::Statement::Query(q) = &stmt.ast else { return Err(unsupported()) };
+    let Ready::Select(p) = cached_plan(txn, q, &mut stmt.plan, built)? else { return Err(unsupported()) };
     let [t] = p.from.as_slice() else { return Err(unsupported()) };
     if p.distinct || p.agg.is_some() || p.having.is_some() || !(p.keys.is_empty() || p.elide_sort) {
         return Err(unsupported());
@@ -417,18 +426,22 @@ pub(crate) fn stream(
     let budget = txn.query_budget();
     let alloc = budget.alloc();
     let pred = lower_opt(&p.pred, params)?;
-    let proj = lower_all(&p.proj, params)?;
+    let proj = lower_projection(&p.proj, &mut p.scratch, params)?;
     let (limit, offset) = p.bounds(params)?;
     let limit = limit.map(|n| n.saturating_add(offset));
     let mut skip = usize::try_from(offset).unwrap_or(usize::MAX);
     let (scan, pred) = txn.scan_where(t.def.id, pred, 1, alloc)?;
-    project_windows(scan, SelectPlan { pred, proj, limit }, alloc, |batch| {
+    let mut plan = SelectPlan { pred, proj, limit };
+    let result = project_windows(scan, &mut plan, alloc, |batch| {
         for row in batch.iter().skip(skip) {
             visit(row.get(..p.columns.len()).ok_or_else(|| Error::Bind("short projection".into()))?)?;
         }
         skip = skip.saturating_sub(batch.len());
         Ok(())
-    })
+    });
+    plan.proj.clear();
+    p.scratch = plan.proj;
+    result
 }
 
 /// Run a query with the plan kept in `slot`. The plan in `slot` runs if it
@@ -441,18 +454,40 @@ pub fn run_cached(
     params: &[Value],
     built: &mut u64,
 ) -> Result<QueryResult> {
-    if let Some(p) = slot.as_ref().filter(|p| p.is_current(txn)) {
-        return p.execute(txn, params);
+    match cached_plan(txn, q, slot, built)? {
+        Ready::Select(p) => p.execute(txn, params),
+        Ready::Values(v) => values_result(v, params),
     }
-    *slot = None;
-    match body(q)? {
-        Body::Select(s, q) => {
-            let p = slot.insert(plan_select(txn, s, q)?);
-            *built = built.saturating_add(1);
-            p.execute(txn, params)
+}
+
+enum Ready<'a> {
+    Select(&'a mut QueryPlan),
+    Values(&'a ast::Values),
+}
+
+/// Both delivery modes validate against the transaction's catalog. Never
+/// cache a snapshot, parameter value, cursor or callback.
+fn cached_plan<'a>(
+    txn: &Txn,
+    q: &'a ast::Query,
+    slot: &'a mut Option<QueryPlan>,
+    built: &mut u64,
+) -> Result<Ready<'a>> {
+    if slot.as_ref().is_some_and(|p| !p.is_current(txn)) {
+        *slot = None; // trust-site:planner.invalidate
+    }
+    let p = match slot {
+        Some(p) => p,
+        None => match body(q)? {
+            Body::Select(s, q) => {
+                let p = slot.insert(plan_select(txn, s, q)?);
+                *built = built.saturating_add(1);
+                p
+            },
+            Body::Values(v) => return Ok(Ready::Values(v)),
         },
-        Body::Values(v) => values_result(v, params),
-    }
+    };
+    Ok(Ready::Select(p))
 }
 
 /// Evaluate a VALUES list of constant rows.
@@ -494,6 +529,8 @@ pub struct QueryPlan {
     /// Over the source rows, or over the aggregation output. The first
     /// `columns.len()` are the output; the rest are hidden ORDER BY keys.
     proj: Vec<PExpr>,
+    /// Reuse the outer allocation only. No parameter or row survives a run.
+    scratch: Vec<Expr>,
     columns: Vec<String>,
     keys: Vec<SortKey>,
     /// ORDER BY is the primary key, ascending, of a single-table scan: the
@@ -570,7 +607,7 @@ fn bind_from(txn: &Txn, from: Vec<FromTable<'_>>) -> Result<(Vec<BoundTable>, Ar
             Some(on) => Some(Binder::new(&all).expr(on)?),
             None => None,
         };
-        out.push(BoundTable { name: t.name, def: t.def, kind: t.kind, on });
+        out.push(BoundTable { def: t.def, kind: t.kind, on });
     }
     Ok((out, one.unwrap_or_else(|| Arc::new(all))))
 }
@@ -729,7 +766,20 @@ fn plan_select(txn: &Txn, s: &ast::Select, q: &ast::Query) -> Result<QueryPlan> 
             _ => false,
         };
     let agg = is_agg.then(|| AggPlan::new(ctx));
-    Ok(QueryPlan { from, pred, agg, having, proj, columns, keys, elide_sort, distinct, limit, offset })
+    Ok(QueryPlan {
+        from,
+        pred,
+        agg,
+        having,
+        proj,
+        scratch: Vec::new(),
+        columns,
+        keys,
+        elide_sort,
+        distinct,
+        limit,
+        offset,
+    })
 }
 
 impl QueryPlan {
@@ -743,12 +793,14 @@ impl QueryPlan {
     /// Whether every table the plan bound has, in `txn`'s catalog, the
     /// definition the plan was bound against. Binding reads nothing else
     /// from the catalog, so binding afresh would make this same plan.
+    /// The catalog has one namespace. Comparing the complete definition
+    /// (including the name) also covers id reuse after a DDL rollback.
     pub fn is_current(&self, txn: &Txn) -> bool {
-        self.from.iter().all(|t| txn.catalog().lookup(&t.name).is_some_and(|d| same_def(d, &t.def)))
+        self.from.iter().all(|t| txn.catalog().get(t.def.id).is_some_and(|d| same_def(d, &t.def)))
     }
 
     /// Fill in `params` and run the plan.
-    pub fn execute(&self, txn: &mut Txn, params: &[Value]) -> Result<QueryResult> {
+    pub fn execute(&mut self, txn: &mut Txn, params: &[Value]) -> Result<QueryResult> {
         let budget = txn.query_budget();
         let alloc = budget.alloc();
         let pred = lower_opt(&self.pred, params)?;
@@ -756,7 +808,7 @@ impl QueryPlan {
             Some(a) => lower_all(&a.args, params)?,
             None => Vec::new(),
         };
-        let proj = lower_all(&self.proj, params)?;
+        let proj = lower_projection(&self.proj, &mut self.scratch, params)?;
         let having = lower_opt(&self.having, params)?;
         let (limit, offset) = self.bounds(params)?;
 
@@ -784,7 +836,10 @@ impl QueryPlan {
         // vector directly. Never bypass a finite parent budget.
         if self.agg.is_none() && sorted && !self.distinct && offset == 0 && nproj == nout && budget.unlimited() {
             if let Source::Leaves { scan, pred } = src {
-                let rows = collect_windows(scan, SelectPlan { pred, proj, limit }, Global)?;
+                let mut plan = SelectPlan { pred, proj, limit };
+                let rows = collect_windows(scan, &mut plan, Global)?;
+                plan.proj.clear();
+                self.scratch = plan.proj;
                 return Ok(QueryResult { columns: self.columns.clone(), rows });
             }
         }

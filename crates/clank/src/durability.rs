@@ -279,7 +279,7 @@ pub fn open_and_recover(vfs: &Arc<dyn Vfs>, mut state: DbState, sim: bool) -> Re
                 if matches!(f, FileId::Log(_)) {
                     replayed += recs.len() as u64;
                 }
-                replay_records(&mut state, recs)?;
+                replay_records(&mut state, recs)?; // trust-site:recovery.replay
                 m.step()
             },
             RCmd::Done(_, gen, epoch) => {

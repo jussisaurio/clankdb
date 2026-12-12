@@ -175,16 +175,10 @@ impl Shared {
 
     fn read_bytes(&self, e: Extent) -> Result<Vec<u8>, StorageError> {
         let mut buf = vec![0u8; e.len];
-        let mut done = 0usize;
-        while done < e.len {
-            let rest = buf.get_mut(done..).ok_or(StorageError::Corrupt)?;
-            let off = u64::try_from(done).ok().and_then(|d| e.off.checked_add(d)).ok_or(StorageError::Corrupt)?;
-            let k = self.file.read_at(off, rest).map_err(|_| StorageError::Io)?;
-            if k == 0 {
-                return Err(StorageError::Corrupt);
-            }
-            done = done.checked_add(k).ok_or(StorageError::Corrupt)?;
-        }
+        crate::vfs::read_exact_at(self.file.as_ref(), e.off, &mut buf).map_err(|err| match err.kind() {
+            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData => StorageError::Corrupt,
+            _ => StorageError::Io,
+        })?;
         Ok(buf)
     }
 

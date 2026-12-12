@@ -391,3 +391,46 @@ fn ddl_and_query_in_one_text() {
     // Each run made a new table, so each run planned again.
     assert_eq!(c.plans_built(), 3);
 }
+
+#[test]
+fn streaming_shares_plans_but_never_cursors_or_snapshots() {
+    let db = db();
+    fill(&db);
+    let mut c = db.connect();
+    let sql = "SELECT a FROM T WHERE id >= ? ORDER BY id LIMIT ?";
+    let args = [1.into(), 2.into()];
+    let stopped = Error::Txn("stop".into());
+    assert_eq!(c.query_each(sql, &args, |_| Err(stopped.clone())), Err(stopped));
+    assert_eq!(c.plans_built(), 1);
+    assert_eq!(ints(&c.query(sql, &args).unwrap()), vec![a_of(1), a_of(2)]);
+    let stream = |c: &mut Connection, args: &[Value]| {
+        let mut rows = Vec::new();
+        c.query_each(sql, args, |r| {
+            rows.push(r.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        rows
+    };
+    assert!(matches!(c.query_each(sql, &[], |_| panic!()), Err(Error::Bind(_))));
+    assert_eq!(stream(&mut c, &[2.into(), 1.into()]), vec![vec![Value::Int(a_of(2))]]);
+    assert_eq!(c.plans_built(), 1);
+    c.execute("BEGIN").unwrap();
+    recreate(&mut c);
+    assert_eq!(stream(&mut c, &args), vec![vec![Value::from("A")], vec![Value::from("B")]]);
+    c.execute("ROLLBACK").unwrap();
+    assert_eq!(stream(&mut c, &args), vec![vec![Value::Int(a_of(1))], vec![Value::Int(a_of(2))]]);
+    assert_eq!(c.plans_built(), 3);
+}
+
+#[test]
+fn placeholder_numbering_cannot_wrap() {
+    let mut c = db().connect();
+    for sql in [format!("SELECT ?{}, ?", usize::MAX), format!("SELECT ?{}, ?, ?", usize::MAX - 1)] {
+        assert!(matches!(c.query(&sql, &[]), Err(Error::Bind(_))));
+    }
+    assert_eq!(
+        c.query("SELECT ?, ?2, ?", &[1.into(), 2.into(), 3.into()]).unwrap().rows,
+        vec![vec![Value::Int(1), Value::Int(2), Value::Int(3)]]
+    );
+}

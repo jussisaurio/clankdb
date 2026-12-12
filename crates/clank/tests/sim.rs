@@ -98,6 +98,9 @@ const MUST_REACH: &[&str] = &[
     "fault.sync",
     "fault.create",
     "fault.read",
+    "eof.manifest",
+    "eof.log",
+    "eof.ckpt",
     "fault.panic",
     // Each kind of corrupt read (counted by this test).
     "fault.flip",
@@ -216,6 +219,9 @@ struct Faults {
     plan: Option<(u64, Kind)>,
     /// The fault injected.
     fired: Option<Kind>,
+    /// Fail one nonempty recovery read without changing the file size.
+    eof: Option<FileKind>,
+    early_end: Option<FileKind>,
     /// The corrupt read to return.
     corrupt: Option<Corrupt>,
     /// The kind of file a corrupt read was returned from.
@@ -468,6 +474,13 @@ impl FaultFile {
 impl VFile for FaultFile {
     fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
         tick(&self.f, Kind::Read)?;
+        {
+            let mut g = self.f.lock().unwrap();
+            if g.eof == Some(self.kind) && !buf.is_empty() {
+                g.early_end = g.eof.take();
+                return Ok(0);
+            }
+        }
         let n = self.inner.read_at(off, buf)?;
         if let Some(c) = self.planned(n) {
             self.corrupt(c, off, &mut buf[..n]);
@@ -832,6 +845,18 @@ fn open(seed: u64, cycle: u64, fv: &FaultVfs, opts: &Options, st: &mut Stats) ->
     loop {
         let before = counts();
         let r = Database::open_info(Arc::new(fv.clone()), opts.clone());
+        let early_end = fv.f.lock().unwrap().early_end.take();
+        if let Some(kind) = early_end {
+            assert!(matches!(r, Err(Error::Io(_))), "seed {seed} cycle {cycle}: EOF on {kind:?} must fail open");
+            let counter = match kind {
+                FileKind::Log => "eof.log",
+                FileKind::Manifest => "eof.manifest",
+                FileKind::Ckpt => "eof.ckpt",
+                FileKind::Pages => unreachable!(),
+            };
+            *st.counts.entry(counter).or_default() += 1;
+            continue;
+        }
         let (corrupted, rolled) = {
             let mut g = fv.f.lock().unwrap();
             (g.corrupted.take(), std::mem::take(&mut g.rolled))
@@ -914,7 +939,18 @@ fn cycles(seed: u64, st: &mut Stats, past: &Arc<Mutex<Past>>) -> u64 {
             let kind = KINDS[rng.below(KINDS.len() as u64) as usize];
             faults.lock().unwrap().corrupt = Some(Corrupt::draw(&mut rng, kind, 2));
         }
+        // Preserve the seeded workload and existing corrupt-read schedule.
+        // Retry the same intact disk and check the recovered model below.
+        if created && faults.lock().unwrap().corrupt.is_none() {
+            faults.lock().unwrap().eof = match (seed.wrapping_add(cycle)) % 9 {
+                0 => Some(FileKind::Manifest),
+                1 => Some(FileKind::Log),
+                2 => Some(FileKind::Ckpt),
+                _ => None,
+            };
+        }
         let (db, replayed) = open(seed, cycle, &fvfs, &opts, st);
+        faults.lock().unwrap().eof = None;
         faults.lock().unwrap().corrupt = None;
         tr.note(replayed);
         if created {

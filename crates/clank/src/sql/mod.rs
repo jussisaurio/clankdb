@@ -31,11 +31,11 @@ pub fn parse(sql: &str) -> Result<Vec<Statement>> {
             Token::SemiColon => next = 1,
             Token::Placeholder(p) if p == "?" => {
                 *p = format!("?{next}");
-                next += 1;
+                next = next.checked_add(1).ok_or_else(|| Error::Bind("parameter number overflow".into()))?;
             },
             Token::Placeholder(p) => {
                 if let Ok(n) = p.trim_start_matches(['?', '$']).parse::<usize>() {
-                    next = next.max(n + 1);
+                    next = next.max(n.checked_add(1).ok_or_else(|| Error::Bind("parameter number overflow".into()))?);
                 }
             },
             _ => {},

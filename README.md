@@ -44,6 +44,15 @@ fails when it differs.
 | Resources | not yet: a theorem per kernel (the spec result or `OutOfMemory`); the bound itself is open | 0 | 0 | 3 | 1 |
 <!-- /theorems -->
 
+[Trusted code](checks/trust.txt) lists proof escapes inside verified
+crates. [Hypotheses](checks/hypotheses.txt) records what each theorem
+still needs from the rest of the system. For an assumption enforced in
+the driver, put `// trust-site:NAME` on the relevant executable line
+and cite `exercise TEST at NAME` in the hypothesis. `cargo xtask scan`
+prints the links and `cargo xtask covers` checks that the test runs the
+line. A passing test is evidence for its scenario. Unmarked code and
+assumptions missing from the specification still need human review.
+
 ## Layout
 
 `cargo xtask lint` checks that this table names every crate, and that

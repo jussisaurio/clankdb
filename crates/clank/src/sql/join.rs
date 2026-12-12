@@ -47,8 +47,6 @@ pub enum JoinKind {
 
 /// One table of FROM, in join order.
 pub struct FromTable<'a> {
-    /// The name the query looks the table up by.
-    pub name: String,
     pub def: Arc<TableDef>,
     pub alias: Option<String>,
     pub kind: JoinKind,
@@ -58,22 +56,20 @@ pub struct FromTable<'a> {
 /// One table of FROM after binding: its ON condition is bound over the
 /// tables joined so far.
 pub struct BoundTable {
-    /// The name the query looks the table up by.
-    pub name: String,
     /// The definition the query was bound against.
     pub def: Arc<TableDef>,
     pub kind: JoinKind,
     pub on: Option<PExpr>,
 }
 
-fn table_factor(txn: &Txn, f: &ast::TableFactor) -> Result<(String, Arc<TableDef>, Option<String>)> {
+fn table_factor(txn: &Txn, f: &ast::TableFactor) -> Result<(Arc<TableDef>, Option<String>)> {
     match f {
         ast::TableFactor::Table { name, alias, args: None, with_hints, .. }
             if with_hints.is_empty() && alias.as_ref().is_none_or(|a| a.columns.is_empty()) =>
         {
             let name = object_name(name)?;
             let def = txn.table(&name)?;
-            Ok((name, def, alias.as_ref().map(|a| a.name.value.clone())))
+            Ok((def, alias.as_ref().map(|a| a.name.value.clone())))
         },
         other => Err(Error::Unsupported(format!("FROM {other}"))),
     }
@@ -84,9 +80,9 @@ pub fn parse_from<'a>(txn: &Txn, from: &'a [ast::TableWithJoins]) -> Result<Vec<
     use ast::JoinOperator as J;
     let mut out: Vec<FromTable<'a>> = Vec::new();
     for twj in from {
-        let (name, def, alias) = table_factor(txn, &twj.relation)?;
+        let (def, alias) = table_factor(txn, &twj.relation)?;
         let kind = if out.is_empty() { JoinKind::First } else { JoinKind::Cross };
-        out.push(FromTable { name, def, alias, kind, on: None });
+        out.push(FromTable { def, alias, kind, on: None });
         for j in &twj.joins {
             let (kind, on) = match &j.join_operator {
                 J::Join(C::On(e)) | J::Inner(C::On(e)) => (JoinKind::Inner, Some(e)),
@@ -94,8 +90,8 @@ pub fn parse_from<'a>(txn: &Txn, from: &'a [ast::TableWithJoins]) -> Result<Vec<
                 J::Left(C::On(e)) | J::LeftOuter(C::On(e)) => (JoinKind::Left, Some(e)),
                 _ => return Err(Error::Unsupported(format!("join: {j}"))),
             };
-            let (name, def, alias) = table_factor(txn, &j.relation)?;
-            out.push(FromTable { name, def, alias, kind, on });
+            let (def, alias) = table_factor(txn, &j.relation)?;
+            out.push(FromTable { def, alias, kind, on });
         }
     }
     let mut seen = HashSet::new();

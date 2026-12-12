@@ -148,7 +148,7 @@ impl Database {
     }
 
     pub fn open_info(vfs: Arc<dyn Vfs>, opts: Options) -> Result<(Database, OpenInfo)> {
-        let guard = vfs.lock_database()?;
+        let guard = vfs.lock_database()?; // trust-site:open.lock
         let sim = opts.sim.is_some();
         let pages = pages::PageCache::open(&vfs, opts.pool_pages, sim)?;
         let mut state = DbState::new(Arc::new(pages));
@@ -291,15 +291,24 @@ impl Connection {
     /// and so is the plan of each SELECT: running the same text again binds
     /// and plans nothing while the tables it reads keep their definitions.
     pub fn execute_with(&mut self, sql: &str, params: &[Value]) -> Result<Output> {
+        self.with_prepared(sql, |session, stmts| session.run_all(stmts, params))
+    }
+
+    #[inline]
+    fn with_prepared<T>(
+        &mut self,
+        sql: &str,
+        run: impl FnOnce(&mut Session, &mut [sql::Prepared]) -> Result<T>,
+    ) -> Result<T> {
         if let Some(stmts) = self.cache.get_mut(sql) {
-            return self.sess.run_all(stmts, params);
+            return run(&mut self.sess, stmts);
         }
         let stmts = sql::prepare(sql)?;
         if self.cache.len() >= CACHE_MAX {
             self.cache.clear();
         }
         let stmts = self.cache.entry(sql.to_string()).or_insert(stmts);
-        self.sess.run_all(stmts, params)
+        run(&mut self.sess, stmts)
     }
 
     /// Run a query and return its rows.
@@ -315,14 +324,15 @@ impl Connection {
     /// Blocking operators, joins and multiple statements are rejected.
     /// An error stops delivery. Earlier callbacks may already have run.
     pub fn query_each(&mut self, sql: &str, params: &[Value], visit: impl FnMut(&[Value]) -> Result<()>) -> Result<()> {
-        let session = &mut self.sess;
-        if let Some(txn) = &mut session.txn {
-            return sql::query::stream(txn, sql, params, visit);
-        }
-        session.inner.pipe.check()?;
-        let snap = session.snapshot();
-        let mut txn = Txn::begin_query(snap, session.inner.mem.as_ref(), session.inner.opts.memory);
-        sql::query::stream(&mut txn, sql, params, visit)
+        self.with_prepared(sql, |session, stmts| {
+            if let Some(txn) = &mut session.txn {
+                return sql::query::stream(txn, stmts, params, &mut session.plans_built, visit);
+            }
+            session.inner.pipe.check()?;
+            let snap = session.snapshot();
+            let mut txn = Txn::begin_query(snap, session.inner.mem.as_ref(), session.inner.opts.memory);
+            sql::query::stream(&mut txn, stmts, params, &mut session.plans_built, visit)
+        })
     }
 
     pub fn in_transaction(&self) -> bool {

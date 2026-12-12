@@ -702,6 +702,15 @@ impl Cx {
             }
         }
         let list = std::fs::read_to_string(self.root.join("checks/hypotheses.txt")).unwrap_or_default();
+        let (sites, errors) = hyp::trust_sites(&sources, &list);
+        for e in errors {
+            self.fail(e);
+        }
+        for o in sites {
+            for (line, _) in o.sites {
+                println!("hypotheses: {}:{} | {}:{line} | test {}", hyp::LIST_PATH, o.at, o.file, o.test);
+            }
+        }
         let roots = hyp::statements(&list)
             .into_iter()
             .filter_map(|s| s.target)

@@ -455,6 +455,7 @@ fn cover_errors(sources: &[Source], design: &str, cover: &str, guard: &Guard) ->
         let (owner, name) = owner_name(target);
         let found = match kind {
             "test" => test_errors(sources, target, guard),
+            "exercise" if matches!(guard, Guard::Claim) => Vec::new(), // checked together by trust_sites
             "check" => check_errors(sources, target, guard),
             "ensures" => {
                 let ok = sources.iter().filter(|s| s.verified).flat_map(|s| &s.scan.defs).any(|d| {
@@ -485,7 +486,9 @@ fn cover_errors(sources: &[Source], design: &str, cover: &str, guard: &Guard) ->
                     vec![format!("`{target}` is not a DESIGN.md heading")]
                 }
             },
-            _ => vec![String::from("a cover is `test`, `check`, `ensures`, `invariant` or `design`, then a name")],
+            _ => vec![String::from(
+                "expected test, check, ensures, invariant or design (also exercise for a theorem or lemma)",
+            )],
         };
         errs.extend(found.into_iter().map(|e| format!("`{item}`: {e}")));
     }
@@ -521,6 +524,75 @@ fn impl_site(sources: &[Source], file: &str, ty: &str, method: &str) -> Option<(
         .map(|e| (e.first, e.last))
 }
 
+/// Connect a theorem or lemma to a particular production line, including
+/// failure branches in adapters with no Verus precondition. A marker must
+/// be unique and claimed. The test must actually execute that line.
+pub fn trust_sites(sources: &[Source], list: &str) -> (Vec<Obligation>, Vec<String>) {
+    let mut sites = BTreeMap::new();
+    let mut used = BTreeSet::new();
+    let mut errs = Vec::new();
+    let mut out = Vec::new();
+    for s in sources.iter().filter(|s| s.rel.starts_with("crates/clank/src/")) {
+        for (i, line) in s.text.lines().enumerate() {
+            let Some((code, tag)) = line.split_once("// trust-site:") else { continue };
+            let tag = tag.trim();
+            let at = i + 1;
+            if code.trim().is_empty()
+                || tag.split_whitespace().count() != 1
+                || !s.scan.extents.iter().any(|e| e.first <= at && at <= e.last)
+            {
+                errs.push(format!("{}:{at}: put one trust-site name on an executable line", s.rel));
+            }
+            if sites.insert(tag, (&s.rel, at)).is_some() {
+                errs.push(format!("{}:{at}: duplicate trust-site {tag}", s.rel));
+            }
+        }
+    }
+    for (i, line) in list.lines().enumerate() {
+        let n = i + 1;
+        let line = line.trim();
+        let k = line.split('|').next().unwrap_or("").trim();
+        let count = match k {
+            "theorem" => 4,
+            "lemma" => 3,
+            _ => continue,
+        };
+        let f = fields(line, count);
+        let Some(cover) = f.get(count - 1) else { continue };
+        for (item, _, target) in items(cover).filter(|(_, k, _)| *k == "exercise") {
+            let Some((name, tag)) = target.split_once(" at ") else {
+                errs.push(format!("{LIST_PATH}:{n}: expected exercise TEST at SITE"));
+                continue;
+            };
+            let Some(&(file, at)) = sites.get(tag) else {
+                errs.push(format!("{LIST_PATH}:{n}: no trust-site {tag}"));
+                continue;
+            };
+            used.insert(tag.to_string());
+            match the_test(sources, name) {
+                Ok((s, d)) => {
+                    let (krate, target) = test_target(sources, &s.rel).expect("the_test checked its target");
+                    out.push(Obligation {
+                        at: n,
+                        test: d.name.clone(),
+                        krate,
+                        target,
+                        file: file.clone(),
+                        sites: vec![(at, at)],
+                    });
+                },
+                Err(e) => errs.push(format!("{LIST_PATH}:{n}: {item}: {e}")),
+            }
+        }
+    }
+    for (tag, (file, at)) in sites {
+        if !used.contains(tag) {
+            errs.push(format!("{file}:{at}: trust-site {tag} has no exercise in {LIST_PATH}"));
+        }
+    }
+    (out, errs)
+}
+
 /// The `test` items of the `call` and `impl` lines, for the coverage step.
 /// An item that names no single runnable test, or a line whose call the
 /// code no longer makes, is an error; `cargo xtask lint` says more.
@@ -531,7 +603,7 @@ pub fn obligations(
     list: &str,
 ) -> Result<Vec<Obligation>, Vec<String>> {
     let found = calls(sources, callees, clippy);
-    let (mut out, mut errs) = (Vec::new(), Vec::new());
+    let (mut out, mut errs) = trust_sites(sources, list);
     for (n, line) in list.lines().enumerate().map(|(n, l)| (n + 1, l.trim())) {
         let f = fields(line, 5);
         let (file, sites, cover) = match f.as_slice() {
@@ -963,7 +1035,7 @@ pub fn calls(
 
 /// Compare the code with `checks/hypotheses.txt`.
 pub fn check(sources: &[Source], callees: &[Callee], clippy: &Clippy, list: &str, design: &str) -> Vec<String> {
-    let mut errs = Vec::new();
+    let (_, mut errs) = trust_sites(sources, list);
     let mut fail = |m: String| errs.push(format!("hypotheses: {m}"));
     if !clippy.unresolved.contains(SENTINEL) {
         fail(format!(
@@ -1634,6 +1706,23 @@ theorem | Durability | the disk works | design Trust ledger (a comment); check f
         assert_eq!(test_target(&s, "crates/clank/src/sql/query.rs"), Some((String::from("crates/clank"), None)));
         assert_eq!(test_target(&s, "crates/tool/src/util.rs"), None);
         assert_eq!(test_target(&s, "crates/clank/src/bin/x.rs"), None);
+    }
+
+    #[test]
+    fn trust_markers_need_a_claim_and_an_executed_line() {
+        let mut s = sources();
+        let file = "crates/clank/src/driver.rs";
+        let code = "fn read() {\n    fail(); // trust-site:read.eof\n}\n";
+        s.push(source(file, "clank", false, code));
+        let list = "theorem | Durability | complete reads | exercise pool_works at read.eof";
+        let o = obligations(&s, &callees(&s), &clippy(), list).unwrap();
+        assert_eq!(o[0].file, file);
+        assert_eq!(o[0].sites, vec![(2, 2)]);
+        for bad in [String::new(), list.replace("read.eof", "missing"), list.replace("pool_works", "gone")] {
+            assert!(!trust_sites(&s, &bad).1.is_empty());
+        }
+        s.push(source("crates/clank/src/other.rs", "clank", false, code));
+        assert!(trust_sites(&s, list).1.iter().any(|e| e.contains("duplicate")));
     }
 
     #[test]
