@@ -18,6 +18,7 @@
 //! into `malloc` to whichever function it takes for the caller.
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 thread_local! {
     /// Const-initialized and without a destructor, so an access never
@@ -34,32 +35,67 @@ pub fn allocations() -> u64 {
     COUNT.with(Cell::get)
 }
 
-pub struct Counting;
+/// The default counts calls on one thread. Only the fresh-process
+/// recovery example enables process-wide live heap accounting.
+pub struct Counting<const HEAP: bool = false>;
+
+pub static LIVE: AtomicUsize = AtomicUsize::new(0);
+pub static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+fn added(n: usize) {
+    let before = LIVE.fetch_add(n, Relaxed);
+    PEAK.fetch_max(before.wrapping_add(n), Relaxed);
+}
 
 #[expect(unsafe_code, reason = "listed in checks/allows.txt")]
 // SAFETY: each method forwards its arguments unchanged to `System`, which
 // meets `GlobalAlloc`'s contract; the count touches no allocation.
-unsafe impl GlobalAlloc for Counting {
+unsafe impl<const HEAP: bool> GlobalAlloc for Counting<HEAP> {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        count();
+        if !HEAP {
+            count();
+        }
         // SAFETY: the caller's guarantees for `l` are `System.alloc`'s.
-        unsafe { System.alloc(l) }
+        let p = unsafe { System.alloc(l) };
+        if HEAP && !p.is_null() {
+            added(l.size());
+        }
+        p
     }
 
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-        count();
+        if !HEAP {
+            count();
+        }
         // SAFETY: as for `alloc`.
-        unsafe { System.alloc_zeroed(l) }
+        let p = unsafe { System.alloc_zeroed(l) };
+        if HEAP && !p.is_null() {
+            added(l.size());
+        }
+        p
     }
 
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        count();
+        if !HEAP {
+            count();
+        }
         // SAFETY: `p` was allocated by this allocator, that is by `System`,
         // with layout `l`; the caller's guarantees for `n` carry over.
-        unsafe { System.realloc(p, l, n) }
+        let q = unsafe { System.realloc(p, l, n) };
+        if HEAP && !q.is_null() {
+            if n > l.size() {
+                added(n - l.size());
+            } else {
+                LIVE.fetch_sub(l.size() - n, Relaxed);
+            }
+        }
+        q
     }
 
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        if HEAP {
+            LIVE.fetch_sub(l.size(), Relaxed);
+        }
         // SAFETY: `p` was allocated by `System` with layout `l`.
         unsafe { System.dealloc(p, l) }
     }

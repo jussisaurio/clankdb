@@ -32,6 +32,12 @@ jobs:
           restore-keys: check-${{ runner.os }}-${{ runner.arch }}-
 
       - run: cargo xtask check
+      - name: Check peak heap and indexed WAL page traffic on reopen
+        # No cache exposes repeated point reads. Eight frames isolate
+        # scattered index rewrites as the transaction spans more batches.
+        run: |
+          cargo run --release --locked -p clank-bench --example reopen_heap -- 8192 0 5000000 32000000
+          cargo run --release --locked -p clank-bench --example reopen_heap -- 16384 8 5000000 24000000
 
   # Verus on every verified crate, in the image crates/bench/Dockerfile
   # defines (linux/arm64, the Verus release pinned by checksum), with each
