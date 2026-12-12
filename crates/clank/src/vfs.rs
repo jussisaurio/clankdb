@@ -134,6 +134,11 @@ pub enum SyncMode {
 
 /// Real files in one directory. Each must be a regular file with one
 /// name. A hard-linked copy could share data under a different LOCK.
+///
+/// Before creating LOCK, first open requires read and sync access to the
+/// canonical directory's ancestors. Keep the namespace stable during
+/// setup. The caller must durably establish aliases, traversal through
+/// `..`, and any existing placement of a directory containing LOCK.
 pub struct StdVfs {
     dir: std::fs::File,
     mode: SyncMode,
@@ -145,11 +150,33 @@ impl StdVfs {
     }
 
     pub fn with_sync(dir: impl Into<std::path::PathBuf>, mode: SyncMode) -> io::Result<StdVfs> {
-        let dir = std::path::absolute(dir.into())?;
-        std::fs::create_dir_all(&dir)?;
-        // Keep the directory itself, never re-resolve its name after locking.
-        let dir = std::fs::File::open(dir)?; // trust-site:open.directory
-        Ok(StdVfs { dir, mode })
+        Self::open_directory(dir.into(), mode, std::fs::File::sync_all)
+    }
+
+    fn open_directory(
+        path: std::path::PathBuf,
+        mode: SyncMode,
+        mut sync_parent: impl FnMut(&std::fs::File) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let path = std::path::absolute(path)?;
+        std::fs::create_dir_all(&path)?;
+        let dir = std::fs::File::open(&path)?; // trust-site:open.directory
+        let vfs = Self { dir, mode };
+        // LOCK is never removed. Its absence also covers a retry after a
+        // failed sync left some or all of these directories in place.
+        if !vfs.exists("LOCK") {
+            // Publish every name leading to this directory before LOCK can
+            // be created, even in Barrier mode (a later reopen may use Full).
+            // Count canonical parents, since '..' and symlinks change depth
+            // and bind mounts can repeat inode numbers before the root.
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+            let mut child = vfs.dir.try_clone()?;
+            for _ in path.canonicalize()?.ancestors().skip(1) {
+                child = openat(&child, "..", flags, Mode::empty())?.into();
+                sync_parent(&child)?; // trust-site:open.parent
+            }
+        }
+        Ok(vfs)
     }
 
     fn file(&self, name: &str, flags: OFlags) -> io::Result<std::fs::File> {
@@ -556,4 +583,42 @@ impl Vfs for SimVfs {
         st.graveyard.clear();
         Ok(())
     }
+}
+
+#[test]
+fn retry_publishes_all_parents_before_creating_lock() {
+    use std::os::unix::fs::{symlink, MetadataExt};
+
+    let root = tempfile::tempdir().unwrap();
+    let real = root.path().join("real/sub");
+    std::fs::create_dir_all(&real).unwrap();
+    let link = root.path().join("link");
+    symlink(&real, &link).unwrap();
+    let path = link.join("../a/b/db");
+    let canonical = root.path().canonicalize().unwrap().join("real/a/b/db");
+    let id = |m: std::fs::Metadata| (m.dev(), m.ino());
+    let mut trace = Vec::new();
+    for fail_at in 0..canonical.ancestors().skip(1).count() {
+        trace.clear();
+        let result = StdVfs::open_directory(path.clone(), SyncMode::Barrier, |f| {
+            trace.push(id(f.metadata()?));
+            if trace.len() == fail_at + 1 {
+                return Err(io::Error::other("injected parent sync failure"));
+            }
+            Ok(())
+        });
+        assert!(matches!(result, Err(e) if e.to_string() == "injected parent sync failure"));
+        assert!(!canonical.join("LOCK").exists());
+    }
+    let parents: Vec<_> = canonical.ancestors().skip(1).map(|p| id(p.metadata().unwrap())).collect();
+    assert_eq!(trace, parents);
+    trace.clear();
+    let vfs = StdVfs::open_directory(path.clone(), SyncMode::Full, |f| {
+        trace.push(id(f.metadata()?));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(trace, parents);
+    drop(vfs.lock_database().unwrap());
+    StdVfs::open_directory(path, SyncMode::Full, |_| panic!("already published")).unwrap();
 }

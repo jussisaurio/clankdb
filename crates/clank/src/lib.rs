@@ -140,6 +140,8 @@ impl Database {
     /// Open (or create) a database stored in directory `path`. Opening
     /// reads the latest checkpoint and replays the log after it, so it
     /// takes time and memory in proportion to the data.
+    /// First creation needs readable, syncable parent directories. See
+    /// [`StdVfs`] for the path durability assumptions.
     pub fn open(path: impl AsRef<Path>) -> Result<Database> {
         Self::open_with(Arc::new(StdVfs::new(path.as_ref())?), Options::default())
     }

@@ -834,6 +834,17 @@ with the correct files at startup still depends on the Rust caller.
 If thread creation fails, startup shuts down and joins every lane
 already started before returning the error. A pending commit keeps the
 database locked even after the last connection closes.
+DiskM starts inside an existing directory. StdVfs must publish the
+directory itself before creating LOCK. On first open, including a retry
+after partial creation, it syncs every canonical parent through the root.
+This requires read and sync access to those directories. Even Barrier
+opens use full parent sync because a subsequent Full open skips this
+walk when LOCK exists. A preexisting LOCK assumes durable placement,
+including after upgrades, copies and moves. The caller keeps the namespace
+stable during setup and is responsible for aliases such as symlinks and
+directories traversed before `..`. The injected failure test checks the
+walk and retry ordering. It cannot certify hardware writeback after EIO.
+
 StdVfs opens the directory once. It uses that same handle for LOCK, file
 operations, listing and directory sync, including after a working directory
 change or a rename. The Unix driver uses rustix for descriptor-relative

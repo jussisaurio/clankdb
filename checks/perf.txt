@@ -19,7 +19,7 @@
 # workload | instructions | allocations
 load             |   105_777_963 |   119_856
 lookup           |     8_995_000 |    14_104
-join_probe       |     2_007_983 |     4_542
+join_probe       |     1_902_915 |     4_042
 scan             |       946_980 |       203
 group            |    10_346_165 |     7_799
 group_serial     |   162_166_307 |   233_149
