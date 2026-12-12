@@ -67,3 +67,52 @@ Done when: a checkpoint writes only the pages changed since the last one
 (a test); open replays only the log after the last checkpoint (a test);
 Theorem 1 is proven over page images plus a log suffix;
 `checkpoint_records` and `CkptImage` are gone.
+
+### Scaling evidence on b8c01e6
+
+On StdVfs with zero frames, one 4 KiB WAL update to a two-integer
+table with 2,097,152 rows rewrote 85,987,328 checkpoint bytes.
+The logical writer's incremental peak heap was 1,095,272 bytes.
+Its cumulative allocation requests were 1,152,157,218 bytes.
+Experimental TreeFile wrote 139,264 bytes and peaked at 767,075 bytes.
+An unverified recursive directory prototype wrote 32,768 bytes and
+peaked at 39,610 bytes. At 65,536 rows it cost one block more than
+TreeFile. Both exported cuts restored the expected count and sum.
+The normal database reopened with exactly one later WAL record.
+
+The prototype reused immutable siblings by identity within an old
+parent. All 24 simulated cuts of a smaller indexed export preserved the
+prior token, without testing manifest publication. Prepending 1,024 rows
+per batch exposed a split at batch 33 that rewrote 630,784 bytes instead
+of 61,440. Reuse must survive parent changes and restart. Keep durable
+addresses on immutable nodes or in a paged mapping. The prototype
+still materializes the whole tree on open.
+
+Do not wire Pager directly into automatic checkpoints. At a simulated
+64 GiB data file, Pager::new retained 32 MiB and starting one 4 KiB
+append raised live heap to 64 MiB. all_set and next_bits allocate and
+copy whole-file Vec<bool> arrays. PageReq also owns all changed bytes.
+First prove streaming append-only publication with a protected durable
+end and a bounded frame buffer. Preserve both roots and their required
+WAL suffixes until safe retirement. dead_files(current) alone discards
+the older slot's suffix. Fail closed if fallback cannot establish every
+acknowledged epoch. Require separate proofs for reachability, active
+reader pins and reclamation before reusing extents.
+
+### Experimental allocation and publication
+
+`Pager::append_only` now represents protection by exclusive block ends.
+With synthetic files of 1, 16 and 64 GiB, starting one 4 KiB append
+retained 4,128 heap bytes in each case. The reusable bitmap mode
+retained 1,052,704, 16,781,344 and 67,112,992 bytes respectively.
+The measurement covers the request and machine, excluding file cache
+and stack. Changed runs still reside in memory. On reopen round the
+entire protected file length up to whole blocks, including the fallback
+slot's blocks. The proof assumes coverage of the current image.
+
+A caller must distinguish a failed page write from a failed manifest
+switch or cleanup. Only the first permits retry of those addresses.
+Reopen on ambiguous publication. A cleanup error names the superblock
+published by that request. Keep the new root and advance the allocation floor before
+retrying cleanup. The machine tests inject failures in listing, removal
+and directory sync. No production checkpoint or file format has changed.

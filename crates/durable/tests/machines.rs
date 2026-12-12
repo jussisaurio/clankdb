@@ -1344,6 +1344,93 @@ fn pager_writes_changed_pages() {
 }
 
 #[test]
+fn append_only_pager_protects_the_entire_published_prefix() {
+    let sb = Superblock { seq: 1, ckpt_epoch: 0, ckpt_id: 0, ckpt_blocks: 0, log_gen: 1 };
+    let mut d = pager_disk(&sb);
+    let mut p = Pager::append_only(sb, 0, Ghost::assume_new(), Ghost::assume_new());
+    let first = || page_req(2, &[(0, 1, 1), (3, 2, 2)], &[]);
+    // The highest run was written, the lower one failed. The published
+    // prefix does not advance until the manifest sync succeeds.
+    d.fail = Some(d.ops + 1);
+    assert!(matches!(pager_run(&mut p, &mut d, first()).0, PCmd::Fail(PFail::Io)));
+    assert_eq!(d.durable_sb(), Some(sb));
+    let (cmd, writes) = pager_run(&mut p, &mut d, first());
+    assert!(matches!(cmd, PCmd::Done(_)));
+    assert_eq!(writes, vec![(3 * BLOCK_SIZE as u64, 2 * BLOCK_SIZE), (0, BLOCK_SIZE)]);
+    for seq in [3, 4] {
+        assert!(matches!(pager_run(&mut p, &mut d, page_req(seq, &[], &[0, 4])).0, PCmd::Done(_)));
+    }
+    // Even holes and blocks freed two switches ago stay unavailable.
+    for block in 0..5 {
+        let (cmd, writes) = pager_run(&mut p, &mut d, page_req(5, &[(block, 1, 9)], &[]));
+        assert!(matches!(cmd, PCmd::Fail(PFail::Protocol)));
+        assert!(writes.is_empty());
+    }
+    let sb = d.durable_sb().unwrap();
+    let mut p = Pager::append_only(sb, 5, Ghost::assume_new(), Ghost::assume_new());
+    assert!(matches!(pager_run(&mut p, &mut d, page_req(5, &[(4, 1, 9)], &[])).0, PCmd::Fail(PFail::Protocol)));
+    assert!(matches!(pager_run(&mut p, &mut d, page_req(5, &[(5, 1, 5)], &[])).0, PCmd::Done(_)));
+    assert_eq!(durable_block(&d, 0), vec![1; BLOCK_SIZE]);
+    assert_eq!(durable_block(&d, 4), vec![2; BLOCK_SIZE]);
+    assert_eq!(durable_block(&d, 5), vec![5; BLOCK_SIZE]);
+
+    // Failure after issuing a manifest write still requires reopen.
+    d.fail = Some(d.ops + 3);
+    assert!(matches!(pager_run(&mut p, &mut d, page_req(6, &[(6, 1, 6)], &[])).0, PCmd::Fail(PFail::Stuck)));
+    assert!(matches!(pager_run(&mut p, &mut d, page_req(7, &[(7, 1, 7)], &[])).0, PCmd::Fail(PFail::Stuck)));
+}
+
+#[test]
+fn pager_cleanup_errors_keep_the_published_image() {
+    let faults: [fn(&Io) -> bool; 3] =
+        [|io| matches!(io, Io::List), |io| matches!(io, Io::Remove(_)), |io| matches!(io, Io::SyncDir)];
+    for append in [false, true] {
+        for fault in faults {
+            let sb = Superblock { seq: 1, ckpt_epoch: 0, ckpt_id: 0, ckpt_blocks: 0, log_gen: 1 };
+            let mut d = pager_disk(&sb);
+            let mut p = if append {
+                Pager::append_only(sb, 0, Ghost::assume_new(), Ghost::assume_new())
+            } else {
+                Pager::new(sb, 0, Ghost::assume_new(), Ghost::assume_new())
+            };
+            let req = || PageReq { root: 2, ..page_req(2, &[(1, 2, 7)], &[]) };
+            // Only a failure before
+            // publication lets the caller retry these addresses.
+            d.fail = Some(d.ops);
+            assert!(matches!(pager_run(&mut p, &mut d, req()).0, PCmd::Fail(PFail::Io)));
+            assert_eq!(p.cur(), sb);
+            let published = Superblock { seq: 2, ckpt_epoch: 2, ckpt_id: 2, ckpt_blocks: 0, log_gen: 2 };
+            let mut cmd = p.start(req());
+            while let PCmd::Io(io) = cmd {
+                if fault(&io) {
+                    assert_eq!(p.cur(), published);
+                    assert_eq!(d.durable_sb(), Some(published));
+                    d.fail = Some(d.ops);
+                }
+                cmd = p.io_done(d.run(&io));
+            }
+            assert!(matches!(cmd, PCmd::Fail(PFail::Cleanup(s)) if s == published));
+            assert!(p.is_idle());
+            assert_eq!(p.cur(), published);
+            for crash in d.crash_images(16, 0) {
+                assert_eq!(crash.durable_sb(), Some(published));
+                for block in [1, 2] {
+                    assert_eq!(durable_block(&crash, block), vec![7; BLOCK_SIZE]);
+                }
+            }
+            for block in [1, 2] {
+                let (cmd, writes) = pager_run(&mut p, &mut d, page_req(3, &[(block, 1, 9)], &[]));
+                assert!(matches!(cmd, PCmd::Fail(PFail::Protocol)));
+                assert!(writes.is_empty());
+            }
+            let next = PageReq { root: 3, ..page_req(3, &[(3, 1, 8)], &[]) };
+            assert!(matches!(pager_run(&mut p, &mut d, next).0, PCmd::Done(s) if s.seq == 3));
+            assert_eq!(durable_block(&d, 2), vec![7; BLOCK_SIZE]);
+        }
+    }
+}
+
+#[test]
 fn checkpoint_stream_requires_canonical_complete_records() {
     use clank_durable::stream::CheckpointStream;
     let new = || CheckpointStream::new(7, 42);

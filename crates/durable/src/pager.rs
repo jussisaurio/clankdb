@@ -18,10 +18,10 @@
 //! while a valid superblock in either manifest slot reaches it.
 //!
 //! The first failed IO ends the run (`Fail`). Before the manifest write the
-//! machine stays usable. From the manifest write on, the other slot may
-//! hold the run's superblock, and a later run could overwrite the pages it
-//! reaches, so the machine refuses later runs (`PFail::Stuck`) until the
-//! database reopens.
+//! caller may retry. A failed manifest write or sync leaves publication
+//! uncertain and the machine refuses further runs until reopen. Cleanup
+//! failures report the already published superblock. Retrying the page
+//! writes after such a failure could overwrite the new image.
 //!
 //! A crash leaves the manifest naming the current superblock or the next
 //! one, and the page file holding the page image of the one it names
@@ -40,11 +40,14 @@ verus! {
 broadcast use clank_wal::codec::le::group_le;
 
 pub enum PFail {
+    /// Page IO failed before the manifest switch.
     Io,
+    /// The manifest is durable. Only cleanup failed.
+    Cleanup(Superblock),
     /// An event out of protocol, or a request the machine refuses (a driver
     /// bug).
     Protocol,
-    /// A run failed at or after its manifest write: no run until reopen.
+    /// Manifest write or sync failed. Reopen to resolve publication.
     Stuck,
 }
 
@@ -223,6 +226,19 @@ pub open spec fn prun_ok(t: Seq<Fact>) -> bool
         match t.last() {
             Fact::PageRequest(_, _, _, _) => true,
             x => !is_failure(x) && prun_ok(t.drop_last()),
+        }
+    }
+}
+
+/// A switch in this request, excluding all earlier publications.
+pub open spec fn publication(t: Seq<Fact>) -> Option<Superblock>
+    decreases t.len(),
+{
+    if t.len() == 0 { None } else {
+        match t.last() {
+            Fact::PageRequest(_, _, _, _) => None,
+            Fact::Switched(s) => Some(s),
+            _ => publication(t.drop_last()),
         }
     }
 }
@@ -408,6 +424,11 @@ proof fn lemma_ppush(sb0: Superblock, d0: DiskM, n0: nat, img0: PImg, t: Seq<Fac
         prun_ok(t.push(x)) == (match x {
             Fact::PageRequest(_, _, _, _) => true,
             _ => !is_failure(x) && prun_ok(t),
+        }),
+        publication(t.push(x)) == (match x {
+            Fact::PageRequest(_, _, _, _) => None,
+            Fact::Switched(s) => Some(s),
+            _ => publication(t),
         }),
         mf_dirty(t.push(x)) == (match x {
             Fact::Switched(_) => false,
@@ -1201,6 +1222,77 @@ fn next_bits(cur: &[bool], runs: &[PageRun], frees: &[u64]) -> (v: Vec<bool>)
     v
 }
 
+/// A conservative mask of blocks that cannot be written. A prefix
+/// keeps even skipped and logically freed blocks protected on disk.
+enum Coverage {
+    Prefix(usize),
+    Bitmap(Vec<bool>),
+}
+
+impl View for Coverage {
+    type V = Seq<bool>;
+
+    closed spec fn view(&self) -> Seq<bool> {
+        match self {
+            Self::Prefix(end) => Seq::new(*end as nat, |_: int| true),
+            Self::Bitmap(bits) => bits@,
+        }
+    }
+}
+
+impl Coverage {
+    fn initial(n: usize, append: bool) -> (v: Self)
+        ensures
+            v@.len() == n,
+            forall|i: int| 0 <= i < n ==> #[trigger] v@[i],
+    {
+        if append { Self::Prefix(n) } else { Self::Bitmap(all_set(n)) }
+    }
+
+    fn contains(&self, b: u64) -> (r: bool)
+        ensures r == (b < self@.len() && self@[b as int]),
+    {
+        match self {
+            Self::Prefix(end) => b < *end as u64,
+            Self::Bitmap(bits) => bit(bits, b),
+        }
+    }
+
+    fn next(&self, runs: &[PageRun], frees: &[u64]) -> (v: Self)
+        requires
+            runs_ok(runs_v(runs@)),
+            forall|j: int| 0 <= j < runs@.len() ==> #[trigger] runs@[j].block + nblk(runs_v(runs@)[j]) <= usize::MAX,
+        ensures
+            forall|b: int|
+                0 <= b < self@.len() && #[trigger] self@[b] && !frees@.contains(b as u64) ==> b < v@.len() && v@[b],
+            forall|j: int, b: int|
+                0 <= j < runs@.len() && #[trigger] run_has(runs_v(runs@)[j], b) ==> 0 <= b < v@.len() && v@[b],
+    {
+        match self {
+            Self::Bitmap(bits) => Self::Bitmap(next_bits(bits, runs, frees)),
+            Self::Prefix(end) => {
+                if runs.is_empty() { return Self::Prefix(*end); }
+                // Runs are ordered and disjoint. Only the last can
+                // determine the new exclusive end.
+                let i = runs.len() - 1;
+                let last = &runs[i];
+                let ghost ws = runs_v(runs@);
+                proof {
+                    assert(ws[i as int] == (last.block, last.bytes@));
+                    assert(runs@[i as int].block + nblk(ws[i as int]) <= usize::MAX);
+                }
+                let after = last.block + (last.bytes.len() / BLOCK_SIZE) as u64;
+                let v = Self::Prefix(if after > *end as u64 { after as usize } else { *end });
+                assert forall|j: int, b: int|
+                    0 <= j < runs@.len() && #[trigger] run_has(ws[j], b) implies 0 <= b < v@.len() && v@[b] by {
+                    if j < i { assert(ws[j].0 + nblk(ws[j]) <= ws[i as int].0); }
+                }
+                v
+            },
+        }
+    }
+}
+
 // ------------------------------------------------------------- the machine
 
 /// The page checkpointer.
@@ -1214,11 +1306,11 @@ pub struct Pager {
     /// The superblock this run switches to.
     next: Superblock,
     /// Every block of the current superblock's image is set.
-    in_cur: Vec<bool>,
+    in_cur: Coverage,
     /// Every block of the image before it is set (`held`).
-    in_prev: Vec<bool>,
+    in_prev: Coverage,
     /// Every block of the run's image is set.
-    in_next: Vec<bool>,
+    in_next: Coverage,
     /// The run's page runs not yet written; the last one is next.
     runs: Vec<PageRun>,
     /// Files to remove, and the next one.
@@ -1303,6 +1395,7 @@ impl Pager {
         &&& t.last() == Fact::Issue(self.io@)
         &&& (self.pre_switch() ==> self.run_facts())
         &&& (!self.pre_switch() ==> {
+            &&& publication(t) == Some(self.cur)
             &&& mf_names(d, self.cur)
             &&& forall|j: int| 0 <= j < self.dead@.len() ==> !named(self.cur, #[trigger] self.dead@[j])
         })
@@ -1376,14 +1469,54 @@ impl Pager {
             p.n0() == n0 as nat,
             p.img0() == img0@,
     {
+        Self::build(cur, n0, false, d0, img0)
+    }
+
+    /// Keep a constant-size protection mask for append-only allocation.
+    /// On reopen use the entire file length in blocks rounded up, including
+    /// skipped, fallback-only and torn blocks. The proof needs only the
+    /// current image to fit. Protecting all prior addresses needs this
+    /// stronger initialization by the caller.
+    /// No later checkpoint may reuse a skipped or freed block below
+    /// the end of a successfully published image. A failed page write
+    /// before the manifest switch can still be retried.
+    pub fn append_only(cur: Superblock, n0: usize, d0: Ghost<DiskM>, img0: Ghost<PImg>) -> (p: Self)
+        requires
+            pg_start(d0@, cur, img0@),
+            forall|b: int| #[trigger] img0@.dom().contains(b) ==> 0 <= b < n0,
+        ensures
+            p.inv(),
+            p.idle(),
+            p.trace() == Seq::<Fact>::empty(),
+            p.d0() == d0@,
+            p.sb0() == cur,
+            p.n0() == n0 as nat,
+            p.img0() == img0@,
+    {
+        Self::build(cur, n0, true, d0, img0)
+    }
+
+    fn build(cur: Superblock, n0: usize, append: bool, d0: Ghost<DiskM>, img0: Ghost<PImg>) -> (p: Self)
+        requires
+            pg_start(d0@, cur, img0@),
+            forall|b: int| #[trigger] img0@.dom().contains(b) ==> 0 <= b < n0,
+        ensures
+            p.inv(),
+            p.idle(),
+            p.trace() == Seq::<Fact>::empty(),
+            p.d0() == d0@,
+            p.sb0() == cur,
+            p.n0() == n0 as nat,
+            p.img0() == img0@,
+    {
         let p = Pager {
             cur,
             phase: PPhase::Idle,
             dirty: false,
             next: cur,
-            in_cur: all_set(n0),
-            in_prev: all_set(n0),
-            in_next: Vec::new(),
+            in_cur: Coverage::initial(n0, append),
+            in_prev: Coverage::initial(n0, append),
+            in_next: Coverage::Prefix(0),
             runs: Vec::new(),
             dead: Vec::new(),
             idx: 0,
@@ -1455,6 +1588,7 @@ impl Pager {
                 Fact::Done(io, r) => io_effect(disk_of(old(self).d0@, old(self).trace@), io, r),
                 _ => disk_of(old(self).d0@, old(self).trace@),
             }),
+            publication(final(self).trace@) == publication(old(self).trace@),
             last_preq(final(self).trace@) == last_preq(old(self).trace@),
             cur_img(final(self).img0@, final(self).trace@) == cur_img(old(self).img0@, old(self).trace@),
             held(final(self).n0@, final(self).img0@, final(self).trace@) == held(
@@ -1521,6 +1655,7 @@ impl Pager {
             final(self).base_inv(),
             final(self).dirty == (old(self).dirty || (io@ is WriteAt && io@->WriteAt_0 == FileId::Manifest)),
             disk_of(final(self).d0@, final(self).trace@) == disk_of(old(self).d0@, old(self).trace@),
+            publication(final(self).trace@) == publication(old(self).trace@),
             last_preq(final(self).trace@) == last_preq(old(self).trace@),
             cur_img(final(self).img0@, final(self).trace@) == cur_img(old(self).img0@, old(self).trace@),
             held(final(self).n0@, final(self).img0@, final(self).trace@) == held(
@@ -1562,6 +1697,7 @@ impl Pager {
             final(self).sb0() == old(self).sb0(),
             final(self).n0() == old(self).n0(),
             final(self).img0() == old(self).img0(),
+            c is Io,
             p_cmd_ok(final(self).trace(), c),
             c is Io ==> final(self).owed() == Some(c->Io_0@),
     {
@@ -1669,7 +1805,7 @@ impl Pager {
                     forall|q: int| run.block <= q < b ==> !#[trigger] cs.contains(q) && !hs.contains(q),
                 decreases e - b,
             {
-                if bit(&self.in_cur, b) || bit(&self.in_prev, b) {
+                if self.in_cur.contains(b) || self.in_prev.contains(b) {
                     return false;
                 }
                 proof {
@@ -1749,7 +1885,7 @@ impl Pager {
             return c;
         }
         let (epoch, log_gen, root, runs, frees) = (req.epoch, req.log_gen, req.root, req.runs, req.frees);
-        let in_next = next_bits(&self.in_cur, &runs, &frees);
+        let in_next = self.in_cur.next(&runs, &frees);
         let ghost t0 = self.trace@;
         let ghost ws = runs_v(runs@);
         let ghost cur_i = cur_img(self.img0@, t0);
@@ -1807,6 +1943,11 @@ impl Pager {
             final(self).n0() == old(self).n0(),
             final(self).img0() == old(self).img0(),
             p_cmd_ok(final(self).trace(), c),
+            c matches PCmd::Fail(PFail::Cleanup(s)) ==> {
+                &&& publication(final(self).trace()) == Some(s)
+                &&& s == cur_sb(final(self).sb0(), final(self).trace())
+                &&& mf_names(disk_of(final(self).d0(), final(self).trace()), s)
+            },
             c is Io ==> final(self).owed() == Some(c->Io_0@),
     {
         let ghost t00 = self.trace@;
@@ -1829,6 +1970,11 @@ impl Pager {
             final(self).n0() == old(self).n0(),
             final(self).img0() == old(self).img0(),
             p_cmd_ok(final(self).trace(), c),
+            c matches PCmd::Fail(PFail::Cleanup(s)) ==> {
+                &&& publication(final(self).trace()) == Some(s)
+                &&& s == cur_sb(final(self).sb0(), final(self).trace())
+                &&& mf_names(disk_of(final(self).d0(), final(self).trace()), s)
+            },
             c is Io ==> final(self).owed() == Some(c->Io_0@),
     {
         let ghost t00 = self.trace@;
@@ -1876,12 +2022,21 @@ impl Pager {
             assert(dk1 == io_effect(dk0, io, rv));
         }
         if !ok {
+            let cleanup = matches!(self.phase, PPhase::List | PPhase::Remove | PPhase::GcSync);
             self.phase = PPhase::Idle;
             proof {
                 assert(is_failure(x));
             }
             if self.dirty {
                 return PCmd::Fail(PFail::Stuck);
+            }
+            if cleanup {
+                proof {
+                    lemma_ppush(self.sb0@, self.d0@, self.n0@, self.img0@, t0, x);
+                    assert(publication(t1) == Some(self.cur));
+                    assert(mf_names(dk1, self.cur));
+                }
+                return PCmd::Fail(PFail::Cleanup(self.cur));
             }
             return PCmd::Fail(PFail::Io);
         }
