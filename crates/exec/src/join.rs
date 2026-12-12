@@ -387,7 +387,7 @@ pub(crate) fn view_hash<R: RowView>(r: &R) -> (h: u64)
 }
 
 /// Every key column exists and is non-NULL.
-spec fn keys_usable(row: Seq<Val>, keys: Seq<usize>) -> bool {
+pub open spec fn keys_usable(row: Seq<Val>, keys: Seq<usize>) -> bool {
     forall|k: int|
         0 <= k < keys.len() ==> #[trigger] keys[k] < row.len() && !(row[keys[k] as int] is Null)
 }
@@ -2098,6 +2098,116 @@ pub fn pred_total(e: &Expr, types: &[ColType]) -> (r: bool)
         Some(STy::Bool) | Some(STy::Null) => true,
         _ => false,
     }
+}
+
+/// Rows with all their left keys present and non-NULL. Used for pricing
+/// separate probes. A zero count also permits omitting the right input.
+pub open spec fn probe_count(ls: Seq<Seq<Val>>, lk: Seq<usize>) -> nat
+    decreases ls.len(),
+{
+    if ls.len() == 0 {
+        0
+    } else {
+        probe_count(ls.drop_last(), lk) + if keys_usable(ls.last(), lk) { 1nat } else { 0nat }
+    }
+}
+
+proof fn lemma_no_probes(ls: Seq<Seq<Val>>, rs: Seq<Seq<Val>>, plan: JoinPlan)
+    requires
+        probe_count(ls, plan.left_keys@) == 0,
+    ensures
+        join_spec(ls, rs, plan.left_keys@, plan.right_keys@, plan.residual, plan.left_outer,
+            plan.right_width as nat) == join_spec(ls, Seq::empty(), plan.left_keys@,
+                plan.right_keys@, plan.residual, plan.left_outer, plan.right_width as nat),
+    decreases ls.len(),
+{
+    if ls.len() > 0 {
+        let l = ls.last();
+        let lk = plan.left_keys@;
+        let rk = plan.right_keys@;
+        let res = plan.residual;
+        lemma_no_probes(ls.drop_last(), rs, plan);
+        assert forall|j: int| 0 <= j < rs.len() implies #[trigger] pair_holds(l, rs[j], lk, rk, res)
+            == Ok::<bool, EvalError>(false) by {
+            lemma_pair_false(l, rs[j], lk, rk, res, 0);
+        }
+        lemma_rm_skip(l, rs, lk, rk, res, 0, rs.len() as int);
+        assert(rs.take(rs.len() as int) =~= rs);
+        assert(rs.take(0) =~= Seq::<Seq<Val>>::empty());
+    }
+}
+
+fn usable_key(row: &[Value], keys: &[usize]) -> (ok: bool)
+    ensures
+        ok == keys_usable(values_view(row@), keys@),
+{
+    let ghost vv = values_view(row@);
+    let mut k: usize = 0;
+    while k < keys.len()
+        invariant
+            k <= keys.len(),
+            vv == values_view(row@),
+            forall|i: int| 0 <= i < k ==> #[trigger] keys@[i] < vv.len()
+                && !(vv[keys@[i] as int] is Null),
+        decreases keys.len() - k,
+    {
+        let c = keys[k];
+        if c >= row.len() || matches!(row[c], Value::Null) {
+            proof {
+                assert(keys@[k as int] == c);
+            }
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// For zero probes the same join against an empty slice gives exactly the
+/// ordered output, LEFT padding and errors for every possible right input.
+pub fn join_probes(left: &[Vec<Value>], plan: &JoinPlan) -> (n: usize)
+    ensures
+        n <= left.len(),
+        n == probe_count(rows_of(left@), plan.left_keys@),
+        n == 0 ==> forall|rs: Seq<Seq<Val>>| #[trigger] join_spec(rows_of(left@), rs,
+            plan.left_keys@, plan.right_keys@, plan.residual, plan.left_outer,
+            plan.right_width as nat) == join_spec(rows_of(left@), Seq::empty(),
+                plan.left_keys@, plan.right_keys@, plan.residual, plan.left_outer,
+                plan.right_width as nat),
+{
+    let ghost ls = rows_of(left@);
+    let mut i: usize = 0;
+    let mut n: usize = 0;
+    while i < left.len()
+        invariant
+            n <= i <= left.len(),
+            ls == rows_of(left@),
+            n == probe_count(ls.take(i as int), plan.left_keys@),
+        decreases left.len() - i,
+    {
+        let row = &left[i];
+        proof {
+            lemma_vv_deep(*row);
+            assert(ls.take(i as int + 1).last() == row.deep_view());
+            assert(ls.take(i as int + 1).drop_last() =~= ls.take(i as int));
+        }
+        if usable_key(row, &plan.left_keys) {
+            n += 1;
+        }
+        i += 1;
+    }
+    proof {
+        assert(ls.take(i as int) =~= ls);
+        if n == 0 {
+            assert forall|rs: Seq<Seq<Val>>| #[trigger] join_spec(ls, rs, plan.left_keys@,
+                plan.right_keys@, plan.residual, plan.left_outer, plan.right_width as nat)
+                == join_spec(ls, Seq::empty(), plan.left_keys@, plan.right_keys@,
+                    plan.residual, plan.left_outer, plan.right_width as nat) by {
+                lemma_no_probes(ls, rs, *plan);
+            }
+        }
+    }
+    n
 }
 
 /// A necessary condition for a right row to match the one left row.

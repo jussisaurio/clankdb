@@ -686,25 +686,51 @@ fn split_join_tracks_each_probe_and_the_hash_suffix() {
         (2, "UPDATE item SET divisor=7 WHERE id=5", false),
         (2, "UPDATE item SET divisor=7 WHERE id=2", true),
         (2, "INSERT INTO item VALUES(6,'a',1,1)", true),
-        // The NULL binding loses the index range. The suffix must observe
-        // new matches for a later row as well as updates in the prefix.
+        // The NULL binding reads nothing. Later probes still see phantoms.
+        (5, "UPDATE item SET divisor=7 WHERE id=3", false),
         (5, "INSERT INTO item VALUES(6,'absent',4,1)", true),
         (5, "UPDATE item SET divisor=7 WHERE id=4", true),
+        // The sixth binding is broad enough to switch to a hash build.
+        (6, "UPDATE item SET divisor=7 WHERE id=3", true),
+        (6, "INSERT INTO item VALUES(6,'other',1,1)", true),
     ] {
         let db = open(&SimVfs::new());
         join_fixture(&db);
         let mut a = db.connect();
         let extra: Vec<_> = (10..210).map(|id| format!("({id},'other',1,1)")).collect();
         a.execute(&format!("INSERT INTO item VALUES {}", extra.join(","))).unwrap();
+        a.execute("INSERT INTO probe VALUES(6,'other',1)").unwrap();
         let sql = PROBE_JOIN.replace("p.id = ?", "p.id <= ?");
         a.execute("BEGIN").unwrap();
         let mut want = ints(&[1, 4, 2]);
-        if last == 5 {
+        if last >= 5 {
             want.extend([vec![Value::Null], vec![int(5)], vec![Value::Null]]);
+        }
+        if last == 6 {
+            want.extend((10..210).map(|id| vec![int(id)]));
         }
         assert_eq!(a.query(&sql, &[int(last)]).unwrap().rows, want);
         db.connect().execute(write).unwrap();
         assert_eq!(a.query(&sql, &[int(last)]).unwrap().rows, want);
+        a.execute("UPDATE probe SET code=8 WHERE id=2").unwrap();
+        let expected = if conflict { Err(Error::Conflict) } else { Ok(()) };
+        assert_eq!(a.execute("COMMIT").map(|_| ()), expected, "{write}");
+    }
+}
+
+#[test]
+fn empty_join_depends_on_left_keys_only() {
+    for (write, conflict) in [
+        ("INSERT INTO item VALUES(6,NULL,1,1)", false),
+        ("UPDATE item SET divisor=1 WHERE id=5", false),
+        ("UPDATE probe SET region='a' WHERE id=3", true),
+    ] {
+        let db = open(&SimVfs::new());
+        join_fixture(&db);
+        let mut a = db.connect();
+        a.execute("BEGIN").unwrap();
+        assert_eq!(a.query(PROBE_JOIN, &[int(3)]).unwrap().rows, vec![vec![Value::Null]]);
+        db.connect().execute(write).unwrap();
         a.execute("UPDATE probe SET code=8 WHERE id=2").unwrap();
         let expected = if conflict { Err(Error::Conflict) } else { Ok(()) };
         assert_eq!(a.execute("COMMIT").map(|_| ()), expected, "{write}");

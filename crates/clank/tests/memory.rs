@@ -234,3 +234,28 @@ fn split_join_fits_with_only_one_right_lookup_live() {
         }
     }
 }
+
+#[test]
+fn nullable_join_keys_never_force_a_large_build() {
+    let db = db(MemLimits { query: LIMIT, database: HIGH, ..MemLimits::default() });
+    let mut c = db.connect();
+    fill(&mut c);
+    c.execute("CREATE INDEX iv ON t(v)").unwrap();
+    c.execute("CREATE TABLE l(id INTEGER PRIMARY KEY, k INTEGER, v TEXT)").unwrap();
+    let vals: Vec<_> = (0..240).map(|id| format!("({id},NULL,NULL)")).collect();
+    c.execute(&format!("INSERT INTO l VALUES {}", vals.join(","))).unwrap();
+    for on in ["l.k=t.id", "l.v=t.v", "l.k=t.g", "l.k=t.g AND t.id>10"] {
+        let q = format!("SELECT l.id,t.id FROM l LEFT JOIN t ON {on} WHERE l.id<?");
+        for n in [1, 240] {
+            let want: Vec<_> = (0..n).map(|i| vec![Value::Int(i), Value::Null]).collect();
+            assert_eq!(c.query(&q, &[Value::Int(n)]).unwrap().rows, want);
+        }
+    }
+    c.execute("UPDATE l SET k=42, v='v42' WHERE id=0 OR id=239").unwrap();
+    for on in ["l.k=t.id", "l.v=t.v"] {
+        let q = format!("SELECT l.id,t.id FROM l JOIN t ON {on}");
+        let want: Vec<_> = [0, 239].into_iter().map(|i| vec![Value::Int(i), Value::Int(42)]).collect();
+        assert_eq!(c.query(&q, &[]).unwrap().rows, want);
+        assert_eq!(db.memory_used(), 0);
+    }
+}

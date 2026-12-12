@@ -31,7 +31,7 @@ use super::bind::*;
 use super::query::{morsel_size, object_name, project, scan_source, Rows, Source, MORSEL_ROWS};
 use crate::error::{Error, Result};
 use crate::txn::Txn;
-use clank_exec::{filter_morsels, join_morsels, pred_total, singleton_probe, BinOp, Expr, JoinPlan};
+use clank_exec::{filter_morsels, join_morsels, join_probes, pred_total, singleton_probe, BinOp, Expr, JoinPlan};
 use clank_spec::{ColType, Metered, TableDef, Value};
 use sqlparser::ast;
 use std::collections::HashSet;
@@ -212,6 +212,7 @@ fn probe_join<'q>(
     left: &[Vec<Value>],
     plan: &JoinPlan,
     types: &[ColType],
+    mut probes: usize,
     alloc: Metered<'q>,
 ) -> Result<Rows<'q>> {
     if left.len() == 1 {
@@ -224,17 +225,24 @@ fn probe_join<'q>(
         !def.pk.is_empty() && def.pk.iter().all(|c| usize::try_from(*c).is_ok_and(|i| plan.right_keys.contains(&i)));
     let (right, prices) = txn.join_inputs(def.id);
     let mut remaining = left;
-    if !prices.prefer_probes(left.len(), right, primary, 1) {
+    if !prices.prefer_probes(probes, right, primary, 1) {
         let all = materialize(txn, def, None, alloc)?;
         return join(left, &all, plan, alloc);
     }
     while let Some((row, tail)) = remaining.split_first() {
         let one = std::slice::from_ref(row);
+        if join_probes(one, plan) == 0 {
+            if plan.left_outer {
+                append(&mut out, join(one, &[], plan, alloc)?)?;
+            }
+            remaining = tail;
+            continue;
+        }
         let Some(pred) = singleton_probe(one, plan, types) else { break };
         let src = scan_source(txn, def, Some(pred), alloc)?;
         if let Source::Leaves { scan, .. } = &src {
             let hits = scan.slices.iter().map(|s| s.end.saturating_sub(s.start)).sum();
-            if scan.more() || hits == right || !prices.prefer_probes(remaining.len(), right, primary, hits) {
+            if scan.more() || hits == right || !prices.prefer_probes(probes, right, primary, hits) {
                 break;
             }
         }
@@ -242,6 +250,7 @@ fn probe_join<'q>(
         let found = project(src, proj, None, alloc)?;
         let batch = join(one, &found, plan, alloc)?; // trust-site:planner.split
         append(&mut out, batch)?;
+        probes = probes.saturating_sub(1);
         remaining = tail;
     }
     if !remaining.is_empty() {
@@ -346,8 +355,19 @@ pub fn run_joins<'q>(
         let def = &from[i].def;
         let schema =
             lay.offs.get(i).and_then(|off| lay.types.get(*off..)).and_then(|types| types.get(..def.cols.len()));
-        rows = if let Some(types) = schema.filter(|_| st.scan.is_empty() && can_probe(txn, def, &plan.right_keys)) {
-            probe_join(txn, def, &rows, &plan, types, alloc)?
+        let searchable = schema.filter(|_| st.scan.is_empty() && can_probe(txn, def, &plan.right_keys));
+        // Only a searchable join needs the exact count. For a build, one
+        // usable key is enough to rule out skipping the entire right input.
+        let probes =
+            if searchable.is_some() || rows.first().is_some_and(|r| join_probes(std::slice::from_ref(r), &plan) == 0) {
+                join_probes(&rows, &plan)
+            } else {
+                rows.len()
+            };
+        rows = if probes == 0 {
+            join(&rows, &[], &plan, alloc)? // trust-site:planner.empty
+        } else if let Some(types) = searchable {
+            probe_join(txn, def, &rows, &plan, types, probes, alloc)?
         } else {
             let right = materialize(txn, def, and_all(st.scan), alloc)?;
             join(&rows, &right, &plan, alloc)?
