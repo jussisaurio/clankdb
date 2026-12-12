@@ -468,6 +468,8 @@ impl BKeys {
     fn span(&self, s: usize, e: usize) -> (r: usize)
         requires
             s <= e <= self@.len(),
+        ensures
+            r == self.offsets@[e as int] - self.offsets@[s as int],
     {
         proof {
             use_type_invariant(self);
@@ -724,11 +726,20 @@ impl Keys {
         }
     }
 
+    spec fn key_payload(&self, s: usize, e: usize) -> usize {
+        match self {
+            Keys::W(_) => ((e - s) as usize).saturating_mul(8),
+            Keys::B(b) => (b.offsets@[e as int] - b.offsets@[s as int]) as usize,
+        }
+    }
+
     /// The number of bytes of keys `[s, e)`, at most `usize::MAX`.
     #[inline]
     fn span(&self, s: usize, e: usize) -> (r: usize)
         requires
             s <= e <= self@.len(),
+        ensures
+            r == self.key_payload(s, e),
     {
         match self {
             Keys::W(_) => (e - s).saturating_mul(8),
@@ -964,6 +975,55 @@ pub open spec fn cols_ok(cols: Seq<Column>, n: nat) -> bool {
 }
 
 impl Leaf {
+    spec fn payload_through(&self, s: usize, e: usize, c: nat) -> usize
+        decreases c,
+    {
+        if c == 0 {
+            self.keys.key_payload(s, e).saturating_add(
+                ((e - s) as usize).saturating_mul((self.cols@.len() as usize).saturating_mul(9)))
+        } else {
+            let prev = self.payload_through(s, e, (c - 1) as nat);
+            match self.cols@[c - 1] {
+                Column::Int { .. } => prev,
+                Column::Text { offsets, .. } => prev.saturating_add(
+                    (offsets@[e as int] - offsets@[s as int]) as usize),
+            }
+        }
+    }
+
+    pub closed spec fn range_payload(&self, s: usize, e: usize) -> usize {
+        self.payload_through(s, e, self.cols@.len())
+    }
+
+    /// Payload of a range, independent of the number of rows visited.
+    /// Each column uses a validity byte and either a word or an offset.
+    pub(crate) fn payload(&self, s: usize, e: usize) -> (r: usize)
+        requires s <= e <= self.entries().len(),
+        ensures r == self.range_payload(s, e),
+    {
+        proof { use_type_invariant(self); }
+        let mut bytes = self.keys.span(s, e).saturating_add(
+            (e - s).saturating_mul(self.cols.len().saturating_mul(9)));
+        let mut c = 0;
+        while c < self.cols.len()
+            invariant c <= self.cols@.len(), self.inv(), s <= e <= self.keys@.len(),
+                bytes == self.payload_through(s, e, c as nat),
+            decreases self.cols.len() - c,
+        {
+            assert(self.cols@[c as int].wf());
+            assert(self.payload_through(s, e, (c + 1) as nat) == match self.cols@[c as int] {
+                Column::Int { .. } => bytes,
+                Column::Text { offsets, .. } => bytes.saturating_add((offsets@[e as int] - offsets@[s as int]) as usize),
+            });
+            if let Column::Text { offsets, .. } = &self.cols[c] {
+                assert(offsets@[s as int] <= offsets@[e as int]);
+                bytes = bytes.saturating_add(offsets[e] - offsets[s]);
+            }
+            c += 1;
+        }
+        bytes
+    }
+
     /// The column types of this leaf.
     pub closed spec fn schema(&self) -> Seq<ColType> {
         self.cols@.map_values(|c: Column| c.ty())

@@ -161,8 +161,9 @@ impl<P: Pages> TreeLoader<P> {
                 }
             }
         }
+        let bytes = leaf.payload(0, n);
         let page = self.pages.store(leaf)?;
-        let node = Node::Leaf(LeafRef::new(page, first, last, n, Ghost(rows), Ghost(sch)));
+        let node = Node::Leaf(LeafRef::new(page, first, last, n, bytes, Ghost(rows), Ghost(sch)));
         proof {
             lemma_kids_one(node, sch, 0);
             lemma_kids_append(old_level, seq![node], sch, 0);

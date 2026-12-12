@@ -66,6 +66,7 @@ pub struct LeafRef<R> {
     page: Arc<R>,
     ends: Ends,
     len: usize,
+    bytes: usize,
     ents: Ghost<Seq<Entry>>,
     sch: Ghost<Seq<ColType>>,
 }
@@ -100,6 +101,7 @@ impl<R> LeafRef<R> {
         first: Key,
         last: Key,
         len: usize,
+        bytes: usize,
         Ghost(ents): Ghost<Seq<Entry>>,
         Ghost(sch): Ghost<Seq<ColType>>,
     ) -> (r: Self)
@@ -110,13 +112,14 @@ impl<R> LeafRef<R> {
             last@ == ents.last().0,
         ensures
             r.entries() == ents,
+            r.stored_payload() == bytes,
             r.schema() == sch,
     {
         let ends = match (&first, &last) {
             (Key::W(a), Key::W(b)) => Ends::W(*a, *b),
             _ => Ends::B(Arc::new((first, last))),
         };
-        LeafRef { page, ends, len, ents: Ghost(ents), sch: Ghost(sch) }
+        LeafRef { page, ends, len, bytes, ents: Ghost(ents), sch: Ghost(sch) }
     }
 
     /// The store's handle.
@@ -223,6 +226,13 @@ impl<R> LeafRef<R> {
         self.len
     }
 
+    /// Payload estimate for balancing without fetching the page.
+    pub closed spec fn stored_payload(&self) -> usize { self.bytes }
+
+    pub(crate) fn payload(&self) -> (r: usize)
+        ensures r == self.stored_payload(),
+    { self.bytes }
+
     /// Another reference to the same page.
     pub fn share(&self) -> (r: Self)
         ensures
@@ -239,6 +249,7 @@ impl<R> LeafRef<R> {
             page: self.page.clone(),
             ends,
             len: self.len,
+            bytes: self.bytes,
             ents: self.ents,
             sch: self.sch,
         }

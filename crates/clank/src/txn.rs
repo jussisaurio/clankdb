@@ -308,7 +308,9 @@ impl Txn {
 
     /// Planning estimates never supply query results or read dependencies.
     pub(crate) fn join_inputs(&self, table: u32, primary: bool) -> JoinEstimate {
-        let input = JoinInputs { table, rows: self.tree_ref(table).row_count(), frames: self.snap.pages.frames() };
+        let tree = self.tree_ref(table);
+        let input =
+            JoinInputs { table, rows: tree.row_count(), leaves: tree.page_count(), frames: self.snap.pages.frames() };
         let budget = self.mem.as_ref().map_or(self.query_mem, |b| self.query_mem.min(b.ceiling()));
         JoinEstimate::new(input, primary, budget, self.snap.scan_policy.clone())
     }

@@ -43,6 +43,12 @@ impl<P: Pages> Keyed<Tree<P>> {
         Keyed { tree, key }
     }
 
+    pub closed spec fn leaf_pages(&self) -> usize { self.tree.leaf_pages() }
+
+    pub fn page_count(&self) -> (r: usize)
+        ensures r == self.leaf_pages(),
+    { self.tree.page_count() }
+
     /// Snapshot cardinality without page reads, saturated at `usize::MAX`.
     pub fn row_count(&self) -> (rows: usize)
         ensures

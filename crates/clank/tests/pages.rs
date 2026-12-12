@@ -515,6 +515,41 @@ fn loader_rejects_bad_page_boundaries() {
 }
 
 #[test]
+fn join_pricing_uses_physical_leaf_occupancy() {
+    use clank::optimizer::{JoinCosts, JoinInputs, JoinWork};
+    #[derive(Debug, Default)]
+    struct Counts(AtomicU64);
+    impl clank::ScanPolicy for Counts {
+        fn join_cost(&self, input: JoinInputs, work: JoinWork) -> u128 {
+            self.0.store(input.leaves as u64, Ordering::SeqCst);
+            JoinCosts::default().price(input, work, 0)
+        }
+    }
+    let lies = Arc::new(Lies::default());
+    let policy = Arc::new(Counts::default());
+    let vfs = LyingVfs { inner: SimVfs::new(), lies: lies.clone() };
+    let opts = Options { pool_pages: 0, scan_policy: Some(policy.clone()), ..Options::default() };
+    let db = Database::open_with(Arc::new(vfs), opts).unwrap();
+    let mut c = db.connect();
+    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)").unwrap();
+    let values: Vec<_> = (0..140).map(|i| format!("({i},'')")).collect();
+    c.execute(&format!("INSERT INTO t VALUES {}", values.join(","))).unwrap();
+    for wide in [false, true] {
+        if wide {
+            c.execute(&format!("UPDATE t SET v='{}'", "x".repeat(4096))).unwrap();
+        }
+        // With no resident frames a full scan must read each leaf once.
+        lies.reads.store(0, Ordering::SeqCst);
+        c.query("SELECT sum(id) FROM t", &[]).unwrap();
+        let full = lies.reads.load(Ordering::SeqCst);
+        assert_eq!(full > 1, wide);
+        policy.0.store(0, Ordering::SeqCst);
+        c.query("SELECT a.id FROM t a JOIN t b ON a.id=b.id WHERE a.id<3", &[]).unwrap();
+        assert_eq!(policy.0.load(Ordering::SeqCst), full);
+    }
+}
+
+#[test]
 fn join_cost_avoids_repeated_page_decodes() {
     use clank::optimizer::{JoinCosts, JoinInputs, JoinWork, DEFAULT_PAGE_READ};
     #[derive(Debug, Default)]

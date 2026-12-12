@@ -38,6 +38,18 @@ are left for this item, so that they are made once:
   `BKeys` from the first key of each child; a page of an inner node uses
   the same layout.
 
+Before fixing the durable routing format, replace full resident endpoint
+and minimum keys with bounded separators and a fallible overflow lookup.
+Prefix truncation alone fails on keys sharing a long prefix. The current
+splitter keeps the row-count layout for a candidate containing a giant
+key. This avoids creating 64 singleton pages for 64 common-prefix keys
+of 160 KiB each, but later inserts into separate pages can still grow
+the routing data. Test 32, 64 and 65 such keys with zero cache frames,
+pinned roots, mixed deletes and point edits. Measure resident and copied
+routing bytes separately from leaf I/O. See
+`giant_common_prefix_does_not_multiply_routing_keys` and
+`deletes_cannot_expose_an_entire_level_of_giant_keys`.
+
 Builds: DESIGN.md, The storage and query cores, S2 (pages) and S4 (the cursor).
 Area: storage
 After: pages-checkpoint

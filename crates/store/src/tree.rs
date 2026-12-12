@@ -30,7 +30,7 @@ verus! {
 
 broadcast use {group_bytes_lt, lemma_lt_succ};
 
-/// A touched leaf with fewer rows than this is merged with a neighbour.
+/// Below this row count try to combine neighbours if the payload fits.
 const LEAF_MIN: usize = 128;
 
 /// Maximum children per inner node produced by grouping.
@@ -59,12 +59,37 @@ struct Inner<R> {
     kids: Vec<Node<R>>,
     /// Number of rows under this immutable node, saturated at usize::MAX.
     rows: usize,
+    /// Physical scan cost follows occupancy, including byte-driven splits.
+    leaves: usize,
     /// Ghost: the rows of this subtree (the concatenation of the children).
     ents: Ghost<Seq<Entry>>,
     /// Ghost: the schema of every row in this subtree.
     sch: Ghost<Seq<ColType>>,
     /// Ghost: the height of this node (leaves have height 0).
     ht: Ghost<nat>,
+}
+
+spec fn page_count<R>(n: Node<R>) -> usize {
+    match n {
+        Node::Leaf(_) => 1,
+        Node::Inner(x) => x.leaves,
+    }
+}
+
+spec fn page_sum<R>(kids: Seq<Node<R>>) -> usize
+    decreases kids.len(),
+{
+    if kids.len() == 0 { 0 }
+    else { page_sum(kids.drop_last()).saturating_add(page_count(kids.last())) }
+}
+
+fn node_pages<R>(n: &Node<R>) -> (count: usize)
+    ensures count == page_count(*n),
+{
+    match n {
+        Node::Leaf(_) => 1,
+        Node::Inner(x) => x.leaves,
+    }
 }
 
 spec fn node_ents<R>(n: Node<R>) -> Seq<Entry> {
@@ -150,6 +175,7 @@ impl<R> Inner<R> {
             0 <= i < self.kids@.len() ==> #[trigger] self.mins@[i] == node_first(self.kids@[i])
         &&& self.ents@ == nodes_cat(self.kids@)
         &&& self.rows == capped_rows(self.ents@.len())
+        &&& self.leaves == page_sum(self.kids@)
     }
 
     #[verifier::type_invariant]
@@ -453,11 +479,16 @@ fn last_key<R>(n: &Node<R>, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<nat
     }
 }
 
-/// Is this subtree small enough that it should be merged with a neighbour?
-fn is_small<R>(n: &Node<R>) -> bool {
-    match n {
-        Node::Leaf(l) => l.len() < LEAF_MIN,
-        Node::Inner(x) => x.kids.len() < NODE_MIN,
+/// Merging a short leaf with a byte-full neighbour would only split
+/// it again. Decide before either page has to be loaded.
+fn should_combine<R>(left: &Node<R>, right: &Node<R>) -> bool {
+    match (left, right) {
+        (Node::Leaf(a), Node::Leaf(b)) =>
+            (a.len() < LEAF_MIN || b.len() < LEAF_MIN)
+                && a.payload().saturating_add(b.payload()) <= LEAF_PAYLOAD,
+        (Node::Inner(a), Node::Inner(b)) =>
+            a.kids.len() < NODE_MIN || b.kids.len() < NODE_MIN,
+        _ => false,
     }
 }
 
@@ -926,7 +957,154 @@ fn chunk_target(rem: usize) -> (t: usize)
     }
 }
 
-/// Turn the pending pieces `cur` into one leaf page appended to `out`.
+/// Keep the unit of copy-on-write small for wide rows. This accounts
+/// for key and column payload, not allocator or frame overhead. A single
+/// row can exceed the target and must always make progress.
+const LEAF_PAYLOAD: usize = 256 * 1024;
+
+/// Inner nodes currently retain complete first keys and the handle
+/// retains both endpoints. Extra cuts may promote at most one page
+/// target worth of new minima per full inner node.
+const ROUTING_KEY: usize = LEAF_PAYLOAD / NODE_MAX;
+
+spec fn giant(rows: Seq<Entry>) -> bool {
+    exists|j: int| 0 <= j < rows.len() && (#[trigger] rows[j]).0.len() > ROUTING_KEY
+}
+
+fn routing_key_fits(leaf: &Leaf, i: usize) -> (r: bool)
+    requires i < leaf.entries().len(),
+    ensures r == (leaf.entries()[i as int].0.len() <= ROUTING_KEY),
+{
+    let keys = leaf.keys();
+    assert(keys@[i as int] == leaf.entries()[i as int].0);
+    match keys.at_ref(i) {
+        KeyRef::W(_w) => { proof { lemma_be_len(8, _w as nat); } true },
+        KeyRef::B(s) => s.len() <= ROUTING_KEY,
+    }
+}
+
+/// Guard the entire row-count candidate. Checking just the two
+/// proposed endpoints is insufficient: deletes can expose interior
+/// keys later and make them permanent routing data.
+fn contains_giant(leaf: &Leaf) -> (r: bool)
+    ensures r == giant(leaf.entries()),
+{
+    let n = leaf.len();
+    let mut i = 0;
+    while i < n
+        invariant
+            i <= n == leaf.entries().len(),
+            forall|j: int| 0 <= j < i ==> (#[trigger] leaf.entries()[j]).0.len() <= ROUTING_KEY,
+        decreases n - i,
+    {
+        if !routing_key_fits(leaf, i) {
+            assert(giant(leaf.entries()));
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn store_leaf<R, P: Pages<Page = R>>(
+    pages: &P, out: &mut Vec<Node<R>>, Ghost(sch): Ghost<Seq<ColType>>, leaf: Leaf, bytes: usize,
+) -> (r: Result<(), StorageError>)
+    requires
+        kids_ok(old(out)@, sch, 0),
+        leaf.schema() == sch,
+        leaf.entries().len() > 0,
+        bytes <= LEAF_PAYLOAD || leaf.entries().len() == 1 || giant(leaf.entries()),
+        keys_sorted(nodes_cat(old(out)@) + leaf.entries()),
+    ensures
+        r is Ok ==> kids_ok(final(out)@, sch, 0),
+        r is Ok ==> nodes_cat(final(out)@) == nodes_cat(old(out)@) + leaf.entries(),
+{
+    let ghost cc = leaf.entries();
+    let ghost dd = nodes_cat(out@);
+    proof { leaf.lemma_wf(); lemma_sorted_add_rev(dd, cc); }
+    let n = leaf.len();
+    let first = leaf.key(0);
+    let last = leaf.key(n - 1);
+    let ghost le = leaf.entries();
+    let page = pages.store(Arc::new(leaf))?;
+    let node = Node::Leaf(LeafRef::new(page, first, last, n, bytes, Ghost(le), Ghost(sch)));
+    proof {
+        lemma_kids(out@, sch, 0);
+        lemma_kids_one(node, sch, 0);
+        if out@.len() > 0 {
+            assert(key_in(dd[dd.len() - 1].0, kmin(), Some(cc[0].0)));
+        }
+        lemma_kids_append(out@, seq![node], sch, 0);
+        assert(out@.push(node) =~= out@ + seq![node]);
+    }
+    out.push(node);
+    Ok(())
+}
+
+/// Split a wide candidate before publishing any handle. Only this
+/// slow path searches offsets. The first row always fits by itself.
+#[inline(never)]
+fn split_wide<R, P: Pages<Page = R>>(
+    pages: &P, out: &mut Vec<Node<R>>, sch: &[ColType], leaf: &Leaf,
+) -> (r: Result<(), StorageError>)
+    requires
+        kids_ok(old(out)@, sch@, 0),
+        leaf.schema() == sch@,
+        keys_sorted(nodes_cat(old(out)@) + leaf.entries()),
+    ensures
+        r is Ok ==> kids_ok(final(out)@, sch@, 0),
+        r is Ok ==> nodes_cat(final(out)@) == nodes_cat(old(out)@) + leaf.entries(),
+{
+    let ghost dd = nodes_cat(out@);
+    let ghost le = leaf.entries();
+    let n = leaf.len();
+    let mut start = 0usize;
+    let mut run = Vec::new();
+    assert(dd + le.take(0) =~= dd);
+    while start < n
+        invariant
+            start <= n == le.len(), le == leaf.entries(), leaf.schema() == sch@,
+            dd == nodes_cat(old(out)@),
+            keys_sorted(dd + le),
+            kids_ok(out@, sch@, 0),
+            nodes_cat(out@) == dd + le.take(start as int),
+        decreases n - start,
+    {
+        let mut end = start + 1;
+        let mut hi = n;
+        while end < hi
+            invariant start < end <= hi <= n == leaf.entries().len(),
+                end == start + 1 || leaf.range_payload(start, end) <= LEAF_PAYLOAD,
+            decreases hi - end,
+        {
+            let mid = hi - (hi - end) / 2;
+            if leaf.payload(start, mid) <= LEAF_PAYLOAD { end = mid; }
+            else { hi = mid - 1; }
+        }
+        run.clear();
+        let piece = Piece::Run(leaf, start, end);
+        run.push(piece);
+        proof {
+            assert(run@ =~= seq![piece]);
+            lemma_cat_one(piece, piece_fn());
+            assert(plan_ents(run@) == le.subrange(start as int, end as int));
+            assert forall|i: int| 0 <= i < run@.len() implies
+                piece_ok(#[trigger] run@[i], sch@) by { assert(i == 0); }
+            assert(dd + le.take(end as int) + le.skip(end as int) =~= dd + le);
+            lemma_sorted_add_rev(dd + le.take(end as int), le.skip(end as int));
+            assert(nodes_cat(out@) + plan_ents(run@) =~= dd + le.take(end as int));
+            lemma_sorted_add_rev(nodes_cat(out@), plan_ents(run@));
+        }
+        let part = Leaf::from_pieces(sch, run.as_slice());
+        let bytes = leaf.payload(start, end);
+        store_leaf(pages, out, Ghost(sch@), part, bytes)?;
+        start = end;
+    }
+    assert(le.take(n as int) =~= le);
+    Ok(())
+}
+
+/// Materialize a candidate and append its pages to `out`.
 fn flush<'a, R, P: Pages<Page = R>>(
     pages: &P,
     out: &mut Vec<Node<R>>,
@@ -952,22 +1130,12 @@ fn flush<'a, R, P: Pages<Page = R>>(
     }
     let leaf = Leaf::from_pieces(sch, cur.as_slice());
     let n = leaf.len();
-    let first = leaf.key(0);
-    let last = leaf.key(n - 1);
-    let ghost le = leaf.entries();
-    let page = pages.store(Arc::new(leaf))?;
-    let node = Node::Leaf(LeafRef::new(page, first, last, n, Ghost(le), Ghost(sch@)));
-    proof {
-        lemma_kids(out@, sch@, 0);
-        lemma_kids_one(node, sch@, 0);
-        if out@.len() > 0 {
-            assert(key_in(dd[dd.len() - 1].0, kmin(), Some(cc[0].0)));
-        }
-        lemma_kids_append(out@, seq![node], sch@, 0);
-        assert(out@.push(node) =~= out@ + seq![node]);
+    let bytes = leaf.payload(0, n);
+    if bytes > LEAF_PAYLOAD && n > 1 && !contains_giant(&leaf) {
+        split_wide(pages, out, sch, &leaf)
+    } else {
+        store_leaf(pages, out, Ghost(sch@), leaf, bytes)
     }
-    out.push(node);
-    Ok(())
 }
 
 /// Cut a plan into non-empty leaves of at most `LEAF_MAX` rows (about
@@ -1009,7 +1177,7 @@ fn build_leaves<'a, R, P: Pages<Page = R>>(pages: &P, sch: &[ColType], ps: &[Pie
     let mut cur: Vec<Piece<'a>> = Vec::new();
     let mut cur_n: usize = 0;
     let mut rem: usize = total;
-    let mut target: usize = chunk_target(rem);
+    let mut target = chunk_target(rem);
     let mut i: usize = 0;
     let mut off: usize = 0;
     let ghost mut rest: Seq<Entry> = pe;
@@ -1333,6 +1501,7 @@ fn make_inner<R>(
     let mut mins = Keys::with_room(b - a, w, nb);
     let mut ks: Vec<Node<R>> = Vec::with_capacity(b - a);
     let mut rows: usize = 0;
+    let mut leaves: usize = 0;
     i = a;
     while i < b
         invariant
@@ -1341,14 +1510,18 @@ fn make_inner<R>(
             ks@ == kids@.subrange(a as int, i as int),
             mins@.len() == ks@.len(),
             rows == capped_rows(nodes_cat(ks@).len()),
+            leaves == page_sum(ks@),
             forall|t: int| 0 <= t < ks@.len() ==> #[trigger] mins@[t] == node_first(ks@[t]),
         decreases b - i,
     {
         mins = mins.pushed_ref(first_ref(&kids[i], Ghost(sch), Ghost(h)));
         let ghost prev = ks@;
         rows = rows.saturating_add(node_rows(&kids[i]));
+        leaves = leaves.saturating_add(node_pages(&kids[i]));
         ks.push(clone_node(&kids[i]));
         proof {
+            assert(ks@.drop_last() =~= prev);
+            assert(ks@.last() == kids@[i as int]);
             lemma_cat_push(prev, kids@[i as int], node_fn::<R>());
             assert(ks@ =~= kids@.subrange(a as int, i + 1));
         }
@@ -1361,7 +1534,7 @@ fn make_inner<R>(
     }
     let ghost e = nodes_cat(ks@);
     Node::Inner(
-        Arc::new(Inner { mins, kids: ks, rows, ents: Ghost(e), sch: Ghost(sch), ht: Ghost(h + 1) }),
+        Arc::new(Inner { mins, kids: ks, rows, leaves, ents: Ghost(e), sch: Ghost(sch), ht: Ghost(h + 1) }),
     )
 }
 
@@ -1538,7 +1711,7 @@ fn combine<R, P: Pages<Page = R>>(
                 }
                 // Merging (rather than concatenating) the kid runs also fixes
                 // a small kid at the seam, one level down.
-                match append_nodes(pages, &mut ks, sch, &xq.kids, Ghost(hk)) {
+                match append_nodes(pages, &mut ks, sch, &xq.kids, false, Ghost(hk)) {
                     Ok(()) => {},
                     Err(e) => return Err(e),
                 }
@@ -1565,6 +1738,7 @@ fn push_combine<R, P: Pages<Page = R>>(
     kids: &mut Vec<Node<R>>,
     sch: &[ColType],
     n: Node<R>,
+    balance: bool,
     Ghost(h): Ghost<nat>,
 ) -> (r: Result<(), StorageError>)
     requires
@@ -1580,7 +1754,7 @@ fn push_combine<R, P: Pages<Page = R>>(
 {
     let ghost k0 = kids@;
     let len = kids.len();
-    if len > 0 && (is_small(&kids[len - 1]) || is_small(&n)) {
+    if balance && len > 0 && should_combine(&kids[len - 1], &n) {
         let p = match kids.pop() {
             Some(p) => p,
             None => {
@@ -1634,6 +1808,7 @@ fn append_nodes<R, P: Pages<Page = R>>(
     kids: &mut Vec<Node<R>>,
     sch: &[ColType],
     r: &Vec<Node<R>>,
+    rebuilt: bool,
     Ghost(h): Ghost<nat>,
 ) -> (res: Result<(), StorageError>)
     requires
@@ -1665,7 +1840,7 @@ fn append_nodes<R, P: Pages<Page = R>>(
         proof {
             assert(node_good(r@[i as int], sch@, h));
         }
-        match push_combine(pages, kids, sch, clone_node(&r[i]), Ghost(h)) {
+        match push_combine(pages, kids, sch, clone_node(&r[i]), rebuilt || i == 0, Ghost(h)) {
             Ok(()) => {},
             Err(e) => return Err(e),
         }
@@ -1906,6 +2081,10 @@ fn apply_node<R, P: Pages<Page = R>>(
             let m = x.kids.len();
             let mut out: Vec<Node<R>> = Vec::new();
             let mut c: usize = 0;
+            // Only balance across a boundary touched by this batch.
+            // Two unchanged short pages can legitimately meet at the
+            // boundary between two independently split candidates.
+            let mut previous_changed = false;
             let mut j: usize = a;
             proof {
                 lemma_cat_empty(node_fn::<R>());
@@ -1989,7 +2168,7 @@ fn apply_node<R, P: Pages<Page = R>>(
                     proof {
                         assert(o.subrange(j as int, j2 as int) =~= Seq::<OpV>::empty());
                     }
-                    match push_combine(pages, &mut out, sch, clone_node(&x.kids[c]), Ghost(hk)) {
+                    match push_combine(pages, &mut out, sch, clone_node(&x.kids[c]), previous_changed, Ghost(hk)) {
                         Ok(()) => {},
                         Err(e) => return Err(e),
                     }
@@ -2007,7 +2186,7 @@ fn apply_node<R, P: Pages<Page = R>>(
                             }
                         }
                     }
-                    match append_nodes(pages, &mut out, sch, &r, Ghost(hk)) {
+                    match append_nodes(pages, &mut out, sch, &r, true, Ghost(hk)) {
                         Ok(()) => {},
                         Err(e) => return Err(e),
                     }
@@ -2015,6 +2194,7 @@ fn apply_node<R, P: Pages<Page = R>>(
                 proof {
                     assert(nodes_cat(out@) == prev + res);
                 }
+                previous_changed = j2 != j;
                 j = j2;
                 c += 1;
             }
@@ -2231,6 +2411,17 @@ fn fold_node<R, A, E, F: Fn(A, &LeafRef<R>) -> Result<A, E>>(
 }
 
 impl<P: Pages> Tree<P> {
+    pub closed spec fn leaf_pages(&self) -> usize {
+        match self.root { Some(n) => page_count(n), None => 0 }
+    }
+
+    /// Cached number of leaves a full scan will visit.
+    pub fn page_count(&self) -> (r: usize)
+        ensures r == self.leaf_pages(),
+    {
+        match &self.root { Some(n) => node_pages(n), None => 0 }
+    }
+
     /// Snapshot cardinality in constant time without fetching a page.
     /// Counts beyond the addressable range saturate at `usize::MAX`.
     pub fn row_count(&self) -> (rows: usize)
@@ -2774,6 +2965,7 @@ mod tests {
 
     fn check(t: &MemTree, m: &Model) {
         check_shape(t, m);
+        assert_eq!(t.page_count(), leaf_count(t));
         let all = scan_rows(t, i64::MIN, i64::MAX);
         let want: Vec<(i64, Vec<Value>)> = m.iter().map(|(k, v)| (*k, v.clone())).collect();
         assert_eq!(all, want);
@@ -2786,6 +2978,58 @@ mod tests {
         for _ in 0..n {
             let k = lo + rng.below(span) as i64;
             assert_eq!(t.get(&Key::int(k)).unwrap(), m.get(&k).cloned(), "get({})", k);
+        }
+    }
+
+    /// Recompute payload from the model, independent of the page's
+    /// offsets and of the splitter. Keep an older version live while
+    /// editing, splitting and deleting across the page boundaries.
+    #[test]
+    fn wide_edits_bound_page_payload() {
+        let mut rng = Rng(0xbeef_ffff_0123_5678);
+        let mut model = Model::new();
+        let mut tree = new_tree();
+        for round in 0..32 {
+            let mut batch = Batch::new();
+            for i in 0..if round == 0 { 1800 } else { 23 } {
+                let k = if round == 0 { i } else { rng.below(2000) as i64 };
+                let width = match rng.below(100) {
+                    0 if round != 0 => LEAF_PAYLOAD + 37,
+                    1..=4 => 17000,
+                    _ => rng.below(4096) as usize,
+                };
+                let row = if round != 0 && rng.below(4) == 0 {
+                    None
+                } else {
+                    let v = if rng.below(7) == 0 { Value::Null } else { Value::Text(vec![round; width]) };
+                    Some(vec![Value::Int(k), v])
+                };
+                batch.insert(k, row);
+            }
+            let old = tree.snapshot();
+            let previous = model.clone();
+            tree = apply_both(&tree, &mut model, &batch);
+            for (version, expected) in [(&old, &previous), (&tree, &model)] {
+                assert_eq!(version.page_count(), leaf_count(version));
+                let mut rows = expected.iter();
+                for slice in scan_all(version) {
+                    let leaf = &slice.leaf;
+                    let mut size = 0;
+                    for i in 0..leaf.len() {
+                        let (key, row) = rows.next().unwrap();
+                        assert_eq!(leaf.key(i), Key::int(*key));
+                        assert_eq!(&leaf.row(i).unwrap(), row);
+                        size += 8
+                            + 2 * 9
+                            + match &row[1] {
+                                Value::Text(t) => t.len(),
+                                _ => 0,
+                            };
+                    }
+                    assert!(size <= LEAF_PAYLOAD || leaf.len() == 1, "{size} bytes, {} rows", leaf.len());
+                }
+                assert!(rows.next().is_none());
+            }
         }
     }
 
@@ -3105,6 +3349,142 @@ mod tests {
                 Err(StorageError::Corrupt)
             }
         }
+    }
+
+    #[test]
+    fn unrelated_small_siblings_keep_their_handles() {
+        let pages = Arc::new(FlakyPages { stores: AtomicUsize::new(usize::MAX), loads: AtomicUsize::new(0) });
+        let empty = Tree::new(&pages, schema()).unwrap();
+        let op = |k, v| {
+            let width = if k == 510 || k == 513 { LEAF_PAYLOAD - 26 } else { 1 };
+            KeyOp { key: Key::int(k), row: Some(vec![Value::Int(v), Value::Text(vec![42; width])]) }
+        };
+        let base = empty.apply(&(0..1025).map(|k| op(k, 0)).collect::<Vec<_>>()).unwrap();
+        pages.stores.store(1, Ordering::SeqCst);
+        pages.loads.store(1, Ordering::SeqCst);
+        let changed = base.apply(&[op(0, 1)]).unwrap();
+        assert_eq!(changed.row_count(), 1025);
+    }
+
+    #[test]
+    fn collapsing_inner_keeps_unrelated_short_pages() {
+        let pages = Arc::new(FlakyPages { stores: AtomicUsize::new(usize::MAX), loads: AtomicUsize::new(0) });
+        let empty = Tree::new(&pages, schema()).unwrap();
+        let ops: Vec<_> = (0..1025)
+            .map(|k| {
+                let width = if matches!(k, 0..=39 | 510 | 513..=537) { LEAF_PAYLOAD - 26 } else { 1 };
+                KeyOp { key: Key::int(k), row: Some(vec![Value::Int(k), Value::Text(vec![42; width])]) }
+            })
+            .collect();
+        let base = empty.apply(&ops).unwrap();
+        assert_eq!(base.page_count(), 70);
+        // Only the 31 deleted pages may be read. The adjacent 511
+        // and 512 singletons in the unchanged sibling stay untouched.
+        pages.loads.store(31, Ordering::SeqCst);
+        pages.stores.store(0, Ordering::SeqCst);
+        let deletes: Vec<_> = (0..31).map(|k| KeyOp { key: Key::int(k), row: None }).collect();
+        let next = base.apply(&deletes).unwrap();
+        assert_eq!(next.page_count(), 39);
+        assert_eq!(next.row_count(), 994);
+    }
+
+    #[test]
+    fn deletes_cannot_expose_an_entire_level_of_giant_keys() {
+        let empty = MemTree::new(&Arc::new(MemPages), vec![]).unwrap();
+        let ops: Vec<_> = (0u32..192)
+            .map(|i| {
+                let mut k = i.to_be_bytes().to_vec();
+                if i % 3 == 1 {
+                    k.resize(LEAF_PAYLOAD + 1, 255);
+                }
+                KeyOp { key: Key::B(k), row: Some(vec![]) }
+            })
+            .collect();
+        let tree = empty.apply(&ops).unwrap();
+        let deletes: Vec<_> = ops
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % 3 != 1)
+            .map(|(_, op)| KeyOp { key: op.key.clone_key(), row: None })
+            .collect();
+        let changed = tree.apply(&deletes).unwrap();
+        assert_eq!(changed.row_count(), 64);
+        assert_eq!(changed.page_count(), 1);
+    }
+
+    #[test]
+    fn giant_common_prefix_does_not_multiply_routing_keys() {
+        for count in [32u32, 64, 65] {
+            let empty = MemTree::new(&Arc::new(MemPages), vec![]).unwrap();
+            let ops: Vec<_> = (0..count)
+                .map(|i| {
+                    let mut k = vec![255; 160 * 1024 - 4];
+                    k.extend(i.to_be_bytes());
+                    KeyOp { key: Key::B(k), row: Some(vec![]) }
+                })
+                .collect();
+            let tree = empty.apply(&ops).unwrap();
+            assert_eq!(leaf_count(&tree), 1, "promoted {count} giant keys");
+            let delete = KeyOp { key: ops[7].key.clone_key(), row: None };
+            let next = tree.apply(&[delete]).unwrap();
+            assert_eq!(leaf_count(&next), 1);
+            assert_eq!(tree.get(&ops[7].key).unwrap(), Some(vec![]));
+            assert_eq!(next.get(&ops[7].key).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn wide_point_edit_only_loads_and_stores_one_page() {
+        let pages = Arc::new(FlakyPages { stores: AtomicUsize::new(usize::MAX), loads: AtomicUsize::new(0) });
+        let empty = Tree::new(&pages, schema()).unwrap();
+        let op = |k, v| KeyOp { key: Key::int(k), row: Some(vec![Value::Int(v), Value::Text(vec![42; 4096])]) };
+        let base = empty.apply(&(0..1024).map(|k| op(k, 0)).collect::<Vec<_>>()).unwrap();
+        let inspect = |count, r: &LeafRef<Leaf>| {
+            assert_eq!(r.payload(), r.len() * (8 + 18 + 4096));
+            assert!(r.payload() <= LEAF_PAYLOAD);
+            Ok::<_, StorageError>(count + 1)
+        };
+        let count = base.fold_pages(0, &inspect).unwrap();
+        assert!(count > 1);
+        for id in [0, 62, 63, 512, 1023] {
+            pages.stores.store(1, Ordering::SeqCst);
+            pages.loads.store(1, Ordering::SeqCst);
+            let changed = base.apply(&[op(id, 1)]).unwrap();
+            assert_eq!(changed.fold_pages(0, &inspect).unwrap(), count);
+            pages.loads.store(2, Ordering::SeqCst);
+            assert_eq!(base.get(&Key::int(id)).unwrap(), op(id, 0).row);
+            assert_eq!(changed.get(&Key::int(id)).unwrap(), op(id, 1).row);
+        }
+    }
+
+    #[test]
+    fn wide_index_keys_split_even_without_columns() {
+        let empty = MemTree::new(&Arc::new(MemPages), vec![]).unwrap();
+        let ops: Vec<_> = (0u32..400)
+            .map(|i| {
+                let mut k = i.to_be_bytes().to_vec();
+                k.resize(3500, 255);
+                KeyOp { key: Key::B(k), row: Some(vec![]) }
+            })
+            .collect();
+        let tree = empty.apply(&ops).unwrap();
+        let mut keys = ops.iter();
+        assert!(leaf_count(&tree) > 1);
+        for slice in scan_all(&tree) {
+            let leaf = slice.leaf;
+            let mut size = 0;
+            for i in 0..leaf.len() {
+                let key = leaf.key(i);
+                assert_eq!(key, keys.next().unwrap().key);
+                let len = key.to_bytes().len();
+                if i == 0 || i + 1 == leaf.len() {
+                    assert!(len <= ROUTING_KEY);
+                }
+                size += len;
+            }
+            assert!(size <= LEAF_PAYLOAD);
+        }
+        assert!(keys.next().is_none());
     }
 
     #[test]

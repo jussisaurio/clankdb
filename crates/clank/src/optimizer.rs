@@ -110,6 +110,7 @@ pub const DEFAULT_PAGE_READ: u64 = 6500;
 pub struct JoinInputs {
     pub table: u32,
     pub rows: usize,
+    pub leaves: usize,
     pub frames: usize,
 }
 
@@ -134,12 +135,12 @@ fn wide(n: usize) -> u128 {
 }
 
 impl JoinCosts {
-    /// Scans visit each base leaf once at the tree's target occupancy.
+    /// Scans visit each base leaf once at its actual occupancy.
     /// Start with the price of reaching a page, then use measured page
     /// reads to price the suffix. This allows adjacent and repeated probes
     /// to keep their locality even when the whole table exceeds capacity.
     pub fn price(self, input: JoinInputs, work: JoinWork, page_read: u64) -> u128 {
-        let leaves = input.rows.div_ceil(clank_store::LEAF_TARGET);
+        let leaves = input.leaves;
         let read = u128::from(page_read);
         match work {
             JoinWork::Build => {
