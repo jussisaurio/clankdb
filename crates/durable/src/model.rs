@@ -162,6 +162,8 @@ pub enum Fact {
     Ack(u64),
     /// Log writer switched to this generation.
     Rotated(u64),
+    /// Reserve a fresh checkpoint file. A partial image cannot be named.
+    BeginImage(u64),
     /// Checkpointer request: id, epoch, log_gen, image, blocks.
     Request(u64, u64, u64, Seq<u8>, u64),
     /// Page checkpointer request: epoch, log_gen, root, and the page image

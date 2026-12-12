@@ -24,14 +24,16 @@
 //! catches a lane's panic as the thread driver's guard does; and it counts
 //! the branches that the simulation test must reach ([`crate::sim`]).
 #![expect(clippy::disallowed_methods, clippy::disallowed_types, reason = "driver: listed in checks/effects.txt")]
-use crate::durability::{checkpoint_image, Files, Recovered};
+use crate::durability::{checkpoint_records, Files, Recovered};
 use crate::epoch::{Built, EpochBuilder};
 use crate::error::{Error, Result, PAGE_CORRUPT};
 use crate::state::DbState;
 use crate::txn::Txn;
 use crate::vfs::SimRng;
 use arc_swap::ArcSwap;
+use clank_durable::ckpt::{ImageEvent, ImagePart};
 use clank_durable::engine::{Engine, KCmd, KFail, LCmd};
+use clank_durable::model::Res;
 use clank_durable::writer::WFail;
 use clank_durable::{FileId, Io};
 use clank_spec::{KeyOp, TableDef};
@@ -727,36 +729,84 @@ impl Pipeline {
         (g, busy)
     }
 
+    /// Keep a single record in flight. The engine lock protects only
+    /// protocol transitions. Page loads, framing and writes can overlap
+    /// commits on the next generation. Only Seal can issue the file sync.
+    fn write_image(&self, files: &mut Files, state: &DbState, id: u64, create: Io) -> (KCmd, Option<Error>) {
+        let mut reply = files.run(create);
+        let mut first = 0;
+        let mut stopped = None;
+        let built = if matches!(reply, Res::Ok) {
+            checkpoint_records(state, |ops| {
+                let part = ImagePart::encode(id, state.epoch, first, ops)
+                    .ok_or_else(|| Error::Io("checkpoint image too large".into()))?;
+                first = part.next_block();
+                let event = ImageEvent::Append(std::mem::replace(&mut reply, Res::Err), part);
+                let cmd = lock(&self.sh).eng.ck_stream(event);
+                let KCmd::Io(write) = cmd else {
+                    stopped = Some(cmd);
+                    return Err(Error::Io("checkpoint stopped".into()));
+                };
+                reply = files.run(write); // trust-site:checkpoint.append
+                files.spare = None;
+                if !matches!(reply, Res::Ok) {
+                    return Err(files.take_err());
+                }
+                Ok(())
+            })
+        } else {
+            Err(files.take_err())
+        };
+        if let Some(cmd) = stopped {
+            files.close(FileId::Ckpt(id));
+            return (cmd, None);
+        }
+        let event = if built.is_ok() {
+            ImageEvent::Seal(reply)
+        } else {
+            files.close(FileId::Ckpt(id));
+            self.count(if matches!(reply, Res::Ok) { "ckpt.image" } else { "ckpt.io" });
+            ImageEvent::Abort(reply)
+        };
+        let cmd = lock(&self.sh).eng.ck_stream(event);
+        (cmd, built.err())
+    }
+
     /// Checkpoint lane: run the outstanding command, or take the next one.
     /// Returns whether the lane did anything.
     fn ck_step<'a>(&'a self, lane: &mut CkLane, mut g: MutexGuard<'a, Shared>) -> (MutexGuard<'a, Shared>, bool) {
         let mut c = match lane.io.take() {
             Some(io) => {
                 drop(g);
+                let synced = match io {
+                    Io::Sync(f @ FileId::Ckpt(_)) => Some(f),
+                    _ => None,
+                };
                 let r = lane.files.run(io);
+                if let Some(f) = synced {
+                    lane.files.close(f);
+                }
                 lane.files.spare = None;
                 g = lock(&self.sh);
                 g.eng.ck_done(r)
             },
             None => g.eng.ck_next(),
         };
+        let mut source_error = None;
         if let KCmd::Image(id, b) = c {
-            // The state at the boundary, serialized outside the lock.
-            let cut = g.cut.take();
-            drop(g);
-            let img = match cut {
-                Some(s) if s.epoch == b => checkpoint_image(&s, id).inspect_err(|_| self.count("ckpt.image")),
-                _ => Err(self.internal("internal.cut", "no state at the checkpoint boundary".into())),
+            let Some(state) = g.cut.take().filter(|s| s.epoch == b) else {
+                let e = self.internal("internal.cut", "no state at the checkpoint boundary".into());
+                let n = g.eng.ck_fail();
+                self.finish(&mut g, n, Err(e));
+                return (g, true);
             };
-            g = lock(&self.sh);
-            c = match img {
-                Ok(image) => g.eng.ck_image(image),
-                Err(e) => {
-                    let n = g.eng.ck_fail();
-                    self.finish(&mut g, n, Err(e));
-                    return (g, true);
-                },
-            };
+            c = g.eng.ck_stream(ImageEvent::Start);
+            if let KCmd::Io(create) = c {
+                drop(g);
+                (c, source_error) = self.write_image(&mut lane.files, &state, id, create);
+                drop(state);
+                g = lock(&self.sh);
+            }
         }
         let busy = !matches!(c, KCmd::Idle);
         match c {
@@ -766,9 +816,12 @@ impl Pipeline {
             KCmd::Done(n, _) => self.finish(&mut g, n, Ok(())),
             KCmd::Fail(n, why) => {
                 let e = match why {
-                    KFail::Io => {
-                        self.count("ckpt.io");
-                        lane.files.take_err()
+                    KFail::Io => match source_error {
+                        Some(e) => e,
+                        None => {
+                            self.count("ckpt.io");
+                            lane.files.take_err()
+                        },
                     },
                     KFail::Stopped => {
                         self.count("ckpt.stopped");

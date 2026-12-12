@@ -10,7 +10,7 @@
 //!   epochs to the writer in order, flushes a batch when the queue is empty
 //!   (group commit), and rotates the log when a checkpoint has sealed the
 //!   queue and every epoch up to the boundary is acknowledged;
-//! * the checkpoint lane runs `ck_next`/`ck_image`/`ck_done`: a run seals
+//! * the checkpoint lane runs `ck_next`/`ck_stream`/`ck_done`: a run seals
 //!   the committer at the newest submitted epoch `b`, waits for the
 //!   rotation to generation `g`, asks the driver for the image of the state
 //!   at epoch `b` (`Image(g, b)`), and writes checkpoint `g` with
@@ -26,7 +26,7 @@
 //! most the writer's (`aligned`); and the cut a checkpoint run writes is a
 //! correct boundary: every epoch at or below `b` went to a generation below
 //! `g`, every later epoch to `g` or later (`cut_ok`), and the request the
-//! checkpointer runs is `(id g, epoch b, log_gen g)` (`ck_image`).
+//! checkpointer runs is `(id g, epoch b, log_gen g)` (`ck_stream` or `ck_image`).
 //!
 //! THE LIFT (`Engine::lemma_lift`): the driver runs the two lanes' IO
 //! concurrently, so their effects reach the disk in any order that keeps
@@ -83,7 +83,7 @@ pub enum KCmd {
     /// The committer is sealed at this boundary; the log lane will rotate.
     Sealed(u64),
     /// Build the image of the state at epoch `b` (second) for checkpoint
-    /// `g` (first), then call `ck_image` (or `ck_fail`).
+    /// `g` (first), then call `ck_stream`, `ck_image`, or `ck_fail`.
     Image(u64, u64),
     Io(Io),
     /// Run `n` is complete; the manifest names this superblock.
@@ -1441,6 +1441,56 @@ impl Engine {
             return KCmd::Fail(self.runs, KFail::Stopped);
         }
         let c = self.ck.start(self.cut_gen, self.cut_epoch, self.cut_gen, image);
+        let ghost s1 = *self;
+        proof {
+            lemma_pre_refl(s0.w.trace());
+            lemma_pre_refl(s0.co.trace());
+            let ct0 = s0.ck.trace();
+            let ct = self.ck.trace();
+            let t = self.co.trace();
+            let k = lemma_last_rot(t);
+            assert forall|i: int| 0 <= i < ct.len() && #[trigger] ct[i] is Request implies has_rot(
+                t,
+                ct[i]->Request_2,
+                ct[i]->Request_1,
+            ) by {
+                if i < ct0.len() {
+                    assert(ct0[i] == ct.subrange(0, ct0.len() as int)[i]);
+                } else {
+                    assert(t[k] == CoFact::Rotate(ct[i]->Request_2, ct[i]->Request_1));
+                }
+            }
+        }
+        let r = self.on_ck(c);
+        proof {
+            Self::lemma_ext_trans(s0, s1, *self);
+        }
+        r
+    }
+
+    /// Stream a checkpoint at the sealed cut. Seal hands off to ck_done.
+    pub fn ck_stream(&mut self, event: ImageEvent) -> (c: KCmd)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).extends(*old(self)),
+            c is Io ==> final(self).checkpointer().owed() == Some(c->Io_0@),
+            final(self).writer().owed() == old(self).writer().owed(),
+    {
+        let ghost s0 = *self;
+        proof {
+            Self::lemma_ext_refl(s0);
+        }
+        let start = matches!(event, ImageEvent::Start);
+        if (start && !matches!(self.kphase, KPhase::Build)) || (!start && !matches!(self.kphase, KPhase::Io)) {
+            return KCmd::Fail(self.runs, KFail::Protocol);
+        }
+        if self.failed && start {
+            self.kphase = KPhase::Idle;
+            return KCmd::Fail(self.runs, KFail::Stopped);
+        }
+        let c = self.ck.stream(self.cut_gen, self.cut_epoch, self.cut_gen, event);
         let ghost s1 = *self;
         proof {
             lemma_pre_refl(s0.w.trace());

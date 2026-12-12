@@ -18,13 +18,13 @@ use crate::error::{Error, Result};
 use crate::pages::PAGE_FILE;
 use crate::state::{replay_records, DbState};
 use crate::vfs::{VFile, Vfs};
-use clank_durable::ckpt::{Checkpointer, CkptImage};
+use clank_durable::ckpt::Checkpointer;
 use clank_durable::model::Res;
 use clank_durable::recovery::{RCmd, RFail, Recovery};
 use clank_durable::stream::CheckpointStream;
 use clank_durable::writer::LogWriter;
 use clank_durable::{FileId, Io};
-use clank_spec::{TableDef, Value};
+use clank_spec::{Key, TableDef, Value};
 use clank_store::Pages;
 use clank_wal::{LogOp, BLOCK_SIZE};
 use std::collections::HashMap;
@@ -367,42 +367,55 @@ pub fn open_and_recover(vfs: &Arc<dyn Vfs>, mut state: DbState, sim: bool) -> Re
     Ok(Recovered { state, writer, log, ckpt, ckpt_files, replayed_records: replayed })
 }
 
-/// Rows per checkpoint record.
+/// Limit both narrow-row batching and the owned data in wide batches.
+/// A row is indivisible. A row over the target gets its own record.
+const CKPT_BATCH_BYTES: usize = 1 << 20;
 const CKPT_CHUNK: usize = 4096;
 
-/// Serialize `state` as checkpoint `id` (framed with generation `id`).
-pub fn checkpoint_image(state: &DbState, id: u64) -> Result<CkptImage> {
-    // Refused only past `u64::MAX` blocks.
-    let emit = |img: CkptImage, ops: Vec<LogOp>| -> Result<CkptImage> {
-        img.push(ops).ok_or_else(|| Error::Io("checkpoint image too large".into()))
-    };
+/// Enumerate an immutable cut in replay order. The sink owns framing
+/// and IO. An error stops traversal before loading another leaf.
+pub(crate) fn checkpoint_records(state: &DbState, mut emit: impl FnMut(Vec<LogOp>) -> Result<()>) -> Result<()> {
     let defs: Vec<TableDef> = state.catalog.tables().map(|d| (**d).clone()).collect();
-    let mut img = emit(CkptImage::new(id, state.epoch), defs.iter().cloned().map(LogOp::CreateTable).collect())?;
+    emit(defs.iter().cloned().map(LogOp::CreateTable).collect())?;
     for def in &defs {
         let tree = state.tables.get(def.id).ok_or_else(|| Error::Corrupt(format!("no table {}", def.id)))?;
         // A whole-table checkpoint needs no range search or pinned
         // window. Release each leaf before resolving the next handle.
-        let (next, ops) =
-            tree.fold_pages((img, Vec::with_capacity(CKPT_CHUNK)), &|(mut image, mut ops), page| -> Result<_> {
+        let (_, ops, _) =
+            tree.fold_pages((&mut emit, Vec::with_capacity(CKPT_CHUNK), 0usize), &|(sink, mut ops, mut retained),
+                                                                                   page|
+             -> Result<_> {
                 let leaf = state.pages.load(page)?;
                 for i in 0..leaf.len() {
                     let row: Vec<Value> = leaf.row(i)?;
-                    ops.push(LogOp::Put { table: def.id, key: leaf.key(i), row });
-                    if ops.len() == CKPT_CHUNK {
-                        image = emit(image, std::mem::take(&mut ops))?;
+                    let key = leaf.key(i);
+                    let mut size = std::mem::size_of::<LogOp>().saturating_add(std::mem::size_of_val(row.as_slice()));
+                    if let Key::B(b) = &key {
+                        size = size.saturating_add(b.len());
                     }
+                    for value in &row {
+                        if let Value::Text(b) = value {
+                            size = size.saturating_add(b.len());
+                        }
+                    }
+                    if !ops.is_empty() && (ops.len() == CKPT_CHUNK || retained.saturating_add(size) > CKPT_BATCH_BYTES)
+                    {
+                        sink(std::mem::take(&mut ops))?;
+                        retained = 0;
+                    }
+                    retained = retained.saturating_add(size);
+                    ops.push(LogOp::Put { table: def.id, key, row });
                 }
-                Ok((image, ops))
+                Ok((sink, ops, retained))
             })?;
-        img = next;
         if !ops.is_empty() {
-            img = emit(img, ops)?;
+            emit(ops)?;
         }
     }
     // The indexes, built from the rows when the image is replayed.
     let ixs: Vec<LogOp> = state.catalog.indexes().map(|d| LogOp::CreateTable((**d).clone())).collect();
     if !ixs.is_empty() {
-        img = emit(img, ixs)?;
+        emit(ixs)?;
     }
-    Ok(img)
+    Ok(())
 }

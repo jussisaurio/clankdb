@@ -302,15 +302,16 @@ pub open spec fn c_issue(d: DiskM, m: u64, cur: Superblock, io: IoV) -> bool {
 
 /// What the checkpointer may still create: no checkpoint above the newest
 /// id was made; the newest request is that id, for log generations from
-/// at least the current superblock's; right after a request its file is
-/// unborn; and right after an issue, the issued command is `c_issue`.
+/// at least the current superblock's; immediately after a reservation or
+/// an upfront request its file is unborn; and right after an issue, the issued command is `c_issue`.
 pub open spec fn ck_fresh(sb0: Superblock, d0: DiskM, t: Seq<Fact>) -> bool {
     let d = disk_of(d0, t);
     let m = max_id(sb0, t);
     let cur = cur_sb(sb0, t);
     &&& ckpts_fresh(d, m)
     &&& last_req(t) is Some ==> last_req(t)->Some_0.id == m && last_req(t)->Some_0.log_gen >= cur.log_gen
-    &&& t.len() > 0 && t.last() is Request ==> unborn(d, FileId::Ckpt(m))
+    &&& t.len() > 0 && (t.last() is BeginImage ||
+        (t.last() is Request && max_id(sb0, t.drop_last()) < m)) ==> unborn(d, FileId::Ckpt(m))
     &&& t.len() > 0 && t.last() is Issue ==> c_issue(d, m, cur, t.last()->Issue_0)
 }
 
@@ -332,11 +333,18 @@ pub proof fn lemma_c_fresh(sb0: Superblock, d0: DiskM, t: Seq<Fact>)
         let d1 = disk_of(d0, t1);
         let m = max_id(sb0, t1);
         match x {
-            Fact::Request(id, _, _, _, _) => {
+            Fact::Issue(io) => {
+                if io is Create {
+                    assert(unborn(d1, FileId::Ckpt(m)));
+                }
+                assert(c_issue(d1, m, cur_sb(sb0, t1), io));
+            },
+            Fact::BeginImage(id) | Fact::Request(id, _, _, _, _) => {
                 assert forall|j: u64| j > id implies #[trigger] unborn(d1, FileId::Ckpt(j)) by {
                     assert(j > m);
                 }
-                assert(unborn(d1, FileId::Ckpt(id)));
+                if id > m { assert(unborn(d1, FileId::Ckpt(id))); }
+                assert(ck_fresh(sb0, d0, t));
             },
             Fact::Done(io, r) => {
                 let d = io_effect(d1, io, r);

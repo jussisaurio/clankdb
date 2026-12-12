@@ -107,6 +107,7 @@ enum Fault {
     Short,
     Overcount,
     CheckpointSync,
+    PartialCheckpoint,
     Length(u64),
     Omit(usize),
 }
@@ -135,6 +136,7 @@ impl VFile for BadFile {
         }
         let start = off as usize;
         match self.fault {
+            Fault::PartialCheckpoint => return self.f.read_at(off, buf),
             Fault::CheckpointSync => {
                 assert!(buf.len() <= 16 * BLOCK, "read the entire checkpoint");
                 return self.f.read_at(off, buf);
@@ -158,10 +160,19 @@ impl VFile for BadFile {
             Fault::Interrupted => Err(io::ErrorKind::Interrupted.into()),
             Fault::Short => self.f.read_at(off, &mut buf[..1]),
             Fault::Overcount => Ok(buf.len() + 1),
-            Fault::CheckpointSync | Fault::Length(_) | Fault::Flip(_) | Fault::Omit(_) => unreachable!(),
+            Fault::PartialCheckpoint | Fault::CheckpointSync | Fault::Length(_) | Fault::Flip(_) | Fault::Omit(_) => {
+                unreachable!()
+            },
         }
     }
     fn write_at(&self, off: u64, data: &[u8]) -> io::Result<()> {
+        if matches!(self.fault, Fault::PartialCheckpoint) {
+            assert!(data.len() <= 1 << 20, "wide rows grouped into an oversized write");
+            if off > BLOCK as u64 && self.armed.swap(false, Ordering::SeqCst) {
+                self.f.write_at(off, &data[..512])?;
+                return Err(io::Error::other("partial checkpoint write"));
+            }
+        }
         self.f.write_at(off, data)
     }
     fn sync(&self) -> io::Result<()> {
@@ -193,7 +204,11 @@ impl Vfs for BadRead {
         Ok(Arc::new(BadFile { f, fault: self.fault, armed: self.armed.clone() }))
     }
     fn create(&self, name: &str) -> io::Result<Arc<dyn VFile>> {
-        self.vfs.create(name)
+        let f = self.vfs.create(name)?;
+        if matches!(self.fault, Fault::PartialCheckpoint) && name.starts_with("ckpt.") {
+            return Ok(Arc::new(BadFile { f, fault: self.fault, armed: self.armed.clone() }));
+        }
+        Ok(f)
     }
     fn exists(&self, name: &str) -> bool {
         self.vfs.exists(name)
@@ -514,4 +529,46 @@ fn checkpoint_recovery_streams_and_discards_failed_staging() {
     let mut c = db.connect();
     assert_eq!(c.query("SELECT id FROM t WHERE a=999", &[]).unwrap().rows, vec![vec![Value::Int(2)]]);
     assert!(c.query("SELECT id FROM t WHERE a=2", &[]).unwrap().rows.is_empty());
+}
+
+#[test]
+fn failed_streamed_checkpoint_preserves_the_previous_cut() {
+    let vfs = SimVfs::new();
+    let db = create(&vfs);
+    insert(&db, 1..=2);
+    db.checkpoint().unwrap();
+    drop(db);
+    let armed = Arc::new(AtomicBool::new(true));
+    let fs = BadRead { name: String::new(), vfs: vfs.clone(), fault: Fault::PartialCheckpoint, armed: armed.clone() };
+    let db = Database::open_with(Arc::new(fs), Options { pool_pages: 2, ..Options::default() }).unwrap();
+    let mut c = db.connect();
+    c.execute("BEGIN").unwrap();
+    let wide = Value::from("x".repeat(2048));
+    for id in 3..=1200i64 {
+        c.execute_with("INSERT INTO t VALUES (?, ?, ?)", &[id.into(), id.into(), wide.clone()]).unwrap();
+    }
+    c.execute("COMMIT").unwrap();
+    c.execute("CREATE INDEX ix ON t(a)").unwrap();
+    let manifest = read(&vfs, MANIFEST);
+    let old = ckpt_name(pick(&manifest).unwrap().ckpt_id);
+    let original = read(&vfs, &old);
+    assert!(matches!(db.checkpoint(), Err(Error::Io(e)) if e.contains("partial checkpoint write")));
+    assert!(!armed.load(Ordering::SeqCst));
+    assert_eq!(read(&vfs, MANIFEST), manifest);
+    assert_eq!(read(&vfs, &old), original);
+    // A later directory sync can make the incomplete file visible.
+    vfs.sync_dir().unwrap();
+    let want = (1..=1200).collect::<Vec<_>>();
+    for seed in [1, 7, 42] {
+        let image = vfs.crash_image(seed);
+        let reopened = open(&image).unwrap();
+        assert_eq!(keys(&reopened), want);
+        let result = reopened.connect().query("SELECT id FROM t WHERE a=1199", &[]).unwrap();
+        assert_eq!(result.rows, vec![vec![Value::Int(1199)]]);
+    }
+    c.execute("INSERT INTO t VALUES (1201,1201,'ok')").unwrap();
+    db.checkpoint().unwrap();
+    drop(c);
+    drop(db);
+    assert_eq!(keys(&open(&vfs).unwrap()), (1..=1201).collect::<Vec<_>>());
 }

@@ -78,7 +78,7 @@ None of the four is one Verus statement about the running engine yet:
 
 | Theorem | Stated in Verus | Connected to the running code |
 |---|---|---|
-| 1. Durability | yes, to the tables that the records recovery hands out give: `theorem_durable_tables`, over `DiskM`, every run of the engine machine and every crash image; they are the first recovery's tables with the submitted records applied, given that each checkpoint image gives the tables at its epoch (`images_hold`); one run meets all its hypotheses (`witness::witness_durable`) | the drivers that run the machines are glue; so are the loops that call the verified replay (recovery hands every record to `Tables::replay`, in order; the commit lane applies each epoch with `Tables::apply_parts`, in order), `checkpoint_image`, and the catalog |
+| 1. Durability | yes, to the tables that the records recovery hands out give: `theorem_durable_tables`, over `DiskM`, every run of the engine machine and every crash image; they are the first recovery's tables with the submitted records applied, given that each checkpoint image gives the tables at its epoch (`images_hold`); one run meets all its hypotheses (`witness::witness_durable`) | the drivers that run the machines are glue; so are the loops that call the verified replay (recovery hands every record to `Tables::replay`, in order; the commit lane applies each epoch with `Tables::apply_parts`, in order), `checkpoint_records`, and the catalog |
 | 2. Serializability | yes, for the kernel: `theorem_serializable` over `decisions` | its hypothesis (read-set recording) is an argument in the trust ledger |
 | 3. Query results | yes, from the plan to the result: `theorem_query_results`; a run of a plan that means the same as the query's body (`Planned::plan`), whose result refines the plan's meaning (`run_plan`), gives through OFFSET, LIMIT and the width an outcome `allowed` on the snapshot, for each permutation of the rows sorted by the ORDER BY keys; `run_query` meets the hypotheses, sorting with `sort_rows`, and one run meets them all (`witness_query_results`) | the glue does not run plans yet: binding, planning and the composition of kernels are glue, and so is its ORDER BY sort (std's `sort_by`, or rayon's `par_sort_by` from `PAR_MIN_ROWS` rows, with verified comparators) |
 | 4. Resources | no: per kernel: the spec result or `OutOfMemory` | partial (Memory limits) |
@@ -139,8 +139,8 @@ proven (liveness, in the trust ledger).
    applied. If each checkpoint image the engine requested gives the
    tables at its epoch (`images_hold`), the first holds in both cases.
    What the glue hands the engine is a verified type: a `Payload` is the
-   encoding of its record (`Payload::encode`), and a `CkptImage` is
-   framed as its request says (`lemma_imgs_ok`). Its hypotheses are the
+   encoding of its record (`Payload::encode`), and each `ImagePart` is
+   appended in order to form the requested image (`lemma_imgs_ok`). Its hypotheses are the
    environment assumptions and the driver obligations in the trust ledger
    (the results are `truthful`). They hold together:
    `witness::witness_durable` runs recovery on an empty in-memory
@@ -157,7 +157,7 @@ proven (liveness, in the trust ledger).
    `Tables::replay`, in order, from `Tables::empty()`, and the commit lane
    applies each epoch's parts to its tables with `Tables::apply_parts`, in
    epoch order, from the tables recovery left. Second, `images_hold`: that
-   `checkpoint_image` writes records that give the tables at its epoch.
+   `checkpoint_records` writes records that give the tables at its epoch.
    Given these two, the tables after a recovery to epoch `e` are the tables
    the commit lane held at `e`. Third, the catalog (table names), which the
    same loops replay beside the tables.]
@@ -358,7 +358,7 @@ boundaries keep those questions separate.
 | Tables and pages | Storage and Pages at compile time, with the concrete engine wired in state.rs | Entries are ordered byte keys. A backend supplies range partitions without exposing tree nodes. It must handle nonresident data, including gaps and parent boundaries. The production tree still keeps inner nodes in RAM. |
 | Access paths | Options.scan_policy at open | Policies can decline eligible indexes or shrink a window. The transaction retains control of bounds, snapshot identity, residuals and read tracking. Compare policies on identical reads and writes. |
 | Query planning | sqlparser AST, local binding and SQL execution, separate verified logical plan | A rewrite proposal is distinct from its correctness check. The logical plan theorem does not cover the whole SQL driver. The [subquery design](backlog/subqueries.md) describes the adapter boundary. |
-| Durability | Command-driven machines and interchangeable VFS drivers | The page checkpointer is tested separately. The live writer still materializes its output. Checkpoint reads stream by record and log replay still buffers each generation. A model of changed pages alone cannot establish bounded recovery. |
+| Durability | Command-driven machines and interchangeable VFS drivers | The page checkpointer is tested separately. Checkpoint reads and writes stream by record. Log replay still buffers each generation. A model of changed pages alone cannot establish bounded recovery. |
 
 For a claim of larger-than-memory operation, exercise loading, index
 creation, reads, writes, checkpoint, crash and reopen with a database
@@ -382,7 +382,7 @@ so restart time does not grow with the data. The catalog is a tree too.
 Theorem 1 becomes: after a crash, the tables are apply_log(the log
 epochs c+1 to e, interp(pages_c, root_c)), where c is the epoch of the
 superblock recovery picks. `images_hold`, `CkptImage` and
-`checkpoint_image` go. The disk model, the log writer, the committer, the
+`checkpoint_records` go. The disk model, the log writer, the committer, the
 engine's lanes and their composition, recovery's manifest pick, log
 replay and `Tables::replay` carry over. Builds:
 `backlog/pages-checkpoint.md`.
@@ -584,7 +584,7 @@ carries over to pages. Query: the plan and its rewrites (Q1, Q2), then
 batches (Q3), then floating point (Q4). The tracks meet at the cursor,
 which gives batches.
 
-What goes: `checkpoint_image` and its image; results as ordered lists; the join
+What goes: `checkpoint_records` and its image; results as ordered lists; the join
 spec's first error in (l, r) order; pushdown only of predicates that
 cannot fail. What carries over: the checked arithmetic, the comparators
 and the vector loops of `clank-exec` (their contracts move to batches);
@@ -697,8 +697,11 @@ pages with the old version. It builds a changed leaf from a plan of pieces
 (row ranges of old leaves and new rows), one column at a time, with a
 builder per column type (`build_int`, `build_text`) that keeps the
 column's vectors in locals. When no tree version refers to a page, the
-store deletes it. A checkpoint writes a full image, which the engine
-builds from one `scan` per table.
+store deletes it. A checkpoint still rewrites every table. The engine
+traverses leaf handles in order, loading one page at a time. It groups
+up to 4096 rows per record with a 1 MiB target for owned row and key
+data. A single wider row stays intact. The target excludes vector spare
+capacity, encoding buffers, tree metadata and catalog records.
 
 `Pages::load` has one contract (`pages.rs`): the leaf it returns has the
 rows and schema that the `LeafRef` records. The tree's proofs use this
@@ -1074,8 +1077,13 @@ trigger and the boundary. A run starts when the log has grown by
 run in progress whose boundary is the newest submitted epoch serves the
 request). The run seals the committer at the newest submitted epoch `b`.
 The log lane rotates to generation `g` once every epoch ≤ b is
-acknowledged; the driver keeps the published state at `b` and builds the
-image from it; the checkpointer writes `ckpt.<g>` with `log_gen = g`.
+acknowledged. The driver holds the immutable cut at `b` and streams
+records to `ckpt.<g>` with `log_gen = g`. A `BeginImage` fact reserves
+the generation before exclusive creation. Each `ImagePart` is framed
+outside the engine lock. The machine checks its id, epoch and first
+block, then appends at the current end. `Seal` records a request only
+after the last successful write. The normal sync and manifest protocol
+follows. Aborting a build leaves unreferenced bytes for later GC.
 Nothing reads a clock: a waiting caller sleeps on a condition variable
 until its epoch is published or the database is poisoned.
 
@@ -1453,9 +1461,9 @@ evaluating it as a residual on all pairs.
 | `clank-txn`   |  98 | `validate_batch` (its union of committed writes is a `WriteSet`, whose type invariant is the key order `History::push` needs), `coalesce` and `coalesce_checked`, `OpRuns` (`into_ops` = right-biased union of the batches pushed), `theorem_serializable` and its witness (`witness_serializable`) |
 | `clank-wal`   | 210 | codec round-trip (keys, key definitions and index definitions included), an encoding has one record (`lemma_record_inj`), `encode_parts` = `enc_record` of the parts' operations, `into_parts` makes well-formed parts with the given operations and well-formed parts are the grouping of their operations (`lemma_into_parts_inv`), block framing, `recover` under `crash_ok` and as a function (`scan`, `lemma_scan_crash`), no block past a crash's torn tail has a mark past it (`lemma_tail_crash`, checked by `tail_witness`), superblock codec, page frame codec (`encode_page`, `decode_page`: a frame decodes iff it is the frame of some payload at its block); the tables a log gives, with the id and key columns of their indexes (`apply_log`, `replay`, `tables_of`; `lemma_apply_log_cat`, `lemma_replay_cat`) |
 | `clank-state` | 55 | `Tables` of `Indexed` table versions (type invariant: the rows keep `Keyed::inv`, and each index tree holds exactly the index of the rows, `index_holds`); `Indexed::apply` applies a batch to the rows and its index changes, derived from the old rows (`index_ops_of`), to each index in the same version; `Indexed::add_index` builds an index from the rows; `Tables::apply_parts` gives `apply_log` of the parts' operations and `Tables::replay` gives `replay` of one record and returns its parts, each fails when the spec is `None`, fails with `ReplayError::Invalid` only then, and otherwise fails only with a storage error; a sorted batch does what its writes do one by one (`lemma_writes`) |
-| `clank-durable` | 416 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model; committer (P7, `lemma_seals`); engine machine (P8, `Engine::lemma_safe`, `cut_ok`; log GC through checkpoint plus recovery, `Engine::lemma_gc`); writer/checkpointer IO disjointness (`lemma_ckpt_keeps_writer`, `lemma_writer_keeps_ckpt`); the lift to one disk over every interleaving of their IO (P6, `Engine::lemma_lift`); recovery leaves no newer log generation or checkpoint (`Recovery::finish`); crash images of the log generations meet wal's `crash_ok` with every acknowledged payload durable (`Engine::lemma_crash`); crash images of the manifest name the start or a requested superblock, whose checkpoint survives with exactly its image (`Engine::lemma_crash_ck`); the frames carry the submitted payloads in epoch order (`Engine::lemma_safe`, `frs`, `co_frs`); recovery on a plan disk (`theorem_restart`) and on every crash image of every engine run, to the records it hands out (Theorem 1, `theorem_durable`) and to the tables they give (`theorem_durable_tables`, `images_hold`); payloads and checkpoint images framed by construction (`Payload`, `CkptImage`, `lemma_imgs_ok`); a run that meets every hypothesis of Theorem 1 (`witness::witness_durable`); the page checkpointer's safety properties and crash invariant, built to replace the checkpointer: after a crash the manifest names the current or the next superblock, and the page file holds that superblock's page image (`pager::lemma_pages_survive`); the page checkpointer machine, whose every recorded fact meets them (`Pager`, `pager_ok`) |
+| `clank-durable` | 420 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model; committer (P7, `lemma_seals`); engine machine (P8, `Engine::lemma_safe`, `cut_ok`; log GC through checkpoint plus recovery, `Engine::lemma_gc`); writer/checkpointer IO disjointness (`lemma_ckpt_keeps_writer`, `lemma_writer_keeps_ckpt`); the lift to one disk over every interleaving of their IO (P6, `Engine::lemma_lift`); recovery leaves no newer log generation or checkpoint (`Recovery::finish`); crash images of the log generations meet wal's `crash_ok` with every acknowledged payload durable (`Engine::lemma_crash`); crash images of the manifest name the start or a requested superblock, whose checkpoint survives with exactly its image (`Engine::lemma_crash_ck`); the frames carry the submitted payloads in epoch order (`Engine::lemma_safe`, `frs`, `co_frs`); recovery on a plan disk (`theorem_restart`) and on every crash image of every engine run, to the records it hands out (Theorem 1, `theorem_durable`) and to the tables they give (`theorem_durable_tables`, `images_hold`); payloads and checkpoint images framed by construction (`Payload`, `ImagePart`, `Checkpointer::stream`, `CkptImage`, `lemma_imgs_ok`); a run that meets every hypothesis of Theorem 1 (`witness::witness_durable`); the page checkpointer's safety properties and crash invariant, built to replace the checkpointer: after a crash the manifest names the current or the next superblock, and the page file holds that superblock's page image (`pager::lemma_pages_survive`); the page checkpointer machine, whose every recorded fact meets them (`Pager`, `pager_ok`) |
 | `clank-exec`  | 666 | `eval`, `select`, `pred_exec`, `eval` and `pred_exec` refine the spec's `ev` and `holds` (`lemma_eval_refines`, `lemma_pred_refines`), `split_key_range`, `scan_where` (the restricted scan selects and aggregates as the whole table; a range of word keys, or the byte range of an equality prefix of the key columns, `lemma_prefix_restricts`), aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), morsel-parallel SELECT: `select_morsels` = `select_spec`, `sel_morsels` and `project_morsels` = `sel_rows`, `filter_morsels` = `filter_spec`, `join_morsels` = `join_spec`, errors included (`lemma_chunks`, `concat_rows`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound`, the comparators `val_order`/`row_order`/`sort_order` match `val_lt`/`row_lt`/`sort_lt`, each a strict total order, and `keys_fit` checks `sort_order`'s precondition; the vector path: `vec_eval` = `eval` on every active lane, `vec_keep` = `pred_holds`, and the batch fold with direct-indexed keys = the per-row fold (`lemma_eval_list_lanes`, `lemma_dmap_keys`); the plan the executor runs (`LPlan`, a view to the spec plan) and `Planned`, which only the proven rewrites change (`Planned::apply`), so it keeps the meaning of the plan as bound; `run_plan` refines the meaning of the plan it runs (`rel_ok`; a projection at the top under a limit may stop there, `lim_ok`, `sel_limit`, `lemma_sel_limit_refines`), its filters by `filter_morsels` and its projections, with the filter below them, by `sel_morsels`, over a scanned table's rows in place (`lemma_filter_spec_refines`, `lemma_sel_refines`), its hash node by a hash join that probes in morsels on the side the node builds (`hash_rows`, `lemma_hash_rows`), its LEFT, semi and anti join node by the rows of each left row (`join_exec`), whose candidates, when ON is a key equality, are the pairs the hash build of the right rows finds (`probe_row`, `lemma_eq_keys`), its aggregate node by the morsel-parallel fold, which refines the spec's `aggregate` (`agg_rows`, `lemma_group_agg`), `sort_rows` and `par_sort_rows` (ORDER BY: a merge sort by `sort_order` that keeps the rows as a bag and leaves them sorted as the spec's `sorted`, `lemma_sorted_spec`), and `theorem_query_results` (Theorem 3) |
-| **total**     | **2018** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
+| **total**     | **2022** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
 
 `cargo xtask verify` runs Verus on each crate in the image that
 `crates/bench/Dockerfile` defines (linux/arm64 on every machine; the
@@ -2078,7 +2086,7 @@ system call, `vfs::barrier_fsync`, the only
   driver to apply every returned record once, in order, and publish
   nothing on failure. Buffer use depends on the largest record (including
   schema records), the rebuild and resident tree metadata.
-* the loops that call the verified replay, and `checkpoint_image`
+* the loops that call the verified replay, and `checkpoint_records`
   (`state.rs`, `durability.rs`, `epoch.rs`): that recovery hands the
   streamed checkpoint records and every log replay to `Tables::replay`, in order, from
   `Tables::empty()`, and changes the tables no other way; that the commit
@@ -2093,8 +2101,8 @@ system call, `vfs::barrier_fsync`, the only
   What each call does is proven: `Tables::replay` makes the tables
   `replay` of its record, and `Tables::apply_parts` makes them
   `apply_log` of its parts' operations. The form is proven: a
-  `Payload` is the encoding of its record (`Payload::encode`), and a
-  `CkptImage` frames its records from block 0, in the checkpoint's
+  `Payload` is the encoding of its record (`Payload::encode`), and
+  `Checkpointer::stream` checks the record sequence from block 0, in the checkpoint's
   generation, at its epoch, in as many blocks as the request names
   (`lemma_imgs_ok`). The rest of `theorem_durable` is proven over
   `DiskM`: the lift from the machines' ghost disks to the one real disk

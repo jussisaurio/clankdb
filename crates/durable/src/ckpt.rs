@@ -1,7 +1,9 @@
 //! The checkpointer: checkpoint file, manifest switch, garbage collection.
 //!
-//! One run per `start(id, epoch, log_gen, image)`:
-//! `Create(ckpt id)`, `WriteAt(ckpt id, 0, image)`, `Sync(ckpt id)`,
+//! A streamed run reserves an id, creates a fresh file, then appends one
+//! framed record per write. Seal records a request for the completed image.
+//! Buffered callers can also request an image up front with `start`.
+//! Both paths continue with `Sync(ckpt id)`,
 //! `SyncDir`, `WriteAt(MANIFEST, slot, superblock)` with the slot chosen by
 //! the new sequence number (`seq % 2`), `Sync(MANIFEST)`; then the new
 //! superblock is current; `List`, `Remove` of every listed file the new
@@ -37,6 +39,7 @@ pub enum CCmd {
 }
 
 pub enum CPhase {
+    Draft,
     Idle,
     Create,
     Write,
@@ -60,7 +63,7 @@ pub struct ReqV {
 
 // ------------------------------------------------------------- trace folds
 
-/// The newest request.
+/// The newest request, or none while a new image is under construction.
 pub open spec fn last_req(t: Seq<Fact>) -> Option<ReqV>
     decreases t.len(),
 {
@@ -69,6 +72,7 @@ pub open spec fn last_req(t: Seq<Fact>) -> Option<ReqV>
     } else {
         match t.last() {
             Fact::Request(id, e, lg, img, b) => Some(ReqV { id, epoch: e, log_gen: lg, image: img, blocks: b }),
+            Fact::BeginImage(_) => None,
             _ => last_req(t.drop_last()),
         }
     }
@@ -96,7 +100,7 @@ pub open spec fn max_id(sb0: Superblock, t: Seq<Fact>) -> u64
         sb0.ckpt_id
     } else {
         match t.last() {
-            Fact::Request(id, _, _, _, _) => id,
+            Fact::Request(id, _, _, _, _) | Fact::BeginImage(id) => id,
             _ => max_id(sb0, t.drop_last()),
         }
     }
@@ -110,7 +114,7 @@ pub open spec fn run_ok(t: Seq<Fact>) -> bool
         false
     } else {
         match t.last() {
-            Fact::Request(_, _, _, _, _) => true,
+            Fact::Request(_, _, _, _, _) | Fact::BeginImage(_) => true,
             x => !is_failure(x) && run_ok(t.drop_last()),
         }
     }
@@ -182,9 +186,10 @@ pub open spec fn ck_start(d: DiskM, s: Superblock) -> bool {
 ///   reads back in the request's block count, every record of the
 ///   request's epoch (`img_ok`).
 /// * IO happens only during a run in which nothing failed yet.
-/// * Only the request's checkpoint file is created (never the current
-///   one), right after the request, and written once, whole, at offset 0,
-///   while empty. Only it and the manifest are synced.
+/// * A fresh id is reserved before creation. A streamed run appends
+///   to that file and seals exactly the bytes it wrote. A buffered run
+///   writes the requested image once at offset zero. Only the sealed
+///   checkpoint and the manifest are synced.
 /// * The manifest is written only when the checkpoint file is durable with
 ///   exactly the image and nothing pending (its write, sync and directory
 ///   sync completed) and
@@ -202,19 +207,34 @@ pub open spec fn ckpt_ok(sb0: Superblock, d0: DiskM, t: Seq<Fact>, x: Fact) -> b
     let d = disk_of(d0, t);
     let cur = cur_sb(sb0, t);
     let r = last_req(t)->Some_0;
+    let m = max_id(sb0, t);
+    let ck = FileId::Ckpt(m);
     match x {
+        Fact::BeginImage(id) => id > m && id > cur.ckpt_id,
         Fact::Request(id, e, lg, img, blocks) => {
-            &&& id > max_id(sb0, t)
+            &&& id > m || (id == m && id > cur.ckpt_id && last_req(t) is None && run_ok(t)
+                && d.files.contains_key(ck) && d.files[ck].data == img)
             &&& cur.seq < u64::MAX
             &&& lg >= cur.log_gen
             &&& e >= cur.ckpt_epoch
             &&& img.len() > 0
             &&& img_ok(id, e, blocks, img)
         },
+        Fact::Issue(io) if last_req(t) is None => run_ok(t) && m > cur.ckpt_id && match io {
+            IoV::Create(f) => t.len() > 0 && t.last() == Fact::BeginImage(m) && f == ck,
+            IoV::WriteAt(f, off, _) => {
+                &&& f == ck
+                &&& d.files.contains_key(f)
+                &&& off == d.files[f].data.len()
+                &&& d.files[f].pending.len() > 0 || off == 0
+            },
+            _ => false,
+        },
         Fact::Issue(io) => run_ok(t) && last_req(t) is Some && match io {
             IoV::Create(f) => {
                 &&& t.len() > 0
                 &&& t.last() is Request
+                &&& max_id(sb0, t.drop_last()) < r.id
                 &&& f == FileId::Ckpt(r.id)
                 &&& r.id != cur.ckpt_id
             },
@@ -288,15 +308,16 @@ proof fn lemma_cpush(sb0: Superblock, d0: DiskM, t: Seq<Fact>, x: Fact)
             _ => cur_sb(sb0, t),
         }),
         max_id(sb0, t.push(x)) == (match x {
-            Fact::Request(id, _, _, _, _) => id,
+            Fact::Request(id, _, _, _, _) | Fact::BeginImage(id) => id,
             _ => max_id(sb0, t),
         }),
         last_req(t.push(x)) == (match x {
             Fact::Request(id, e, lg, img, b) => Some(ReqV { id, epoch: e, log_gen: lg, image: img, blocks: b }),
+            Fact::BeginImage(_) => None,
             _ => last_req(t),
         }),
         run_ok(t.push(x)) == (match x {
-            Fact::Request(_, _, _, _, _) => true,
+            Fact::Request(_, _, _, _, _) | Fact::BeginImage(_) => true,
             _ => !is_failure(x) && run_ok(t),
         }),
 {
@@ -369,6 +390,11 @@ pub proof fn lemma_cur_req(sb0: Superblock, d0: DiskM, t: Seq<Fact>) -> (i: int)
     }
 }
 
+/// Reserving an id and sealing its image are separate advances.
+pub open spec fn position(sb0: Superblock, t: Seq<Fact>) -> int {
+    2 * max_id(sb0, t) + if last_req(t) is Some { 1int } else { 0int }
+}
+
 /// The newest id only grows along the trace.
 pub proof fn lemma_max_mono(sb0: Superblock, d0: DiskM, t: Seq<Fact>, n: int)
     requires
@@ -376,6 +402,7 @@ pub proof fn lemma_max_mono(sb0: Superblock, d0: DiskM, t: Seq<Fact>, n: int)
         0 <= n <= t.len(),
     ensures
         max_id(sb0, t.take(n)) <= max_id(sb0, t),
+        position(sb0, t.take(n)) <= position(sb0, t),
     decreases t.len(),
 {
     if n == t.len() {
@@ -391,13 +418,12 @@ pub proof fn lemma_max_mono(sb0: Superblock, d0: DiskM, t: Seq<Fact>, n: int)
     }
 }
 
-/// Past a point where the newest id is what it is at the end, the trace
-/// holds no request.
+/// Equal positions exclude both a new reservation and a new request.
 pub proof fn lemma_no_req(sb0: Superblock, d0: DiskM, t: Seq<Fact>, n: int)
     requires
         every(t, cq(sb0, d0)),
         0 <= n <= t.len(),
-        max_id(sb0, t.take(n)) == max_id(sb0, t),
+        position(sb0, t.take(n)) == position(sb0, t),
     ensures
         forall|i: int| n <= i < t.len() ==> !(#[trigger] t[i] is Request),
     decreases t.len(),
@@ -480,6 +506,76 @@ pub fn dead_files(s: &Superblock, names: &[FileId]) -> (v: Vec<FileId>)
     v
 }
 
+/// A single framed record, built outside the engine lock. The machine
+/// checks the generation, epoch and append position before issuing it.
+pub struct ImagePart {
+    id: u64,
+    epoch: u64,
+    first: u64,
+    end: u64,
+    bytes: Vec<u8>,
+    rec: Ghost<RecordV>,
+}
+
+impl ImagePart {
+    #[verifier::type_invariant]
+    spec fn wf(&self) -> bool {
+        let fr = frame(self.id, self.first as nat, 0, enc_record(self.rec@));
+        &&& self.rec@.0 == self.epoch
+        &&& record_encodable(self.rec@)
+        &&& self.bytes@ == flatten(fr)
+        &&& self.end == self.first + fr.len()
+        &&& self.end > self.first
+        &&& self.end * BLOCK_SIZE <= u64::MAX
+        &&& self.bytes@.len() == fr.len() * BLOCK_SIZE
+    }
+
+    pub closed spec fn represents(&self, id: u64, epoch: u64, first: u64, ops: Seq<LogOpV>) -> bool {
+        self.id == id && self.epoch == epoch && self.first == first && self.rec@ == (epoch, ops)
+    }
+
+    pub fn encode(id: u64, epoch: u64, first: u64, ops: Vec<LogOp>) -> (r: Option<Self>)
+        ensures
+            r is Some <==> (first + nblocks(enc_record((epoch, ops.deep_view())).len())) * BLOCK_SIZE <= u64::MAX,
+            r matches Some(p) ==> p.represents(id, epoch, first, ops.deep_view()),
+    {
+        let rec = EpochRecord { epoch, ops };
+        let mut payload = Vec::new();
+        encode_record(&rec, &mut payload);
+        assert(payload@ =~= enc_record(rec@));
+        let mut bytes = Vec::new();
+        let n = frame_record_checked(id, first, 0, payload.as_slice(), &mut bytes)?;
+        let end = first + n;
+        if end > u64::MAX / (BLOCK_SIZE as u64) {
+            return None;
+        }
+        proof {
+            let fr = frame(id, first as nat, 0, payload@);
+            lemma_frame_blocks(id, first as nat, 0, payload@);
+            lemma_flatten_len(fr);
+            assert(bytes@ =~= flatten(fr));
+        }
+        Some(Self { id, epoch, first, end, bytes, rec: Ghost(rec@) })
+    }
+
+    pub fn next_block(&self) -> (n: u64)
+        ensures n == self.end_block(),
+    {
+        self.end
+    }
+
+    pub closed spec fn end_block(&self) -> u64 { self.end }
+}
+
+/// Start reserves a fresh file. The other events acknowledge the
+/// preceding physical IO, even on a source-side failure.
+pub enum ImageEvent {
+    Start,
+    Append(Res, ImagePart),
+    Seal(Res),
+    Abort(Res),
+}
+
 /// The checkpointer: checkpoint file, manifest switch, garbage collection.
 // The ghost fields are erased (never read) in plain rustc builds.
 #[allow(dead_code)]
@@ -491,6 +587,7 @@ pub struct Checkpointer {
     next: Superblock,
     /// The image, until it is handed out in a write.
     image: Vec<u8>,
+    draft: Ghost<Seq<RecordV>>,
     /// Files to remove, and the next one.
     dead: Vec<FileId>,
     idx: usize,
@@ -557,6 +654,7 @@ impl Checkpointer {
             &&& forall|j: int| 0 <= j < self.dead@.len() ==> !named(self.cur, #[trigger] self.dead@[j])
         })
         &&& match self.phase {
+            CPhase::Draft => false,
             CPhase::Idle => true,
             CPhase::Create => self.io@ == IoV::Create(ck) && self.image@ == r.image,
             CPhase::Write => {
@@ -595,9 +693,33 @@ impl Checkpointer {
         }
     }
 
+    // After the outstanding operation succeeds, the file is exactly
+    // the canonical concatenation of the records submitted so far.
+    closed spec fn draft_inv(&self) -> bool {
+        let t = self.trace@;
+        let s = self.next;
+        let f = FileId::Ckpt(s.ckpt_id);
+        let d = io_effect(disk_of(self.d0@, t), self.io@, ResV::Ok);
+        let bs = log_blocks(s.ckpt_id, self.draft@, Seq::empty());
+        &&& t.len() > 0 && t.last() == Fact::Issue(self.io@)
+        &&& last_req(t) is None && run_ok(t)
+        &&& s.ckpt_id == self.max_id && s.ckpt_id > self.cur.ckpt_id
+        &&& s.ckpt_epoch >= self.cur.ckpt_epoch && s.log_gen >= self.cur.log_gen
+        &&& s.seq == self.cur.seq + 1
+        &&& s.ckpt_blocks == bs.len() && s.ckpt_blocks * BLOCK_SIZE <= u64::MAX
+        &&& d.files.contains_key(f)
+        &&& d.files[f].data == flatten(bs)
+        &&& d.files[f].data.len() == s.ckpt_blocks * BLOCK_SIZE
+        &&& d.files[f].data.len() == 0 || d.files[f].pending.len() > 0
+        &&& io_file(self.io@) == Some(f)
+        &&& forall|i: int| 0 <= i < self.draft@.len() ==>
+            record_encodable(#[trigger] self.draft@[i]) && self.draft@[i].0 == s.ckpt_epoch
+    }
+
     pub closed spec fn inv(&self) -> bool {
         &&& self.base_inv()
-        &&& !(self.phase is Idle) ==> self.run_inv()
+        &&& self.phase is Draft ==> self.draft_inv()
+        &&& !(self.phase is Idle) && !(self.phase is Draft) ==> self.run_inv()
     }
 
     pub closed spec fn idle(&self) -> bool {
@@ -664,6 +786,7 @@ impl Checkpointer {
             phase: CPhase::Idle,
             next: cur,
             image: Vec::new(),
+            draft: Ghost(Seq::empty()),
             dead: Vec::new(),
             idx: 0,
             trace: Ghost(Seq::empty()),
@@ -700,6 +823,7 @@ impl Checkpointer {
             ckpt_ok(old(self).sb0@, old(self).d0@, old(self).trace@, x),
             !(x is Switched),
             !(x is Request),
+            !(x is BeginImage),
         ensures
             final(self).trace@ == old(self).trace@.push(x),
             final(self).cur == old(self).cur,
@@ -707,6 +831,7 @@ impl Checkpointer {
             final(self).phase == old(self).phase,
             final(self).next == old(self).next,
             final(self).image == old(self).image,
+            final(self).draft == old(self).draft,
             final(self).dead == old(self).dead,
             final(self).idx == old(self).idx,
             final(self).d0 == old(self).d0,
@@ -737,6 +862,7 @@ impl Checkpointer {
             final(self).idle(),
             old(self).trace().is_prefix_of(final(self).trace()),
             final(self).trace@ == old(self).trace@.push(Fact::Fail),
+            last_req(final(self).trace@) == last_req(old(self).trace@),
             final(self).max_id == old(self).max_id,
             final(self).d0() == old(self).d0(),
             final(self).sb0() == old(self).sb0(),
@@ -749,6 +875,113 @@ impl Checkpointer {
             assert(old(self).trace@.is_prefix_of(self.trace@));
         }
         CCmd::Fail(why)
+    }
+
+    /// Drive one physical operation. No request can name an incomplete
+    /// prefix, even if a later log directory sync makes its name durable.
+    pub fn stream(&mut self, id: u64, epoch: u64, lg: u64, event: ImageEvent) -> (c: CCmd)
+        requires old(self).inv(),
+        ensures
+            final(self).inv(),
+            old(self).trace().is_prefix_of(final(self).trace()),
+            final(self).d0() == old(self).d0(),
+            final(self).sb0() == old(self).sb0(),
+            c_cmd_ok(final(self).trace(), c),
+            c is Io ==> final(self).owed() == Some(c->Io_0@),
+            forall|i: int| old(self).trace().len() <= i < final(self).trace().len()
+                && #[trigger] final(self).trace()[i] is Request ==>
+                final(self).trace()[i]->Request_1 == epoch && final(self).trace()[i]->Request_2 == lg,
+    {
+        let ghost t0 = self.trace@;
+        let s = self.next;
+        let f = FileId::Ckpt(id);
+        if matches!(event, ImageEvent::Start) {
+            if !matches!(self.phase, CPhase::Idle) || id <= self.max_id || self.cur.seq == u64::MAX
+                || epoch < self.cur.ckpt_epoch || lg < self.cur.log_gen {
+                return self.fail(CFail::Protocol);
+            }
+            let ghost x = Fact::BeginImage(id);
+            proof {
+                lemma_cpush(self.sb0@, self.d0@, t0, x);
+                lemma_every_push(t0, x, cq(self.sb0@, self.d0@));
+            }
+            self.trace = Ghost(t0.push(x));
+            self.max_id = id;
+            self.next = Superblock { seq: self.cur.seq + 1, ckpt_epoch: epoch, ckpt_id: id,
+                ckpt_blocks: 0, log_gen: lg };
+            self.draft = Ghost(Seq::empty());
+            let c = self.issue(Io::CreateNew(f), CPhase::Draft);
+            proof {
+                assert(self.trace@.take(t0.len() as int) =~= t0);
+                assert(self.trace@[t0.len() as int] == x);
+            }
+            return c;
+        }
+        if !matches!(self.phase, CPhase::Draft) {
+            return self.fail(CFail::Protocol);
+        }
+        let (r, part, abort) = match event {
+            ImageEvent::Append(r, p) => (r, Some(p), false),
+            ImageEvent::Seal(r) => (r, None, false),
+            ImageEvent::Abort(r) => (r, None, true),
+            ImageEvent::Start => return self.fail(CFail::Protocol),
+        };
+        let ghost d0 = disk_of(self.d0@, t0);
+        let ghost io = self.io@;
+        let ghost rs = self.draft@;
+        let ghost x = Fact::Done(io, r@);
+        self.push(Ghost(x));
+        let ghost t1 = self.trace@;
+        let ghost d = disk_of(self.d0@, t1);
+        proof {
+            lemma_keep(d0, io, r@, FileId::Manifest);
+        }
+        let c = if !matches!(r, Res::Ok) || abort {
+            self.fail(CFail::Io)
+        } else if s.ckpt_id != id || s.ckpt_epoch != epoch || s.log_gen != lg {
+            self.fail(CFail::Protocol)
+        } else if let Some(p) = part {
+            proof { use_type_invariant(&p); }
+            if p.first != s.ckpt_blocks || p.id != id || p.epoch != epoch {
+                self.fail(CFail::Protocol)
+            } else {
+                let ghost more = rs.push(p.rec@);
+                let _record = p.rec;
+                let off = p.first * (BLOCK_SIZE as u64);
+                proof {
+                    let prefix = log_blocks(id, rs, Seq::empty());
+                    let fr = frame(id, p.first as nat, 0, enc_record(p.rec@));
+                    assert(more.drop_last() =~= rs);
+                    lemma_flatten_cat(prefix, fr);
+                    lemma_write_append(d.files[f].data, p.bytes@);
+                    assert(log_blocks(id, more, Seq::empty()) == prefix + fr);
+                    assert forall|i: int| 0 <= i < more.len() implies
+                        record_encodable(#[trigger] more[i]) && more[i].0 == epoch by {
+                        if i < rs.len() { assert(more[i] == rs[i]); }
+                    }
+                }
+                self.draft = Ghost(more);
+                self.next.ckpt_blocks = p.end;
+                self.issue(Io::WriteAt(f, off, p.bytes), CPhase::Draft)
+            }
+        } else if s.ckpt_blocks == 0 {
+            self.fail(CFail::Protocol)
+        } else {
+            let ghost y = Fact::Request(id, epoch, lg, d.files[f].data, s.ckpt_blocks);
+            proof {
+                lemma_img_ok(id, epoch, rs);
+                assert(ckpt_ok(self.sb0@, self.d0@, t1, y));
+                lemma_cpush(self.sb0@, self.d0@, t1, y);
+                lemma_every_push(t1, y, cq(self.sb0@, self.d0@));
+            }
+            self.trace = Ghost(t1.push(y));
+            self.issue(Io::Sync(f), CPhase::Sync)
+        };
+        proof {
+            assert(self.trace@.take(t0.len() as int) =~= t0);
+            assert(self.trace@[t0.len() as int] == x);
+        }
+        c
     }
 
     /// Start a run: write checkpoint `id` (`image`, the state at `epoch`,
@@ -801,6 +1034,7 @@ impl Checkpointer {
         proof {
             let r = last_req(self.trace@)->Some_0;
             assert(r.id == id);
+            assert(self.trace@.drop_last() =~= t0);
             assert(ckpt_ok(self.sb0@, self.d0@, self.trace@, y));
         }
         self.push(Ghost(y));
@@ -828,6 +1062,7 @@ impl Checkpointer {
             final(self).phase == phase,
             final(self).next == old(self).next,
             final(self).image == old(self).image,
+            final(self).draft == old(self).draft,
             final(self).dead == old(self).dead,
             final(self).idx == old(self).idx,
             final(self).d0 == old(self).d0,
@@ -857,7 +1092,7 @@ impl Checkpointer {
             final(self).sb0() == old(self).sb0(),
             c_cmd_ok(final(self).trace(), c),
             c is Io ==> final(self).owed() == Some(c->Io_0@),
-            max_id(final(self).sb0(), final(self).trace()) == max_id(old(self).sb0(), old(self).trace()),
+            position(final(self).sb0(), final(self).trace()) == position(old(self).sb0(), old(self).trace()),
     {
         let ghost t00 = self.trace@;
         let c = self.io_done_inner(r);
@@ -872,6 +1107,7 @@ impl Checkpointer {
             old(self).inv(),
         ensures
             final(self).inv(),
+            last_req(final(self).trace@) == last_req(old(self).trace@),
             final(self).trace@.len() >= old(self).trace@.len(),
             final(self).trace@.take(old(self).trace@.len() as int) == old(self).trace@,
             final(self).max_id == old(self).max_id,
@@ -882,7 +1118,7 @@ impl Checkpointer {
     {
         let ghost t00 = self.trace@;
         let idle = matches!(self.phase, CPhase::Idle);
-        if idle {
+        if idle || matches!(self.phase, CPhase::Draft) {
             let c = self.fail(CFail::Protocol);
             proof {
                 assert(self.trace@.take(t00.len() as int) =~= t00);
@@ -1086,7 +1322,7 @@ impl Checkpointer {
                 self.phase = CPhase::Idle;
                 CCmd::Done(self.cur)
             },
-            CPhase::Idle => {
+            CPhase::Draft | CPhase::Idle => {
                 proof {
                     assert(false);
                 }

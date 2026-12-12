@@ -34,7 +34,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::hash::{Hash, Hasher};
 
-use clank_durable::ckpt::{is_named, CCmd, CFail, Checkpointer, CkptImage};
+use clank_durable::ckpt::{is_named, CCmd, CFail, Checkpointer, CkptImage, ImageEvent, ImagePart};
 use clank_durable::model::{slot_image, Res};
 use clank_durable::pager::{PCmd, PFail, PageReq, PageRun, Pager};
 use clank_durable::recovery::{pick, RCmd, RFail, Recovery};
@@ -86,7 +86,7 @@ fn expected(e: u64) -> State {
     s
 }
 
-/// A checkpoint image of the state at `epoch`, built like `checkpoint_image`,
+/// A checkpoint image of the state at `epoch`, built like `checkpoint_records`,
 /// and its bytes, framed by hand.
 fn ckpt_image(epoch: u64, id: u64) -> (CkptImage, Vec<u8>) {
     let mut out = Vec::new();
@@ -570,8 +570,15 @@ impl Sess {
             },
             Io::WriteAt(FileId::Ckpt(i), off, b) => {
                 let (id, img) = self.ck_image.as_ref().expect("checkpoint write outside a run");
-                assert_eq!((*i, *off), (*id, 0));
-                assert!(img == b);
+                assert_eq!(i, id);
+                let pos = *off as usize;
+                assert_eq!(pos, d.files[&(2, *id)].data.len());
+                assert_eq!(&img[pos..pos + b.len()], b);
+            },
+            Io::Sync(FileId::Ckpt(id)) if !self.recovering => {
+                let (want, bytes) = self.ck_image.as_ref().unwrap();
+                assert_eq!(id, want);
+                assert_eq!(&d.files[&(2, *id)].data, bytes);
             },
             Io::WriteAt(FileId::Manifest, off, b) => {
                 assert_eq!(*off as usize % SB_SLOT, 0);
@@ -858,11 +865,24 @@ impl Sess {
         let mut q = batches.iter();
         let mut cio = None;
         let seq = self.c().cur().seq;
+        let mut parts = std::collections::VecDeque::new();
+        let boundary = self.epoch;
         if self.rotate() {
             let (id, epoch) = (self.gen, self.epoch);
             let (img, image) = ckpt_image(epoch, id);
+            let (buffered, count) = img.into_parts();
+            assert_eq!(buffered, image);
+            let (records, n) = clank_wal::recover(id, &image);
+            assert_eq!(n, count);
+            let mut first = 0;
+            for r in records {
+                let part = ImagePart::encode(id, epoch, first, r.ops).unwrap();
+                first = part.next_block();
+                parts.push_back(part);
+            }
+            assert_eq!(first, count);
             self.ck_image = Some((id, image));
-            let c = self.c().start(id, epoch, id, img);
+            let c = self.c().stream(id, epoch, id, ImageEvent::Start);
             cio = self.csettle(c, seq);
         }
         let mut wio = None;
@@ -884,7 +904,7 @@ impl Sess {
                 wio = self.wstep(x);
             } else {
                 let x = cio.take().unwrap();
-                cio = self.cstep(x, seq);
+                cio = self.cstep(x, seq, boundary, &mut parts);
             }
         }
         self.ck_image = None;
@@ -910,10 +930,19 @@ impl Sess {
         }
     }
 
-    fn cstep(&mut self, io: Io, seq: u64) -> Option<Io> {
+    fn cstep(&mut self, io: Io, seq: u64, epoch: u64, parts: &mut std::collections::VecDeque<ImagePart>) -> Option<Io> {
         let r = self.io(&io);
         let err = matches!(r, Res::Err);
-        let c = self.c().io_done(r);
+        let c = match io {
+            Io::CreateNew(FileId::Ckpt(id)) | Io::WriteAt(FileId::Ckpt(id), _, _) => {
+                let ev = match parts.pop_front() {
+                    Some(part) => ImageEvent::Append(r, part),
+                    None => ImageEvent::Seal(r),
+                };
+                self.c().stream(id, epoch, id, ev)
+            },
+            _ => self.c().io_done(r),
+        };
         if err {
             assert!(matches!(c, CCmd::Fail(CFail::Io)), "P3: checkpointer went on after an IO error");
             assert!(self.c().is_idle());
@@ -1321,4 +1350,23 @@ fn checkpoint_stream_requires_canonical_complete_records() {
     assert!(!stream.complete(7, 42, n + 1));
     assert!(!stream.complete(8, 42, n));
     assert!(!stream.complete(7, 41, n));
+}
+
+#[test]
+fn streamed_checkpoint_rejects_bad_parts_before_manifest_io() {
+    let append = |id, epoch, first| ImageEvent::Append(Res::Ok, ImagePart::encode(id, epoch, first, vec![]).unwrap());
+    assert!(ImagePart::encode(1, 0, u64::MAX / BLOCK_SIZE as u64, vec![]).is_none());
+    for ev in [append(4, 0, 0), append(5, 1, 0), append(5, 0, 1), ImageEvent::Seal(Res::Ok)] {
+        let mut s = Sess::new(Disk::default(), 0, 0, false);
+        s.recover().unwrap();
+        let c = s.c();
+        assert!(matches!(c.stream(5, 0, 1, ImageEvent::Start), CCmd::Io(Io::CreateNew(FileId::Ckpt(5)))));
+        assert!(matches!(c.stream(5, 0, 1, ev), CCmd::Fail(CFail::Protocol)));
+        assert!(c.is_idle());
+        assert!(matches!(c.stream(5, 0, 1, ImageEvent::Start), CCmd::Fail(CFail::Protocol)));
+        assert!(matches!(c.stream(6, 0, 1, ImageEvent::Start), CCmd::Io(Io::CreateNew(FileId::Ckpt(6)))));
+        assert!(matches!(c.stream(6, 0, 1, append(6, 0, 0)), CCmd::Io(Io::WriteAt(FileId::Ckpt(6), 0, _))));
+        assert!(matches!(c.stream(6, 0, 1, append(6, 0, 0)), CCmd::Fail(CFail::Protocol)));
+        assert!(c.is_idle());
+    }
 }

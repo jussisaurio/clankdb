@@ -1,7 +1,7 @@
 # Checkpoints write pages
 
-Every 64 MiB of log, `checkpoint_image` serializes every table into one
-buffer, so for a 10 GB database each 64 MB of writes costs a 10 GB
+Every 64 MiB of log, `checkpoint_records` streams every table to a new
+file. Even with bounded batches, for a 10 GB database each 64 MB of writes costs a 10 GB
 rewrite. Open truncates the page file, inner nodes live only in memory,
 and open replays everything. Theorem 1 and the checkpointer machine are
 proofs of this replay design. This is the durability half of
@@ -39,4 +39,4 @@ Area: durability
 Done when: a checkpoint writes only the pages changed since the last one
 (a test); open replays only the log after the last checkpoint (a test);
 Theorem 1 is proven over page images plus a log suffix;
-`checkpoint_image` and `CkptImage` are gone.
+`checkpoint_records` and `CkptImage` are gone.
