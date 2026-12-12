@@ -45,6 +45,7 @@ what to do about it.
 
 - [A verified lookup through an index](backlog/verified-index-lookup.md)
 - [ALTER TABLE and CREATE TABLE AS](backlog/schema-changes.md)
+- [Avoid rebuilding secondary trees at open](backlog/indexed-recovery.md)
 - [Point lookups at scale](backlog/point-lookups-at-scale.md)
 - [UNIQUE, CHECK, DEFAULT, foreign keys and upsert](backlog/constraints.md)
 

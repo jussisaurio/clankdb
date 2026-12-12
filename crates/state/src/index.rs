@@ -580,77 +580,53 @@ proof fn lemma_index_concat(d: KeyDefV, a: Seq<Entry>, b: Seq<Entry>)
     assert(index_ops(e, d, puts(a + b)) =~= index_ops(e, d, puts(a)).union_prefer_right(index_ops(e, d, puts(b))));
 }
 
-/// Sort only the current window's keys. Release its source leaves before
-/// applying the sorted run to the private index.
-fn window_ops<A: Allocator>(slices: Vec<LeafSlice, A>, d: &KeyDef) -> (r: Result<Vec<KeyOp>, StorageError>)
+/// Extend the pending sorted runs with one source leaf. The caller drops
+/// the leaf before scanning further or applying the batch.
+fn feed_leaf(runs: &mut OpRuns, sl: &LeafSlice, d: &KeyDef, mut room: usize, Ghost(pre): Ghost<Seq<Entry>>)
+    -> (r: Result<usize, StorageError>)
     requires
-        forall|k: int| 0 <= k < slices@.len() ==> (#[trigger] slices@[k]).wf(),
+        sl.wf(),
+        old(runs).map() == index_ops(Map::empty(), d@, puts(pre)),
     ensures
-        r matches Ok(ops) ==> {
-            &&& ops_sorted(ops_view(ops@))
-            &&& ops_fit(ops_view(ops@), Seq::<ColType>::empty())
-            &&& ops_map(ops_view(ops@)) == index_ops(Map::empty(), d@, puts(slices_entries(slices@)))
-        },
+        r is Ok ==> final(runs).map() == index_ops(Map::empty(), d@,
+            puts(pre + sl.leaf.entries().subrange(sl.start as int, sl.end as int))),
 {
-    let ghost all = slices_entries(slices@);
     let ghost e = Map::<Seq<u8>, Seq<Val>>::empty();
-    let mut runs = OpRuns::empty();
-    let mut i: usize = 0;
-    while i < slices.len()
+    let ghost le = sl.leaf.entries();
+    assert(sl.wf());
+    let mut j: usize = sl.start;
+    assert(le.subrange(sl.start as int, j as int) =~= Seq::<Entry>::empty());
+    assert(pre + le.subrange(sl.start as int, j as int) =~= pre);
+    while j < sl.end
         invariant
-            i <= slices@.len(),
-            forall|k: int| 0 <= k < slices@.len() ==> (#[trigger] slices@[k]).wf(),
-            slices_entries(slices@) == all,
+            sl.start <= j <= sl.end <= le.len(),
+            le == sl.leaf.entries(),
             e == Map::<Seq<u8>, Seq<Val>>::empty(),
-            runs.map() == index_ops(e, d@, puts(slices_entries(slices@.take(i as int)))),
-        decreases slices@.len() - i,
+            runs.map() == index_ops(e, d@, puts(pre + le.subrange(sl.start as int, j as int))),
+        decreases sl.end - j,
     {
-        let sl = &slices[i];
-        let ghost pre = slices_entries(slices@.take(i as int));
-        let ghost le = sl.leaf.entries();
-        assert(sl.wf());
-        let mut j: usize = sl.start;
-        assert(le.subrange(sl.start as int, j as int) =~= Seq::<Entry>::empty());
-        assert(pre + le.subrange(sl.start as int, j as int) =~= pre);
-        while j < sl.end
-            invariant
-                sl.start <= j <= sl.end <= le.len(),
-                le == sl.leaf.entries(),
-                e == Map::<Seq<u8>, Seq<Val>>::empty(),
-                runs.map() == index_ops(e, d@, puts(pre + le.subrange(sl.start as int, j as int))),
-            decreases sl.end - j,
-        {
-            let k = sl.leaf.key(j);
-            let row = match sl.leaf.row(j) {
-                Ok(r) => r,
-                Err(_) => return Err(StorageError::OutOfMemory),
-            };
-            let n = index_key_of(d, &k, row.as_slice());
-            proof {
-                let done = pre + le.subrange(sl.start as int, j as int);
-                let x = le[j as int];
-                assert(row.deep_view() =~= row@.map_values(|v: Value| v@));
-                assert(pre + le.subrange(sl.start as int, j + 1) =~= done.push(x));
-                assert(puts(done.push(x)) =~= puts(done).push((x.0, Some(x.1))));
-                assert(puts(done.push(x)).drop_last() =~= puts(done));
-                assert(index_step(e, d@, x.0, Some(x.1)) == step_ops(None, opt_key_view(n)));
-            }
-            push_step(&mut runs, None, n);
-            j += 1;
-        }
+        let k = sl.leaf.key(j);
+        let row = match sl.leaf.row(j) {
+            Ok(r) => r,
+            Err(_) => return Err(StorageError::OutOfMemory),
+        };
+        let n = index_key_of(d, &k, row.as_slice());
         proof {
-            assert(slices@.take(i + 1).drop_last() =~= slices@.take(i as int));
-            assert(slices@.take(i + 1).last() == slices@[i as int]);
+            let done = pre + le.subrange(sl.start as int, j as int);
+            let x = le[j as int];
+            assert(row.deep_view() =~= row@.map_values(|v: Value| v@));
+            assert(pre + le.subrange(sl.start as int, j + 1) =~= done.push(x));
+            assert(puts(done.push(x)) =~= puts(done).push((x.0, Some(x.1))));
+            assert(puts(done.push(x)).drop_last() =~= puts(done));
+            assert(index_step(e, d@, x.0, Some(x.1)) == step_ops(None, opt_key_view(n)));
         }
-        i += 1;
+        if let Some(Key::B(bytes)) = &n {
+            room = room.saturating_sub(bytes.len());
+        }
+        push_step(runs, None, n);
+        j += 1;
     }
-    assert(slices@.take(slices@.len() as int) =~= slices@);
-    let ops = runs.into_ops();
-    proof {
-        lemma_index_ops_empty(e, d@, puts(all));
-        lemma_empty_puts_fit(ops_view(ops@));
-    }
-    Ok(ops)
+    Ok(room)
 }
 
 /// The private tree contains exactly the changes of the consumed prefix.
@@ -679,31 +655,34 @@ proof fn lemma_extend(d: KeyDefV, a: Seq<Entry>, b: Seq<Entry>)
     lemma_apply_ops_map_compose(e, index_ops(e, d, puts(a)), index_ops(e, d, puts(b)));
 }
 
-fn extend_index<S: Storage, A: Allocator>(
-    t: &Keyed<S>, slices: Vec<LeafSlice, A>, d: &KeyDef, Ghost(done): Ghost<Seq<Entry>>,
+fn extend_index<S: Storage>(
+    t: &Keyed<S>, runs: OpRuns, Ghost(d): Ghost<KeyDefV>, Ghost(done): Ghost<Seq<Entry>>, Ghost(rows): Ghost<Seq<Entry>>,
 ) -> (r: Result<Keyed<S>, StorageError>)
     requires
         t.inv(),
         t.schema() == Seq::<ColType>::empty(),
         t.key_view() is None,
-        entries_map(t.entries()) == built(d@, done),
-        forall|k: int| 0 <= k < slices@.len() ==> (#[trigger] slices@[k]).wf(),
+        entries_map(t.entries()) == built(d, done),
+        runs.map() == index_ops(Map::empty(), d, puts(rows)),
     ensures
         r matches Ok(n) ==> {
             &&& n.inv()
             &&& n.schema() == Seq::<ColType>::empty()
             &&& n.key_view() is None
-            &&& entries_map(n.entries()) == built(d@, done + slices_entries(slices@))
+            &&& entries_map(n.entries()) == built(d, done + rows)
         },
 {
-    let ghost rows = slices_entries(slices@);
-    let ops = window_ops(slices, d)?;
+    let ops = runs.into_ops();
+    proof {
+        lemma_index_ops_empty(Map::empty(), d, puts(rows));
+        lemma_empty_puts_fit(ops_view(ops@));
+    }
     let ghost iv = ops_view(ops@);
     proof {
         t.lemma_wf();
         lemma_apply_ops_map(t.entries(), iv);
-        lemma_extend(d@, done, rows);
-        assert(entries_map(apply_ops(t.entries(), iv)) == built(d@, done + rows));
+        lemma_extend(d, done, rows);
+        assert(entries_map(apply_ops(t.entries(), iv)) == built(d, done + rows));
     }
     let next = match t.apply_checked(ops.as_slice()) {
         Some(Ok(r)) => r,
@@ -722,6 +701,11 @@ proof fn lemma_suffix(done: Seq<Entry>, rows: Seq<Entry>, rest: Seq<Entry>)
     assert((done + rows) + rest =~= done + (rows + rest));
 }
 
+// End a run after the leaf that reaches either target. Count encoded
+// bytes including the primary suffix, and limit metadata for short keys.
+const RUN_BYTES: usize = 6 * 1024 * 1024;
+const RUN_ROWS: usize = 16 * 1024;
+
 /// The index keyed by `d` of the rows of `base`, built in one pass.
 fn build_index<S: Storage, A: Allocator>(ctx: &S::Ctx, base: &Keyed<S>, d: &KeyDef, alloc: A) -> (r: Result<
     Keyed<S>,
@@ -736,7 +720,7 @@ fn build_index<S: Storage, A: Allocator>(ctx: &S::Ctx, base: &Keyed<S>, d: &KeyD
         },
 {
     hide(entries_in_range);
-    hide(slices_entries);
+
     let ghost all = base.entries();
     proof {
         base.lemma_wf();
@@ -753,6 +737,11 @@ fn build_index<S: Storage, A: Allocator>(ctx: &S::Ctx, base: &Keyed<S>, d: &KeyD
     // A generic backend can split even an empty range. Bound the number
     // of requests independently of the size of the byte key space.
     let mut left = usize::MAX;
+    let mut runs = OpRuns::empty();
+    let mut room = RUN_BYTES;
+    let mut slots = RUN_ROWS;
+    let ghost mut pending = Seq::<Entry>::empty();
+    assert(done + pending =~= done);
     loop
         invariant
             all == base.entries(),
@@ -760,7 +749,8 @@ fn build_index<S: Storage, A: Allocator>(ctx: &S::Ctx, base: &Keyed<S>, d: &KeyD
             t.inv(),
             t.schema() == Seq::<ColType>::empty(),
             t.key_view() is None,
-            done + entries_in_range(all, lo@, None) == all,
+            (done + pending) + entries_in_range(all, lo@, None) == all,
+            runs.map() == index_ops(Map::empty(), d@, puts(pending)),
             entries_map(t.entries()) == built(d@, done),
         decreases left,
     {
@@ -768,19 +758,46 @@ fn build_index<S: Storage, A: Allocator>(ctx: &S::Ctx, base: &Keyed<S>, d: &KeyD
             return Err(StorageError::Corrupt);
         }
         left -= 1;
-        let (slices, next) = base.scan_window(&lo, &None, 32, &alloc)?;
-        let ghost rows = slices_entries(slices@);
-        t = extend_index(&t, slices, d, Ghost(done))?;
-        let ghost prior = done;
+        let ghost prior = done + pending;
+        let (next, Ghost(rows)) = {
+            let (slices, next) = base.scan_window(&lo, &None, 1, &alloc)?;
+            let ghost rows = slices_entries(slices@);
+            if slices.len() == 1 {
+                let sl = &slices[0];
+                assert(sl.wf());
+                assert(slices@.drop_last() =~= Seq::<LeafSlice>::empty());
+                assert(slices@.last() == *sl);
+                assert(slices_entries(slices@.drop_last()) =~= Seq::<Entry>::empty());
+                assert(rows =~= sl.leaf.entries().subrange(sl.start as int, sl.end as int));
+                room = feed_leaf(&mut runs, sl, d, room, Ghost(pending))?;
+                slots = slots.saturating_sub(sl.end - sl.start);
+            } else {
+                assert(slices@ =~= Seq::<LeafSlice>::empty());
+                assert(pending + rows =~= pending);
+            }
+            (next, Ghost(rows))
+        };
         proof {
-            done = done + rows;
+            pending = pending + rows;
+            assert(done + pending =~= prior + rows);
+        }
+        if room == 0 || slots == 0 || next.is_none() {
+            t = extend_index(&t, runs, Ghost(d@), Ghost(done), Ghost(pending))?;
+            runs = OpRuns::empty();
+            room = RUN_BYTES;
+            slots = RUN_ROWS;
+            proof {
+                done = done + pending;
+                pending = Seq::<Entry>::empty();
+                assert(done + pending =~= done);
+            }
         }
         match next {
             Some(k) => {
                 proof {
                     lemma_suffix(prior, rows, entries_in_range(all, k@, None));
                 }
-                assert(done + entries_in_range(all, k@, None) == all);
+                assert((done + pending) + entries_in_range(all, k@, None) == all);
                 lo = k;
             },
             None => {
@@ -795,3 +812,64 @@ fn build_index<S: Storage, A: Allocator>(ctx: &S::Ctx, base: &Keyed<S>, d: &KeyD
 }
 
 } // verus!
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::alloc::Global;
+    use std::sync::{Mutex, Weak};
+
+    #[derive(Default)]
+    struct ObservedPages {
+        previous: Mutex<Weak<Leaf>>,
+        source_rows: Mutex<usize>,
+        first_write: Mutex<Option<usize>>,
+    }
+
+    impl Pages for ObservedPages {
+        type Page = Leaf;
+
+        fn store(&self, leaf: Arc<Leaf>) -> Result<Arc<Leaf>, StorageError> {
+            if leaf.ncols() == 0 {
+                self.first_write.lock().unwrap().get_or_insert(*self.source_rows.lock().unwrap());
+            }
+            Ok(leaf)
+        }
+
+        fn load(&self, r: &LeafRef<Leaf>) -> Result<Arc<Leaf>, StorageError> {
+            if r.page().ncols() != 0 {
+                let mut previous = self.previous.lock().unwrap();
+                // Only the tree's handle may still own the previous source
+                // page. This catches pins retained by a pending sort.
+                assert!(previous.strong_count() <= 1);
+                *previous = Arc::downgrade(r.page());
+                *self.source_rows.lock().unwrap() += r.page().len();
+            }
+            Ok(r.page().clone())
+        }
+    }
+
+    #[test]
+    fn index_build_releases_input_and_batches_by_encoded_suffix() {
+        for (n, width) in [(20000, 8), (6000, 2048)] {
+            let pages = Arc::new(ObservedPages::default());
+            let empty = Indexed::<Tree<ObservedPages>>::empty(&pages, vec![ColType::Int], None).unwrap();
+            let ops: Vec<_> = (0..n)
+                .map(|i: usize| {
+                    let mut key = vec![1; width];
+                    key[width - 8..].copy_from_slice(&(i as u64).to_be_bytes());
+                    KeyOp { key: Key::B(key), row: Some(vec![Value::Int((i % 31) as i64)]) }
+                })
+                .collect();
+            let (base, _) = empty.apply(&ops).unwrap().unwrap();
+            let d = KeyDef { cols: vec![KeyCol { ty: ColType::Int, desc: false, nullable: false }], idx: vec![0] };
+            let indexed = base.add_index(&pages, 1, d, Global).unwrap();
+            assert_eq!(indexed.indexes()[0].tree.row_count(), n);
+            assert_eq!(*pages.source_rows.lock().unwrap(), n);
+            let first = pages.first_write.lock().unwrap().unwrap();
+            let expected = RUN_ROWS.min(RUN_BYTES.div_ceil(width + 8));
+            assert!((expected..expected + LEAF_MAX).contains(&first), "{width}: {first}");
+            assert!(first < n);
+        }
+    }
+}

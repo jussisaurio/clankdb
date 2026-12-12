@@ -33,6 +33,8 @@ struct Lies {
     mode: AtomicU8,
     claimed: AtomicU64,
     reads: AtomicU64,
+    requested: AtomicU64,
+    written: AtomicU64,
     /// The length of the last write at each offset of the page file.
     writes: Mutex<BTreeMap<u64, usize>>,
     /// Reads answered with another page's bytes.
@@ -40,8 +42,8 @@ struct Lies {
 }
 
 #[derive(Clone)]
-struct LyingVfs {
-    inner: SimVfs,
+struct LyingVfs<V> {
+    inner: V,
     lies: Arc<Lies>,
 }
 
@@ -50,7 +52,7 @@ struct LyingFile {
     lies: Arc<Lies>,
 }
 
-impl LyingVfs {
+impl<V> LyingVfs<V> {
     fn wrap(&self, name: &str, f: Arc<dyn VFile>) -> Arc<dyn VFile> {
         if name == clank::pages::PAGE_FILE {
             Arc::new(LyingFile { inner: f, lies: self.lies.clone() })
@@ -60,7 +62,7 @@ impl LyingVfs {
     }
 }
 
-impl Vfs for LyingVfs {
+impl<V: Vfs> Vfs for LyingVfs<V> {
     fn lock_database(&self) -> io::Result<clank::vfs::DatabaseLock> {
         self.inner.lock_database()
     }
@@ -88,6 +90,7 @@ impl Vfs for LyingVfs {
 impl VFile for LyingFile {
     fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
         self.lies.reads.fetch_add(1, Ordering::SeqCst);
+        self.lies.requested.fetch_add(buf.len() as u64, Ordering::Relaxed);
         match self.lies.mode.load(Ordering::SeqCst) {
             FALSE_EOF if off >= self.lies.claimed.load(Ordering::SeqCst) => Ok(0),
             OVERSIZED_READ => Ok(buf.len() + 1),
@@ -119,6 +122,7 @@ impl VFile for LyingFile {
         }
     }
     fn write_at(&self, off: u64, data: &[u8]) -> io::Result<()> {
+        self.lies.written.fetch_add(data.len() as u64, Ordering::Relaxed);
         self.lies.writes.lock().unwrap().insert(off, data.len());
         self.inner.write_at(off, data)?;
         let _ = self.lies.mode.compare_exchange(FLIP_AFTER_WRITE, FLIP, Ordering::SeqCst, Ordering::SeqCst);
@@ -876,5 +880,42 @@ fn snapshot_append_preserves_every_known_prefix() {
         lies.mode.store(HONEST, Ordering::SeqCst);
         let snap = writer.restore_snapshot(&latest, cache.clone(), Default::default()).unwrap();
         assert_eq!(snap.query("SELECT count(*) FROM t", &[]).unwrap().rows, vec![vec![Value::Int(id + 1)]]);
+    }
+}
+
+/// Measure recovery traffic through the page store, including rewrites to
+/// recycled offsets. Capture the unindexed baseline on the same table.
+#[test]
+#[ignore = "large disk workload, run in release mode with --nocapture"]
+fn indexed_reopen_page_traffic() {
+    use clank::vfs::StdVfs;
+    for stride in [1, 7919] {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let db = Database::open(dir.path()).unwrap();
+            let mut c = db.connect();
+            c.execute("CREATE TABLE t(k TEXT PRIMARY KEY, s INTEGER)").unwrap();
+            for start in (0..30_000).step_by(200) {
+                let rows =
+                    (start..start + 200).map(|i| format!("('{i:04096}',{})", i * stride % 30_000)).collect::<Vec<_>>();
+                c.execute(&format!("INSERT INTO t VALUES {}", rows.join(","))).unwrap();
+            }
+            db.checkpoint().unwrap();
+        }
+        for indexed in [false, true] {
+            let lies = Arc::new(Lies::default());
+            let vfs = LyingVfs { inner: StdVfs::new(dir.path()).unwrap(), lies: lies.clone() };
+            let db = Database::open_with(Arc::new(vfs), Options { pool_pages: 0, ..Options::default() }).unwrap();
+            let read = lies.requested.load(Ordering::Relaxed);
+            let written = lies.written.load(Ordering::Relaxed);
+            eprintln!("stride={stride} indexed={indexed} read={read} written={written}");
+            let mut c = db.connect();
+            let rows = c.query("SELECT k FROM t WHERE s=?", &[Value::Int(123 * stride % 30_000)]).unwrap().rows;
+            assert_eq!(rows, vec![vec![Value::Text(format!("{:04096}", 123).into_bytes())]]);
+            if !indexed {
+                c.execute("CREATE INDEX ix ON t(s)").unwrap();
+                db.checkpoint().unwrap();
+            }
+        }
     }
 }
