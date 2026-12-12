@@ -1683,11 +1683,11 @@ fn grp_new(calls: &Vec<AggCall>, nsets: usize) -> (g: Grp)
 /// accumulator and record the value.
 // Out of line, so the inlined plain fold stays small.
 #[inline(never)]
-fn distinct_step(
+fn distinct_step<R: RowView>(
     Ghost(c): Ghost<AggCall>,
     acc: &mut Acc,
     set: &mut KeyIndex,
-    v: &[Value],
+    v: &R,
     h: u64,
     Ghost(s): Ghost<CallAbs>,
 ) -> (r: Result<(), EvalError>)
@@ -1698,29 +1698,30 @@ fn distinct_step(
         old(acc).abs() == s.st,
         old(set).wf(),
         old(set).kv() == wrap(s.seen),
-        v@.len() == 1,
-        h == key_hash(values_view(v@)),
+        v.wf(),
+        v.row().len() == 1,
+        h == key_hash(v.row()),
     ensures
         final(acc).func() == c.f,
-        match call_step(c, s, v@[0]@) {
+        match call_step(c, s, v.row()[0]) {
             Ok(t) => r is Ok && final(acc).inv() && final(acc).abs() == t.st && final(set).wf()
                 && final(set).kv() == wrap(t.seen),
             Err(e) => r == Err::<(), EvalError>(e),
         },
 {
-    let x = &v[0];
+    let x = v.col(0);
     proof {
-        assert(values_view(v@) =~= seq![x@]);
+        assert(v.row() =~= seq![x@]);
         lemma_wrap(s.seen, x@);
     }
-    if let Value::Null = x {
+    if is_null_ref(&x) {
         return Ok(());
     }
-    if set.find(&ValuesRow { vals: v }, h).is_some() {
+    if set.find(v, h).is_some() {
         return Ok(());
     }
-    acc.update(x)?;
-    set.push(clone_vals(v), h);
+    acc.update_ref(&x)?;
+    set.push(view_vals(v), h);
     Ok(())
 }
 
@@ -1786,7 +1787,7 @@ fn grp_step_exec(calls: &Vec<AggCall>, g: &mut Grp, buf: &Vec<Value>, Ghost(s0):
                         assert(one@ =~= buf@.subrange(k as int, k + 1));
                         assert(one@[0]@ == vs[k as int]);
                     }
-                    distinct_step(Ghost(c), &mut g.accs[i], &mut g.sets[i], one, h, Ghost(ci))
+                    distinct_step(Ghost(c), &mut g.accs[i], &mut g.sets[i], &ValuesRow { vals: one }, h, Ghost(ci))
                 },
             }
         };
@@ -1902,7 +1903,7 @@ fn distinct_merge(
             }
             lemma_seen_fold(c, sa, pre, m1);
         }
-        match distinct_step(Ghost(c), acc, set, kref, h, Ghost(cur)) {
+        match distinct_step(Ghost(c), acc, set, &ValuesRow { vals: kref }, h, Ghost(cur)) {
             Ok(()) => {
                 proof {
                     cur = call_step(c, cur, bs[j as int])->Ok_0;
@@ -2331,9 +2332,33 @@ fn view_vals<R: RowView>(r: &R) -> (o: Vec<Value>)
     o
 }
 
-/// `grp_step_exec` on lane `i` of the argument batch `vs` (no DISTINCT).
+/// One argument of a DISTINCT call, borrowed until a probe misses.
+struct LaneArg<'a, 'b> {
+    v: &'b Vect<'a>,
+    i: usize,
+    n: Ghost<usize>,
+}
+
+impl<'a, 'b> RowView for LaneArg<'a, 'b> {
+    closed spec fn wf(&self) -> bool {
+        self.i < self.n@ <= BATCH && vect_wf(*self.v, self.n@ as int)
+    }
+
+    closed spec fn row(&self) -> Seq<Val> {
+        seq![lane(*self.v, self.i as int)]
+    }
+
+    fn ncols(&self) -> (n: usize) { 1 }
+
+    fn col(&self, _c: usize) -> (v: ValRef<'_>) {
+        lane_ref(self.v, self.i, self.n)
+    }
+}
+
+/// `grp_step_exec` on lane `i` of the argument batch `vs`. Keep the
+/// plain loop specialized so it never probes the sets or inspects flags.
 #[inline(always)]
-fn grp_step_lanes<'a>(
+fn grp_step_lanes<'a, const DISTINCT: bool>(
     calls: &Vec<AggCall>,
     g: &mut Grp,
     vs: &Vec<Vect<'a>>,
@@ -2343,7 +2368,7 @@ fn grp_step_lanes<'a>(
     Ghost(nsets): Ghost<usize>,
 ) -> (r: Result<(), EvalError>)
     requires
-        nsets == 0,
+        DISTINCT || nsets == 0,
         grp_rep(calls@, *old(g), s0, nsets),
         forall|c: int| 0 <= c < calls@.len() ==> call_wf(#[trigger] calls@[c], vs@.len() as int),
         i < n <= BATCH,
@@ -2363,7 +2388,7 @@ fn grp_step_lanes<'a>(
         invariant
             cs == calls@,
             row == lane_row(vs@, i as int),
-            nsets == 0,
+            DISTINCT || nsets == 0,
             c <= cs.len(),
             i < n <= BATCH,
             forall|k: int| 0 <= k < vs@.len() ==> vect_wf(#[trigger] vs@[k], n as int),
@@ -2381,13 +2406,25 @@ fn grp_step_lanes<'a>(
         assert(call == cs[c as int]);
         assert(call_wf(cs[c as int], vs@.len() as int));
         assert(call_rep(cs[c as int], g0.accs@[c as int], g0.sets@, c as int, ci));
-        assert(!call.distinct);
-        let v: ValRef<'a> = match call.arg {
-            Some(k) => lane_ref(&vs[k], i, Ghost(n)),
-            None => ValRef::Null,
+        let res = if DISTINCT && call.distinct {
+            match call.arg {
+                None => Ok(()),
+                Some(k) => {
+                    let one = LaneArg { v: &vs[k], i, n: Ghost(n) };
+                    assert(one.row()[0] == arg);
+                    let h = view_hash(&one);
+                    distinct_step(Ghost(call), &mut g.accs[c], &mut g.sets[c], &one, h, Ghost(ci))
+                },
+            }
+        } else {
+            assert(!call.distinct);
+            let v: ValRef<'a> = match call.arg {
+                Some(k) => lane_ref(&vs[k], i, Ghost(n)),
+                None => ValRef::Null,
+            };
+            assert(v@ == arg);
+            g.accs[c].update_ref(&v)
         };
-        assert(v@ == arg);
-        let res = g.accs[c].update_ref(&v);
         if let Err(e) = res {
             proof {
                 assert(call_step(cs[c as int], s0[c as int], arg) == Err::<CallAbs, EvalError>(e));
@@ -2412,6 +2449,9 @@ fn grp_step_lanes<'a>(
                 if j != c {
                     assert(call_rep(cs[j], g0.accs@[j], g0.sets@, j, prev[j]));
                     assert(g.accs@[j] == g0.accs@[j]);
+                    if cs[j].distinct {
+                        assert(g.sets@[j] == g0.sets@[j]);
+                    }
                 }
             }
         }
@@ -2460,7 +2500,7 @@ fn tbl_lane_at<'a>(
         assert(grp_rep(cs, t0.groups@[gi as int], a0.grp[a0.keys[gi as int]], 0));
     }
     let ghost g0 = a0.grp[key];
-    grp_step_lanes(&plan.calls, &mut t.groups[gi], vs, i, Ghost(n), Ghost(g0), Ghost(0))?;
+    grp_step_lanes::<false>(&plan.calls, &mut t.groups[gi], vs, i, Ghost(n), Ghost(g0), Ghost(0))?;
     proof {
         let g1 = grp_step(cs, g0, vrow, cs.len() as int)->Ok_0;
         let a1 = TblAbs { keys: push_key(a0.keys, key), grp: a0.grp.insert(key, g1) };
@@ -2513,24 +2553,26 @@ fn dmap_set(dmap: &mut Vec<usize>, slot: usize, gi: usize, Ghost(keys): Ghost<Se
 /// `tbl_row_exec` without GROUP BY on lane `i` of the argument batch `vs`,
 /// once WHERE has kept the row: the one group, without a lookup.
 #[inline(always)]
-fn tbl_lane_one<'a>(
+fn tbl_lane_one<'a, const DISTINCT: bool>(
     plan: &GroupAgg,
     t: &mut GroupTable,
     vs: &Vec<Vect<'a>>,
     i: usize,
     Ghost(n): Ghost<usize>,
     Ghost(a0): Ghost<TblAbs>,
+    Ghost(nsets): Ghost<usize>,
 ) -> (r: Result<(), EvalError>)
     requires
         plan.wf(),
         plan.nkeys == 0,
-        tbl_rep(plan.q(), *old(t), a0, 0),
+        DISTINCT || nsets == 0,
+        tbl_rep(plan.q(), *old(t), a0, nsets),
         vs@.len() == plan.args@.len(),
         i < n <= BATCH,
         forall|k: int| 0 <= k < vs@.len() ==> vect_wf(#[trigger] vs@[k], n as int),
     ensures
         match tbl_vals(plan.q(), a0, lane_row(vs@, i as int)) {
-            Ok(a1) => r is Ok && tbl_rep(plan.q(), *final(t), a1, 0) && a1.keys == a0.keys,
+            Ok(a1) => r is Ok && tbl_rep(plan.q(), *final(t), a1, nsets) && a1.keys == a0.keys,
             Err(e) => r == Err::<(), EvalError>(e),
         },
 {
@@ -2546,7 +2588,7 @@ fn tbl_lane_one<'a>(
         assert(a0.keys.contains(key));
     }
     let ghost g0 = a0.grp[key];
-    grp_step_lanes(&plan.calls, &mut t.one, vs, i, Ghost(n), Ghost(g0), Ghost(0))?;
+    grp_step_lanes::<DISTINCT>(&plan.calls, &mut t.one, vs, i, Ghost(n), Ghost(g0), Ghost(nsets))?;
     proof {
         let g1 = grp_step(cs, g0, vrow, cs.len() as int)->Ok_0;
         let a1 = TblAbs { keys: push_key(a0.keys, key), grp: a0.grp.insert(key, g1) };
@@ -2669,7 +2711,7 @@ fn tbl_lane_new<'a>(
                 assert(!a0.grp.dom().contains(key));
             }
             let mut g = grp_new(&plan.calls, 0);
-            grp_step_lanes(&plan.calls, &mut g, vs, i, kr.n, Ghost(grp_init(cs)), Ghost(0))?;
+            grp_step_lanes::<false>(&plan.calls, &mut g, vs, i, kr.n, Ghost(grp_init(cs)), Ghost(0))?;
             let kv = view_vals(kr);
             let gi = t.groups.len();
             t.idx.push(kv, h);
@@ -2746,26 +2788,28 @@ fn tbl_lane_cold<'a>(
 /// the one group. Out of line, so that its code is its own: beside the
 /// keyed loop, any change to that loop moved the registers of this one.
 #[inline(never)]
-fn tbl_lanes_one<'a>(
+fn tbl_lanes_one<'a, const DISTINCT: bool>(
     plan: &'a GroupAgg,
     t: &mut GroupTable,
     b: &Batch<'a>,
     keep: &[bool; BATCH],
     vs: &Vec<Vect<'a>>,
     Ghost(a0): Ghost<TblAbs>,
+    Ghost(nsets): Ghost<usize>,
 ) -> (r: Result<(), EvalError>)
     requires
         plan.wf(),
         plan.nkeys == 0,
+        DISTINCT || nsets == 0,
         b.wf(),
-        tbl_rep(plan.q(), *old(t), a0, 0),
+        tbl_rep(plan.q(), *old(t), a0, nsets),
         vs@.len() == plan.args@.len(),
         forall|k: int| 0 <= k < plan.args@.len() ==> #[trigger] holds(plan.args@[k], *b, *keep, vs@[k]),
         forall|k: int| 0 <= k < vs@.len() ==> vect_wf(#[trigger] vs@[k], b.n as int),
         forall|j: int| 0 <= j < b.n ==> pred_holds(plan.pred, b.row(j)) == Ok::<bool, EvalError>(#[trigger] keep[j]),
     ensures
         match tbl_rows_from(plan.q(), a0, batch_rows(*b)) {
-            Ok(a1) => r == Ok::<(), EvalError>(()) && tbl_rep(plan.q(), *final(t), a1, 0) && a1.keys == a0.keys,
+            Ok(a1) => r == Ok::<(), EvalError>(()) && tbl_rep(plan.q(), *final(t), a1, nsets) && a1.keys == a0.keys,
             Err(e) => r == Err::<(), EvalError>(e),
         },
 {
@@ -2779,6 +2823,7 @@ fn tbl_lanes_one<'a>(
         invariant
             plan.wf(),
             plan.nkeys == 0,
+            DISTINCT || nsets == 0,
             b.wf(),
             n == b.n,
             q == plan.q(),
@@ -2790,7 +2835,7 @@ fn tbl_lanes_one<'a>(
             forall|j: int| 0 <= j < b.n ==> pred_holds(plan.pred, b.row(j)) == Ok::<bool, EvalError>(
                 #[trigger] keep[j],
             ),
-            tbl_rep(q, *t, cur, 0),
+            tbl_rep(q, *t, cur, nsets),
             cur.keys == a0.keys,
             tbl_rows_from(q, a0, rows.take(i as int)) == Ok::<TblAbs, EvalError>(cur),
         decreases n - i,
@@ -2806,7 +2851,7 @@ fn tbl_lanes_one<'a>(
                 lemma_eval_list_lanes(plan.args@, vs@, *b, *keep, i as int);
                 assert(tbl_row(q, cur, row) == tbl_vals(q, cur, lane_row(vs@, i as int)));
             }
-            match tbl_lane_one(plan, t, vs, i, Ghost(n), Ghost(cur)) {
+            match tbl_lane_one::<DISTINCT>(plan, t, vs, i, Ghost(n), Ghost(cur), Ghost(nsets)) {
                 Ok(()) => {
                     proof {
                         cur = tbl_row(q, cur, row)->Ok_0;
@@ -2991,16 +3036,18 @@ fn tbl_batch_vec<'a>(
     vs: &mut Vec<Vect<'a>>,
     dmap: &mut Vec<usize>,
     Ghost(a0): Ghost<TblAbs>,
+    nsets: usize,
 ) -> (r: Option<Result<(), EvalError>>)
     requires
         plan.wf(),
+        nsets == 0 || plan.nkeys == 0,
         b.wf(),
-        tbl_rep(plan.q(), *old(t), a0, 0),
+        tbl_rep(plan.q(), *old(t), a0, nsets),
         dmap_ok(old(dmap)@, a0.keys),
     ensures
         r is None ==> *final(t) == *old(t) && final(dmap)@ == old(dmap)@,
         r is Some ==> match tbl_rows_from(plan.q(), a0, batch_rows(*b)) {
-            Ok(a1) => r == Some(Ok::<(), EvalError>(())) && tbl_rep(plan.q(), *final(t), a1, 0) && dmap_ok(
+            Ok(a1) => r == Some(Ok::<(), EvalError>(())) && tbl_rep(plan.q(), *final(t), a1, nsets) && dmap_ok(
                 final(dmap)@,
                 a1.keys,
             ),
@@ -3026,7 +3073,11 @@ fn tbl_batch_vec<'a>(
         assert(holds(plan.args@[k], *b, keep, vs@[k]));
     }
     if plan.nkeys == 0 {
-        Some(tbl_lanes_one(plan, t, b, &keep, vs, Ghost(a0)))
+        if nsets == 0 {
+            Some(tbl_lanes_one::<false>(plan, t, b, &keep, vs, Ghost(a0), Ghost(nsets)))
+        } else {
+            Some(tbl_lanes_one::<true>(plan, t, b, &keep, vs, Ghost(a0), Ghost(nsets)))
+        }
     } else if plan.nkeys == 1 {
         Some(tbl_lanes_small(plan, t, b, &keep, vs, dmap, Ghost(a0)))
     } else {
@@ -3034,7 +3085,7 @@ fn tbl_batch_vec<'a>(
     }
 }
 
-/// Fold the rows of a scan into a new table. Without DISTINCT, a scan of
+/// Fold the rows of a scan into a new table. Except for grouped DISTINCT, a scan of
 /// at least `VEC_MIN` rows runs a batch at a time (`tbl_batch_vec`); the
 /// first batch the vector path declines turns it off for the rest of the
 /// scan, and that batch runs per row.
@@ -3071,7 +3122,7 @@ fn tbl_continue(slices: &[LeafSlice], plan: &GroupAgg, nsets: usize, mut t: Grou
     let mut buf: Vec<Value> = Vec::new();
     // The vector path: whether it is on, the argument lanes (allocated at
     // the first batch), and the small-key map.
-    let mut vec_on = nsets == 0 && rows_at_least(slices, VEC_MIN);
+    let mut vec_on = (nsets == 0 || plan.nkeys == 0) && rows_at_least(slices, VEC_MIN);
     let mut vs: Vec<Vect<'_>> = Vec::new();
     let mut vs_ready = false;
     let mut dmap: Vec<usize> = Vec::new();
@@ -3088,7 +3139,7 @@ fn tbl_continue(slices: &[LeafSlice], plan: &GroupAgg, nsets: usize, mut t: Grou
             q == plan.q(),
             tbl_rep(plan.q(), t, cur, nsets),
             tbl_rows_from(q, init, leaf_rows(slices@.take(si as int))) == Ok::<TblAbs, EvalError>(cur),
-            vec_on ==> nsets == 0,
+            vec_on ==> nsets == 0 || plan.nkeys == 0,
             vec_on ==> dmap_ok(dmap@, cur.keys),
         decreases slices.len() - si,
     {
@@ -3117,7 +3168,7 @@ fn tbl_continue(slices: &[LeafSlice], plan: &GroupAgg, nsets: usize, mut t: Grou
                     TblAbs,
                     EvalError,
                 >(cur),
-                vec_on ==> nsets == 0,
+                vec_on ==> nsets == 0 || plan.nkeys == 0,
                 vec_on ==> dmap_ok(dmap@, cur.keys),
             decreases end - j,
         {
@@ -3143,7 +3194,7 @@ fn tbl_continue(slices: &[LeafSlice], plan: &GroupAgg, nsets: usize, mut t: Grou
                     assert(next =~= done + batch_rows(b));
                     lemma_tbl_rows_concat(q, init, done, batch_rows(b));
                 }
-                match tbl_batch_vec(plan, &mut t, &b, &mut vs, &mut dmap, Ghost(cur)) {
+                match tbl_batch_vec(plan, &mut t, &b, &mut vs, &mut dmap, Ghost(cur), nsets) {
                     Some(Ok(())) => {
                         proof {
                             cur = tbl_rows_from(q, cur, batch_rows(b))->Ok_0;

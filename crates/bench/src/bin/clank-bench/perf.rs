@@ -24,12 +24,14 @@ const RECORDS: i64 = 5_000;
 const OPS: usize = 1_000;
 
 /// The workloads.
-pub const WORKLOADS: [&str; 19] = [
+pub const WORKLOADS: [&str; 21] = [
     "load",
     "lookup",
     "join_probe",
     "scan",
     "group",
+    "group_limit",
+    "distinct_text",
     "range",
     "commit",
     "epoch_merge_64",
@@ -107,6 +109,18 @@ pub fn run(name: &str) -> bool {
                 vec![vec![(2 * jobs * (4 * jobs - 1)).into()]]
             );
         },
+        "distinct_text" => {
+            // Fixed cardinality, many repeated nonempty byte strings. A
+            // per-input clone is visible in the allocation count.
+            c.exec("CREATE TABLE phrases(id INTEGER PRIMARY KEY, s TEXT)", &[]).unwrap();
+            let mut rows =
+                (0..ROWS).map(|id| vec![id.into(), format!("some repeated search phrase {}", id % 64).into()]);
+            w::insert_all(c, "phrases", 2, 1000, usize::MAX, &mut rows);
+            measured(|| {
+                let result = c.rows("SELECT count(DISTINCT s) FROM phrases", &[]).unwrap();
+                assert_eq!(result, vec![vec![crate::engine::V::Int(64)]]);
+            });
+        },
         "tpch_q1" | "tpch_q6" | "tpch_q3" => {
             w::tpch_load(c, k, ORDERS);
             match name {
@@ -145,6 +159,11 @@ pub fn run(name: &str) -> bool {
                 }),
                 "scan" => measured(|| w::t_scan(c)),
                 "group" => measured(|| w::t_group(c)),
+                "group_limit" => measured(|| {
+                    // High cardinality, repeated text and ties at both boundaries.
+                    let sql = "SELECT name, count(*) AS n FROM t GROUP BY name ORDER BY n DESC LIMIT 10 OFFSET 7";
+                    assert_eq!(c.scan(sql, &[]).expect("group limit"), 10);
+                }),
                 "range" => measured(|| w::t_ranges(c, ROWS, 500, None)),
                 "commit" => measured(|| w::t_commits(c, ROWS, 200, 76, None)),
                 _ => {

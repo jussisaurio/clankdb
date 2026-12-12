@@ -357,6 +357,7 @@ fn text_lane<'a>(v: &Vect<'a>, i: usize, Ghost(n): Ghost<usize>) -> (r: Option<&
 }
 
 /// Lane `i` as a value, borrowing text.
+#[inline(always)]
 pub fn lane_ref<'a>(v: &Vect<'a>, i: usize, Ghost(n): Ghost<usize>) -> (r: ValRef<'a>)
     requires
         vect_wf(*v, n as int),
@@ -378,7 +379,7 @@ pub fn lane_ref<'a>(v: &Vect<'a>, i: usize, Ghost(n): Ghost<usize>) -> (r: ValRe
         },
         Vect::Col(c, lo) => {
             let c: &'a Column = c;
-            column_ref(c, *lo + i)
+            column_lane(c, *lo + i)
         },
         Vect::Lit(x) => {
             let x: &'a Value = x;

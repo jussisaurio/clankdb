@@ -217,7 +217,22 @@ pub open spec fn rows_view<A: Allocator>(r: Result<Vec<Vec<Value>, A>, EvalError
 // ===================================================================
 
 /// Row `i` of column `c`, borrowing text from the column's byte heap.
+#[inline(never)]
 pub fn column_ref<'a>(c: &'a Column, i: usize) -> (v: ValRef<'a>)
+    requires
+        c.wf(),
+        i < c.spec_len(),
+    ensures
+        v@ == c.val(i as int),
+{
+    column_lane(c, i)
+}
+
+// In a vector loop the compiler can read an integer column directly
+// into an accumulator. Keep the scalar row reader out of line above
+// to avoid expanding the same match through expression evaluators.
+#[inline(always)]
+pub(crate) fn column_lane<'a>(c: &'a Column, i: usize) -> (v: ValRef<'a>)
     requires
         c.wf(),
         i < c.spec_len(),

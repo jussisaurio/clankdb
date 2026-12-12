@@ -166,14 +166,12 @@ fn agg_morsel(slices: usize) -> usize {
 }
 
 /// Run an aggregation: one output row per group, `[group keys.., aggs..]`,
-/// ordered by group key. Without GROUP BY there is exactly one output row.
+/// in first-occurrence order. Without GROUP BY there is exactly one output row.
 ///
 /// The rows and the error come from the verified driver
 /// (`clank_exec::group`): proven equal to `group_agg_spec`, the left fold
 /// over the scanned rows, for every morsel size. It checks `GroupAgg::wf`
 /// (argument indices in range) at run time and refuses an ill-formed plan.
-/// The driver returns the groups in first-occurrence order; std's sort puts
-/// them into key order with the verified comparator `row_order`.
 ///
 /// `args` are the group-key expressions, then the aggregate arguments.
 fn aggregate(src: Source, args: Vec<Expr>, nkeys: usize, calls: &[AggCall]) -> Result<Vec<Vec<Value>>> {
@@ -216,13 +214,69 @@ fn aggregate(src: Source, args: Vec<Expr>, nkeys: usize, calls: &[AggCall]) -> R
             group_agg_rows(&rows, &q, morsel)
         },
     };
-    let mut out = out?;
-    // The keys lead each row and are pairwise distinct, and `row_order` is
-    // `Equal` only on equal rows: comparing whole rows is key order.
-    if nkeys > 0 {
-        out.sort_unstable_by(|a, b| row_order(a, b));
+    Ok(out?)
+}
+
+fn result_range(n: usize, limit: Option<u64>, offset: u64) -> std::ops::Range<usize> {
+    let start = usize::try_from(offset).unwrap_or(usize::MAX).min(n);
+    let end = limit.map_or(n, |l| start.saturating_add(usize::try_from(l).unwrap_or(usize::MAX)).min(n));
+    start..end
+}
+
+/// Select the requested ranks from completed groups before projecting.
+/// A direct column or literal cannot fault on a discarded row. Remap
+/// ORDER BY through the projection, including any hidden columns. The
+/// ordinary path sorts by group key then stably by ORDER BY, so even ties
+/// at either boundary must use the full group row as the secondary order.
+fn rank_groups<'a>(
+    groups: &'a mut [Vec<Value>],
+    proj: &[Expr],
+    keys: &[SortKey],
+    range: std::ops::Range<usize>,
+    alloc: Metered<'_>,
+) -> Result<Option<&'a [Vec<Value>]>> {
+    let mut last = None;
+    for expr in proj {
+        match expr {
+            Expr::Col(i) => last = last.max(Some(*i)),
+            Expr::Lit(_) => {},
+            _ => return Ok(None),
+        }
     }
-    Ok(out)
+    if last.is_some_and(|i| groups.iter().any(|g| i >= g.len())) {
+        return Ok(None);
+    }
+    let mut order = Vec::new_in(alloc);
+    // This scratch space is optional. A long ORDER BY list on very
+    // few groups can cost more than the ordinary stable sort.
+    if reserve(&mut order, keys.len()).is_err() {
+        return Ok(None);
+    }
+    for key in keys {
+        let Some(Expr::Col(col)) = proj.get(key.col) else { return Ok(None) };
+        order.push(SortKey { col: *col, ..*key });
+    }
+    if !keys_fit(&order, groups) {
+        return Err(Error::Bind("internal: ORDER BY key outside the group".into()));
+    }
+    if range.is_empty() {
+        return Ok(Some(&[]));
+    }
+    let cmp = |a: &Vec<Value>, b: &Vec<Value>| sort_order(&order, a, b).then_with(|| row_order(a, b));
+    let prefix = if range.end < groups.len() {
+        groups.select_nth_unstable_by(range.end, cmp).0 // trust-site:group.rank
+    } else {
+        groups
+    };
+    if range.start >= prefix.len() {
+        return Err(Error::Bind("internal: invalid group ranks".into()));
+    }
+    if range.start > 0 {
+        prefix.select_nth_unstable_by(range.start, cmp);
+    }
+    let (_, winners) = prefix.split_at_mut(range.start);
+    winners.sort_unstable_by(cmp);
+    Ok(Some(winners))
 }
 
 // ---------------------------------------------------------------- planning
@@ -947,10 +1001,32 @@ impl QueryPlan {
                 project(src, proj, pushed, alloc)?
             },
             Some(a) => {
-                let groups = match count {
+                let mut groups = match count {
                     Some(n) => vec![vec![Value::Int(n)]],
                     None => aggregate(self.source(txn, params, pred, alloc, pushed)?, agg_args, a.nkeys, &a.calls)?,
                 };
+                if a.nkeys > 0 {
+                    let range = result_range(groups.len(), limit, offset);
+                    if !sorted && !self.distinct && having.is_none() && limit.is_some() && range.len() < groups.len() {
+                        // Charge the finished handles in place instead of
+                        // copying them all into a metered vector.
+                        let _held = budget.hold(size_of_val(groups.as_slice()))?;
+                        if let Some(winners) = rank_groups(&mut groups, &proj, &self.keys, range, alloc)? {
+                            let n = winners.len();
+                            let selected =
+                                project_morsels(winners, &proj, None, morsel_size(n, n, MORSEL_ROWS), alloc)?;
+                            let mut rows = Vec::new();
+                            reserve(&mut rows, n)?;
+                            rows.extend(selected.into_iter().map(|mut row| {
+                                row.truncate(nout);
+                                row
+                            }));
+                            return Ok(QueryResult { columns: self.columns.clone(), rows });
+                        }
+                    }
+                    // Keys lead each row and are pairwise distinct.
+                    groups.sort_unstable_by(|a, b| row_order(a, b));
+                }
                 // The fold already returns [keys..., calls...]. An identity
                 // projection needs neither a second evaluation nor a copy.
                 if having.is_none()
@@ -991,13 +1067,11 @@ impl QueryPlan {
                 rows.sort_by(cmp);
             }
         }
-        let start = usize::try_from(offset).unwrap_or(usize::MAX).min(rows.len());
-        let end = limit
-            .map_or(rows.len(), |l| start.saturating_add(usize::try_from(l).unwrap_or(usize::MAX)).min(rows.len()));
+        let range = result_range(rows.len(), limit, offset);
         // The result belongs to the caller: move it out of the budget.
         let mut out: Vec<Vec<Value>> = Vec::new();
-        reserve(&mut out, end.saturating_sub(start))?;
-        out.extend(rows.into_iter().skip(start).take(end.saturating_sub(start)));
+        reserve(&mut out, range.len())?;
+        out.extend(rows.into_iter().skip(range.start).take(range.len()));
         if nproj > nout {
             for r in &mut out {
                 r.truncate(nout);

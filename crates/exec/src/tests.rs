@@ -1081,7 +1081,51 @@ fn vector_select_agrees() {
     assert_eq!(select(&slices, &p, Global), Err(EvalError::DivByZero));
 }
 
-/// GROUP BY and plain aggregates over the batches equal the per-row paths
+/// Text duplicates and NULLs recur across vector batches, morsels and
+/// windows. Once a window is released, earlier values must still compare.
+#[test]
+fn vector_distinct_across_windows() {
+    use AggFn::*;
+    let keys = (0..700).map(Key::int).collect::<Vec<_>>();
+    let rows = (0..700)
+        .map(|i| {
+            let text = match i % 7 {
+                0 => Value::Null,
+                1 => Value::Text(vec![]),
+                n => Value::Text([vec![0, 255], vec![n as u8; 513]].concat()),
+            };
+            vec![Value::Int(i), text]
+        })
+        .collect::<Vec<_>>();
+    let make = || {
+        let leaf = Arc::new(Leaf::from_rows(&[ColType::Int, ColType::Text], &keys, &rows));
+        vec![whole(&leaf), LeafSlice { leaf, start: 5, end: 523 }]
+    };
+    let plan = || GroupAgg {
+        pred: Some(bin(BinOp::Gt, col(0), int(10))),
+        args: vec![col(1), bin(BinOp::Rem, col(0), int(17))],
+        nkeys: 0,
+        calls: vec![
+            AggCall { f: Count, arg: Some(0), distinct: true },
+            AggCall { f: CountStar, arg: None, distinct: false },
+            AggCall { f: Sum, arg: Some(1), distinct: true },
+            AggCall { f: Min, arg: Some(0), distinct: true },
+        ],
+    };
+    let mut all = slice_rows(&make());
+    all.extend(slice_rows(&make()));
+    let want = group_ref(&all, &plan()).unwrap();
+    assert_eq!(want[0], vec![Value::Int(6), Value::Int(2402), Value::Int(136), Value::Text(vec![])]);
+    for m in [1, 2] {
+        let mut fold = GroupFold::start(plan()).unwrap();
+        for _ in 0..2 {
+            fold = fold.feed(&make(), m).unwrap();
+        }
+        assert_eq!(fold.finish().unwrap(), want);
+    }
+}
+
+/// GROUP BY and ungrouped aggregates over the batches equal the per-row paths
 /// (`group_agg_rows` and the reference): small keys found by direct
 /// indexing, keys past it, negative, NULL and text keys, and errors in a
 /// lane of WHERE, of an argument and of an accumulator.
@@ -1138,7 +1182,11 @@ fn vector_group_agrees() {
             calls(&[(CountStar, None, false), (Sum, Some(2), false)]),
             None,
         ),
-        // DISTINCT: the per-row path.
+        // A DISTINCT accumulator fails before a later argument error.
+        (None, vec![col(1), div300()], 0, calls(&[(Sum, Some(0), true)]), Some(EvalError::TypeMismatch)),
+        (None, vec![col(1), div300()], 0, calls(&[(Count, Some(0), true)]), Some(EvalError::DivByZero)),
+        (None, cols(), 0, calls(&[(Sum, Some(1), true)]), Some(EvalError::TypeMismatch)),
+        // Grouped DISTINCT: the per-row path.
         (None, over(col(2)), 1, calls(&[(Count, Some(1), true), (Sum, Some(3), false)]), None),
         // An argument that divides by zero, unless WHERE drops that row.
         (None, with(col(2), div300()), 1, calls(&[(Sum, Some(4), false)]), Some(EvalError::DivByZero)),

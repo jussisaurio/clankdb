@@ -181,7 +181,8 @@ proven (liveness, in the trust ledger).
    `lemma_query_limited`). The glue does not run plans yet: binding and planning are glue.
    Its ORDER BY uses std's `sort_by`, or rayon's `par_sort_by` from
    `PAR_MIN_ROWS` rows, and the sort of groups into key order uses std's
-   `sort_unstable_by`. These sorts are trusted; their comparators are
+   `sort_unstable_by`. Grouped LIMIT can also use `select_nth_unstable_by`.
+   These algorithms are trusted; their comparators are
    verified, each proven to match a total order.]
 4. **Resources.** The engine stays within its memory limit and never aborts
    on allocation failure: an over-budget query fails with an error.
@@ -1326,9 +1327,10 @@ Not under a budget yet (`backlog/query-state-budget.md`):
   the budget);
 * the UPDATE change list, the transaction write buffer, the commit pipeline
   and checkpoints;
-* an ORDER BY that key order does not satisfy sorts all rows, also with
-  LIMIT (no top-k), so `ORDER BY x LIMIT 3` over a large table can exceed a
-  small statement limit;
+* most ORDER BY queries still sort all rows even with LIMIT. For eligible
+  grouped queries, rank selection saves projection and sort work but still
+  materializes every group before charging the statement for row handles.
+  A small limit on results does not bound hash table memory;
 * text concatenation (`concat_bytes`) and `Column::get` still allocate
   infallibly;
 * the buffer pool: it counts leaves (`Options::pool_pages`), not bytes,
@@ -1382,7 +1384,7 @@ Not under a budget yet (`backlog/query-state-budget.md`):
   limit.
 * **Vector path** (`clank_exec::vector`): a scan of at least `VEC_MIN`
   rows evaluates WHERE (in `select` and in aggregation) and the aggregate
-  arguments (in aggregation without DISTINCT) on a batch of up to `BATCH`
+  arguments (except grouped DISTINCT) on a batch of up to `BATCH`
   (256) rows of one leaf at a time, instead of on a `Value` per row.
   `vec_eval` reads a column in place (no gather, no copy of a text), keeps
   a literal scalar, and runs each operator as a plain loop over fixed-size
@@ -1409,7 +1411,10 @@ Not under a budget yet (`backlog/query-state-budget.md`):
   reference. A one-column integer key in `0 .. 4096` finds its group by
   direct indexing (`dmap_ok`) instead of hashing. The contracts did not
   change (`select` = `select_spec`, aggregation = `group_agg_spec`), so no
-  caller's proof changed. Joins, projections, DISTINCT aggregates and
+  caller's proof changed. For ungrouped DISTINCT, `LaneArg` borrows a
+  single argument for the set lookup. Only a miss copies it into the set,
+  which can outlive the input window. A set still grows with cardinality.
+  Small feeds below `VEC_MIN`, grouped DISTINCT, joins, projections and
   scans over materialized rows (`Source::Rows`) still run per row.
 * **Parallel SELECT** (`clank_exec::morsel`): `select_morsels` cuts the
   scan into morsels, runs `select` on each through `par_map`, and
@@ -1423,7 +1428,7 @@ Not under a budget yet (`backlog/query-state-budget.md`):
   spec that splits over `a ++ b` (`lemma_sel_split`, `lemma_keep_split`,
   `lemma_join_split`) equals the concatenation of its morsel results.
 * **Aggregation**: COUNT/SUM/MIN/MAX (± DISTINCT), GROUP BY, HAVING (a
-  predicate over the aggregation output row). Groups are emitted in key order.
+  predicate over the aggregation output row). Group key order breaks ties in ORDER BY.
   Each aggregate is a verified accumulator (`clank_exec::Acc`): `update`
   refines one step of a left fold over the argument values, `finish` refines
   the SQL result, and `merge` refines the combination of two folds.
@@ -1434,7 +1439,7 @@ Not under a budget yet (`backlog/query-state-budget.md`):
   `group_agg_spec` is a left fold over the scanned rows. Per row: WHERE,
   the argument list (its first values are the group key), then each
   aggregate of that row's group in order; the first error in row order
-  wins. Groups come out in first-occurrence order; std's
+  wins. Groups come out in first-occurrence order. Unless rank selection applies, std's
   `sort_unstable_by` puts them into key order with `row_order` (see Order). A DISTINCT aggregate keeps
   the values it has taken: it skips NULL and values already taken, and
   passes every other value to the accumulator. Without GROUP BY there is
@@ -1577,8 +1582,8 @@ evaluating it as a residual on all pairs.
 | `clank-wal`   | 210 | codec round-trip (keys, key definitions and index definitions included), an encoding has one record (`lemma_record_inj`), `encode_parts` = `enc_record` of the parts' operations, `into_parts` makes well-formed parts with the given operations and well-formed parts are the grouping of their operations (`lemma_into_parts_inv`), block framing, `recover` under `crash_ok` and as a function (`scan`, `lemma_scan_crash`), no block past a crash's torn tail has a mark past it (`lemma_tail_crash`, checked by `tail_witness`), superblock codec, page frame codec (`encode_page`, `decode_page`: a frame decodes iff it is the frame of some payload at its block); the tables a log gives, with the id and key columns of their indexes (`apply_log`, `replay`, `tables_of`; `lemma_apply_log_cat`, `lemma_replay_cat`) |
 | `clank-state` | 84 | `TableLoader` installs a fresh base table with its definition and exact leaf contents, checking required columns on each push; `IndexTree::unique` checks all pairs by walking adjacent entries across leaf boundaries; `Tables` of `Indexed` table versions (type invariant: the rows keep `Keyed::inv`, and each index tree holds exactly the index of the rows, `index_holds`); `Indexed::apply` applies a batch to the rows and its index changes, derived from the old rows (`index_ops_of`), to each index in the same version; `Indexed::add_index` builds an index from the rows; `Tables::apply_parts` gives `apply_log` of the parts' operations and `Tables::replay` gives `replay` of one record and returns its parts, each fails when the spec is `None`, fails with `ReplayError::Invalid` only then, and otherwise fails only with a storage error; a sorted batch does what its writes do one by one (`lemma_writes`) |
 | `clank-durable` | 431 | log writer, checkpointer and recovery machines (including `LogStream` and `CheckpointStream`): P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model; committer (P7, `lemma_seals`); engine machine (P8, `Engine::lemma_safe`, `cut_ok`; log GC through checkpoint plus recovery, `Engine::lemma_gc`); writer/checkpointer IO disjointness (`lemma_ckpt_keeps_writer`, `lemma_writer_keeps_ckpt`); the lift to one disk over every interleaving of their IO (P6, `Engine::lemma_lift`); recovery leaves no newer log generation or checkpoint (`Recovery::finish`); crash images of the log generations meet wal's `crash_ok` with every acknowledged payload durable (`Engine::lemma_crash`); crash images of the manifest name the start or a requested superblock, whose checkpoint survives with exactly its image (`Engine::lemma_crash_ck`); the frames carry the submitted payloads in epoch order (`Engine::lemma_safe`, `frs`, `co_frs`); recovery on a plan disk (`theorem_restart`) and on every crash image of every engine run, to the records it hands out (Theorem 1, `theorem_durable`) and to the tables they give (`theorem_durable_tables`, `images_hold`); payloads and checkpoint images framed by construction (`Payload`, `ImagePart`, `Checkpointer::stream`, `CkptImage`, `lemma_imgs_ok`); a run that meets every hypothesis of Theorem 1 (`witness::witness_durable`); the page checkpointer's safety properties and crash invariant, built to replace the checkpointer: after a crash the manifest names the current or the next superblock, and the page file holds that superblock's page image (`pager::lemma_pages_survive`); the page checkpointer machine, whose every recorded fact meets them (`Pager`, `pager_ok`) |
-| `clank-exec`  | 675 | `eval`, `select`, `pred_exec`, `eval` and `pred_exec` refine the spec's `ev` and `holds` (`lemma_eval_refines`, `lemma_pred_refines`), `split_key_range`, `scan_where` (the restricted scan selects and aggregates as the whole table; a range of word keys, or the byte range of an equality prefix of the key columns, `lemma_prefix_restricts`), aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), morsel-parallel SELECT: `select_morsels` = `select_spec`, `sel_morsels` and `project_morsels` = `sel_rows`, `filter_morsels` = `filter_spec`, `join_morsels` = `join_spec`, errors included (`lemma_chunks`, `concat_rows`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound`, the comparators `val_order`/`row_order`/`sort_order` match `val_lt`/`row_lt`/`sort_lt`, each a strict total order, and `keys_fit` checks `sort_order`'s precondition; the vector path: `vec_eval` = `eval` on every active lane, `vec_keep` = `pred_holds`, and the batch fold with direct-indexed keys = the per-row fold (`lemma_eval_list_lanes`, `lemma_dmap_keys`); the plan the executor runs (`LPlan`, a view to the spec plan) and `Planned`, which only the proven rewrites change (`Planned::apply`), so it keeps the meaning of the plan as bound; `run_plan` refines the meaning of the plan it runs (`rel_ok`; a projection at the top under a limit may stop there, `lim_ok`, `sel_limit`, `lemma_sel_limit_refines`), its filters by `filter_morsels` and its projections, with the filter below them, by `sel_morsels`, over a scanned table's rows in place (`lemma_filter_spec_refines`, `lemma_sel_refines`), its hash node by a hash join that probes in morsels on the side the node builds (`hash_rows`, `lemma_hash_rows`), its LEFT, semi and anti join node by the rows of each left row (`join_exec`), whose candidates, when ON is a key equality, are the pairs the hash build of the right rows finds (`probe_row`, `lemma_eq_keys`), its aggregate node by the morsel-parallel fold, which refines the spec's `aggregate` (`agg_rows`, `lemma_group_agg`), `sort_rows` and `par_sort_rows` (ORDER BY: a merge sort by `sort_order` that keeps the rows as a bag and leaves them sorted as the spec's `sorted`, `lemma_sorted_spec`), and `theorem_query_results` (Theorem 3) |
-| **total**     | **2112** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
+| `clank-exec`  | 678 | `eval`, `select`, `pred_exec`, `eval` and `pred_exec` refine the spec's `ev` and `holds` (`lemma_eval_refines`, `lemma_pred_refines`), `split_key_range`, `scan_where` (the restricted scan selects and aggregates as the whole table; a range of word keys, or the byte range of an equality prefix of the key columns, `lemma_prefix_restricts`), aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), morsel-parallel SELECT: `select_morsels` = `select_spec`, `sel_morsels` and `project_morsels` = `sel_rows`, `filter_morsels` = `filter_spec`, `join_morsels` = `join_spec`, errors included (`lemma_chunks`, `concat_rows`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound`, the comparators `val_order`/`row_order`/`sort_order` match `val_lt`/`row_lt`/`sort_lt`, each a strict total order, and `keys_fit` checks `sort_order`'s precondition; the vector path: `vec_eval` = `eval` on every active lane, `vec_keep` = `pred_holds`, and the batch fold with direct-indexed keys = the per-row fold (`lemma_eval_list_lanes`, `lemma_dmap_keys`); the plan the executor runs (`LPlan`, a view to the spec plan) and `Planned`, which only the proven rewrites change (`Planned::apply`), so it keeps the meaning of the plan as bound; `run_plan` refines the meaning of the plan it runs (`rel_ok`; a projection at the top under a limit may stop there, `lim_ok`, `sel_limit`, `lemma_sel_limit_refines`), its filters by `filter_morsels` and its projections, with the filter below them, by `sel_morsels`, over a scanned table's rows in place (`lemma_filter_spec_refines`, `lemma_sel_refines`), its hash node by a hash join that probes in morsels on the side the node builds (`hash_rows`, `lemma_hash_rows`), its LEFT, semi and anti join node by the rows of each left row (`join_exec`), whose candidates, when ON is a key equality, are the pairs the hash build of the right rows finds (`probe_row`, `lemma_eq_keys`), its aggregate node by the morsel-parallel fold, which refines the spec's `aggregate` (`agg_rows`, `lemma_group_agg`), `sort_rows` and `par_sort_rows` (ORDER BY: a merge sort by `sort_order` that keeps the rows as a bag and leaves them sorted as the spec's `sorted`, `lemma_sorted_spec`), and `theorem_query_results` (Theorem 3) |
+| **total**     | **2115** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
 
 `cargo xtask verify` runs Verus on each crate in the image that
 `crates/bench/Dockerfile` defines (linux/arm64 on every machine; the
@@ -1941,6 +1946,11 @@ composite keys each. It measures the commit pipeline from the first
 wait through the last reply. It checks that all jobs share one epoch
 and that the table has the expected key sum.
 
+Two fixed-size workloads guard the SQL paths for grouped LIMIT and
+DISTINCT. `group_limit` ranks high-cardinality text groups by frequency,
+skips seven and returns ten. `distinct_text` counts 64 distinct phrases
+among 20,000 rows. Its allocation count catches a copy on every input.
+
 The growth check follows the idea of measuring work over input sizes
 in [Goldsmith, Aiken and Wilkerson](https://theory.stanford.edu/~aiken/publications/papers/fse07.pdf)
 and the [doubling hypothesis](https://algs4.cs.princeton.edu/lectures/keynote/14AnalysisOfAlgorithms-2x2.pdf).
@@ -2003,6 +2013,17 @@ crash in a kernel). The sort algorithms are trusted: std's `sort_by` and
 `sort_unstable_by` and rayon's `par_sort_by` sort by the comparator they
 are given, and `sort_by`/`par_sort_by` are stable. The comparators are
 verified (see Order).
+
+**Grouped LIMIT.** For a strict subrange of completed groups with ORDER BY,
+no HAVING or SELECT DISTINCT, and only columns and literals in the projection,
+`rank_groups` can map sort keys to group columns. It partitions at the end
+and start of the requested range with std's `select_nth_unstable_by`, sorts
+that range and projects only its rows. It compares by `sort_order` then
+`row_order` to preserve the stable sort's tie order. The remapping, choice
+of range, tie breaking and std partition are trusted. The differential test
+`ranked_groups_match_full_sort` checks the result against full sorting,
+including hidden sort keys, NULLs, ties and offsets. All aggregate calls
+finish before selection. Fallible projections stay on the ordinary path.
 
 **Trusted code inside verified crates.** `checks/trust.txt` is the
 complete list, with reasons; `cargo xtask lint` checks it against the code.
