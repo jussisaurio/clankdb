@@ -293,7 +293,7 @@ pub fn merge_owned(a: Vec<KeyOp>, b: Vec<KeyOp>) -> (r: Vec<KeyOp>)
         }
         a
     } else {
-        coalesce(&a, &b)
+        coalesce(a, b)
     }
 }
 

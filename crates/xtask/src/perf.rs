@@ -214,8 +214,36 @@ pub fn in_image(cx: &mut Cx, user: &str, bless: bool) {
     }
     let head = header(&root);
     std::fs::write(root.join("target/perf/counts.txt"), render(&head, &measured)).expect("write counts.txt");
+    if let Err(e) = epoch_growth(&measured) {
+        return cx.fail(e);
+    }
     let base = read_perf(&root);
     compare(cx, &base, &measured, bless, &head);
+}
+
+// Four times as many jobs per step. Subtract adjacent counts to
+// cancel fixed setup work. For C(n) = a + b*n^p the ratio of these
+// increments is 4^p. Eight is halfway between linear and quadratic on
+// the exponent scale. This workload allows the n log n merge.
+fn epoch_growth(measured: &[(String, Counts)]) -> Result<(), String> {
+    let count = |jobs| {
+        let name = format!("epoch_merge_{jobs}");
+        measured
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, c)| c.instructions)
+            .ok_or_else(|| format!("perf: missing growth sample {name}"))
+    };
+    let (a, b, c) = (count(64)?, count(256)?, count(1024)?);
+    let first = b.saturating_sub(a);
+    let second = c.saturating_sub(b);
+    if u128::from(second) > 8 * u128::from(first) {
+        return Err(format!(
+            "perf: epoch merge grew too fast at 64/256/1024 jobs ({a}, {b}, {c} instructions). \
+             The second increase ({second}) exceeds 8 times the first ({first}). Inspect target/perf/out/epoch_merge_*.cg"
+        ));
+    }
+    Ok(())
 }
 
 fn compare(cx: &mut Cx, base: &BTreeMap<String, Counts>, measured: &[(String, Counts)], bless: bool, head: &str) {
@@ -286,6 +314,18 @@ fn compare(cx: &mut Cx, base: &BTreeMap<String, Counts>, measured: &[(String, Co
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn growth_detects_quadratic_work_even_with_fixed_overhead() {
+        let sample = |f: fn(u64) -> u64| {
+            [64, 256, 1024]
+                .map(|n| (format!("epoch_merge_{n}"), Counts { instructions: 10_000_000 + f(n), allocations: 0 }))
+        };
+        assert!(epoch_growth(&sample(|n| n)).is_ok());
+        assert!(epoch_growth(&sample(|n| n * u64::from(n.ilog2()))).is_ok());
+        assert!(epoch_growth(&sample(|n| n * n)).is_err());
+        assert!(epoch_growth(&sample(|n| n)[..2]).is_err());
+    }
 
     #[test]
     fn reads_the_workload_table() {

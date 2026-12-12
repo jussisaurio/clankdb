@@ -24,7 +24,7 @@ const RECORDS: i64 = 5_000;
 const OPS: usize = 1_000;
 
 /// The workloads.
-pub const WORKLOADS: [&str; 16] = [
+pub const WORKLOADS: [&str; 19] = [
     "load",
     "lookup",
     "join_probe",
@@ -32,6 +32,9 @@ pub const WORKLOADS: [&str; 16] = [
     "group",
     "range",
     "commit",
+    "epoch_merge_64",
+    "epoch_merge_256",
+    "epoch_merge_1024",
     "reopen",
     "tpch_q1",
     "tpch_q6",
@@ -70,6 +73,39 @@ pub fn run(name: &str) -> bool {
         "load" => {
             w::create(c, k, w::T_DDL);
             measured(|| w::t_load(c, ROWS));
+        },
+        "epoch_merge_64" | "epoch_merge_256" | "epoch_merge_1024" => {
+            let jobs: i64 = name.strip_prefix("epoch_merge_").unwrap().parse().unwrap();
+            // Simulated commits stay queued until the first outcome.
+            // Interleaving multi-row batches keep the append path from
+            // hiding repeated scans or copies of the accumulated writes.
+            let db = e.db();
+            let mut writer = db.connect();
+            writer.execute("CREATE TABLE edits(k TEXT, id INTEGER, v TEXT, PRIMARY KEY(k,id))").unwrap();
+            let start = db.epoch();
+            let mut pending = Vec::new();
+            for i in 0..jobs {
+                writer.execute("BEGIN").unwrap();
+                for j in [3, 0, 2, 1] {
+                    writer
+                        .execute_with(
+                            "INSERT INTO edits VALUES ('common prefix', ?, 'payload')",
+                            &[(j * jobs + i).into()],
+                        )
+                        .unwrap();
+                }
+                pending.push(writer.commit_pending().unwrap());
+            }
+            measured(|| {
+                for handle in pending {
+                    handle.outcome().unwrap();
+                }
+            });
+            assert_eq!(db.epoch(), start + 1);
+            assert_eq!(
+                writer.query("SELECT sum(id) FROM edits", &[]).unwrap().rows,
+                vec![vec![(2 * jobs * (4 * jobs - 1)).into()]]
+            );
         },
         "tpch_q1" | "tpch_q6" | "tpch_q3" => {
             w::tpch_load(c, k, ORDERS);

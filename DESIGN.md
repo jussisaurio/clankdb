@@ -861,7 +861,8 @@ precondition beyond the history's own invariant; when the latest epoch is
 A transaction keeps each table's writes as the strictly sorted batches of
 its statements, in a verified `OpRuns`. A batch whose first key is past
 the end of the last run extends that run; runs of similar length merge
-(the verified `merge_owned`, later wins). So a bulk load of ascending keys
+(the verified `merge_owned`, later wins). Overlapping runs move the winning
+key and row buffers into the output vector. A bulk load of ascending keys
 stays one run and is never merged again. `into_ops` folds the runs into
 one sorted batch for the commit request, proven equal to the right-biased
 union of the batches pushed. An INSERT whose VALUES list has only literals
@@ -1083,7 +1084,11 @@ can bring back):
 
 **The epoch record.** The commit lane keeps a batch's record in parts
 (`RecordPart`): a DDL operation, or one table's writes as one sorted batch
-(merged across transactions by `coalesce`). The verified `encode_parts`
+(merged across transactions by `OpRuns`). Each incoming batch is checked
+once as it enters the runs. DDL flushes all preceding runs before the
+schema change. For a single job, `Txn::into_job` already emits sorted
+table batches and the builder passes them directly to the record.
+The verified `encode_parts`
 appends exactly `enc_record((epoch, parts_ops(parts)))`, the record of the
 parts' operations in order, and ensures `record_encodable`; that is the
 payload submitted. `Tables::apply_parts` applies each batch through
@@ -1923,7 +1928,24 @@ gate must find, so the gate counts instructions and allocations instead.
 and runs each workload of the bench's
 `perf` module under Callgrind, at a small fixed size (20 000 rows, 2 000
 TPC-H orders, 5 000 YCSB records and 1 000 operations, 100 TPC-C
-transactions), on one thread, with fixed seeds. Both counts are of the
+transactions), on one thread, with fixed seeds. The `epoch_merge`
+series queues 64, 256 and 1024 transactions with four interleaved
+composite keys each. It measures the commit pipeline from the first
+wait through the last reply. It checks that all jobs share one epoch
+and that the table has the expected key sum.
+
+The growth check follows the idea of measuring work over input sizes
+in [Goldsmith, Aiken and Wilkerson](https://theory.stanford.edu/~aiken/publications/papers/fse07.pdf)
+and the [doubling hypothesis](https://algs4.cs.princeton.edu/lectures/keynote/14AnalysisOfAlgorithms-2x2.pdf).
+Here each step quadruples the job count. Subtract successive instruction
+counts to cancel fixed costs. For work of the form `a + b n^p`, the ratio
+of the second increase to the first is `4^p`. The gate rejects a ratio
+above 8, the midpoint between linear and quadratic exponents. This
+allows the intended sorted-run merge. The cutoff is a regression alarm
+specific to this workload. Other input shapes or a smaller quadratic
+term can escape it. A phase transition can also trigger it.
+
+Both counts are of the
 workload's region alone, not of its setup or teardown, and the bench
 takes both itself (`crates/bench/src/bin/clank-bench/measure.rs`). Per
 workload, `checks/perf.txt` holds:

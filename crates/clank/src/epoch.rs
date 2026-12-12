@@ -2,7 +2,7 @@
 //!
 //! A batch of commit requests is decided by the verified `validate_batch`
 //! against the commit history. The committed transactions' writes become
-//! one epoch record (DML merged per table by the verified `coalesce`, DDL a
+//! one epoch record (DML merged per table by the verified `OpRuns`, DDL a
 //! barrier) and the next head state. The record is kept in parts, which the
 //! verified `parts_valid` checks (replay's `into_parts` gives back exactly
 //! these parts), the verified `Payload::encode` encodes and `apply_parts`
@@ -17,8 +17,7 @@ use crate::commit::{Ack, CommitJob, Ddl};
 use crate::error::Error;
 use crate::state::{apply_parts, DbState};
 use clank_durable::engine::Payload;
-use clank_spec::KeyOp;
-use clank_txn::{coalesce_checked, validate_batch, CommitRequest, History};
+use clank_txn::{validate_batch, CommitRequest, History, OpRuns};
 use clank_wal::{parts_valid, LogOp, RecordPart};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -96,12 +95,13 @@ impl EpochBuilder {
         let (decided, union) = validate_batch(&self.history, &reqs);
 
         // Serial order = batch order. DML of consecutive committed txns is
-        // merged per table (verified `coalesce`: later wins); a txn with DDL
+        // merged per table (verified `OpRuns`: later wins); a txn with DDL
         // is a barrier, so the record replays in true serial order.
         let mut parts: Vec<RecordPart> = Vec::new();
-        let mut acc: BTreeMap<u32, Vec<KeyOp>> = BTreeMap::new();
+        let mut acc: BTreeMap<u32, OpRuns> = BTreeMap::new();
         let mut acks = Vec::new();
         let mut conflicts = Vec::new();
+        let single = rest.len() == 1;
         let mut unsorted = false;
         for ((ddl, tops, reply), ok) in rest.into_iter().zip(decided) {
             if !ok {
@@ -118,16 +118,12 @@ impl EpochBuilder {
                 }
             }
             for (t, v) in tops {
-                match acc.get_mut(&t) {
-                    // `None` only for a batch that is not sorted, which
-                    // `into_ops` rules out.
-                    Some(prev) => match coalesce_checked(prev, &v) {
-                        Some(m) => *prev = m,
-                        None => unsorted = true,
-                    },
-                    None => {
-                        acc.insert(t, v);
-                    },
+                if single {
+                    // Txn::into_job already emits one sorted batch per
+                    // table in table order. parts_valid checks the framing.
+                    parts.push(RecordPart::Writes { table: t, ops: v }); // trust-site:epoch.single
+                } else if !acc.entry(t).or_insert_with(OpRuns::empty).push(v) {
+                    unsorted = true;
                 }
             }
             acks.push(reply);
@@ -209,10 +205,10 @@ impl EpochBuilder {
 /// One nonempty writes part per table, in table order. The builder flushes
 /// only before a DDL part and at the end, so the parts are well-formed
 /// (`parts_valid`).
-fn flush(acc: &mut BTreeMap<u32, Vec<KeyOp>>, parts: &mut Vec<RecordPart>) {
-    for (table, ops) in std::mem::take(acc) {
-        if !ops.is_empty() {
-            parts.push(RecordPart::Writes { table, ops });
+fn flush(acc: &mut BTreeMap<u32, OpRuns>, parts: &mut Vec<RecordPart>) {
+    for (table, runs) in std::mem::take(acc) {
+        if !runs.is_empty() {
+            parts.push(RecordPart::Writes { table, ops: runs.into_ops() }); // trust-site:epoch.runs
         }
     }
 }

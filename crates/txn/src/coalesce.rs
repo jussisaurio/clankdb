@@ -585,7 +585,7 @@ proof fn lemma_ops_view_push(s: Seq<KeyOp>, x: KeyOp)
 }
 
 /// Merge two sorted batches; on equal keys the newer op wins.
-pub fn coalesce(older: &[KeyOp], newer: &[KeyOp]) -> (r: Vec<KeyOp>)
+pub fn coalesce(older: Vec<KeyOp>, newer: Vec<KeyOp>) -> (r: Vec<KeyOp>)
     requires
         ops_sorted(ops_view(older@)),
         ops_sorted(ops_view(newer@)),
@@ -597,6 +597,10 @@ pub fn coalesce(older: &[KeyOp], newer: &[KeyOp]) -> (r: Vec<KeyOp>)
 {
     let ghost a = ops_view(older@);
     let ghost b = ops_view(newer@);
+    // A consumed slot is never inspected again. Move the entire row
+    // and its arbitrary-width key, leaving an allocation-free tombstone.
+    let mut older = older;
+    let mut newer = newer;
     let cap = if older.len() <= usize::MAX - newer.len() {
         older.len() + newer.len()
     } else {
@@ -617,8 +621,10 @@ pub fn coalesce(older: &[KeyOp], newer: &[KeyOp]) -> (r: Vec<KeyOp>)
     }
     while i < older.len() || j < newer.len()
         invariant
-            a == ops_view(older@),
-            b == ops_view(newer@),
+            a.len() == older.len(),
+            b.len() == newer.len(),
+            forall|k: int| i <= k < a.len() ==> a[k] == (#[trigger] older@[k])@,
+            forall|k: int| j <= k < b.len() ==> b[k] == (#[trigger] newer@[k])@,
             kv_sorted(a),
             kv_sorted(b),
             0 <= i <= older.len(),
@@ -640,9 +646,10 @@ pub fn coalesce(older: &[KeyOp], newer: &[KeyOp]) -> (r: Vec<KeyOp>)
         let ghost mb = kv_map(b.take(j as int));
         if j == newer.len() || (i < older.len() && key_less(&older[i].key, &newer[j].key)) {
             // take older[i]
-            let op = older[i].clone_op();
+            let mut op = KeyOp { key: Key::W(0), row: None };
+            std::mem::swap(&mut older[i], &mut op);
             proof {
-                assert(a[i as int] == older@[i as int]@);
+                assert(a[i as int] == op@);
                 lemma_ops_view_push(out@, op);
                 lemma_kv_map_push(out0, op@);
                 lemma_take_push(a, i as int);
@@ -696,9 +703,10 @@ pub fn coalesce(older: &[KeyOp], newer: &[KeyOp]) -> (r: Vec<KeyOp>)
         } else {
             // take newer[j], dropping an equal older key
             let same = i < older.len() && key_same(&older[i].key, &newer[j].key);
-            let op = newer[j].clone_op();
+            let mut op = KeyOp { key: Key::W(0), row: None };
+            std::mem::swap(&mut newer[j], &mut op);
             proof {
-                assert(b[j as int] == newer@[j as int]@);
+                assert(b[j as int] == op@);
                 if i < older.len() {
                     assert(a[i as int] == older@[i as int]@);
                 }
@@ -774,10 +782,9 @@ pub fn coalesce(older: &[KeyOp], newer: &[KeyOp]) -> (r: Vec<KeyOp>)
     out
 }
 
-/// `coalesce` behind the certifying check `ops_are_sorted`, which
-/// establishes its precondition: `None` when either batch is not strictly
-/// sorted. The glue calls this, so it has no precondition to meet.
-pub fn coalesce_checked(older: &[KeyOp], newer: &[KeyOp]) -> (r: Option<Vec<KeyOp>>)
+/// Check both batches before merging, including the disjoint append
+/// path. Return None if either input is not strictly sorted.
+pub fn coalesce_checked(older: Vec<KeyOp>, newer: Vec<KeyOp>) -> (r: Option<Vec<KeyOp>>)
     ensures
         r is Some <==> ops_sorted(ops_view(older@)) && ops_sorted(ops_view(newer@)),
         r matches Some(v) ==> {
@@ -787,10 +794,10 @@ pub fn coalesce_checked(older: &[KeyOp], newer: &[KeyOp]) -> (r: Option<Vec<KeyO
             )
         },
 {
-    if !ops_are_sorted(older) || !ops_are_sorted(newer) {
+    if !ops_are_sorted(&older) || !ops_are_sorted(&newer) {
         return None;
     }
-    Some(coalesce(older, newer))
+    Some(crate::runs::merge_owned(older, newer))
 }
 
 /// Applying two batches in sequence equals applying their coalescence:
@@ -857,29 +864,69 @@ mod tests {
     }
 
     #[test]
+    fn merge_moves_winning_keys_and_payloads() {
+        // The proof checks values and order. Check identity separately:
+        // a deep copy would allocate a new buffer for each of these.
+        fn buffers(op: &KeyOp) -> (*const u8, Option<(*const Value, *const u8)>) {
+            let Key::B(key) = &op.key else { panic!("expected byte key") };
+            let row = op.row.as_ref().map(|r| {
+                let Value::Text(t) = &r[0] else { panic!("expected text") };
+                (r.as_ptr(), t.as_ptr())
+            });
+            (key.as_ptr(), row)
+        }
+
+        // All pairs of subsets include empty inputs, disjoint runs,
+        // interleaving, repeated keys, overwrites and tombstones.
+        for left in 0..32 {
+            for right in 0..32 {
+                let batch = |mask: i32, version: u8| {
+                    (0..5u8)
+                        .filter(|&i| mask & (1 << i) != 0)
+                        .map(|i| KeyOp {
+                            key: Key::B(vec![0, 255, i, 0]),
+                            row: ((i + version) % 2 == 0).then(|| vec![Value::Text(vec![version; 256])]),
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let (a, b) = (batch(left, 0), batch(right, 1));
+                let expected = a
+                    .iter()
+                    .chain(&b)
+                    .map(|op| (op.key.to_bytes(), buffers(op)))
+                    .collect::<std::collections::BTreeMap<_, _>>();
+                let actual = coalesce_checked(a, b).unwrap();
+                assert!(actual.iter().map(|op| (op.key.to_bytes(), buffers(op))).eq(expected));
+            }
+        }
+        assert!(coalesce_checked(vec![op(2, None), op(1, None)], vec![]).is_none());
+        assert!(coalesce_checked(vec![], vec![op(1, None), op(1, None)]).is_none());
+    }
+
+    #[test]
     fn coalesce_empty() {
-        assert!(coalesce(&[], &[]).is_empty());
-        let a = [op(1, Some(10))];
-        assert_eq!(flat(&coalesce(&a, &[])), vec![(1, Some(10))]);
-        assert_eq!(flat(&coalesce(&[], &a)), vec![(1, Some(10))]);
+        assert!(coalesce(vec![], vec![]).is_empty());
+        let a = || vec![op(1, Some(10))];
+        assert_eq!(flat(&coalesce(a(), vec![])), vec![(1, Some(10))]);
+        assert_eq!(flat(&coalesce(vec![], a())), vec![(1, Some(10))]);
     }
 
     #[test]
     fn coalesce_interleaves() {
-        let older = [op(1, Some(10)), op(4, None), op(7, Some(70))];
-        let newer = [op(2, Some(20)), op(5, Some(50)), op(9, None)];
+        let older = vec![op(1, Some(10)), op(4, None), op(7, Some(70))];
+        let newer = vec![op(2, Some(20)), op(5, Some(50)), op(9, None)];
         assert_eq!(
-            flat(&coalesce(&older, &newer)),
+            flat(&coalesce(older, newer)),
             vec![(1, Some(10)), (2, Some(20)), (4, None), (5, Some(50)), (7, Some(70)), (9, None)]
         );
     }
 
     #[test]
     fn coalesce_newer_wins_on_equal_keys() {
-        let older = [op(1, Some(10)), op(3, Some(30)), op(5, None), op(8, Some(80))];
-        let newer = [op(3, None), op(5, Some(55)), op(8, Some(88)), op(10, Some(100))];
+        let older = vec![op(1, Some(10)), op(3, Some(30)), op(5, None), op(8, Some(80))];
+        let newer = vec![op(3, None), op(5, Some(55)), op(8, Some(88)), op(10, Some(100))];
         assert_eq!(
-            flat(&coalesce(&older, &newer)),
+            flat(&coalesce(older, newer)),
             vec![(1, Some(10)), (3, None), (5, Some(55)), (8, Some(88)), (10, Some(100))]
         );
     }

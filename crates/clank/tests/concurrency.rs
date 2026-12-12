@@ -533,3 +533,58 @@ fn kill_writer_after_commit_and_recover_indexed_rows() {
         }
     });
 }
+
+#[test]
+fn epoch_merge_matches_serial_commits_after_crash() {
+    // All clients start from one snapshot. Vary only the epoch partition.
+    // The final client repeats a key and must lose all its writes.
+    let run = |max_batch| {
+        let vfs = Arc::new(SimVfs::new());
+        let opts = Options { max_batch, sim: Some(31), ..Options::default() };
+        let db = Database::open_with(vfs.clone(), opts.clone()).unwrap();
+        let mut c = db.connect();
+        c.execute("CREATE TABLE a(id INTEGER PRIMARY KEY, n INTEGER)").unwrap();
+        c.execute("CREATE TABLE b(k TEXT, id INTEGER, n INTEGER, PRIMARY KEY(k,id))").unwrap();
+        c.execute("CREATE INDEX ix ON b(n)").unwrap();
+        let start = db.epoch();
+        let mut pending = Vec::new();
+        for i in 0..=128i64 {
+            c.execute("BEGIN").unwrap();
+            let id = (i * 73) % 128;
+            c.execute_with("INSERT INTO a VALUES (?,?)", &[i.into(), id.into()]).unwrap();
+            c.execute_with(
+                "INSERT INTO b VALUES ('prefix',?,?),('prefix',?,?)",
+                &[id.into(), i.into(), (id + 128).into(), i.into()],
+            )
+            .unwrap();
+            pending.push(c.commit_pending().unwrap());
+        }
+        let loser = pending.pop().unwrap();
+        for p in pending {
+            p.outcome().unwrap();
+        }
+        assert_eq!(loser.outcome(), Err(Error::Conflict));
+        if max_batch == 4096 {
+            assert_eq!(db.epoch(), start + 1);
+        }
+        let image = vfs.crash_image(7);
+        let recovered = Database::open_with(Arc::new(image), opts).unwrap();
+        let mut reopened = recovered.connect();
+        let mut results = Vec::new();
+        for q in
+            ["SELECT * FROM a ORDER BY id", "SELECT * FROM b ORDER BY k,id", "SELECT id FROM b WHERE n=42 ORDER BY id"]
+        {
+            let result = c.query(q, &[]).unwrap();
+            assert_eq!(reopened.query(q, &[]).unwrap(), result);
+            results.push(result.rows);
+        }
+        assert_eq!(results[0].len(), 128);
+        assert_eq!(results[1].len(), 256);
+        assert_eq!(results[2].len(), 2);
+        results
+    };
+    let serial = run(1);
+    for size in [2, 17, 4096] {
+        assert_eq!(run(size), serial);
+    }
+}
