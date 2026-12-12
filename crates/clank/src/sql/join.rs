@@ -139,14 +139,10 @@ impl Layout {
         self.offs.partition_point(|&o| o <= col) - 1
     }
 
-    /// Sorted, distinct tables referenced by `e`.
-    fn tables(&self, e: &Expr) -> Vec<usize> {
-        let mut cols = Vec::new();
-        cols_of(e, &mut cols);
-        let mut ts: Vec<usize> = cols.into_iter().map(|c| self.table_of(c)).collect();
-        ts.sort_unstable();
-        ts.dedup();
-        ts
+    /// Columns are contiguous in FROM order. Predicate placement only
+    /// needs the last referenced table and whether it is the only one.
+    fn table_span(&self, e: &Expr) -> Option<(usize, usize)> {
+        column_span(e).map(|(lo, hi)| (self.table_of(lo), self.table_of(hi)))
     }
 
     /// `l = r` with one side a column of table `m` and the other a column
@@ -167,13 +163,12 @@ impl Layout {
 }
 
 fn place_total(c: Expr, from: &[BoundTable], lay: &Layout, steps: &mut [Step]) {
-    let ts = lay.tables(&c);
-    let m = ts.last().copied().unwrap_or(0);
+    let (first, m) = lay.table_span(&c).unwrap_or((0, 0));
     if from[m].kind == JoinKind::Left {
         steps[m].post.push(c);
-    } else if ts.len() <= 1 {
+    } else if first == m {
         let off = lay.offs[m];
-        steps[m].scan.push(remap(&c, &|i| i - off));
+        steps[m].scan.push(if off == 0 { c } else { remap(&c, &|i| i - off) });
     } else {
         match lay.equi_key(&c, m) {
             Some(k) => steps[m].keys.push(k),
@@ -297,8 +292,9 @@ pub fn run_joins<'q>(
     alloc: Metered<'q>,
 ) -> Result<Rows<'q>> {
     let n = from.len();
-    let mut offs = vec![0];
-    let mut types = Vec::new();
+    let mut offs = Vec::with_capacity(n.saturating_add(1));
+    offs.push(0);
+    let mut types = Vec::with_capacity(from.iter().map(|t| t.def.cols.len()).sum());
     for t in from {
         offs.push(offs.last().unwrap() + t.def.cols.len());
         types.extend(t.def.cols.iter().map(|c| c.ty));
@@ -315,8 +311,7 @@ pub fn run_joins<'q>(
             let total = pred_total(&c, &lay.types);
             match t.kind {
                 JoinKind::Left => {
-                    let ts = lay.tables(&c);
-                    if total && ts.iter().all(|&x| x == i) {
+                    if total && lay.table_span(&c).is_none_or(|span| span == (i, i)) {
                         let off = lay.offs[i];
                         steps[i].scan.push(remap(&c, &|x| x - off));
                     } else if let Some(k) = total.then(|| lay.equi_key(&c, i)).flatten() {

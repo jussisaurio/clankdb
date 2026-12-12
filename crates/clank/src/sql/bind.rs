@@ -150,15 +150,15 @@ pub fn has_col(e: &PExpr) -> bool {
     }
 }
 
-/// Columns referenced by `e`.
-pub fn cols_of(e: &Expr, out: &mut Vec<usize>) {
+/// Inclusive column extent, or None for a constant expression.
+pub fn column_span(e: &Expr) -> Option<(usize, usize)> {
     match e {
-        Expr::Col(i) => out.push(*i),
-        Expr::Lit(_) => {},
-        Expr::Unary(_, x) => cols_of(x, out),
-        Expr::Binary(_, a, b) => {
-            cols_of(a, out);
-            cols_of(b, out);
+        Expr::Col(i) => Some((*i, *i)),
+        Expr::Lit(_) => None,
+        Expr::Unary(_, x) => column_span(x),
+        Expr::Binary(_, a, b) => match (column_span(a), column_span(b)) {
+            (Some((l, h)), Some((x, y))) => Some((l.min(x), h.max(y))),
+            (span, None) | (None, span) => span,
         },
     }
 }

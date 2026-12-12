@@ -3,4 +3,4 @@
 # coverage step to find). Each may only go down. `cargo xtask lint --bless` writes
 # lower counts.
 design | 30
-test without a guarded call | 31
+test without a guarded call | 30

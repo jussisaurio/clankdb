@@ -723,7 +723,7 @@ impl Pipeline {
                     }
                     if let Some((s, acks)) = g.pending.pop_front() {
                         for a in acks {
-                            let _ = a.send(Ok(s.epoch));
+                            let _ = a.send(Ok(s.epoch)); // trust-site:commit.ack
                         }
                     }
                 }
@@ -1021,5 +1021,45 @@ fn failed_lane_start_releases_database_before_returning() {
         assert!(matches!(result, Err(Error::Io(msg)) if msg.contains("injected spawn failure")));
         let mut c = open().unwrap().connect();
         assert_eq!(c.query("SELECT id FROM t", &[]).unwrap().rows, vec![vec![Value::Int(7)]]);
+    }
+}
+
+#[test]
+fn pending_replies_match_published_and_recovered_epochs() {
+    use crate::{vfs::SimVfs, Database, Options, Value};
+
+    for (max_batch, duplicate) in [(1, 12), (2, 12), (4, 12), (4, 5)] {
+        let vfs = Arc::new(SimVfs::new());
+        let opts = Options { max_batch, sim: Some(31), pool_pages: 0, ..Options::default() };
+        let db = Database::open_with(vfs.clone(), opts.clone()).unwrap();
+        let mut c = db.connect();
+        c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)").unwrap();
+        let start = db.epoch();
+        // No simulated lane runs until the first wait. The commit lane
+        // drains max_batch jobs at a time, including the rejected duplicate.
+        let mut pending = Vec::new();
+        for (i, id) in (0..duplicate).chain([0]).chain(duplicate..12).enumerate() {
+            c.execute("BEGIN").unwrap();
+            c.execute_with("INSERT INTO t VALUES (?)", &[Value::Int(id as i64)]).unwrap();
+            pending.push((i, c.commit_pending().unwrap()));
+        }
+        let (_, loser) = pending.remove(duplicate);
+        drop(pending.remove(1)); // A lost receiver must not shift later replies.
+        for (i, p) in pending {
+            // The public outcome discards the reply's epoch.
+            let reply = p.inner.pipe.outcome(p.p).unwrap();
+            assert_eq!(reply, start + 1 + (i / max_batch) as u64);
+            // Crash before waiting for any later reply. A single sync may
+            // already have covered several epochs.
+            let recovered = Database::open_with(Arc::new(vfs.crash_image(i as u64)), opts.clone()).unwrap();
+            for snapshot in [&db, &recovered] {
+                assert!(snapshot.epoch() >= reply);
+                let submitted = ((snapshot.epoch() - start) as usize * max_batch).min(13);
+                let n = submitted - usize::from(submitted > duplicate);
+                let rows = snapshot.connect().query("SELECT id FROM t ORDER BY id", &[]).unwrap().rows;
+                assert_eq!(rows, (0..n).map(|id| vec![Value::Int(id as i64)]).collect::<Vec<_>>());
+            }
+        }
+        assert_eq!(loser.outcome(), Err(Error::Conflict));
     }
 }
