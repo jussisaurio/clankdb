@@ -325,7 +325,9 @@ pub(crate) fn hash_value(v: &Value, h: u64) -> (r: u64)
     }
 }
 
-/// The hash of a borrowed value.
+/// The hash of a borrowed value. Inlined: the group fold and the hash
+/// probes run it per row.
+#[inline(always)]
 pub(crate) fn hash_ref(v: &ValRef<'_>, h: u64) -> (r: u64)
     ensures
         r == hash_val_spec(v@, h),
@@ -808,7 +810,7 @@ pub(crate) fn concat_row(l: &[Value], r: &[Value]) -> (o: Result<Vec<Value>, Eva
 }
 
 /// `l ++ NULL^w`.
-fn pad_row(l: &[Value], w: usize) -> (o: Result<Vec<Value>, EvalError>)
+pub(crate) fn pad_row(l: &[Value], w: usize) -> (o: Result<Vec<Value>, EvalError>)
     ensures
         match o {
             Ok(v) => v.deep_view() == values_view(l@) + nulls(w as nat),

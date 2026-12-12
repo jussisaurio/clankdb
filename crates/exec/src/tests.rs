@@ -794,6 +794,41 @@ fn project_morsels_agree() {
     assert_eq!(project_ref(&rows, &projs[2], Some(30)).map(|r| r.len()), Ok(30));
 }
 
+/// The projection list over the rows WHERE keeps, as `sel_rows` without a
+/// limit: the first error in row order, of WHERE or of the projection.
+fn sel_ref(rows: &[Vec<Value>], pred: &Option<Expr>, proj: &[Expr]) -> Result<Vec<Vec<Value>>, EvalError> {
+    let mut out = Vec::new();
+    for r in rows {
+        if holds(pred, r)? {
+            out.push(proj.iter().map(|e| eval_row(e, r)).collect::<Result<Vec<_>, _>>()?);
+        }
+    }
+    Ok(out)
+}
+
+#[test]
+fn sel_morsels_agree() {
+    use BinOp::*;
+    let rows = sample_rows(&(0..60).collect::<Vec<_>>());
+    let preds =
+        vec![None, Some(bin(Ne, col(2), int(2))), Some(boolean(false)), Some(fails_from(30)), Some(fails_at(41))];
+    let projs = vec![vec![], vec![col(1), bin(Mul, col(0), col(2))], vec![fails_at(17)], vec![fails_from(30)]];
+    for pred in &preds {
+        for proj in &projs {
+            let want = sel_ref(&rows, pred, proj);
+            for m in morsels(rows.len()) {
+                assert_eq!(sel_morsels(&rows, pred, proj, m, Global), want, "m={m} {pred:?} {proj:?}");
+            }
+        }
+    }
+    // The projection fails on a kept row before WHERE fails on a later row,
+    // and the other way round.
+    assert_eq!(sel_ref(&rows, &Some(fails_from(30)), &[fails_at(17)]), Err(EvalError::DivByZero));
+    assert_eq!(sel_ref(&rows, &Some(fails_at(41)), &[fails_from(30)]), Err(EvalError::TypeMismatch));
+    assert_eq!(sel_ref(&rows, &Some(fails_from(30)), &[fails_at(41)]), Err(EvalError::TypeMismatch));
+    assert_eq!(sel_ref(&rows, &Some(bin(Ne, col(2), int(2))), &[col(0)]).map(|r| r.len()), Ok(36));
+}
+
 #[test]
 fn filter_morsels_agree() {
     use BinOp::*;
@@ -1247,10 +1282,67 @@ fn hash_node_matches_mark() {
     assert!(found > 0);
 }
 
+/// Over more rows than one morsel, a filter, a projection and a hash node
+/// give the rows that one pass over the table gives, in its order.
+#[test]
+fn plan_nodes_in_morsels() {
+    use crate::lplan::{LPlan, Planned};
+    use crate::lrun::run_query;
+    use clank_spec::plan::{Fault, QueryError};
+    let n: i64 = 10_000;
+    let big: Vec<Vec<Value>> = (0..n).map(|i| vec![Value::Int(i), Value::Int(i % 7)]).collect();
+    let small: Vec<Vec<Value>> = (0..5).map(|k| vec![Value::Int(k), Value::Int(k * 10)]).collect();
+    let ts = vec![big.clone(), small];
+    let run = |pl: LPlan, width: usize| run_query(&Planned::new(pl, vec![2, 2]), &ts, Global, &[], 0, None, width);
+    let scan = |t: usize| Box::new(LPlan::Scan(t));
+    let Ok(got) = run(LPlan::Filter(bin(BinOp::Eq, col(1), int(3)), scan(0)), 2) else { panic!("the filter fails") };
+    let want: Vec<_> = big.iter().filter(|r| r[1] == Value::Int(3)).cloned().collect();
+    assert_eq!(got, want);
+    // The last row divides by zero.
+    let last = bin(BinOp::Div, int(1), bin(BinOp::Sub, col(0), int(n - 1)));
+    assert!(run(LPlan::Filter(bin(BinOp::Eq, last, int(0)), scan(0)), 2).is_err());
+    let Ok(got) = run(LPlan::Project(vec![col(1), col(0)], scan(0)), 2) else { panic!("the projection fails") };
+    let want: Vec<_> = big.iter().map(|r| vec![r[1].clone(), r[0].clone()]).collect();
+    assert_eq!(got, want);
+    // A projection of a filter runs as one select: over the table in place,
+    // or over the rows of the plan below.
+    let sel = |e: Expr, q: Box<LPlan>| LPlan::Project(vec![col(0)], Box::new(LPlan::Filter(e, q)));
+    let three = || bin(BinOp::Eq, col(1), int(3));
+    let want: Vec<_> = big.iter().filter(|r| r[1] == Value::Int(3)).map(|r| vec![r[0].clone()]).collect();
+    for q in [scan(0), Box::new(LPlan::Filter(boolean(true), scan(0))), Box::new(LPlan::Distinct(scan(0)))] {
+        let Ok(mut got) = run(sel(three(), q), 1) else { panic!("the select fails") };
+        got.sort_by_key(|r| format!("{r:?}"));
+        let mut want = want.clone();
+        want.sort_by_key(|r| format!("{r:?}"));
+        assert_eq!(got, want);
+    }
+    let last = bin(BinOp::Div, int(1), bin(BinOp::Sub, col(0), int(n - 1)));
+    assert!(matches!(run(sel(bin(BinOp::Eq, last, int(0)), scan(0)), 1), Err(QueryError::Fault(Fault::DivByZero))));
+    let last = bin(BinOp::Div, int(1), bin(BinOp::Sub, col(0), int(n - 1)));
+    let p = LPlan::Project(vec![last], Box::new(LPlan::Filter(bin(BinOp::Ge, col(0), int(0)), scan(0))));
+    assert!(matches!(run(p, 1), Err(QueryError::Fault(Fault::DivByZero))));
+    // A table beyond the snapshot has no rows.
+    assert!(matches!(run(LPlan::Project(vec![col(0)], scan(5)), 1), Ok(v) if v.is_empty()));
+    assert!(matches!(run(sel(three(), scan(5)), 1), Ok(v) if v.is_empty()));
+    let key = |r: &Vec<Value>| format!("{r:?}");
+    let mut want: Vec<_> = (0..n)
+        .filter(|i| i % 7 < 5)
+        .map(|i| vec![Value::Int(i), Value::Int(i % 7), Value::Int(i % 7), Value::Int(i % 7 * 10)])
+        .collect();
+    want.sort_by_key(key);
+    for bl in [false, true] {
+        let Ok(mut got) = run(LPlan::Hash(col(1), col(0), 2, bl, scan(0), scan(1)), 4) else {
+            panic!("the join fails")
+        };
+        got.sort_by_key(key);
+        assert_eq!(got, want, "build left {bl}");
+    }
+}
+
 /// ORDER BY in `run_query` gives the rows that a stable sort by
 /// `sort_order` gives, through OFFSET and LIMIT and cut to the width: NULLs
-/// first and last, DESC, ties, values of every type, and a key beyond the
-/// rows an error.
+/// first and last, DESC, ties, values of every type, more rows than a
+/// morsel (`par_sort_rows`), and a key beyond the rows an error.
 #[test]
 fn run_query_orders_rows() {
     use crate::lplan::{LPlan, Planned};
@@ -1270,7 +1362,7 @@ fn run_query_orders_rows() {
         _ => Value::Int((r / 6 % 7) as i64 - 3),
     };
     let mut rows = Vec::new();
-    for i in 0..1000 {
+    for i in 0..10_000 {
         let (x, y) = (next(), next());
         rows.push(vec![val(x), val(y), Value::Int(i)]);
     }
@@ -1283,7 +1375,7 @@ fn run_query_orders_rows() {
         vec![key(1, true, true), key(0, false, true), key(2, true, false)],
     ];
     for keys in &orders {
-        for (offset, limit) in [(0, None), (10, Some(25)), (990, Some(50)), (2000, None)] {
+        for (offset, limit) in [(0, None), (10, Some(25)), (9990, Some(50)), (20_000, None)] {
             let mut want = rows.clone();
             want.sort_by(|a, b| sort_order(keys, a, b));
             let want: Vec<Vec<Value>> = want.into_iter().skip(offset).take(limit.unwrap_or(usize::MAX)).collect();
@@ -1293,6 +1385,81 @@ fn run_query_orders_rows() {
     }
     // A key beyond the rows is corrupt.
     assert!(run_query(&pl, &ts, Global, &[key(3, false, false)], 0, None, 3).is_err());
+}
+
+/// `par_sort_rows` gives what a stable sort by `sort_order` gives, for every
+/// morsel size: ties keep their order across morsels.
+#[test]
+fn par_sort_rows_is_a_stable_sort() {
+    use crate::lsort::par_sort_rows;
+    use crate::order::{sort_order, SortKey};
+    let keys = [SortKey { col: 1, desc: true, nulls_first: false }, SortKey { col: 0, desc: false, nulls_first: true }];
+    for n in [0usize, 1, 2, 3, 5, 64, 1000] {
+        // Few distinct keys, NULLs among them; column 2 tells the rows apart.
+        let rows: Vec<Vec<Value>> = (0..n)
+            .map(|i| {
+                let k = i * 7919 % 13;
+                let a = if k == 0 { Value::Null } else { Value::Int((k % 5) as i64) };
+                vec![a, Value::Int((i % 3) as i64), Value::Int(i as i64)]
+            })
+            .collect();
+        let mut want = rows.clone();
+        want.sort_by(|a, b| sort_order(&keys, a, b));
+        for morsel in [0usize, 1, 2, 3, 7, 100, 4096] {
+            let Ok(got) = par_sort_rows(&keys, rows.clone(), morsel) else { panic!("the sort fails") };
+            assert_eq!(got, want, "n {n}, morsel {morsel}");
+        }
+    }
+}
+
+/// Without ORDER BY, a projection at the top of the plan stops after the
+/// first OFFSET + LIMIT rows, and a later row that fails is not evaluated.
+/// With ORDER BY, or a limit beyond the rows, every row is.
+#[test]
+fn run_query_stops_at_the_limit() {
+    use crate::lplan::{LPlan, Planned};
+    use crate::lrun::run_query;
+    use crate::order::SortKey;
+    use BinOp::*;
+    let n = 10_000i64;
+    let ts = vec![(0..n).map(|i| vec![Value::Int(i), Value::Int(i % 7)]).collect::<Vec<_>>()];
+    // Fails (division by zero) on the last row only; 0 on the others but the
+    // one before it.
+    let last = || bin(Div, int(1), bin(Sub, col(0), int(n - 1)));
+    let sel = |pred: Option<Expr>, proj: Vec<Expr>| {
+        let scan = Box::new(LPlan::Scan(0));
+        let body = match pred {
+            Some(e) => Box::new(LPlan::Filter(e, scan)),
+            None => scan,
+        };
+        Planned::new(LPlan::Project(proj, body), vec![2])
+    };
+    let ints1 = |xs: &[i64]| xs.iter().map(|&x| vec![Value::Int(x)]).collect::<Vec<_>>();
+    // A projection alone.
+    let pl = sel(None, vec![col(0), last()]);
+    let Ok(got) = run_query(&pl, &ts, Global, &[], 3, Some(4), 2) else { panic!("the limited projection fails") };
+    let want: Vec<_> = (3..7).map(|i| vec![Value::Int(i), Value::Int(0)]).collect();
+    assert_eq!(got, want);
+    assert!(run_query(&pl, &ts, Global, &[], 3, None, 2).is_err());
+    // A projection of a filter: the rows WHERE keeps, from OFFSET.
+    let pl = sel(Some(bin(And, bin(Eq, col(1), int(3)), bin(Eq, last(), int(0)))), vec![col(0)]);
+    let Ok(got) = run_query(&pl, &ts, Global, &[], 2, Some(5), 1) else { panic!("the limited select fails") };
+    assert_eq!(got, ints1(&[17, 24, 31, 38, 45]));
+    assert!(run_query(&pl, &ts, Global, &[], 2, None, 1).is_err());
+    let key = [SortKey { col: 0, desc: false, nulls_first: false }];
+    assert!(run_query(&pl, &ts, Global, &key, 2, Some(5), 1).is_err());
+    // A limit beyond the kept rows gives them all; OFFSET + LIMIT beyond
+    // usize runs without a limit.
+    let pl = sel(Some(bin(Eq, col(1), int(3))), vec![col(0)]);
+    let all: Vec<i64> = (0..n).filter(|i| i % 7 == 3).collect();
+    for (offset, limit) in [(0, Some(all.len())), (0, Some(all.len() + 1)), (5, Some(usize::MAX)), (1, Some(0))] {
+        let Ok(got) = run_query(&pl, &ts, Global, &[], offset, limit, 1) else { panic!("the select fails") };
+        let want: Vec<i64> = all.iter().copied().skip(offset).take(limit.unwrap_or(usize::MAX)).collect();
+        assert_eq!(got, ints1(&want), "offset {offset}, limit {limit:?}");
+    }
+    let pl = sel(None, vec![col(1)]);
+    let Ok(got) = run_query(&pl, &ts, Global, &[], usize::MAX, Some(1), 1) else { panic!("the projection fails") };
+    assert!(got.is_empty());
 }
 
 /// An aggregate node gives what the glue's fold (`group_agg_rows`) and the
@@ -1385,4 +1552,125 @@ fn aggregate_node_matches_fold() {
     );
     let Ok(got) = run_query(&pl, &vec![vec![]], Global, &[], 0, None, 2) else { panic!("the query fails") };
     assert_eq!(got, vec![vec![Value::Int(0), Value::Null]]);
+}
+
+/// The rows of a LEFT (0), semi (1) or anti (2) join by its definition:
+/// each left row with the right rows ON keeps, else padded (LEFT) or itself
+/// (anti); semi keeps a left row with a match. `None` when ON fails on a
+/// pair.
+fn join_ref(k: usize, on: &Expr, l: &[Vec<Value>], r: &[Vec<Value>], m: usize) -> Option<Vec<Vec<Value>>> {
+    let mut out = Vec::new();
+    for a in l {
+        let mut matched = Vec::new();
+        for b in r {
+            let row: Vec<Value> = a.iter().chain(b).cloned().collect();
+            match test_in(on, &ValuesRow { vals: &row }, true) {
+                Ok(true) => matched.push(row),
+                Ok(false) => {},
+                Err(_) => return None,
+            }
+        }
+        match k {
+            0 if matched.is_empty() => out.push(a.iter().cloned().chain((0..m).map(|_| Value::Null)).collect()),
+            0 => out.extend(matched),
+            1 if !matched.is_empty() => out.push(a.clone()),
+            2 if matched.is_empty() => out.push(a.clone()),
+            _ => {},
+        }
+    }
+    Some(out)
+}
+
+/// A join node gives the rows of its definition, on the hash path (ON a
+/// key equality, either key failing) and on every pair (any other ON): NULL
+/// keys, keys of different types, an empty side, and a failing ON an
+/// error. Steps at the node's root leave it as it is; steps below it keep
+/// its rows.
+#[test]
+fn join_node_matches_definition() {
+    use crate::lplan::{Dir, LPlan, Planned, Step};
+    use crate::lrun::run_query;
+    use clank_spec::plan::JoinKind;
+    use BinOp::*;
+    let row = |k: Value, t: i64| vec![k, Value::Int(t)];
+    let left_ints = vec![
+        row(Value::Int(1), 0),
+        row(Value::Int(2), 1),
+        row(Value::Null, 2),
+        row(Value::Int(0), 3),
+        row(Value::Int(1), 4),
+        row(Value::Int(10), 5),
+        row(Value::Int(7), 6),
+    ];
+    let left_mixed = vec![row(Value::Int(1), 0), row(tv("t"), 1), row(Value::Bool(true), 2), row(Value::Null, 3)];
+    let right_ints = vec![
+        row(Value::Int(1), 10),
+        row(Value::Null, 11),
+        row(Value::Int(5), 12),
+        row(Value::Int(1), 13),
+        row(Value::Int(10), 14),
+    ];
+    let right_mixed = vec![row(tv("t"), 20), row(Value::Int(10), 21), row(Value::Bool(true), 22)];
+    let nulls = vec![row(Value::Null, 30), row(Value::Null, 31)];
+    let ts = vec![left_ints, left_mixed, vec![], right_ints, right_mixed, nulls, vec![]];
+    let kind = |k: usize| match k {
+        0 => JoinKind::Left,
+        1 => JoinKind::Semi,
+        _ => JoinKind::Anti,
+    };
+    let ons = [
+        bin(Eq, col(0), col(2)),
+        bin(Eq, bin(Div, int(10), col(0)), col(2)),
+        bin(Eq, col(0), bin(Div, int(10), col(2))),
+        bin(Eq, bin(Add, col(0), int(0)), bin(Sub, col(2), int(0))),
+        bin(And, bin(Eq, col(0), col(2)), bin(Lt, col(1), col(3))),
+        bin(Eq, col(2), col(0)),
+        bin(Gt, col(1), col(3)),
+        boolean(true),
+    ];
+    let run = |pl: &Planned, w: usize| {
+        run_query(pl, &ts, Global, &[], 0, None, w).map(|mut rows| {
+            rows.sort_by_key(|r| format!("{r:?}"));
+            rows
+        })
+    };
+    let scan = |t: usize| Box::new(LPlan::Scan(t));
+    let (mut rows, mut errs) = (0, 0);
+    for l in 0..3 {
+        for r in 3..7 {
+            for on in &ons {
+                for k in 0..3 {
+                    let w = if k == 0 { 4 } else { 2 };
+                    let pl = Planned::new(LPlan::Join(kind(k), on.clone(), scan(l), scan(r)), vec![2; 7]);
+                    let got = run(&pl, w);
+                    match join_ref(k, on, &ts[l], &ts[r], 2) {
+                        Some(mut want) => {
+                            want.sort_by_key(|r| format!("{r:?}"));
+                            rows += want.len();
+                            assert_eq!(got.ok(), Some(want), "tables {l} and {r}, kind {k}, {on:?}");
+                        },
+                        None => {
+                            errs += 1;
+                            assert!(got.is_err(), "tables {l} and {r}, kind {k}, {on:?}");
+                        },
+                    }
+                }
+            }
+        }
+    }
+    assert!(rows > 0 && errs > 0);
+    // Under a filter on each side, before and after steps.
+    let filtered = |t: usize| Box::new(LPlan::Filter(bin(Gt, col(1), int(0)), scan(t)));
+    for k in 0..3 {
+        let w = if k == 0 { 4 } else { 2 };
+        let bound =
+            || Planned::new(LPlan::Join(kind(k), bin(Eq, col(0), col(2)), filtered(0), filtered(3)), vec![2; 7]);
+        let want = run(&bound(), w).ok();
+        assert!(want.as_ref().is_some_and(|w| !w.is_empty()), "kind {k}");
+        for step in [Step::Commute, Step::AssocLeft, Step::AssocRight, Step::Hash(true), Step::MarkLeft] {
+            assert_eq!(run(&bound().apply(&vec![], &step), w).ok(), want, "kind {k}");
+        }
+        let pl = bound().apply(&vec![Dir::Left], &Step::Mark(vec![])).apply(&vec![Dir::Right], &Step::Mark(vec![]));
+        assert_eq!(run(&pl, w).ok(), want, "kind {k}, marked");
+    }
 }

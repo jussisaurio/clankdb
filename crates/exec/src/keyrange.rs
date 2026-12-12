@@ -1152,6 +1152,38 @@ fn key_bounds(d: &KeyDef, pred: Expr) -> (r: (Key, Option<Key>, Option<Expr>))
     (Key::empty(), None, Some(pred))
 }
 
+/// Derive the range once, before fetching any windows.
+pub fn scan_bounds<S: Storage>(t: &Keyed<S>, pred: Option<Expr>) -> (r: (Key, Option<Key>, Option<Expr>))
+    ensures
+        restricts(t.entries(), pred, r.2, r.0@, opt_key_view(r.1)),
+{
+    let ghost gpred = pred;
+    let (lo, hi, rest) = match pred {
+        Some(p) => match t.key_def() {
+            Some(d) => {
+                let r = key_bounds(d, p);
+                proof {
+                    assert(pk_consistent(t.entries(), d@));
+                }
+                r
+            },
+            None => {
+                proof {
+                    lemma_full_restricts(t.entries(), gpred);
+                }
+                (Key::empty(), None, Some(p))
+            },
+        },
+        None => {
+            proof {
+                lemma_full_restricts(t.entries(), gpred);
+            }
+            (Key::empty(), None, None)
+        },
+    };
+    (lo, hi, rest)
+}
+
 /// The rows of `t` that `pred` may keep, as morsels, and the residual
 /// predicate `rest` still to apply to them. The range `[lo, hi)` is the key
 /// range of `pred` in the table's key (`key_bounds`), or the whole table
@@ -1188,29 +1220,7 @@ pub fn scan_where<S: Storage, A: Allocator>(t: &Keyed<S>, pred: Option<Expr>, al
         },
 {
     let ghost gpred = pred;
-    let (lo, hi, rest) = match pred {
-        Some(p) => match t.key_def() {
-            Some(d) => {
-                let r = key_bounds(d, p);
-                proof {
-                    assert(pk_consistent(t.entries(), d@));
-                }
-                r
-            },
-            None => {
-                proof {
-                    lemma_full_restricts(t.entries(), gpred);
-                }
-                (Key::empty(), None, Some(p))
-            },
-        },
-        None => {
-            proof {
-                lemma_full_restricts(t.entries(), gpred);
-            }
-            (Key::empty(), None, None)
-        },
-    };
+    let (lo, hi, rest) = scan_bounds(t, pred);
     let ghost glo = lo@;
     let ghost ghi = opt_key_view(hi);
     proof {

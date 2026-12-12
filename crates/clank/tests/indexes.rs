@@ -389,3 +389,91 @@ fn concurrent_index_writes() {
     c.execute("INSERT INTO customer VALUES (10, 'a', 100)").unwrap();
     assert_eq!(rows(&mut c, "SELECT id FROM customer WHERE last = 'a' AND bal = 100"), ints(&[10]));
 }
+
+#[test]
+fn byte_windows_keep_one_snapshot_through_reopen_and_concurrent_writes() {
+    let vfs = SimVfs::new();
+    let open_small = || {
+        Database::open_with(
+            Arc::new(vfs.clone()),
+            Options { pool_pages: 1, checkpoint_bytes: u64::MAX, ..Options::default() },
+        )
+        .unwrap()
+    };
+    let db = open_small();
+    let mut c = db.connect();
+    c.execute("CREATE TABLE t (tenant TEXT, id INTEGER, g INTEGER, PRIMARY KEY (tenant,id))").unwrap();
+    c.execute("BEGIN").unwrap();
+    for i in 0..5500i64 {
+        c.execute_with(
+            "INSERT INTO t VALUES (?, ?, ?)",
+            &[text(if i < 5000 { "a" } else { "aa" }), int(i), int(i % 5)],
+        )
+        .unwrap();
+    }
+    c.execute("COMMIT").unwrap();
+    c.execute("CREATE INDEX by_g ON t(g)").unwrap();
+    db.checkpoint().unwrap();
+    let mut writer = db.connect();
+    let mut n = 0i64;
+    c.query_each("SELECT id FROM t WHERE tenant = ?", &[text("a")], |row| {
+        if n == 0 {
+            writer.execute("UPDATE t SET g=9 WHERE tenant='a' AND id=4999")?;
+            writer.execute("DELETE FROM t WHERE tenant='a' AND id=4998")?;
+        }
+        assert_eq!(row, &[int(n)]);
+        n += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(n, 5000);
+    drop((writer, c, db));
+    let db = open_small();
+    let mut c = db.connect();
+    assert_eq!(rows(&mut c, "SELECT id FROM t WHERE g=9"), ints(&[4999]));
+    assert_eq!(rows(&mut c, "SELECT count(*) FROM t WHERE g=3"), ints(&[1099]));
+    assert_eq!(rows(&mut c, "SELECT count(*) FROM t WHERE tenant='a'"), ints(&[4999]));
+    c.execute("BEGIN").unwrap();
+    c.execute("UPDATE t SET g=8 WHERE g=0").unwrap();
+    let mut count = 0;
+    c.query_each("SELECT id FROM t WHERE g=8", &[], |_| {
+        count += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(count, 1100);
+    c.execute("ROLLBACK").unwrap();
+    assert_eq!(rows(&mut c, "SELECT count(*) FROM t WHERE g=8"), ints(&[0]));
+}
+
+#[test]
+fn scan_policy_can_decline_indexes_without_changing_results() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Debug, Default)]
+    struct PrimaryOnly(AtomicUsize);
+    impl clank::ScanPolicy for PrimaryOnly {
+        fn window_pages(&self, _: u32, _: usize) -> usize {
+            0 // adversarial choice must still make progress
+        }
+        fn use_index(&self, _: u32, _: u32, _: &[usize]) -> bool {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+    let policy = Arc::new(PrimaryOnly::default());
+    let opts = Options { scan_policy: Some(policy.clone()), ..Options::default() };
+    let a = Database::open_with(Arc::new(SimVfs::new()), opts).unwrap();
+    let b = open(&SimVfs::new());
+    for db in [&a, &b] {
+        people(db, &["CREATE INDEX by_last ON people (last)"]);
+    }
+    let (mut x, mut y) = (a.connect(), b.connect());
+    for sql in WRITES {
+        x.execute(sql).unwrap();
+        y.execute(sql).unwrap();
+        for q in QUERIES {
+            assert_eq!(rows(&mut x, q), rows(&mut y, q), "{q}");
+        }
+    }
+    assert!(policy.0.load(Ordering::Relaxed) > 0);
+}

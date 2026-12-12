@@ -3,9 +3,17 @@
 //! * `run_plan` runs an `LPlan` over the tables of a snapshot. Its result
 //!   refines the plan's meaning (`rel_ok`): the good rows as a bag when no
 //!   evaluation fails, else an error of the meaning (or `OutOfMemory`).
-//! * `run_query` runs the plan of a `Planned`, then ORDER BY (`sort_rows`),
+//!   Filters (not marks) and projections run in morsels on all cores
+//!   (`filter_morsels`, `sel_morsels`): `lemma_filter_spec_refines` and
+//!   `lemma_sel_refines` prove that their specs refine the plan's. A
+//!   projection of a filter runs as one select, and a projection reads a
+//!   scanned table's rows in place. A projection at the top may stop after
+//!   a limit (`lim_ok`, `lemma_sel_limit_refines`).
+//! * `run_query` runs the plan of a `Planned`, then ORDER BY (`sort_rows`,
+//!   or `par_sort_rows` beyond one morsel),
 //!   OFFSET, LIMIT and the output width, and its outcome is `allowed` on
-//!   the snapshot for the query of the plan as bound.
+//!   the snapshot for the query of the plan as bound. Without ORDER BY the
+//!   run stops after OFFSET + LIMIT rows (`lemma_query_limited`).
 //! * `theorem_query_results` (Theorem 3): a run of a plan that means the
 //!   same as the query's body gives, sorted by the query's keys (ties in any
 //!   order), then through OFFSET, LIMIT and the width, an outcome `allowed`
@@ -15,6 +23,7 @@ use crate::join::*;
 use crate::lhash::*;
 use crate::lplan::*;
 use crate::lsort::*;
+use crate::morsel::*;
 use crate::order::*;
 #[cfg(verus_keep_ghost)]
 use crate::refine::*;
@@ -96,6 +105,27 @@ proof fn lemma_rel_ok_same(r: Result<Seq<sp::Row>, EvalError>, a: sp::Rel, b: sp
     ensures
         rel_ok(r, b),
 {
+}
+
+/// A run result the meaning `m` allows when the run may stop after `lim`
+/// rows: one that `rel_ok` allows, or exactly `lim` good rows of `m`.
+pub open spec fn lim_ok(r: Result<Seq<sp::Row>, EvalError>, m: sp::Rel, lim: Option<nat>) -> bool {
+    ||| rel_ok(r, m)
+    ||| lim matches Some(l) && r matches Ok(v) && v.len() == l && v.len() <= m.good.len()
+        && v.to_multiset().subset_of(m.good.to_multiset())
+}
+
+proof fn lemma_lim_ok_same(r: Result<Seq<sp::Row>, EvalError>, a: sp::Rel, b: sp::Rel, lim: Option<nat>)
+    requires
+        lim_ok(r, a, lim),
+        sp::same(a, b),
+    ensures
+        lim_ok(r, b, lim),
+{
+    broadcast use vstd::seq_lib::group_to_multiset_ensures;
+
+    assert(a.good.to_multiset().len() == a.good.len());
+    assert(b.good.to_multiset().len() == b.good.len());
 }
 
 /// `s` is the run result `r` in the order of `keys`: its rows sorted (ties
@@ -191,6 +221,40 @@ proof fn lemma_query_sorted(q: sp::Query, run: sp::Plan, db: sp::Db, r: Result<S
         },
         Err(e) => {},
     }
+}
+
+/// Theorem 3 for a run without ORDER BY that stopped at OFFSET + LIMIT
+/// rows: they are good rows of the meaning, so the rows after OFFSET are
+/// LIMIT good rows of it, and the meaning has at least OFFSET + LIMIT.
+proof fn lemma_query_limited(q: sp::Query, run: sp::Plan, db: sp::Db, v: Seq<sp::Row>)
+    requires
+        sp::db_wf(db),
+        sp::equiv(run, q.body, db.widths),
+        q.order.len() == 0,
+        q.limit is Some,
+        v.len() == q.offset + q.limit->Some_0,
+        v.len() <= sp::meaning(run, db).good.len(),
+        v.to_multiset().subset_of(sp::meaning(run, db).good.to_multiset()),
+    ensures
+        sp::allowed(q, db, finish(q, Ok(v))),
+{
+    broadcast use vstd::seq_lib::group_to_multiset_ensures;
+
+    let (a, b) = (sp::meaning(run, db), sp::meaning(q.body, db));
+    assert(sp::same(a, b));
+    assert(a.good.len() == b.good.len()) by {
+        assert(a.good.to_multiset().len() == a.good.len());
+        assert(b.good.to_multiset().len() == b.good.len());
+    }
+    let k = q.limit->Some_0;
+    assert(sp::wanted(q, v.len()) == k);
+    assert(sp::wanted(q, b.good.len()) == k);
+    let t = v.take(q.offset as int);
+    let p = v.skip(q.offset as int);
+    assert(p.take(k as int) =~= p);
+    assert(v =~= t + p);
+    lemma_bag_add(t, p);
+    assert(p.to_multiset().subset_of(b.good.to_multiset()));
 }
 
 /// A run of Theorem 3's hypotheses: one table of one row, the query that
@@ -427,74 +491,360 @@ pub(crate) proof fn lemma_eval_list_refines(es: Seq<Expr>, row: Seq<Val>)
     }
 }
 
-/// The projection `es` of each row of `xs`, as `project` gives it.
-fn project_rows(es: &Vec<Expr>, xs: &Vec<Vec<Value>>) -> (r: Result<Vec<Vec<Value>>, EvalError>)
+/// The rows WHERE `pred` keeps (all of them without a WHERE).
+pub open spec fn pfilter(pred: Option<Expr>, r: sp::Rel) -> sp::Rel {
+    match pred {
+        None => r,
+        Some(e) => sp::filter(lower(e), r),
+    }
+}
+
+/// The errors `f` gives over `r0`, then `rest`: those on `r0` and those
+/// over `rest`.
+proof fn lemma_errs_over_cons(r0: sp::Row, rest: Seq<sp::Row>, f: spec_fn(sp::Row) -> ISet<sp::Fault>)
     ensures
-        rel_ok(rows_view(r), sp::project(lowers(es@), whole(xs.deep_view()))),
+        sp::errs_over(seq![r0] + rest, f) == f(r0).union(sp::errs_over(rest, f)),
 {
-    let ghost xs0 = xs.deep_view();
-    let ghost les = lowers(es@);
-    let mut out: Vec<Vec<Value>> = Vec::new();
-    let mut i: usize = 0;
-    while i < xs.len()
-        invariant
-            0 <= i <= xs@.len(),
-            xs0 == xs.deep_view(),
-            les == lowers(es@),
-            out.deep_view() == xs0.take(i as int).map_values(sp::proj_row(les)),
-            forall|j: int| 0 <= j < i ==> #[trigger] sp::proj_ok(les)(xs0[j]),
-        decreases xs@.len() - i,
-    {
-        let ghost row = xs0[i as int];
-        let res = {
-            let rv = ValuesRow { vals: xs[i].as_slice() };
-            proof {
-                lemma_vv_deep(xs@[i as int]);
+    let s = seq![r0] + rest;
+    assert(s[0] == r0);
+    assert forall|x: sp::Fault| #[trigger] sp::errs_over(s, f).contains(x) == f(r0).union(
+        sp::errs_over(rest, f),
+    ).contains(x) by {
+        if sp::errs_over(s, f).contains(x) {
+            let i = choose|i: int| 0 <= i < s.len() && #[trigger] f(s[i]).contains(x);
+            if i > 0 {
+                assert(s[i] == rest[i - 1]);
             }
-            eval_list_exec(es, &rv)
-        };
-        proof {
-            lemma_eval_list_refines(es@, row);
         }
-        let vs = match res {
-            Ok(vs) => vs,
+        if sp::errs_over(rest, f).contains(x) {
+            let i = choose|i: int| 0 <= i < rest.len() && #[trigger] f(rest[i]).contains(x);
+            assert(s[i + 1] == rest[i]);
+        }
+    }
+    assert(sp::errs_over(s, f) =~= f(r0).union(sp::errs_over(rest, f)));
+}
+
+/// `r0`, then `rest`, filtered.
+proof fn lemma_filter_cons(r0: sp::Row, rest: Seq<sp::Row>, f: spec_fn(sp::Row) -> bool)
+    ensures
+        (seq![r0] + rest).filter(f) == if f(r0) {
+            seq![r0] + rest.filter(f)
+        } else {
+            rest.filter(f)
+        },
+{
+    reveal(Seq::filter);
+    Seq::filter_distributes_over_add(seq![r0], rest, f);
+    let one = seq![r0];
+    assert(one.drop_last() =~= Seq::<sp::Row>::empty());
+    assert(one.last() == r0);
+    assert(Seq::<sp::Row>::empty().filter(f) =~= Seq::<sp::Row>::empty());
+    if f(r0) {
+        assert(one.filter(f) =~= seq![r0]);
+    } else {
+        assert(one.filter(f) =~= Seq::<sp::Row>::empty());
+        assert(Seq::<sp::Row>::empty() + rest.filter(f) =~= rest.filter(f));
+    }
+}
+
+/// WHERE over `r0`, then `rest`: `r0` is kept, dropped or fails as
+/// `pred_holds` says, and the rest is WHERE over `rest`.
+proof fn lemma_pfilter_cons(pred: Option<Expr>, r0: sp::Row, rest: Seq<sp::Row>)
+    ensures
+        ({
+            let pr = pfilter(pred, whole(seq![r0] + rest));
+            let q = pfilter(pred, whole(rest));
+            &&& forall|x: sp::Fault| #[trigger] q.errs.contains(x) ==> pr.errs.contains(x)
+            &&& pred_holds(pred, r0) matches Ok(true) ==> pr.good == seq![r0] + q.good && pr.errs
+                == q.errs
+            &&& pred_holds(pred, r0) matches Ok(false) ==> pr.good == q.good && pr.errs == q.errs
+            &&& pred_holds(pred, r0) matches Err(x) ==> names(x, pr.errs)
+        }),
+{
+    match pred {
+        None => {},
+        Some(e) => {
+            let p = lower(e);
+            lemma_ptest_refines(e, r0, true);
+            lemma_errs_over_cons(r0, rest, sp::fails(p));
+            lemma_filter_cons(r0, rest, sp::keeps(p));
+            let fe = sp::errs_over(rest, sp::fails(p));
+            assert(ISet::<sp::Fault>::empty().union(sp::errs_over(seq![r0] + rest, sp::fails(p)))
+                =~= sp::fails(p)(r0).union(fe));
+            assert(ISet::<sp::Fault>::empty().union(fe) =~= fe);
+            if !(ptest(e, r0, true) is Err) {
+                assert(sp::fails(p)(r0) =~= ISet::<sp::Fault>::empty());
+                assert(ISet::<sp::Fault>::empty().union(fe) =~= fe);
+            }
+        },
+    }
+}
+
+/// The projection `es` of `r0`, then `g`: `r0`'s row when every
+/// expression gives a value, and `r0`'s errors.
+proof fn lemma_project_cons(es: Seq<sp::Expr>, r0: sp::Row, g: Seq<sp::Row>, e0: ISet<sp::Fault>)
+    ensures
+        ({
+            let pr = sp::project(es, sp::Rel { good: seq![r0] + g, errs: e0 });
+            let q = sp::project(es, sp::Rel { good: g, errs: e0 });
+            &&& pr.errs == q.errs.union(sp::proj_errs(es)(r0))
+            &&& sp::proj_ok(es)(r0) ==> pr.good == seq![sp::proj_row(es)(r0)] + q.good
+            &&& !sp::proj_ok(es)(r0) ==> pr.good == q.good
+        }),
+{
+    lemma_errs_over_cons(r0, g, sp::proj_errs(es));
+    lemma_filter_cons(r0, g, sp::proj_ok(es));
+    let fe = sp::errs_over(g, sp::proj_errs(es));
+    assert(e0.union(sp::proj_errs(es)(r0).union(fe)) =~= e0.union(fe).union(sp::proj_errs(es)(r0)));
+    let k = g.filter(sp::proj_ok(es));
+    assert((seq![r0] + k).map_values(sp::proj_row(es)) =~= seq![sp::proj_row(es)(r0)] + k.map_values(
+        sp::proj_row(es),
+    ));
+}
+
+/// WHERE over no rows keeps none and fails with nothing.
+proof fn lemma_pfilter_empty(pred: Option<Expr>)
+    ensures
+        pfilter(pred, whole(Seq::empty())).good == Seq::<sp::Row>::empty(),
+        pfilter(pred, whole(Seq::empty())).errs == ISet::<sp::Fault>::empty(),
+{
+    reveal(Seq::filter);
+    if let Some(e) = pred {
+        let p = lower(e);
+        assert(Seq::<sp::Row>::empty().filter(sp::keeps(p)) =~= Seq::<sp::Row>::empty());
+        assert(sp::errs_over(Seq::<sp::Row>::empty(), sp::fails(p)) =~= ISet::<sp::Fault>::empty());
+        assert(ISet::<sp::Fault>::empty().union(ISet::<sp::Fault>::empty()) =~= ISet::<sp::Fault>::empty());
+    }
+}
+
+/// The rows WHERE keeps (`filter_spec`), as `filter` gives them.
+pub proof fn lemma_filter_spec_refines(rows: Seq<sp::Row>, e: Expr)
+    ensures
+        rel_ok(filter_spec(rows, Some(e)), sp::filter(lower(e), whole(rows))),
+    decreases rows.len(),
+{
+    let pred = Some(e);
+    if rows.len() == 0 {
+        assert(rows =~= Seq::<sp::Row>::empty());
+        lemma_pfilter_empty(pred);
+    } else {
+        let r0 = rows[0];
+        let rest = rows.drop_first();
+        assert(rows =~= seq![r0] + rest);
+        lemma_filter_spec_refines(rest, e);
+        lemma_pfilter_cons(pred, r0, rest);
+        lemma_keep_len(rest, pred);
+        if let Ok(b) = pred_holds(pred, r0) {
+            if let Ok(ks) = keep_spec(rest, pred) {
+                let one = seq![r0];
+                lemma_keep_rows_cat(one, rest, seq![b], ks);
+                assert(one.drop_last() =~= Seq::<sp::Row>::empty());
+                assert(one.last() == r0);
+                assert(keep_rows(one.drop_last(), seq![b]) =~= Seq::<sp::Row>::empty());
+                assert(seq![b] + ks =~= keep_spec(rows, pred)->Ok_0);
+                let kr = keep_rows(rest, ks);
+                if b {
+                    assert(keep_rows(one, seq![b]) =~= one);
+                    lemma_bag_add(one, kr);
+                    lemma_bag_add(one, pfilter(pred, whole(rest)).good);
+                } else {
+                    assert(keep_rows(one, seq![b]) =~= Seq::<sp::Row>::empty());
+                    assert(Seq::<sp::Row>::empty() + kr =~= kr);
+                }
+            }
+        }
+    }
+}
+
+/// WHERE `pred`, then the projection `proj` (`sel_rows`), as `filter` and
+/// `project` give them.
+pub proof fn lemma_sel_refines(rows: Seq<sp::Row>, pred: Option<Expr>, proj: Seq<Expr>)
+    ensures
+        rel_ok(sel_rows(rows, pred, proj, None), sp::project(lowers(proj), pfilter(pred, whole(rows)))),
+    decreases rows.len(),
+{
+    let es = lowers(proj);
+    let m = sp::project(es, pfilter(pred, whole(rows)));
+    if rows.len() == 0 {
+        reveal(Seq::filter);
+        assert(rows =~= Seq::<sp::Row>::empty());
+        lemma_pfilter_empty(pred);
+        assert(Seq::<sp::Row>::empty().filter(sp::proj_ok(es)) =~= Seq::<sp::Row>::empty());
+        assert(sp::errs_over(Seq::<sp::Row>::empty(), sp::proj_errs(es)) =~= ISet::<sp::Fault>::empty());
+        assert(ISet::<sp::Fault>::empty().union(ISet::<sp::Fault>::empty()) =~= ISet::<sp::Fault>::empty());
+        assert(m.good =~= Seq::<sp::Row>::empty());
+    } else {
+        let r0 = rows[0];
+        let rest = rows.drop_first();
+        assert(rows =~= seq![r0] + rest);
+        lemma_sel_refines(rest, pred, proj);
+        lemma_pfilter_cons(pred, r0, rest);
+        let pr = pfilter(pred, whole(rows));
+        let q = pfilter(pred, whole(rest));
+        let mq = sp::project(es, q);
+        match pred_holds(pred, r0) {
             Err(x) => {
-                proof {
-                    if x != EvalError::OutOfMemory {
-                        assert(sp::proj_errs(les)(xs0[i as int]).contains(fault_of(x)->Some_0));
+                assert(m.errs.contains(fault_of(x)->Some_0));
+            },
+            Ok(false) => {
+                assert(pr == q);
+            },
+            Ok(true) => {
+                lemma_project_cons(es, r0, q.good, q.errs);
+                assert(pr == sp::Rel { good: seq![r0] + q.good, errs: q.errs });
+                lemma_eval_list_refines(proj, r0);
+                match eval_list(proj, r0) {
+                    Err(x) => {
+                        assert(m.errs.contains(fault_of(x)->Some_0));
+                    },
+                    Ok(out) => {
+                        let v = sp::evs(es, r0);
+                        assert forall|f: sp::Fault| !#[trigger] sp::evs_errs(v).contains(f) by {
+                            if sp::evs_errs(v).contains(f) {
+                                let i = choose|i: int| 0 <= i < v.len() && sp::errs_of(#[trigger] v[i]).contains(f);
+                                assert(v[i] is Val);
+                            }
+                        }
+                        assert(sp::proj_errs(es)(r0) =~= ISet::<sp::Fault>::empty());
+                        assert(m.errs =~= mq.errs);
+                        if let Ok(rr) = sel_rows(rest, pred, proj, None) {
+                            lemma_bag_add(seq![out], rr);
+                            lemma_bag_add(seq![out], mq.good);
+                        }
+                    },
+                }
+            },
+        }
+    }
+}
+
+/// WHERE `pred` and the projection `proj` (`sel_rows`) up to `l` rows: an
+/// error only where the run without the limit fails with it, the first
+/// rows of the plan's result in order, and fewer than `l` only where the
+/// run without the limit gives the same.
+proof fn lemma_sel_limit_refines(rows: Seq<sp::Row>, pred: Option<Expr>, proj: Seq<Expr>, l: nat)
+    ensures
+        ({
+            let m = sp::project(lowers(proj), pfilter(pred, whole(rows)));
+            let s = sel_rows(rows, pred, proj, Some(l));
+            &&& s is Err ==> s == sel_rows(rows, pred, proj, None)
+            &&& s matches Ok(out) ==> out.len() <= l && out.len() <= m.good.len() && out == m.good.take(
+                out.len() as int,
+            )
+            &&& (s matches Ok(out) && out.len() < l) ==> s == sel_rows(rows, pred, proj, None)
+        }),
+    decreases rows.len(),
+{
+    let es = lowers(proj);
+    let m = sp::project(es, pfilter(pred, whole(rows)));
+    if rows.len() == 0 {
+        reveal(Seq::filter);
+        assert(rows =~= Seq::<sp::Row>::empty());
+        lemma_pfilter_empty(pred);
+        assert(Seq::<sp::Row>::empty().filter(sp::proj_ok(es)) =~= Seq::<sp::Row>::empty());
+        assert(m.good =~= Seq::<sp::Row>::empty());
+        assert(m.good.take(0) =~= Seq::<sp::Row>::empty());
+    } else if l == 0 {
+        assert(m.good.take(0) =~= Seq::<sp::Row>::empty());
+    } else {
+        let r0 = rows[0];
+        let rest = rows.drop_first();
+        assert(rows =~= seq![r0] + rest);
+        lemma_sel_limit_refines(rest, pred, proj, l);
+        lemma_sel_limit_refines(rest, pred, proj, (l - 1) as nat);
+        lemma_pfilter_cons(pred, r0, rest);
+        let pr = pfilter(pred, whole(rows));
+        let q = pfilter(pred, whole(rest));
+        let mq = sp::project(es, q);
+        match pred_holds(pred, r0) {
+            Err(x) => {},
+            Ok(false) => {
+                assert(pr == q);
+            },
+            Ok(true) => {
+                lemma_project_cons(es, r0, q.good, q.errs);
+                assert(pr == sp::Rel { good: seq![r0] + q.good, errs: q.errs });
+                lemma_eval_list_refines(proj, r0);
+                if let Ok(o) = eval_list(proj, r0) {
+                    assert(m.good == seq![o] + mq.good);
+                    if let Ok(t) = sel_rows(rest, pred, proj, Some((l - 1) as nat)) {
+                        assert(seq![o] + t =~= m.good.take(t.len() as int + 1));
                     }
                 }
-                return Err(x);
             },
-        };
-        let ghost before = out.deep_view();
-        if try_push(&mut out, vs).is_err() {
-            return Err(EvalError::OutOfMemory);
         }
-        proof {
-            assert(out.deep_view() =~= before.push(sp::proj_row(les)(row)));
-            assert(xs0.take(i + 1).map_values(sp::proj_row(les)) =~= xs0.take(i as int).map_values(
-                sp::proj_row(les),
-            ).push(sp::proj_row(les)(row)));
-        }
-        i += 1;
     }
+}
+
+/// The rows of a morsel of a plan's operators.
+const MORSEL: usize = 4096;
+
+/// The rows of `xs` that `e` keeps (`mark`: does not drop), as `filter_rows`
+/// gives them. A filter runs in morsels (`filter_morsels`).
+fn filter_fast(e: &Expr, xs: Vec<Vec<Value>>, mark: bool, g: Global) -> (r: Result<Vec<Vec<Value>>, EvalError>)
+    ensures
+        rel_ok(
+            rows_view(r),
+            if mark {
+                sp::mark(lower(*e), whole(xs.deep_view()))
+            } else {
+                sp::filter(lower(*e), whole(xs.deep_view()))
+            },
+        ),
+{
+    if mark {
+        return filter_rows(e, xs, true);
+    }
+    let ghost xd = xs.deep_view();
+    let c = copy_expr(e);
     proof {
-        assert(xs0.take(i as int) =~= xs0);
-        lemma_filter_all(xs0, sp::proj_ok(les));
-        let fe = sp::errs_over(xs0, sp::proj_errs(les));
-        assert forall|x: sp::Fault| !fe.contains(x) by {
-            if fe.contains(x) {
-                let j = choose|j: int| 0 <= j < xs0.len() && #[trigger] sp::proj_errs(les)(xs0[j]).contains(x);
-                assert(sp::proj_ok(les)(xs0[j]));
-                let v = sp::evs(les, xs0[j]);
-                let k = choose|k: int| 0 <= k < v.len() && #[trigger] sp::errs_of(v[k]).contains(x);
-                assert(v[k] is Val);
-            }
-        }
-        assert(ISet::<sp::Fault>::empty().union(fe) =~= ISet::<sp::Fault>::empty());
+        lemma_rows_of_vals(xs@);
+        assert(xd =~= rows_of(xs@));
+        lemma_filter_spec_refines(xd, c);
     }
-    Ok(out)
+    let pred = Some(c);
+    filter_morsels(xs, &pred, MORSEL, g)
+}
+
+/// The projection `es` of each row of `xs` that `pred` keeps, as `project`
+/// over `pfilter` gives it, in morsels (`sel_morsels`). Under a limit `lim`
+/// it stops after `lim` rows: in morsels over the first `lim` rows without
+/// WHERE (`project_morsels`), else on one thread (`sel_limit`).
+fn select_fast(pred: &Option<Expr>, es: &Vec<Expr>, xs: &Vec<Vec<Value>>, lim: Option<usize>, g: Global) -> (r:
+    Result<Vec<Vec<Value>>, EvalError>)
+    ensures
+        lim_ok(rows_view(r), sp::project(lowers(es@), pfilter(*pred, whole(xs.deep_view()))), opt_nat(lim)),
+{
+    let ghost xd = xs.deep_view();
+    proof {
+        lemma_rows_of_vals(xs@);
+        assert(xd =~= rows_of(xs@));
+        lemma_sel_refines(xd, *pred, es@);
+    }
+    match lim {
+        None => sel_morsels(xs.as_slice(), pred, es, MORSEL, g),
+        Some(l) => {
+            let r = if pred.is_none() {
+                project_morsels(xs.as_slice(), es, Some(l as u64), MORSEL, g)
+            } else {
+                sel_limit(xs.as_slice(), pred, es, l, g)
+            };
+            proof {
+                broadcast use vstd::seq_lib::group_to_multiset_ensures;
+
+                let m = sp::project(lowers(es@), pfilter(*pred, whole(xd)));
+                lemma_sel_limit_refines(xd, *pred, es@, l as nat);
+                if let Ok(v) = rows_view(r) {
+                    if v.len() == l {
+                        let rest = m.good.skip(l as int);
+                        assert(m.good =~= v + rest);
+                        lemma_bag_add(v, rest);
+                    }
+                }
+            }
+            r
+        },
+    }
 }
 
 /// Each row of `xs` followed by each row of `ys`.
@@ -589,16 +939,16 @@ fn shift_by(e: &Expr, n: usize) -> (r: Option<Expr>)
     }
 }
 
-/// Run `p` over the tables `ts`: its result refines the meaning of `p` on
-/// the snapshot of `ts`. `g` is the allocator (the glue's `Global`).
-pub fn run_plan(p: &LPlan, ts: &Vec<Vec<Vec<Value>>>, g: Global, Ghost(w): Ghost<Map<nat, nat>>) -> (r: Result<
-    Vec<Vec<Value>>,
-    EvalError,
->)
+/// Run `p` over the tables `ts` of the widths `ws`: its result refines the
+/// meaning of `p` on the snapshot of `ts`. `g` is the allocator (the glue's
+/// `Global`). A projection at the top may stop after `lim` rows (`lim_ok`).
+pub fn run_plan(p: &LPlan, ts: &Vec<Vec<Vec<Value>>>, ws: &Vec<usize>, g: Global, lim: Option<usize>) -> (r:
+    Result<Vec<Vec<Value>>, EvalError>)
     ensures
-        rel_ok(rows_view(r), sp::meaning(p@, snap(ts@, w))),
+        lim_ok(rows_view(r), sp::meaning(p@, snap(ts@, wmap(ws@))), opt_nat(lim)),
     decreases p,
 {
+    let ghost w = wmap(ws@);
     let ghost db = snap(ts@, w);
     match p {
         LPlan::Scan(t) => {
@@ -624,9 +974,9 @@ pub fn run_plan(p: &LPlan, ts: &Vec<Vec<Vec<Value>>>, g: Global, Ghost(w): Ghost
                 LPlan::Mark(..) => true,
                 _ => false,
             };
-            let xs = run_plan(q, ts, g, Ghost(w))?;
+            let xs = run_plan(q, ts, ws, g, None)?;
             let ghost (wx, m) = (whole(xs.deep_view()), sp::meaning(q@, db));
-            let r = filter_rows(e, xs, mark);
+            let r = filter_fast(e, xs, mark, g);
             proof {
                 lemma_filter_congr(lower(*e), wx, m);
                 if mark {
@@ -638,18 +988,60 @@ pub fn run_plan(p: &LPlan, ts: &Vec<Vec<Vec<Value>>>, g: Global, Ghost(w): Ghost
             r
         },
         LPlan::Project(es, q) => {
-            let xs = run_plan(q, ts, g, Ghost(w))?;
-            let ghost (wx, m) = (whole(xs.deep_view()), sp::meaning(q@, db));
-            let r = project_rows(es, &xs);
+            // A projection of a filter runs as one select (`pred`), over
+            // the rows of `src`: a table's rows in place, or the run of
+            // the plan below.
+            let mut own: Vec<Vec<Value>> = Vec::new();
+            let mut tab: Option<usize> = None;
+            let mut pred: Option<Expr> = None;
+            let ghost mut src: sp::Plan = q@;
+            match &**q {
+                LPlan::Filter(e, q2) => {
+                    pred = Some(copy_expr(e));
+                    proof {
+                        src = q2@;
+                    }
+                    match &**q2 {
+                        LPlan::Scan(t) if *t < ts.len() => tab = Some(*t),
+                        _ => own = run_plan(q2, ts, ws, g, None)?,
+                    }
+                },
+                LPlan::Scan(t) if *t < ts.len() => tab = Some(*t),
+                _ => own = run_plan(q, ts, ws, g, None)?,
+            }
+            let xs = match tab {
+                Some(t) => &ts[t],
+                None => &own,
+            };
+            let ghost (wx, ms, m) = (whole(xs.deep_view()), sp::meaning(src, db), sp::meaning(q@, db));
             proof {
-                lemma_project_congr(lowers(es@), wx, m);
-                lemma_rel_ok_same(rows_view(r), sp::project(lowers(es@), wx), sp::project(lowers(es@), m));
+                broadcast use vstd::set_lib::range_set_properties;
+
+                if let Some(t) = tab {
+                    assert(src == sp::Plan::Scan(t as nat));
+                    assert(sp::table(db, t as nat) == ts@[t as int].deep_view());
+                }
+                assert(sp::same(wx, ms));
+                assert(pfilter(pred, ms) == m);
+                if pred is Some {
+                    lemma_filter_congr(lower(pred->Some_0), wx, ms);
+                }
+                lemma_project_congr(lowers(es@), pfilter(pred, wx), m);
+            }
+            let r = select_fast(&pred, es, xs, lim, g);
+            proof {
+                lemma_lim_ok_same(
+                    rows_view(r),
+                    sp::project(lowers(es@), pfilter(pred, wx)),
+                    sp::project(lowers(es@), m),
+                    opt_nat(lim),
+                );
             }
             r
         },
         LPlan::Cross(l, rp) => {
-            let xs = run_plan(l, ts, g, Ghost(w))?;
-            let ys = run_plan(rp, ts, g, Ghost(w))?;
+            let xs = run_plan(l, ts, ws, g, None)?;
+            let ys = run_plan(rp, ts, ws, g, None)?;
             let ghost (ml, mr) = (sp::meaning(l@, db), sp::meaning(rp@, db));
             let ghost (wx, wy) = (whole(xs.deep_view()), whole(ys.deep_view()));
             let r = cross_rows(&xs, &ys);
@@ -660,7 +1052,7 @@ pub fn run_plan(p: &LPlan, ts: &Vec<Vec<Vec<Value>>>, g: Global, Ghost(w): Ghost
             r
         },
         LPlan::Distinct(q) => {
-            let xs = run_plan(q, ts, g, Ghost(w))?;
+            let xs = run_plan(q, ts, ws, g, None)?;
             let ghost (wx, m) = (whole(xs.deep_view()), sp::meaning(q@, db));
             let r = distinct_rows(xs, g);
             proof {
@@ -671,7 +1063,7 @@ pub fn run_plan(p: &LPlan, ts: &Vec<Vec<Vec<Value>>>, g: Global, Ghost(w): Ghost
             r
         },
         LPlan::Aggregate(keys, aggs, q) => {
-            let xs = run_plan(q, ts, g, Ghost(w))?;
+            let xs = run_plan(q, ts, ws, g, None)?;
             let ghost (wx, m) = (whole(xs.deep_view()), sp::meaning(q@, db));
             let ghost (lk, la) = (lowers(keys@), crate::lplan::aggs_view(aggs@));
             let r = crate::lagg::agg_rows(keys, aggs, &xs);
@@ -688,8 +1080,8 @@ pub fn run_plan(p: &LPlan, ts: &Vec<Vec<Vec<Value>>>, g: Global, Ghost(w): Ghost
                 reveal_with_fuel(sp::meaning, 2);
                 assert(sp::meaning(p@, db) == sp::mark(k, sp::cross(ml, mr)));
             }
-            let xs = run_plan(l, ts, g, Ghost(w))?;
-            let ys = run_plan(rp, ts, g, Ghost(w))?;
+            let xs = run_plan(l, ts, ws, g, None)?;
+            let ys = run_plan(rp, ts, ws, g, None)?;
             let ghost (xd, yd) = (xs.deep_view(), ys.deep_view());
             let ghost (wx, wy) = (whole(xd), whole(yd));
             let ghost wc = whole(xd.flat_map(sp::pairs(yd)));
@@ -718,6 +1110,31 @@ pub fn run_plan(p: &LPlan, ts: &Vec<Vec<Vec<Value>>>, g: Global, Ghost(w): Ghost
             };
             proof {
                 lemma_rel_ok_same(rows_view(r), sp::mark(k, wc), sp::mark(k, cr));
+            }
+            r
+        },
+        LPlan::Join(k, on, l, rp) => {
+            let m = match width(rp, ws) {
+                Some(m) => m,
+                None => return Err(EvalError::OutOfMemory),
+            };
+            let ghost (ml, mr) = (sp::meaning(l@, db), sp::meaning(rp@, db));
+            let ghost lo = lower(*on);
+            proof {
+                reveal_with_fuel(sp::meaning, 2);
+                assert(sp::meaning(p@, db) == sp::join(*k, lo, ml, mr, m as nat));
+            }
+            let xs = run_plan(l, ts, ws, g, None)?;
+            let ys = run_plan(rp, ts, ws, g, None)?;
+            let ghost (wx, wy) = (whole(xs.deep_view()), whole(ys.deep_view()));
+            let r = crate::ljoin::join_exec(k, on, &xs, &ys, m, g);
+            proof {
+                clank_spec::congr::lemma_join_congr(*k, lo, wx, ml, wy, mr, m as nat);
+                lemma_rel_ok_same(
+                    rows_view(r),
+                    sp::join(*k, lo, wx, wy, m as nat),
+                    sp::join(*k, lo, ml, mr, m as nat),
+                );
             }
             r
         },
@@ -850,9 +1267,23 @@ pub fn run_query(
         return Err(sp::QueryError::Corrupt);
     }
     let plan = pl.plan();
-    let res = run_plan(plan, ts, g, Ghost(pl.w()));
+    let nkeys = keys.len();
+    // Without ORDER BY, a projection at the top may stop after OFFSET +
+    // LIMIT rows.
+    let lim = if nkeys == 0 {
+        match limit {
+            Some(k) => offset.checked_add(k),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let res = run_plan(plan, ts, pl.widths(), g, lim);
+    let ghost m = sp::meaning(plan@, db);
     proof {
-        theorem_query_results(q, plan@, db, rows_view(res));
+        if rel_ok(rows_view(res), m) {
+            theorem_query_results(q, plan@, db, rows_view(res));
+        }
     }
     let mut rows = match res {
         Ok(rows) => rows,
@@ -864,12 +1295,17 @@ pub fn run_query(
         },
     };
     let ghost r0 = rows.deep_view();
-    let nkeys = keys.len();
     if nkeys > 0 {
         if !keys_fit(keys, &rows) {
             return Err(sp::QueryError::Corrupt);
         }
-        if sort_rows(keys, &mut rows).is_err() {
+        if rows.len() > MORSEL {
+            // Morsels sort on all cores, then merge.
+            rows = match par_sort_rows(keys, rows, MORSEL) {
+                Ok(v) => v,
+                Err(_) => return Err(sp::QueryError::OutOfMemory),
+            };
+        } else if sort_rows(keys, &mut rows).is_err() {
             return Err(sp::QueryError::OutOfMemory);
         }
         proof {
@@ -882,7 +1318,13 @@ pub fn run_query(
     }
     let ghost rd = rows.deep_view();
     proof {
-        assert(ordered(q.order, Ok(r0), Ok(rd)));
+        if rel_ok(rows_view(res), m) {
+            assert(ordered(q.order, Ok(r0), Ok(rd)));
+        } else {
+            assert(rd == r0);
+            lemma_query_limited(q, plan@, db, rd);
+        }
+        assert(sp::allowed(q, db, finish(q, Ok(rd))));
     }
     let n = rows.len();
     let start = if offset < n {

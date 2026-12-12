@@ -191,6 +191,7 @@ pub open spec fn newer(sb: Superblock, g: u64, f: FileId) -> bool {
         FileId::Manifest => false,
         FileId::Ckpt(j) => j > sb.ckpt_id,
         FileId::Log(h) => h > g,
+        FileId::Pages => false,
     }
 }
 
@@ -476,6 +477,7 @@ pub open spec fn rec_ok(d0: DiskM, t: Seq<Fact>, x: Fact) -> bool {
                     &&& no_logs_from(s, g)
                 },
                 FileId::Ckpt(_) => false,
+                FileId::Pages => false,
             },
             IoV::WriteAt(f, off, b) => {
                 &&& f == mf
@@ -529,6 +531,7 @@ pub open spec fn rec_ok(d0: DiskM, t: Seq<Fact>, x: Fact) -> bool {
                 &&& forall|j: int| 0 <= j < recs.len() ==> (#[trigger] recs[j]).0 == s.ep + 1 + j
             },
             FileId::Manifest => false,
+            FileId::Pages => false,
         },
         Fact::Recovered(p, g, e) => {
             &&& !failed(t)
@@ -848,6 +851,7 @@ fn same(a: FileId, b: FileId) -> (r: bool)
         (FileId::Manifest, FileId::Manifest) => true,
         (FileId::Log(x), FileId::Log(y)) => x == y,
         (FileId::Ckpt(x), FileId::Ckpt(y)) => x == y,
+        (FileId::Pages, FileId::Pages) => true,
         _ => false,
     }
 }

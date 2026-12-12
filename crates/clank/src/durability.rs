@@ -30,6 +30,9 @@ use std::sync::Arc;
 
 pub const MANIFEST: &str = "MANIFEST";
 
+/// The page file of the page checkpointer. (`pages` is the page cache's.)
+pub const DATA: &str = "data";
+
 pub fn log_name(gen: u64) -> String {
     format!("log.{gen:010}")
 }
@@ -47,6 +50,7 @@ pub fn file_name(f: FileId) -> String {
         FileId::Manifest => MANIFEST.to_string(),
         FileId::Log(g) => log_name(g),
         FileId::Ckpt(i) => ckpt_name(i),
+        FileId::Pages => DATA.to_string(),
     }
 }
 
@@ -55,6 +59,9 @@ pub fn file_name(f: FileId) -> String {
 pub fn file_id(name: &str) -> Option<FileId> {
     if name == MANIFEST {
         return Some(FileId::Manifest);
+    }
+    if name == DATA {
+        return Some(FileId::Pages);
     }
     if let Some(g) = parse_name(name, "log.").filter(|g| log_name(*g) == name) {
         return Some(FileId::Log(g));
@@ -86,6 +93,9 @@ impl FileKind {
             FileId::Manifest => FileKind::Manifest,
             FileId::Log(_) => FileKind::Log,
             FileId::Ckpt(_) => FileKind::Ckpt,
+            // The page checkpointer's page file ([`DATA`]); nothing makes it
+            // yet.
+            FileId::Pages => FileKind::Pages,
         })
     }
 
@@ -306,13 +316,19 @@ pub fn checkpoint_image(state: &DbState, id: u64) -> Result<CkptImage> {
     for def in &defs {
         let tree = state.tables.get(def.id).ok_or_else(|| Error::Corrupt(format!("no table {}", def.id)))?;
         let mut ops = Vec::with_capacity(CKPT_CHUNK);
-        for s in tree.scan(&Key::empty(), &None, std::alloc::Global)? {
-            for i in s.start..s.end {
-                let row: Vec<Value> = s.leaf.row(i)?;
-                ops.push(LogOp::Put { table: def.id, key: s.leaf.key(i), row });
-                if ops.len() == CKPT_CHUNK {
-                    img = emit(img, std::mem::take(&mut ops))?;
+        let mut scan = crate::txn::Scan::start(tree, &Key::empty(), &None, state.pages.window(), std::alloc::Global)?;
+        loop {
+            for s in &scan.slices {
+                for i in s.start..s.end {
+                    let row: Vec<Value> = s.leaf.row(i)?;
+                    ops.push(LogOp::Put { table: def.id, key: s.leaf.key(i), row });
+                    if ops.len() == CKPT_CHUNK {
+                        img = emit(img, std::mem::take(&mut ops))?;
+                    }
                 }
+            }
+            if !scan.advance()? {
+                break;
             }
         }
         if !ops.is_empty() {

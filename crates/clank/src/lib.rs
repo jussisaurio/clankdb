@@ -35,6 +35,7 @@ pub use clank_spec::{ColType, TableDef, Value};
 pub use error::{Error, Result};
 pub use mem::MemLimits;
 pub use sql::{Output, QueryResult};
+pub use txn::ScanPolicy;
 
 use commit::{CMsg, Pipeline, Started, Tunables};
 use mem::Budget;
@@ -77,9 +78,11 @@ pub struct Options {
     pub sim: Option<u64>,
     /// Leaves the buffer pool keeps in memory between statements. The pool
     /// writes the leaves it evicts to the page file (a cache for this
-    /// process only). A scan holds every leaf of the table it reads until
-    /// it ends, so a statement can keep more leaves than this in memory.
+    /// process only). Primary scans pin up to pool_pages.clamp(1, 1024)
+    /// leaves per window. This does not bound result or checkpoint bytes.
     pub pool_pages: usize,
+    /// Optional per-database scan policy. Applies to reads and DML.
+    pub scan_policy: Option<Arc<dyn ScanPolicy>>,
 }
 
 impl Default for Options {
@@ -93,6 +96,7 @@ impl Default for Options {
             memory: MemLimits::default(),
             sim: None,
             pool_pages: 65_536,
+            scan_policy: None,
         }
     }
 }
@@ -106,6 +110,8 @@ struct Inner {
     mem: Option<Arc<Budget>>,
     opts: Options,
     threads: Mutex<Vec<JoinHandle<()>>>,
+    // Last to drop, after shutdown and the pipeline handles.
+    _lock: vfs::DatabaseLock,
 }
 
 impl Drop for Inner {
@@ -142,9 +148,12 @@ impl Database {
     }
 
     pub fn open_info(vfs: Arc<dyn Vfs>, opts: Options) -> Result<(Database, OpenInfo)> {
+        let guard = vfs.lock_database()?;
         let sim = opts.sim.is_some();
         let pages = pages::PageCache::open(&vfs, opts.pool_pages, sim)?;
-        let rec = durability::open_and_recover(&vfs, DbState::new(Arc::new(pages)), sim)?;
+        let mut state = DbState::new(Arc::new(pages));
+        state.scan_policy = opts.scan_policy.clone();
+        let rec = durability::open_and_recover(&vfs, state, sim)?;
         let info = OpenInfo { replayed_records: rec.replayed_records, epoch: rec.state.epoch };
         let tun = Tunables {
             max_batch: opts.max_batch,
@@ -160,6 +169,7 @@ impl Database {
             mem: Budget::nest(None, opts.memory.database),
             opts,
             threads: Mutex::new(threads),
+            _lock: guard,
         };
         Ok((Database { inner: Arc::new(inner) }, info))
     }
@@ -298,6 +308,21 @@ impl Connection {
             Output::Rows(r) => Ok(r),
             _ => Err(Error::Txn("statement returned no rows".into())),
         }
+    }
+
+    /// Visit rows from one snapshot, one leaf of results at a time. Supports
+    /// a single-table SELECT in scan order with WHERE, LIMIT and OFFSET.
+    /// Blocking operators, joins and multiple statements are rejected.
+    /// An error stops delivery. Earlier callbacks may already have run.
+    pub fn query_each(&mut self, sql: &str, params: &[Value], visit: impl FnMut(&[Value]) -> Result<()>) -> Result<()> {
+        let session = &mut self.sess;
+        if let Some(txn) = &mut session.txn {
+            return sql::query::stream(txn, sql, params, visit);
+        }
+        session.inner.pipe.check()?;
+        let snap = session.snapshot();
+        let mut txn = Txn::begin_query(snap, session.inner.mem.as_ref(), session.inner.opts.memory);
+        sql::query::stream(&mut txn, sql, params, visit)
     }
 
     pub fn in_transaction(&self) -> bool {

@@ -62,6 +62,12 @@ impl Budget {
         }
     }
 
+    /// A final result can use the caller's allocator directly only when
+    /// no statement, transaction or database limit applies.
+    pub(crate) fn unlimited(&self) -> bool {
+        self.limit == usize::MAX && self.parent.is_none()
+    }
+
     /// Bytes charged now.
     pub fn used(&self) -> usize {
         self.used.load(Ordering::Relaxed)

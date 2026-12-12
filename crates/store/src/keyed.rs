@@ -170,6 +170,37 @@ impl<S: Storage> Keyed<S> {
         self.tree.scan(lo, hi, alloc)
     }
 
+    /// Read one window, retaining the exact suffix as a key range.
+    /// A backend returning too many slices violates the scan protocol.
+    #[inline]
+    pub fn scan_window<A: Allocator>(&self, lo: &Key, hi: &Option<Key>, pages: usize, alloc: A)
+        -> (r: Result<(Vec<LeafSlice, A>, Option<Key>), StorageError>)
+        ensures
+            r matches Ok((s, next)) ==> {
+                &&& s@.len() <= if pages == 0 { 1int } else { pages as int }
+                &&& forall|i: int| 0 <= i < s@.len() ==> (#[trigger] s@[i]).wf()
+                &&& forall|i: int| 0 <= i < s@.len() ==> (#[trigger] s@[i]).leaf.schema() == self.schema()
+                &&& match next {
+                    Some(k) => {
+                        &&& bytes_lt(lo@, k@)
+                        &&& below(k@, opt_key_view(*hi))
+                        &&& entries_in_range(self.entries(), lo@, opt_key_view(*hi))
+                            == slices_entries(s@) + entries_in_range(self.entries(), k@, opt_key_view(*hi))
+                    },
+                    None => slices_entries(s@) == entries_in_range(self.entries(), lo@, opt_key_view(*hi)),
+                }
+            },
+    {
+        let cap = if pages == 0 { 1 } else { pages };
+        let next = self.tree.split_scan(lo, hi, cap);
+        let end = if next.is_some() { &next } else { hi };
+        let slices = self.tree.scan(lo, end, alloc)?;
+        if slices.len() > cap {
+            return Err(StorageError::Corrupt);
+        }
+        Ok((slices, next))
+    }
+
     /// Apply a batch behind the certifying checks: `None` exactly when
     /// `ops` is not strictly sorted, does not fit the schema (`ops_valid`),
     /// or has an upsert row whose key is not the op's key (`ops_pk_ok`).

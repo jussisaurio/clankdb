@@ -27,16 +27,21 @@
 //!
 //! IO-error injection fails each IO in turn and checks fail-stop (P3) and
 //! recovery from the resulting disk, with and without a crash.
+//!
+//! The page checkpointer (`pager`) is driven through runs that write pages,
+//! free them and reuse them, with refused requests and failed IO.
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::hash::{Hash, Hasher};
 
 use clank_durable::ckpt::{is_named, CCmd, CFail, Checkpointer, CkptImage};
-use clank_durable::model::Res;
+use clank_durable::model::{slot_image, Res};
+use clank_durable::pager::{PCmd, PFail, PageReq, PageRun, Pager};
 use clank_durable::recovery::{pick, RCmd, RFail, Recovery};
 use clank_durable::writer::{LogWriter, WCmd, WFail};
 use clank_durable::{FileId, Io};
 use clank_wal::{decode_superblock, encode_record, frame_record, EpochRecord, LogOp, Superblock, BLOCK_SIZE, SB_SLOT};
+use vstd::prelude::Ghost;
 
 const SECTOR: usize = 512;
 
@@ -114,6 +119,7 @@ fn key(f: FileId) -> Key {
         FileId::Manifest => (0, 0),
         FileId::Log(g) => (1, g),
         FileId::Ckpt(i) => (2, i),
+        FileId::Pages => (3, 0),
     }
 }
 
@@ -121,7 +127,8 @@ fn fid(k: Key) -> FileId {
     match k.0 {
         0 => FileId::Manifest,
         1 => FileId::Log(k.1),
-        _ => FileId::Ckpt(k.1),
+        2 => FileId::Ckpt(k.1),
+        _ => FileId::Pages,
     }
 }
 
@@ -653,7 +660,7 @@ impl Sess {
                             last_log = Some(g);
                             true
                         },
-                        FileId::Manifest => panic!("manifest replayed"),
+                        FileId::Manifest | FileId::Pages => panic!("{f:?} replayed"),
                     };
                     for r in recs {
                         epochs.push((log, r.epoch));
@@ -1136,4 +1143,117 @@ fn protocol_violations_stop_the_writer() {
 #[test]
 fn theorem_witness_runs() {
     assert_eq!(clank_durable::witness::witness_durable(), Some((1, 1)));
+}
+
+// ------------------------------------------------------- page checkpointer
+
+/// A disk whose manifest names `sb`, with an empty page file, and stale
+/// files for the first run to remove.
+fn pager_disk(sb: &Superblock) -> Disk {
+    let mut d = Disk::default();
+    let mut m = vec![0u8; 2 * SB_SLOT];
+    write_into(&mut m, (sb.seq % 2) * SB_SLOT as u64, &slot_image(sb));
+    d.put(key(FileId::Manifest), m);
+    d.put(key(FileId::Pages), vec![]);
+    d.put(key(FileId::Log(0)), vec![1]);
+    d.put(key(FileId::Ckpt(5)), vec![2]);
+    d
+}
+
+/// Run a page checkpoint of `req` to its end; the result and the page
+/// writes it issued.
+fn pager_run(p: &mut Pager, d: &mut Disk, req: PageReq) -> (PCmd, Vec<(u64, usize)>) {
+    let mut writes = Vec::new();
+    let mut c = p.start(req);
+    while let PCmd::Io(io) = c {
+        if let Io::WriteAt(FileId::Pages, off, b) = &io {
+            writes.push((*off, b.len()));
+        }
+        let r = d.run(&io);
+        c = p.io_done(r);
+    }
+    assert!(p.is_idle());
+    (c, writes)
+}
+
+fn page_req(seq: u64, runs: &[(u64, usize, u8)], frees: &[u64]) -> PageReq {
+    PageReq {
+        epoch: seq,
+        log_gen: seq,
+        root: 100 + seq,
+        runs: runs.iter().map(|&(block, n, tag)| PageRun { block, bytes: vec![tag; n * BLOCK_SIZE] }).collect(),
+        frees: frees.to_vec(),
+    }
+}
+
+/// The durable block `b` of the page file.
+fn durable_block(d: &Disk, b: u64) -> Vec<u8> {
+    let f = &d.files[&key(FileId::Pages)];
+    let a = b as usize * BLOCK_SIZE;
+    f.durable[a..a + BLOCK_SIZE].to_vec()
+}
+
+/// The page checkpointer writes exactly the runs it is given, switches the
+/// manifest, removes the files the new superblock does not name, and
+/// reuses a block only once neither the current superblock nor the one
+/// before it reaches it.
+#[test]
+fn pager_writes_changed_pages() {
+    let sb = Superblock { seq: 1, ckpt_epoch: 0, ckpt_id: 0, ckpt_blocks: 0, log_gen: 1 };
+    let mut d = pager_disk(&sb);
+    let mut p = Pager::new(sb, 0, Ghost::assume_new(), Ghost::assume_new());
+
+    // Blocks 0, 1 and 3: two page writes, then the switch.
+    let (c, w) = pager_run(&mut p, &mut d, page_req(2, &[(0, 2, 1), (3, 1, 2)], &[]));
+    let PCmd::Done(s) = c else { panic!("run 2 failed") };
+    assert_eq!((s.seq, s.ckpt_id, s.log_gen), (2, 102, 2));
+    assert_eq!(w, vec![(3 * BLOCK_SIZE as u64, BLOCK_SIZE), (0, 2 * BLOCK_SIZE)]);
+    assert_eq!(d.durable_sb(), Some(s));
+    assert_eq!(durable_block(&d, 1), vec![1; BLOCK_SIZE]);
+    assert_eq!(durable_block(&d, 3), vec![2; BLOCK_SIZE]);
+    let left: Vec<FileId> = d.files.keys().map(|&k| fid(k)).collect();
+    assert_eq!(left, vec![FileId::Manifest, FileId::Pages]);
+
+    // A block of the current image is refused; the machine stays usable.
+    let (c, w) = pager_run(&mut p, &mut d, page_req(3, &[(1, 1, 9)], &[]));
+    assert!(matches!(c, PCmd::Fail(PFail::Protocol)));
+    assert!(w.is_empty());
+    // Runs that overlap, or are not whole blocks, are refused.
+    let bad = PageReq { runs: vec![PageRun { block: 5, bytes: vec![0; 100] }], ..page_req(3, &[], &[]) };
+    assert!(matches!(pager_run(&mut p, &mut d, bad).0, PCmd::Fail(PFail::Protocol)));
+    let (c, _) = pager_run(&mut p, &mut d, page_req(3, &[(5, 2, 9), (6, 1, 9)], &[]));
+    assert!(matches!(c, PCmd::Fail(PFail::Protocol)));
+
+    // Free block 3, write block 5.
+    let (c, w) = pager_run(&mut p, &mut d, page_req(3, &[(5, 1, 3)], &[3]));
+    assert!(matches!(c, PCmd::Done(s) if s.seq == 3));
+    assert_eq!(w, vec![(5 * BLOCK_SIZE as u64, BLOCK_SIZE)]);
+    // Block 3 is still reached by superblock 2, the one before the current.
+    let (c, _) = pager_run(&mut p, &mut d, page_req(4, &[(3, 1, 4)], &[]));
+    assert!(matches!(c, PCmd::Fail(PFail::Protocol)));
+    // After one more switch it is free.
+    let (c, _) = pager_run(&mut p, &mut d, page_req(4, &[(7, 1, 4)], &[]));
+    assert!(matches!(c, PCmd::Done(s) if s.seq == 4));
+    let (c, w) = pager_run(&mut p, &mut d, page_req(5, &[(3, 1, 5)], &[]));
+    assert!(matches!(c, PCmd::Done(s) if s.seq == 5));
+    assert_eq!(w, vec![(3 * BLOCK_SIZE as u64, BLOCK_SIZE)]);
+    assert_eq!(durable_block(&d, 3), vec![5; BLOCK_SIZE]);
+    assert_eq!(durable_block(&d, 0), vec![1; BLOCK_SIZE]);
+
+    // A failed page write ends the run; the next run goes.
+    d.fail = Some(d.ops);
+    let (c, _) = pager_run(&mut p, &mut d, page_req(6, &[(8, 1, 6)], &[]));
+    assert!(matches!(c, PCmd::Fail(PFail::Io)));
+    assert_eq!(d.durable_sb().map(|s| s.seq), Some(5));
+    let (c, _) = pager_run(&mut p, &mut d, page_req(6, &[(8, 1, 6)], &[]));
+    assert!(matches!(c, PCmd::Done(s) if s.seq == 6));
+
+    // A failed manifest sync: the other slot may hold the new superblock,
+    // so every later run is refused until reopen.
+    d.fail = Some(d.ops + 3);
+    let (c, _) = pager_run(&mut p, &mut d, page_req(7, &[(9, 1, 7)], &[]));
+    assert!(matches!(c, PCmd::Fail(PFail::Stuck)));
+    let (c, w) = pager_run(&mut p, &mut d, page_req(7, &[(10, 1, 7)], &[]));
+    assert!(matches!(c, PCmd::Fail(PFail::Stuck)));
+    assert!(w.is_empty());
 }

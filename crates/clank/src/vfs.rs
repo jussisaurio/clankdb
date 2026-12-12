@@ -42,7 +42,18 @@ pub trait VFile: Send + Sync {
     }
 }
 
+/// Dropping the guard releases exclusive access to this database.
+pub type DatabaseLock = Arc<dyn Send + Sync>;
+
+fn busy() -> io::Error {
+    io::Error::new(io::ErrorKind::WouldBlock, "database is already open")
+}
+
 pub trait Vfs: Send + Sync {
+    /// Acquire before recovery or cache creation. All handles on the same
+    /// storage must contend for this lock, including VFS decorators.
+    fn lock_database(&self) -> io::Result<DatabaseLock>;
+
     /// Open an existing file for reading and writing.
     fn open(&self, name: &str) -> io::Result<Arc<dyn VFile>>;
     /// Create (or truncate) a file.
@@ -155,6 +166,21 @@ impl VFile for StdFile {
 
 #[cfg(unix)]
 impl Vfs for StdVfs {
+    fn lock_database(&self) -> io::Result<DatabaseLock> {
+        // Never unlink the lock file. Competing openers must lock one inode.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.dir.join("LOCK"))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Arc::new(file)),
+            Err(std::fs::TryLockError::WouldBlock) => Err(busy()),
+            Err(std::fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
+
     fn open(&self, name: &str) -> io::Result<Arc<dyn VFile>> {
         let f = std::fs::OpenOptions::new().read(true).write(true).open(self.dir.join(name))?;
         Ok(Arc::new(StdFile(f, self.mode)))
@@ -208,6 +234,7 @@ struct SimFile {
 
 #[derive(Default)]
 struct SimState {
+    owner: std::sync::Weak<()>,
     files: HashMap<String, SimFile>,
     /// Names whose existence is durable.
     durable_names: HashSet<String>,
@@ -389,6 +416,16 @@ impl VFile for SimHandle {
 }
 
 impl Vfs for SimVfs {
+    fn lock_database(&self) -> io::Result<DatabaseLock> {
+        let mut st = self.st.lock().map_err(|_| io::Error::other("simulated storage poisoned"))?;
+        if st.owner.upgrade().is_some() {
+            return Err(busy());
+        }
+        let guard = Arc::new(());
+        st.owner = Arc::downgrade(&guard);
+        Ok(guard)
+    }
+
     fn open(&self, name: &str) -> io::Result<Arc<dyn VFile>> {
         let st = self.st.lock().unwrap();
         if !st.files.contains_key(name) {

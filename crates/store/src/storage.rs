@@ -118,6 +118,20 @@ pub trait Storage: Sized {
             },
     ;
 
+    /// Cut before loading pages. The backend chooses an interior key
+    /// after at most pages.max(1) leaf slots, or None for the last window.
+    /// The partition is verified. Resource behavior is tested per backend.
+    fn split_scan(&self, lo: &Key, hi: &Option<Key>, pages: usize) -> (r: Option<Key>)
+        ensures
+            r matches Some(k) ==> {
+                &&& bytes_lt(lo@, k@)
+                &&& below(k@, opt_key_view(*hi))
+                &&& entries_in_range(self.entries(), lo@, opt_key_view(*hi))
+                    == entries_in_range(self.entries(), lo@, Some(k@))
+                    + entries_in_range(self.entries(), k@, opt_key_view(*hi))
+            },
+    ;
+
     /// The rows with keys in the half-open range `[lo, hi)` (`hi` `None`:
     /// no upper bound), as morsels.
     fn scan<A: Allocator>(&self, lo: &Key, hi: &Option<Key>, alloc: A) -> (r: Result<

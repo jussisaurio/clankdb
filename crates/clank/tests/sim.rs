@@ -302,6 +302,10 @@ impl FaultVfs {
 }
 
 impl Vfs for FaultVfs {
+    fn lock_database(&self) -> io::Result<clank::vfs::DatabaseLock> {
+        self.inner.lock_database()
+    }
+
     fn open(&self, name: &str) -> io::Result<Arc<dyn VFile>> {
         let kind = self.kind(name);
         Ok(self.wrap(name, kind, self.inner.open(name)?))

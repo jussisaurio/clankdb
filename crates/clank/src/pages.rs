@@ -100,6 +100,7 @@ struct Shared {
     shards: Vec<Mutex<Shard>>,
     space: Mutex<Space>,
     next: AtomicU64,
+    window: usize,
     /// In the simulator: count each page that fails validation.
     sim: bool,
 }
@@ -222,6 +223,11 @@ pub struct Page {
 }
 
 impl PageCache {
+    /// Cap scan pins even with a large cache. A zero-frame cache reads through.
+    pub fn window(&self) -> usize {
+        self.0.window
+    }
+
     /// Create (or truncate) the page file in `vfs` and a cache of at most
     /// `frames` leaves in memory. In the simulator (`sim`), a page that
     /// fails validation is counted ([`FileKind::corrupt_counter`]).
@@ -236,7 +242,14 @@ impl PageCache {
             })
             .collect();
         let space = Mutex::new(Space::default());
-        Ok(PageCache(Arc::new(Shared { file, shards, space, next: AtomicU64::new(0), sim })))
+        Ok(PageCache(Arc::new(Shared {
+            file,
+            shards,
+            space,
+            window: frames.clamp(1, 1024),
+            next: AtomicU64::new(0),
+            sim,
+        })))
     }
 }
 

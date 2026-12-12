@@ -30,12 +30,15 @@ verus! {
 broadcast use clank_wal::codec::le::group_le;
 
 /// The files of a database directory. The driver maps them to names
-/// (`MANIFEST`, `log.<g>`, `ckpt.<i>`); this mapping is trusted.
+/// (`MANIFEST`, `log.<g>`, `ckpt.<i>`, `data`); this mapping is trusted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FileId {
     Manifest,
     Log(u64),
     Ckpt(u64),
+    /// The page file of the page checkpointer (`pager`): every superblock
+    /// names it.
+    Pages,
 }
 
 /// One IO command for the driver to execute.
@@ -127,6 +130,9 @@ pub enum Fact {
     Rotated(u64),
     /// Checkpointer request: id, epoch, log_gen, image, blocks.
     Request(u64, u64, u64, Seq<u8>, u64),
+    /// Page checkpointer request: epoch, log_gen, root, and the page image
+    /// of the superblock it makes (block number to the block's bytes).
+    PageRequest(u64, u64, u64, IMap<int, Seq<u8>>),
     /// Checkpointer: a manifest naming this superblock is durable.
     Switched(Superblock),
     Finished(Superblock),
@@ -873,6 +879,7 @@ pub open spec fn named(s: Superblock, f: FileId) -> bool {
         FileId::Manifest => true,
         FileId::Ckpt(i) => i == s.ckpt_id,
         FileId::Log(g) => g >= s.log_gen,
+        FileId::Pages => true,
     }
 }
 
@@ -1005,6 +1012,9 @@ pub open spec fn rejects(f: FileId, i: int, p: Seq<u8>) -> bool {
         FileId::Log(g) => !block_valid(g, i as u64, p),
         FileId::Ckpt(j) => !block_valid(j, i as u64, p),
         FileId::Manifest => forall|s: Superblock| p.subrange(0, SB_SIZE as int) != #[trigger] enc_superblock(s),
+        // A torn or unwritten page may hold anything: the page checkpointer
+        // keeps every page a superblock reaches clear of both.
+        FileId::Pages => true,
     }
 }
 

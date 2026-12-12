@@ -635,6 +635,7 @@ fn leaf_span<R>(lr: &LeafRef<R>, l: &Leaf, lo: &Key, hi: Option<&Key>) -> (r: (u
 fn kid_span<R>(x: &Inner<R>, lo: &Key, hi: Option<&Key>) -> (r: (usize, usize))
     ensures
         r.0 <= r.1 <= x.kids@.len(),
+        forall|j: int| r.0 < j < r.1 ==> bytes_lt(lo@, #[trigger] x.mins@[j]),
         entries_in_range(x.ents@, lo@, hi_view(hi)) == entries_in_range(
             nodes_cat(x.kids@.subrange(r.0 as int, r.1 as int)),
             lo@,
@@ -2212,7 +2213,129 @@ impl<P: Pages> Storage for Tree<P> {
         }
         Ok(out)
     }
+
+    #[inline]
+    fn split_scan(&self, lo: &Key, hi: &Option<Key>, pages: usize) -> (r: Option<Key>)
+    {
+        let mut left = if pages == 0 { 1 } else { pages };
+        if let Some(n) = &self.root {
+            // A shallow tree fitting the window needs no separator search.
+            match n {
+                Node::Leaf(_) => return None,
+                Node::Inner(x) => {
+                    proof { use_type_invariant(&**x); }
+                    if x.kids.len() <= left {
+                        if let Node::Leaf(_) = &x.kids[0] {
+                            return None;
+                        }
+                    }
+                },
+            }
+            if let Some(k) = window_end(n, lo, hi.as_ref(), &mut left, Ghost(node_height(*n))) {
+                if let Some(b) = hi {
+                    if !key_less(&k, b) {
+                        return None;
+                    }
+                }
+                proof {
+                    self.lemma_wf();
+                    lemma_window(self.entries(), lo@, k@, opt_key_view(*hi));
+                }
+                return Some(k);
+            }
+        }
+        None
+    }
 }
+
+/// Walk separators, without fetching a page. Consume up to 'left' leaf
+/// slots starting at the child containing lo. A gap may cost one slot.
+/// Stop at the first unconsumed child, even across a parent boundary.
+fn window_end<R>(n: &Node<R>, lo: &Key, hi: Option<&Key>, left: &mut usize, Ghost(h): Ghost<nat>) -> (r: Option<Key>)
+    requires
+        node_height(*n) == h,
+        *old(left) > 0,
+    ensures
+        r matches Some(k) ==> bytes_lt(lo@, k@),
+    decreases h,
+{
+    match n {
+        Node::Leaf(_) => {
+            *left -= 1;
+            None
+        },
+        Node::Inner(x) => {
+            proof {
+                use_type_invariant(&**x);
+                x.lemma_mins();
+            }
+            let (start, m) = kid_span(x, lo, hi);
+            // All children have the same height. At the bottom level
+            // count the whole run at once instead of visiting each leaf.
+            if let Node::Leaf(_) = &x.kids[0] {
+                if m - start > *left {
+                    return Some(x.mins.get(start + *left));
+                }
+                *left -= m - start;
+                return None;
+            }
+            let mut i = start;
+            while i < m
+                invariant
+                    start <= i <= m <= x.kids@.len(),
+                    *left == 0 ==> i > start,
+                    forall|j: int| start < j < m ==> bytes_lt(lo@, #[trigger] x.mins@[j]),
+                    x.inv(),
+                    x.ht@ == h,
+                decreases m - i,
+            {
+                if *left == 0 {
+                    return Some(x.mins.get(i));
+                }
+                let k = window_end(&x.kids[i], lo, hi, left, Ghost((h - 1) as nat));
+                if k.is_some() {
+                    return k;
+                }
+                i += 1;
+            }
+            None
+        },
+    }
+}
+
+/// Splitting at a separator preserves both membership and scan order.
+proof fn lemma_window(s: Seq<Entry>, lo: Seq<u8>, mid: Seq<u8>, hi: Option<Seq<u8>>)
+    requires
+        keys_sorted(s),
+        bytes_lt(lo, mid),
+        below(mid, hi),
+    ensures
+        entries_in_range(s, lo, hi) == entries_in_range(s, lo, Some(mid)) + entries_in_range(s, mid, hi),
+    decreases s.len(),
+{
+    reveal(Seq::filter);
+    if s.len() > 0 {
+        let p = s.drop_last();
+        let e = s.last();
+        assert(keys_sorted(p)) by {
+            assert forall|i: int, j: int| 0 <= i < j < p.len()
+                implies bytes_lt((#[trigger] p[i]).0, (#[trigger] p[j]).0) by {
+                assert(p[i] == s[i] && p[j] == s[j]);
+            }
+        }
+        lemma_window(p, lo, mid, hi);
+        if bytes_lt(e.0, mid) {
+            assert forall|i: int| 0 <= i < p.len() implies !in_range(#[trigger] p[i], mid, hi) by {
+                assert(p[i] == s[i]);
+                assert(bytes_lt(s[i].0, e.0));
+            }
+            lemma_range_none(p, mid, hi);
+        }
+        assert(entries_in_range(s, lo, hi) =~= entries_in_range(s, lo, Some(mid)) + entries_in_range(s, mid, hi));
+    }
+}
+
+
 
 } // verus!
 
@@ -2608,6 +2731,39 @@ mod tests {
         let mut same = Vec::new();
         leaf_ptrs(t3.root.as_ref().unwrap(), &mut same);
         assert_eq!(same, before);
+    }
+
+    #[test]
+    fn windows_cross_parents_without_skips_or_duplicate_pins() {
+        let ops: Vec<_> =
+            (0..100_000i64).map(|i| KeyOp { key: Key::int(i * 3), row: Some(row_for(i * 3, 7)) }).collect();
+        let tree = new_tree().apply(&ops).unwrap();
+        assert!(scan_all(&tree).len() > NODE_MAX);
+        let mut rng = Rng(8844);
+        for pages in [0, 1, 2, 7, 32, 63, 64, 101, 1024] {
+            for j in 0..24 {
+                let mut lo = if j == 0 { Key::empty() } else { Key::int(rng.below(310_000) as i64) };
+                let hi = (j % 4 != 0).then(|| Key::int(rng.below(310_000) as i64));
+                let expected = tree.scan(&lo, &hi, std::alloc::Global).unwrap();
+                let mut seen = 0;
+                loop {
+                    let split = tree.split_scan(&lo, &hi, pages);
+                    let end = split.clone().or_else(|| hi.clone());
+                    let slices = tree.scan(&lo, &end, std::alloc::Global).unwrap();
+                    assert!(slices.len() <= pages.max(1));
+                    for s in slices {
+                        let e = &expected[seen];
+                        assert!(Arc::ptr_eq(&s.leaf, &e.leaf));
+                        assert_eq!((s.start, s.end), (e.start, e.end));
+                        seen += 1;
+                    }
+                    let Some(k) = split else { break };
+                    assert!(key_less(&lo, &k));
+                    lo = k;
+                }
+                assert_eq!(seen, expected.len());
+            }
+        }
     }
 
     #[test]

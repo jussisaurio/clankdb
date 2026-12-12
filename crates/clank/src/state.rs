@@ -44,12 +44,13 @@ pub struct DbState {
     pub tables: Tables<Backend>,
     /// Where every table keeps its leaves.
     pub pages: Arc<PageCache>,
+    pub(crate) scan_policy: Option<Arc<dyn crate::ScanPolicy>>,
 }
 
 impl DbState {
     /// The empty database, with tables in `pages`.
     pub fn new(pages: Arc<PageCache>) -> DbState {
-        DbState { epoch: 0, catalog: Arc::default(), tables: Tables::empty(), pages }
+        DbState { epoch: 0, catalog: Arc::default(), tables: Tables::empty(), pages, scan_policy: None }
     }
 
     /// A copy that shares the tables but owns its catalog, so that
@@ -61,6 +62,7 @@ impl DbState {
             catalog: Arc::new(self.catalog.deep_clone()),
             tables: self.tables.clone(),
             pages: self.pages.clone(),
+            scan_policy: self.scan_policy.clone(),
         }
     }
 

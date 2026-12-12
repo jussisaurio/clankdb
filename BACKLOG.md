@@ -57,7 +57,6 @@ what to do about it.
 - [Machine size bounds](backlog/machine-size-bounds.md)
 - [Model-check the thread driver](backlog/model-check-driver.md)
 - [Pipelined commits](backlog/pipelined-commits.md)
-- [Refuse a second open of the same files](backlog/file-lock.md)
 
 ### query
 

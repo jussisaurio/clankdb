@@ -39,6 +39,11 @@
 //!   over the cross product as a bag. A pair a key fails on, or whose keys
 //!   are of different types, is checked one by one; the build counts them,
 //!   so they cost nothing when there are none.
+//! * `ljoin`: the LEFT, semi and anti join of a plan's join node, proven
+//!   to give the rows of its meaning: each left row's `join_rows`, and an
+//!   error when ON fails on a pair. When ON is the equality of a left key
+//!   and a right key, a left row's candidates are the pairs that the hash
+//!   build of the right rows finds; otherwise they are all the pairs.
 //! * `lsort`: the sort of ORDER BY, a merge sort by `sort_order` proven to
 //!   give a permutation of its rows sorted as the spec says.
 //! * `join`: hash equi-join (proven equal to a nested-loop spec, and key
@@ -69,6 +74,7 @@ pub mod join;
 pub mod keyrange;
 pub mod lagg;
 pub mod lhash;
+pub mod ljoin;
 pub mod lplan;
 pub mod lrun;
 pub mod lsort;

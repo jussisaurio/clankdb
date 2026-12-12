@@ -7,6 +7,12 @@ and open replays everything. Theorem 1 and the checkpointer machine are
 proofs of this replay design. This is the durability half of
 `backlog/pages-are-the-truth.md`.
 
+The page frame codec and the Pager state machine now exist. The machine
+test checks changed-page writes and the crash invariant covers its page
+images. The database driver still runs the file checkpointer. Keep the
+two formats separate until a root can be read back and interpreted as
+the committed tables, including indexes, under fault injection.
+
 Give each node of the copy-on-write tree a page. A checkpoint writes the
 pages changed since the last one, syncs, then writes a superblock that
 names the roots into the older manifest slot. The log keeps only the

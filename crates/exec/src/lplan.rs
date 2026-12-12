@@ -96,6 +96,9 @@ pub enum LPlan {
     /// right row, and `n` is the width of the left row. A hash join, which
     /// builds on `l` when `build_left` and on `r` otherwise.
     Hash(Expr, Expr, usize, bool, Box<LPlan>, Box<LPlan>),
+    /// `Join(k, on, l, r)`: the LEFT, semi or anti join of `l` and `r` on
+    /// `on`, which reads the left row's columns and then the right row's.
+    Join(sp::JoinKind, Expr, Box<LPlan>, Box<LPlan>),
     /// The rows of the plan, each once.
     Distinct(Box<LPlan>),
     /// GROUP BY the key expressions, then the aggregates: one row per
@@ -116,6 +119,7 @@ pub open spec fn view_of(p: LPlan) -> sp::Plan
             eq_keys(lower(lk), lower(rk), n as nat),
             cross_of(view_of(*l), view_of(*r)),
         ),
+        LPlan::Join(k, on, l, r) => join_of(k, lower(on), view_of(*l), view_of(*r)),
         LPlan::Distinct(q) => sp::Plan::Distinct(Box::new(view_of(*q))),
         LPlan::Aggregate(keys, aggs, q) => sp::Plan::Aggregate(
             lowers(keys@),
@@ -139,7 +143,7 @@ pub open spec fn wmap(ws: Seq<usize>) -> Map<nat, nat> {
 }
 
 /// Where a step is taken: the child of a filter, mark or projection
-/// (`Down`), or a side of a cross product or hash join.
+/// (`Down`), or a side of a cross product, hash join or join.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Dir {
     Down,
@@ -225,7 +229,7 @@ pub(crate) fn cols_below(e: &Expr, n: usize) -> (b: bool)
 
 /// `e` reading column `i - n` where it read column `i`, when it reads no
 /// column below `n`.
-fn unshift(e: &Expr, n: usize) -> (r: Option<Expr>)
+pub(crate) fn unshift(e: &Expr, n: usize) -> (r: Option<Expr>)
     ensures
         r matches Some(x) ==> shift(lower(x), n as nat) == lower(*e),
     decreases e,
@@ -277,7 +281,7 @@ fn conj_at<'a>(q: &'a Expr, path: &Vec<bool>, i: usize) -> (r: &'a Expr)
 }
 
 /// The width of the rows of `p`, when it fits.
-fn width(p: &LPlan, ws: &Vec<usize>) -> (r: Option<usize>)
+pub(crate) fn width(p: &LPlan, ws: &Vec<usize>) -> (r: Option<usize>)
     ensures
         r matches Some(n) ==> n == sp::arity(p@, wmap(ws@)),
     decreases p,
@@ -316,6 +320,17 @@ fn width(p: &LPlan, ws: &Vec<usize>) -> (r: Option<usize>)
                 None
             },
             _ => None,
+        },
+        LPlan::Join(k, _, l, r) => match k {
+            sp::JoinKind::Left => match (width(l, ws), width(r, ws)) {
+                (Some(a), Some(b)) => if a <= usize::MAX - b {
+                    Some(a + b)
+                } else {
+                    None
+                },
+                _ => None,
+            },
+            _ => width(l, ws),
         },
     }
 }
@@ -380,12 +395,14 @@ fn hash_split(c: Expr, l: &LPlan, ws: &Vec<usize>) -> (r: Result<(usize, Expr, E
 fn step_root(p: LPlan, step: &Step, ws: &Vec<usize>) -> (r: LPlan)
     ensures
         sp::equiv(p@, r@, wmap(ws@)),
+        sp::arity(r@, wmap(ws@)) == sp::arity(p@, wmap(ws@)),
 {
     let ghost w = wmap(ws@);
     let ghost p0 = p@;
     proof {
         lemma_equiv_refl(p0, w);
         reveal_with_fuel(view_of, 3);
+        reveal_with_fuel(sp::arity, 3);
     }
     match step {
         Step::Mark(path) => match p {
@@ -499,12 +516,15 @@ fn step_at(p: LPlan, path: &Vec<Dir>, i: usize, step: &Step, ws: &Vec<usize>) ->
         i <= path.len(),
     ensures
         sp::equiv(p@, r@, wmap(ws@)),
+        sp::arity(r@, wmap(ws@)) == sp::arity(p@, wmap(ws@)),
     decreases path.len() - i,
 {
     let ghost w = wmap(ws@);
     let ghost p0 = p@;
     proof {
         lemma_equiv_refl(p0, w);
+        reveal_with_fuel(view_of, 2);
+        reveal_with_fuel(sp::arity, 2);
     }
     if i == path.len() {
         return step_root(p, step, ws);
@@ -612,6 +632,26 @@ fn step_at(p: LPlan, path: &Vec<Dir>, i: usize, step: &Step, ws: &Vec<usize>) ->
                 LPlan::Hash(lk, rk, n, b, l, Box::new(y))
             } else {
                 LPlan::Hash(lk, rk, n, b, l, r)
+            }
+        },
+        // No step at the root of a join: it does not commute, and does not
+        // reassociate across a LEFT join. A step below keeps the width.
+        LPlan::Join(k, on, l, r) => {
+            let ghost lo = lower(on);
+            if d == Dir::Left {
+                let y = step_at(*l, path, i + 1, step, ws);
+                proof {
+                    lemma_equiv_congr_agg((*l)@, y@, (*r)@, seq![], seq![], k, lo, w);
+                }
+                LPlan::Join(k, on, Box::new(y), r)
+            } else if d == Dir::Right {
+                let y = step_at(*r, path, i + 1, step, ws);
+                proof {
+                    lemma_equiv_congr_agg((*r)@, y@, (*l)@, seq![], seq![], k, lo, w);
+                }
+                LPlan::Join(k, on, l, Box::new(y))
+            } else {
+                LPlan::Join(k, on, l, r)
             }
         },
         other => other,

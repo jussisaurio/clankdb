@@ -10,6 +10,8 @@
 //!   log rotation, publish/ack after durability, fail-stop.
 //! * [`ckpt::Checkpointer`]: checkpoint file, manifest switch, garbage
 //!   collection.
+//! * [`pager::Pager`]: the page checkpointer (page writes, manifest
+//!   switch, garbage collection), built to replace the checkpointer.
 //! * [`recovery::Recovery`]: manifest choice, checkpoint and log replay,
 //!   fresh log generation, garbage collection.
 //! * [`committer::Committer`]: the epoch queue between the commit lane and
@@ -36,6 +38,7 @@ pub mod committer;
 pub mod compose;
 pub mod engine;
 pub mod model;
+pub mod pager;
 pub mod rebuild;
 pub mod recovery;
 pub mod restart;

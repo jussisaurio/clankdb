@@ -17,8 +17,13 @@ use crate::expr::*;
 use crate::join::*;
 #[cfg(verus_keep_ghost)]
 use crate::lplan::*;
+use crate::morsel::*;
+use crate::par::*;
 #[cfg(verus_keep_ghost)]
 use crate::refine::*;
+use crate::scalar::*;
+#[cfg(verus_keep_ghost)]
+use crate::select::*;
 #[cfg(verus_keep_ghost)]
 use clank_spec::bag::*;
 use clank_spec::plan as sp;
@@ -438,24 +443,42 @@ fn build_chains(ks: &Vec<Option<Value>>, g: Global) -> (r: Result<(Vec<usize>, V
 /// The build side of a hash join: its rows, their keys, how many of the
 /// keys fail, the one type of the non-NULL ones (`kinds`), and the chains
 /// of the keys' buckets.
-struct Build<'a> {
-    rows: &'a Vec<Vec<Value>>,
-    ks: Vec<Option<Value>>,
-    nf: usize,
-    t: u8,
-    heads: Vec<usize>,
-    next: Vec<usize>,
-    mask: usize,
+pub(crate) struct Build<'a> {
+    pub(crate) rows: &'a Vec<Vec<Value>>,
+    pub(crate) ks: Vec<Option<Value>>,
+    pub(crate) nf: usize,
+    pub(crate) t: u8,
+    pub(crate) heads: Vec<usize>,
+    pub(crate) next: Vec<usize>,
+    pub(crate) mask: usize,
 }
 
 impl<'a> Build<'a> {
     /// The keys are those `kb` gives on the rows, and the chains are theirs.
-    spec fn wf(&self, kb: sp::Expr) -> bool {
+    pub(crate) closed spec fn wf(&self, kb: sp::Expr) -> bool {
         &&& keys_of(self.ks@, kb, self.rows.deep_view())
         &&& kinds(self.ks@, self.nf, self.t)
         &&& self.mask < usize::MAX / 2
         &&& chain_wf(kbks(self.ks@, self.mask), self.mask + 1, self.heads@, self.next@)
     }
+}
+
+/// The build of the rows `bs` on the key `kb`.
+pub(crate) fn build<'a>(kb: &Expr, bs: &'a Vec<Vec<Value>>, g: Global) -> (r: Result<Build<'a>, EvalError>)
+    ensures
+        match r {
+            Ok(b) => b.wf(lower(*kb)) && b.rows.deep_view() == bs.deep_view(),
+            Err(e) => e == EvalError::OutOfMemory,
+        },
+{
+    let (ks, nf, t) = build_keys(kb, bs)?;
+    let (heads, next, mask) = build_chains(&ks, g)?;
+    Ok(Build { rows: bs, ks, nf, t, heads, next, mask })
+}
+
+/// `probe_out` of the probe key expression `kp` and the build key `kb`.
+spec fn pout(kp: &Expr, kb: sp::Expr, bs: Seq<sp::Row>, bl: bool) -> spec_fn(sp::Row) -> Seq<sp::Row> {
+    probe_out(lower(*kp), kb, bs, bl)
 }
 
 /// Add the rows of the probe row `p`, whose key is `kv` (`None`: it
@@ -689,9 +712,133 @@ fn chain_row(
     Ok(())
 }
 
+/// Add the rows of the probe row `p` (key `kp`) against the build `side`.
+pub(crate) fn probe_row(
+    kp: &Expr,
+    Ghost(lb): Ghost<sp::Expr>,
+    p: &[Value],
+    side: &Build,
+    bl: bool,
+    out: &mut Vec<Vec<Value>>,
+) -> (r: Result<(), EvalError>)
+    requires
+        side.wf(lb),
+    ensures
+        match r {
+            Ok(()) => final(out).deep_view() == old(out).deep_view() + probe_out(
+                lower(*kp),
+                lb,
+                side.rows.deep_view(),
+                bl,
+            )(values_view(p@)),
+            Err(e) => e == EvalError::OutOfMemory,
+        },
+{
+    let ghost pv = values_view(p@);
+    let ghost bd = side.rows.deep_view();
+    let ghost lp = lower(*kp);
+    let ghost before = out.deep_view();
+    let rv = ValuesRow { vals: p };
+    let kv = eval_in(kp, &rv);
+    proof {
+        lemma_eval_refines(*kp, pv);
+    }
+    match kv {
+        Err(_) => scan_row(p, None, side, bl, out, Ghost(lp), Ghost(lb))?,
+        Ok(u) => {
+            let tu = tag_ref(&u);
+            if side.nf == 0 && (tu == 0 || side.t == 0) {
+                proof {
+                    let f = emit(lp, lb, pv, bl);
+                    assert forall|q: int| 0 <= q < bd.len() implies #[trigger] f(bd[q]).len()
+                        == 0 by {
+                        assert(key_is(side.ks@[q], sp::ev(lb, bd[q])));
+                        let w = side.ks@[q]->Some_0;
+                        lemma_key_out(sp::Ev::Val(u@), sp::Ev::Val(w@));
+                        if !(w@ is Null) {
+                            lemma_tag(w@, w@);
+                        }
+                    }
+                    lemma_flat_map_nothing(bd, f);
+                    assert(before + Seq::<sp::Row>::empty() =~= before);
+                }
+            } else if side.nf == 0 && side.t == tu {
+                chain_row(p, &u, side, bl, out, Ghost(lp), Ghost(lb))?
+            } else {
+                scan_row(p, Some(&u), side, bl, out, Ghost(lp), Ghost(lb))?
+            }
+        },
+    }
+    assert(probe_out(lp, lb, bd, bl)(pv) == bd.flat_map(emit(lp, lb, pv, bl)));
+    Ok(())
+}
+
+/// The probe rows of one morsel of a hash node.
+const PROBE_MORSEL: usize = 4096;
+
+/// The rows of each probe row of `ps` (key `kp`) against the build `side`,
+/// in probe order.
+fn probe_rows(
+    kp: &Expr,
+    Ghost(lb): Ghost<sp::Expr>,
+    ps: &[Vec<Value>],
+    side: &Build,
+    bl: bool,
+) -> (r: Result<Vec<Vec<Value>>, EvalError>)
+    requires
+        side.wf(lb),
+    ensures
+        match r {
+            Ok(v) => v.deep_view() == rows_of(ps@).flat_map(pout(kp, lb, side.rows.deep_view(), bl)),
+            Err(e) => e == EvalError::OutOfMemory,
+        },
+{
+    let ghost pd = rows_of(ps@);
+    let ghost bd = side.rows.deep_view();
+    let ghost lp = lower(*kp);
+    let ghost big = probe_out(lp, lb, bd, bl);
+    let mut out: Vec<Vec<Value>> = Vec::new();
+    proof {
+        lemma_flat_map_empty(pd.take(0), big);
+        assert(out.deep_view() =~= Seq::<sp::Row>::empty());
+    }
+    let mut i: usize = 0;
+    while i < ps.len()
+        invariant
+            0 <= i <= ps@.len(),
+            pd == rows_of(ps@),
+            bd == side.rows.deep_view(),
+            lp == lower(*kp),
+            big == probe_out(lp, lb, bd, bl),
+            side.wf(lb),
+            out.deep_view() == pd.take(i as int).flat_map(big),
+        decreases ps@.len() - i,
+    {
+        let p = ps[i].as_slice();
+        let ghost pv = pd[i as int];
+        proof {
+            lemma_vv_deep(ps@[i as int]);
+            assert(values_view(p@) == pv);
+        }
+        probe_row(kp, Ghost(lb), p, side, bl, &mut out)?;
+        proof {
+            assert(big(pv) == bd.flat_map(emit(lp, lb, pv, bl)));
+            assert(pd.take(i + 1) =~= pd.take(i as int).push(pv));
+            lemma_flat_map_push(pd.take(i as int), pv, big);
+        }
+        i += 1;
+    }
+    proof {
+        assert(pd.take(i as int) =~= pd);
+    }
+    Ok(out)
+}
+
 /// The hash join of the probe rows `ps` (key `kp`) and the build rows `bs`
 /// (key `kb`): each probe row with each build row it passes with, in build
-/// order (`bl`: the build rows are the left side's).
+/// order (`bl`: the build rows are the left side's). The build is made
+/// once; morsels of probe rows probe it through `par_map`, and their rows
+/// are concatenated in probe order.
 pub(crate) fn hash_rows(
     kp: &Expr,
     kb: &Expr,
@@ -709,84 +856,58 @@ pub(crate) fn hash_rows(
             Err(e) => e == EvalError::OutOfMemory,
         },
 {
-    let ghost pd = ps.deep_view();
-    let ghost bd = bs.deep_view();
-    let ghost lp = lower(*kp);
     let ghost lb = lower(*kb);
-    let ghost big = probe_out(lp, lb, bd, bl);
-    let (ks, nf, t) = build_keys(kb, bs)?;
-    let (heads, next, mask) = build_chains(&ks, g)?;
-    let side = Build { rows: bs, ks, nf, t, heads, next, mask };
-    let mut out: Vec<Vec<Value>> = Vec::new();
+    let ghost big = probe_out(lower(*kp), lb, bs.deep_view(), bl);
+    let side = build(kb, bs, g)?;
+    let pr = ps.as_slice();
     proof {
-        lemma_flat_map_empty(pd.take(0), big);
-        assert(out.deep_view() =~= Seq::<sp::Row>::empty());
+        assert(rows_of(pr@) =~= ps.deep_view());
     }
-    let mut i: usize = 0;
-    while i < ps.len()
-        invariant
-            0 <= i <= ps@.len(),
-            pd == ps.deep_view(),
-            bd == bs.deep_view(),
-            lp == lower(*kp),
-            lb == lower(*kb),
-            big == probe_out(lp, lb, bd, bl),
-            side.wf(lb),
-            side.rows == bs,
-            out.deep_view() == pd.take(i as int).flat_map(big),
-        decreases ps@.len() - i,
-    {
-        let p = ps[i].as_slice();
-        let ghost pv = pd[i as int];
-        proof {
-            lemma_vv_deep(ps@[i as int]);
-            assert(values_view(p@) == pv);
-        }
-        let ghost before = out.deep_view();
-        {
-            let rv = ValuesRow { vals: p };
-            let kv = eval_in(kp, &rv);
-            proof {
-                lemma_eval_refines(*kp, pv);
-            }
-            match kv {
-                Err(_) => scan_row(p, None, &side, bl, &mut out, Ghost(lp), Ghost(lb))?,
-                Ok(u) => {
-                    let tu = tag_ref(&u);
-                    if side.nf == 0 && (tu == 0 || side.t == 0) {
-                        proof {
-                            let f = emit(lp, lb, pv, bl);
-                            assert forall|q: int| 0 <= q < bd.len() implies #[trigger] f(bd[q]).len()
-                                == 0 by {
-                                assert(key_is(side.ks@[q], sp::ev(lb, bd[q])));
-                                let w = side.ks@[q]->Some_0;
-                                lemma_key_out(sp::Ev::Val(u@), sp::Ev::Val(w@));
-                                if !(w@ is Null) {
-                                    lemma_tag(w@, w@);
-                                }
-                            }
-                            lemma_flat_map_nothing(bd, f);
-                            assert(before + Seq::<sp::Row>::empty() =~= before);
-                        }
-                    } else if side.nf == 0 && side.t == tu {
-                        chain_row(p, &u, &side, bl, &mut out, Ghost(lp), Ghost(lb))?
-                    } else {
-                        scan_row(p, Some(&u), &side, bl, &mut out, Ghost(lp), Ghost(lb))?
-                    }
-                },
-            }
-        }
-        proof {
-            assert(big(pv) == bd.flat_map(emit(lp, lb, pv, bl)));
-            assert(pd.take(i + 1) =~= pd.take(i as int).push(pv));
-            lemma_flat_map_push(pd.take(i as int), pv, big);
-        }
-        i += 1;
+    if pr.len() <= PROBE_MORSEL {
+        return probe_rows(kp, Ghost(lb), pr, &side, bl);
     }
+    let bounds = morsel_bounds_in(pr.len(), PROBE_MORSEL, g)?;
+    let sr = &side;
+    let gk = Ghost(lb);
+    let run = |b: (usize, usize)| -> (p: Result<Vec<Vec<Value>>, EvalError>)
+        requires
+            b.0 <= b.1 <= pr@.len(),
+            sr.wf(gk@),
+        ensures
+            match p {
+                Ok(v) => v.deep_view() == rows_of(pr@.subrange(b.0 as int, b.1 as int)).flat_map(
+                    pout(kp, gk@, sr.rows.deep_view(), bl),
+                ),
+                Err(e) => e == EvalError::OutOfMemory,
+            },
+        { probe_rows(kp, gk, vstd::slice::slice_subrange(pr, b.0, b.1), sr, bl) };
+    assert forall|i: int| 0 <= i < bounds@.len() implies #[trigger] run.requires((bounds@[i],)) by {
+        assert(bounds@[i].0 <= bounds@[i].1 <= pr@.len());
+    }
+    let parts = par_map(bounds.as_slice(), run);
+    let ghost f = |rs: Seq<Seq<Val>>| Ok::<Seq<Seq<Val>>, EvalError>(rs.flat_map(big));
+    let ghost chunks = Seq::new(
+        bounds@.len(),
+        |i: int| vals_rows(pr@.subrange(bounds@[i].0 as int, bounds@[i].1 as int)),
+    );
+    let ghost specs = Seq::new(bounds@.len(), |i: int| f(chunks[i]));
     proof {
-        assert(pd.take(i as int) =~= pd);
+        lemma_vals_chunks(pr@, bounds@, chunks, bounds@.len() as int);
+        assert(chunks.take(chunks.len() as int) =~= chunks);
+        assert(specs.take(specs.len() as int) =~= specs);
+        assert(pr@.subrange(0, pr@.len() as int) =~= pr@);
+        lemma_rows_of_vals(pr@);
+        lemma_flat_map_empty(Seq::<Seq<Val>>::empty(), big);
+        assert forall|a: Seq<Seq<Val>>, b: Seq<Seq<Val>>| #[trigger] f(a + b) == cat_res(f(a), f(b)) by {
+            lemma_flat_map_add(a, b, big);
+        }
+        lemma_chunks(f, chunks, specs, chunks.len() as int);
+        assert forall|i: int| 0 <= i < specs.len() implies or_oom(rows_view(#[trigger] parts@[i]), specs[i]) by {
+            assert(run.ensures((bounds@[i],), parts@[i]));
+            lemma_rows_of_vals(pr@.subrange(bounds@[i].0 as int, bounds@[i].1 as int));
+        }
     }
-    Ok(out)
+    concat_rows(parts, Ghost(specs), g)
 }
 
 /// Every row of `xs` has `n` columns.

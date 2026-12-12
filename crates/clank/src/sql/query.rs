@@ -7,12 +7,11 @@
 //!
 //! Single-table queries run directly on the verified kernels:
 //! * the WHERE clause is narrowed to a primary-key range with the verified
-//!   `scan_where` (proven: restricting the scan never changes a successful
+//!   `scan_bounds` (proven: restricting the scan never changes a successful
 //!   result, and the conjuncts the range decides are dropped);
 //! * filter + project + limit is the verified `select` over leaf slices;
-//! * scans and aggregations are split into morsels (runs of leaves) and run
-//!   on all cores; morsel results are combined in scan order, so the output
-//!   is identical to the sequential evaluation (and so is the error, if any).
+//! * large windows run in parallel morsels. Aggregations spanning
+//!   windows carry one verified fold in scan order.
 //!
 //! Aggregates have order-independent semantics (SUM is exact and errors only
 //! if the final result is out of range), so parallel aggregation is
@@ -27,16 +26,16 @@ use super::bind::*;
 use super::join::{filter_rows, parse_from, run_joins, BoundTable, FromTable};
 use crate::error::{Error, Result};
 use crate::mem::{push, reserve};
-use crate::txn::Txn;
+use crate::txn::{Scan, Txn};
 use clank_exec::{
     distinct_rows, eval_row, group_agg_leaves, group_agg_rows, keys_fit, project_morsels, row_order, select_morsels,
-    sort_order, AggCall, Expr, GroupAgg, SelectPlan, SortKey,
+    sort_order, AggCall, Expr, GroupAgg, GroupFold, SelectPlan, SortKey,
 };
 use clank_spec::{ColDef, Metered, TableDef, Value};
-use clank_store::LeafSlice;
+
 use rayon::prelude::*;
 use sqlparser::ast;
-use std::alloc::Allocator;
+use std::alloc::{Allocator, Global};
 use std::sync::Arc;
 
 /// Leaves per scan morsel (a leaf holds up to 1024 rows).
@@ -59,7 +58,7 @@ pub type Rows<'q> = Vec<Vec<Value>, Metered<'q>>;
 pub enum Source<'q> {
     /// One table: the leaf slices of the scanned key range and the predicate
     /// still to apply.
-    Leaves { slices: Vec<LeafSlice, Metered<'q>>, pred: Option<Expr>, rows: usize },
+    Leaves { scan: Scan<Metered<'q>>, pred: Option<Expr> },
     /// Materialized rows (already filtered).
     Rows(Rows<'q>),
 }
@@ -82,6 +81,59 @@ pub(crate) fn morsel_size(n: usize, rows: usize, m: usize) -> usize {
     }
 }
 
+/// The same verified selector for streaming, budgeted intermediate
+/// results and direct delivery to the caller.
+#[inline]
+fn select_window<A: Allocator + Copy + Send + Sync>(
+    scan: &Scan<Metered<'_>>,
+    plan: &SelectPlan,
+    alloc: A,
+) -> Result<Vec<Vec<Value>, A>> {
+    let slices = &scan.slices;
+    let rows = slices.iter().map(|s| s.end.saturating_sub(s.start)).sum();
+    let morsel = morsel_size(slices.len(), rows, MORSEL_SLICES);
+    Ok(select_morsels(slices, plan, morsel, alloc)?)
+}
+
+/// Consume each projected window before advancing. LIMIT counts matching
+/// rows, so an empty window does not exhaust the scan.
+fn project_windows<A: Allocator + Copy + Send + Sync>(
+    mut scan: Scan<Metered<'_>>,
+    mut plan: SelectPlan,
+    alloc: A,
+    mut emit: impl FnMut(Vec<Vec<Value>, A>) -> Result<()>,
+) -> Result<()> {
+    loop {
+        let batch = select_window(&scan, &plan, alloc)?;
+        plan.limit = plan.limit.map(|n| n.saturating_sub(u64::try_from(batch.len()).unwrap_or(u64::MAX)));
+        emit(batch)?;
+        if plan.limit == Some(0) || !scan.advance()? {
+            return Ok(());
+        }
+    }
+}
+
+fn collect_windows<A: Allocator + Copy + Send + Sync>(
+    scan: Scan<Metered<'_>>,
+    plan: SelectPlan,
+    alloc: A,
+) -> Result<Vec<Vec<Value>, A>> {
+    if !scan.more() {
+        return select_window(&scan, &plan, alloc);
+    }
+    let mut out = Vec::new_in(alloc);
+    project_windows(scan, plan, alloc, |batch| {
+        if out.is_empty() {
+            out = batch;
+        } else {
+            out.try_reserve(batch.len()).map_err(|_| Error::OutOfMemory)?;
+            out.extend(batch);
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
 /// Filter + project (+ limit) a source. The output is allocated with
 /// `alloc`. The verified kernels split the input into morsels, run them on
 /// all cores and concatenate the results in input order (`clank_exec::morsel`:
@@ -89,11 +141,7 @@ pub(crate) fn morsel_size(n: usize, rows: usize, m: usize) -> usize {
 /// scan runs sequentially and stops early.
 pub fn project<'q>(src: Source<'q>, proj: Vec<Expr>, limit: Option<u64>, alloc: Metered<'q>) -> Result<Rows<'q>> {
     match src {
-        Source::Leaves { slices, pred, rows } => {
-            let plan = SelectPlan { pred, proj, limit };
-            let morsel = morsel_size(slices.len(), rows, MORSEL_SLICES);
-            Ok(select_morsels(&slices, &plan, morsel, alloc)?)
-        },
+        Source::Leaves { scan, pred } => collect_windows(scan, SelectPlan { pred, proj, limit }, alloc),
         Source::Rows(rows) => {
             // The rows that the limit keeps decide the parallelism.
             let n = limit.and_then(|l| usize::try_from(l).ok()).map_or(rows.len(), |l| l.min(rows.len()));
@@ -128,19 +176,31 @@ fn agg_morsel(slices: usize) -> usize {
 /// them into key order with the verified comparator `row_order`.
 ///
 /// `args` are the group-key expressions, then the aggregate arguments.
-fn aggregate(src: &Source, args: Vec<Expr>, nkeys: usize, calls: &[AggCall]) -> Result<Vec<Vec<Value>>> {
+fn aggregate(src: Source, args: Vec<Expr>, nkeys: usize, calls: &[AggCall]) -> Result<Vec<Vec<Value>>> {
     let calls = calls.to_vec();
     let out = match src {
-        Source::Leaves { slices, pred, rows } => {
-            let q = GroupAgg { pred: pred.clone(), args, nkeys, calls };
-            // Small scans run as one morsel, inline.
-            let morsel = if *rows < PAR_MIN_ROWS { slices.len().max(1) } else { agg_morsel(slices.len()) };
-            group_agg_leaves(slices, &q, morsel)
+        Source::Leaves { mut scan, pred } => {
+            let q = GroupAgg { pred, args, nkeys, calls };
+            if scan.more() {
+                let mut fold = GroupFold::start(q)?;
+                loop {
+                    fold = fold.feed(&scan.slices)?;
+                    if !scan.advance()? {
+                        break;
+                    }
+                }
+                fold.finish()
+            } else {
+                let slices = &scan.slices;
+                let rows: usize = slices.iter().map(|s| s.end.saturating_sub(s.start)).sum();
+                let morsel = if rows < PAR_MIN_ROWS { slices.len().max(1) } else { agg_morsel(slices.len()) };
+                group_agg_leaves(slices, &q, morsel)
+            }
         },
         Source::Rows(rows) => {
             let q = GroupAgg { pred: None, args, nkeys, calls };
             let morsel = if rows.len() < PAR_MIN_ROWS { rows.len().max(1) } else { MORSEL_ROWS };
-            group_agg_rows(rows, &q, morsel)
+            group_agg_rows(&rows, &q, morsel)
         },
     };
     let mut out = out?;
@@ -189,12 +249,18 @@ pub fn table_scope(def: &TableDef, qual: &str) -> Scope {
 /// the scanned range as the transaction's read. The slices are allocated
 /// with `alloc`.
 pub fn scan_source<'q>(txn: &mut Txn, def: &TableDef, pred: Option<Expr>, alloc: Metered<'q>) -> Result<Source<'q>> {
-    // The residual drops the conjuncts the key range already decides; with
-    // it the slices give what `pred` gives on the whole table (the `ensures`
-    // of `scan_where`, from the table's type invariant `Keyed::inv`).
-    let (slices, pred) = txn.scan_where(def.id, pred, alloc)?;
-    let rows = slices.iter().map(|s| s.end - s.start).sum();
-    Ok(Source::Leaves { slices, pred, rows })
+    scan_with_window(txn, def, pred, alloc, usize::MAX)
+}
+
+fn scan_with_window<'q>(
+    txn: &mut Txn,
+    def: &TableDef,
+    pred: Option<Expr>,
+    alloc: Metered<'q>,
+    pages: usize,
+) -> Result<Source<'q>> {
+    let (scan, pred) = txn.scan_where(def.id, pred, pages, alloc)?;
+    Ok(Source::Leaves { scan, pred })
 }
 
 enum Item<'a> {
@@ -325,6 +391,44 @@ pub fn run_query(txn: &mut Txn, q: &ast::Query, params: &[Value]) -> Result<Quer
         Body::Select(s, q) => plan_select(txn, s, q)?.execute(txn, params),
         Body::Values(v) => values_result(v, params),
     }
+}
+
+/// Stream a single ordered scan. Reject blocking operators before emitting
+/// any rows. No retries after delivery, even if a later page fails.
+pub(crate) fn stream(
+    txn: &mut Txn,
+    sql: &str,
+    params: &[Value],
+    mut visit: impl FnMut(&[Value]) -> Result<()>,
+) -> Result<()> {
+    let unsupported = || {
+        Error::Unsupported(
+            "streaming requires a single-table SELECT in scan order without DISTINCT or aggregation".into(),
+        )
+    };
+    let statements = super::parse(sql)?;
+    let [ast::Statement::Query(q)] = statements.as_slice() else { return Err(unsupported()) };
+    let Body::Select(s, q) = body(q)? else { return Err(unsupported()) };
+    let p = plan_select(txn, s, q)?;
+    let [t] = p.from.as_slice() else { return Err(unsupported()) };
+    if p.distinct || p.agg.is_some() || p.having.is_some() || !(p.keys.is_empty() || p.elide_sort) {
+        return Err(unsupported());
+    }
+    let budget = txn.query_budget();
+    let alloc = budget.alloc();
+    let pred = lower_opt(&p.pred, params)?;
+    let proj = lower_all(&p.proj, params)?;
+    let (limit, offset) = p.bounds(params)?;
+    let limit = limit.map(|n| n.saturating_add(offset));
+    let mut skip = usize::try_from(offset).unwrap_or(usize::MAX);
+    let (scan, pred) = txn.scan_where(t.def.id, pred, 1, alloc)?;
+    project_windows(scan, SelectPlan { pred, proj, limit }, alloc, |batch| {
+        for row in batch.iter().skip(skip) {
+            visit(row.get(..p.columns.len()).ok_or_else(|| Error::Bind("short projection".into()))?)?;
+        }
+        skip = skip.saturating_sub(batch.len());
+        Ok(())
+    })
 }
 
 /// Run a query with the plan kept in `slot`. The plan in `slot` runs if it
@@ -629,6 +733,13 @@ fn plan_select(txn: &Txn, s: &ast::Select, q: &ast::Query) -> Result<QueryPlan> 
 }
 
 impl QueryPlan {
+    fn bounds(&self, params: &[Value]) -> Result<(Option<u64>, u64)> {
+        // A negative limit means no limit; a negative offset means 0.
+        let limit = limit_value(&self.limit, params, "LIMIT")?.and_then(|v| u64::try_from(v).ok());
+        let offset = limit_value(&self.offset, params, "OFFSET")?.map_or(0, |v| u64::try_from(v).unwrap_or(0));
+        Ok((limit, offset))
+    }
+
     /// Whether every table the plan bound has, in `txn`'s catalog, the
     /// definition the plan was bound against. Binding reads nothing else
     /// from the catalog, so binding afresh would make this same plan.
@@ -647,11 +758,11 @@ impl QueryPlan {
         };
         let proj = lower_all(&self.proj, params)?;
         let having = lower_opt(&self.having, params)?;
-        // A negative limit means no limit; a negative offset means 0.
-        let limit = limit_value(&self.limit, params, "LIMIT")?.and_then(|v| u64::try_from(v).ok());
-        let offset = limit_value(&self.offset, params, "OFFSET")?.map_or(0, |v| u64::try_from(v).unwrap_or(0));
-        let ons = self.from.iter().map(|t| lower_opt(&t.on, params)).collect::<Result<Vec<_>>>()?;
+        let (limit, offset) = self.bounds(params)?;
 
+        let sorted = self.keys.is_empty() || self.elide_sort;
+        let pushed =
+            if sorted && !self.distinct && self.agg.is_none() { limit.map(|l| l.saturating_add(offset)) } else { None };
         // Source.
         let src = match self.from.as_slice() {
             // One empty row, filtered by `pred`.
@@ -660,23 +771,44 @@ impl QueryPlan {
                 push(&mut one, Vec::new())?;
                 Source::Rows(filter_rows(one, &pred, alloc)?)
             },
-            [t] => scan_source(txn, &t.def, pred, alloc)?,
-            from => Source::Rows(run_joins(txn, from, ons, pred, alloc)?),
+            [t] => scan_with_window(txn, &t.def, pred, alloc, if pushed.is_some() { 1 } else { usize::MAX })?,
+            from => {
+                let ons = self.from.iter().map(|t| lower_opt(&t.on, params)).collect::<Result<Vec<_>>>()?;
+                Source::Rows(run_joins(txn, from, ons, pred, alloc)?)
+            },
         };
 
-        let sorted = self.keys.is_empty() || self.elide_sort;
         let nproj = proj.len();
         let nout = self.columns.len();
+        // A final projection that needs no trimming can return the kernel's
+        // vector directly. Never bypass a finite parent budget.
+        if self.agg.is_none() && sorted && !self.distinct && offset == 0 && nproj == nout && budget.unlimited() {
+            if let Source::Leaves { scan, pred } = src {
+                let rows = collect_windows(scan, SelectPlan { pred, proj, limit }, Global)?;
+                return Ok(QueryResult { columns: self.columns.clone(), rows });
+            }
+        }
         let mut rows = match &self.agg {
             Some(a) => {
-                let groups = aggregate(&src, agg_args, a.nkeys, &a.calls)?;
+                let groups = aggregate(src, agg_args, a.nkeys, &a.calls)?;
+                // The fold already returns [keys..., calls...]. An identity
+                // projection needs neither a second evaluation nor a copy.
+                if having.is_none()
+                    && sorted
+                    && !self.distinct
+                    && limit.is_none()
+                    && offset == 0
+                    && nproj == nout
+                    && a.nkeys.checked_add(a.calls.len()) == Some(nout)
+                    && proj.iter().enumerate().all(|(i, e)| matches!(e, Expr::Col(j) if i == *j))
+                    && budget.unlimited()
+                {
+                    return Ok(QueryResult { columns: self.columns.clone(), rows: groups });
+                }
                 let groups = filter_rows(adopt(groups, alloc)?, &having, alloc)?;
                 project(Source::Rows(groups), proj, None, alloc)?
             },
-            None => {
-                let pushed = if sorted && !self.distinct { limit.map(|l| l.saturating_add(offset)) } else { None };
-                project(src, proj, pushed, alloc)?
-            },
+            None => project(src, proj, pushed, alloc)?,
         };
         if self.distinct {
             rows = distinct_rows(rows, alloc)?;

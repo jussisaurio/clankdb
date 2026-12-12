@@ -277,6 +277,10 @@ impl PanicVfs {
 }
 
 impl Vfs for PanicVfs {
+    fn lock_database(&self) -> io::Result<clank::vfs::DatabaseLock> {
+        self.inner.lock_database()
+    }
+
     fn open(&self, name: &str) -> io::Result<Arc<dyn VFile>> {
         Ok(self.wrap(name, self.inner.open(name)?))
     }
@@ -352,4 +356,61 @@ fn log_lane_panic_fails_the_database() {
 #[test]
 fn checkpoint_lane_panic_fails_the_database() {
     lane_panic(CKPTS);
+}
+
+#[test]
+fn exclusive_open_before_truncation() {
+    const CHILD: &str = "CLANK_LOCK_PROBE_DIR";
+    let locked = |r: clank::Result<Database>| {
+        assert!(matches!(r, Err(Error::Io(ref msg)) if msg.contains("already open")));
+    };
+    if let Some(dir) = std::env::var_os(CHILD) {
+        locked(Database::open(dir));
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let db = Database::open_with(Arc::new(StdVfs::new(path).unwrap()), Options { pool_pages: 0, ..Options::default() })
+        .unwrap();
+    let mut c = db.connect();
+    c.execute("CREATE TABLE t (tenant TEXT, id INTEGER, v TEXT, PRIMARY KEY (tenant,id))").unwrap();
+    c.execute("CREATE UNIQUE INDEX by_v ON t(v)").unwrap();
+    c.execute("INSERT INTO t VALUES ('a',1,'x')").unwrap();
+    db.checkpoint().unwrap();
+    c.execute("INSERT INTO t VALUES ('a',2,'y')").unwrap();
+    drop(db);
+    let files = || {
+        std::fs::read_dir(path)
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                (e.file_name(), std::fs::read(e.path()).unwrap())
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = files();
+    locked(Database::open(path));
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "exclusive_open_before_truncation"])
+        .env(CHILD, path)
+        .status()
+        .unwrap();
+    assert!(child.success());
+    assert_eq!(files(), before);
+    assert_eq!(one(&mut c, "SELECT sum(id) FROM t", &[]), 3);
+    drop(c);
+    let db = Database::open(path).unwrap();
+    assert_eq!(one(&mut db.connect(), "SELECT id FROM t WHERE v='y'", &[]), 2);
+    assert!(matches!(db.connect().execute("INSERT INTO t VALUES ('b',3,'x')"), Err(Error::Constraint(_))));
+}
+
+#[test]
+fn simulated_exclusive_open_and_crash_release() {
+    let vfs = Arc::new(SimVfs::new());
+    let open = || Database::open_with(vfs.clone(), Options::default());
+    let db = open().unwrap();
+    assert!(matches!(open(), Err(Error::Io(_))));
+    let recovered = Database::open_with(Arc::new(vfs.crash_image(7)), Options::default()).unwrap();
+    drop((db, recovered));
+    open().unwrap();
 }

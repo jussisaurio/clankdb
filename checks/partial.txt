@@ -22,6 +22,7 @@ crates/store/src/keyed.rs | Keyed::get | those of `Storage::get`
 crates/store/src/keyed.rs | Keyed::max_key | those of `Storage::max_key`
 crates/store/src/keyed.rs | Keyed::new | those of `Storage::new` (`Tree::new` ensures `r is Ok`)
 crates/store/src/keyed.rs | Keyed::scan | those of `Storage::scan`
+crates/store/src/keyed.rs | Keyed::scan_window | those of Storage::scan, or Corrupt if the backend exceeds the requested window
 crates/store/src/leaf.rs | Leaf::row | `OutOfMemory`, when the row's vector cannot be reserved
 crates/store/src/pages.rs | Pages::load | `Io` (a page read) and `Corrupt` (checksum, page number, `Leaf::decode` or the leaf's keys), in the glue's `PageCache`
 crates/store/src/pool.rs | Pool::dirty | `None` when frame `i` does not exist or is clean
@@ -32,3 +33,4 @@ crates/store/src/storage.rs | Storage::get | those of `Pages::load` on the searc
 crates/store/src/storage.rs | Storage::max_key | those of `Pages::load` on the rightmost path
 crates/store/src/storage.rs | Storage::new | none for `Tree` (`Tree::new` ensures `r is Ok`); the trait allows any
 crates/store/src/storage.rs | Storage::scan | `OutOfMemory` (the slice list), and those of `Pages::load`
+crates/store/src/storage.rs | Storage::split_scan | None means the final window. The bound is checked in Keyed::scan_window. Progress across parent and leaf boundaries is tested by windows_cross_parents_without_skips_or_duplicate_pins

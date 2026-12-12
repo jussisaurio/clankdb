@@ -292,17 +292,21 @@ fn where_pred(b: &Binder, sel: &Option<ast::Expr>, params: &[Value]) -> Result<O
 }
 
 /// Matching rows of a single-table scan: (key, leaf row index) visitor.
-fn for_each_match(src: &Source, mut f: impl FnMut(&LeafRow<'_>) -> Result<()>) -> Result<()> {
-    let Source::Leaves { slices, pred, .. } = src else { unreachable!("scan_source yields leaves") };
-    for s in slices {
-        for i in s.start..s.end {
-            let r = LeafRow { leaf: &s.leaf, i };
-            if pred_exec(pred, &r)? {
-                f(&r)?;
+fn for_each_match(src: Source, mut f: impl FnMut(&LeafRow<'_>) -> Result<()>) -> Result<()> {
+    let Source::Leaves { mut scan, pred } = src else { unreachable!("scan_source yields leaves") };
+    loop {
+        for s in &scan.slices {
+            for i in s.start..s.end {
+                let r = LeafRow { leaf: &s.leaf, i };
+                if pred_exec(&pred, &r)? {
+                    f(&r)?;
+                }
             }
         }
+        if !scan.advance()? {
+            return Ok(());
+        }
     }
-    Ok(())
 }
 
 pub fn update(cx: &mut Ctx, u: &ast::Update) -> Result<u64> {
@@ -342,7 +346,7 @@ pub fn update(cx: &mut Ctx, u: &ast::Update) -> Result<u64> {
     // Evaluate every new row against the pre-statement state.
     let kind = RowKey::of(&def);
     let mut changes: Vec<(Key, Key, Vec<Value>)> = Vec::new();
-    for_each_match(&src, |r| {
+    for_each_match(src, |r| {
         let vals = eval_list_exec(&exprs, r)?;
         let mut row = r.leaf.row(r.i)?;
         for (&c, v) in targets.iter().zip(vals) {
@@ -357,7 +361,6 @@ pub fn update(cx: &mut Ctx, u: &ast::Update) -> Result<u64> {
         changes.push((old, new, row));
         Ok(())
     })?;
-    drop(src);
 
     // Set semantics for key changes: the final state must have unique keys.
     let mut w = StmtWrites::default();
@@ -415,12 +418,11 @@ pub fn delete(cx: &mut Ctx, d: &ast::Delete) -> Result<u64> {
     let src = scan_source(cx.txn, &def, pred, budget.alloc())?;
     let mut w = StmtWrites::default();
     let mut n = 0u64;
-    for_each_match(&src, |r| {
+    for_each_match(src, |r| {
         w.put(def.id, r.leaf.key(r.i), None);
         n += 1;
         Ok(())
     })?;
-    drop(src);
     cx.txn.apply_stmt(w)?;
     Ok(n)
 }

@@ -19,11 +19,13 @@
 pub mod codec;
 pub mod crc;
 pub mod frame;
+pub mod page;
 pub mod superblock;
 pub mod tables;
 
 pub use codec::*;
 pub use crc::*;
 pub use frame::*;
+pub use page::*;
 pub use superblock::*;
 pub use tables::*;

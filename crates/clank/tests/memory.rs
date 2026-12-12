@@ -118,3 +118,80 @@ fn unlimited_by_default() {
     assert_eq!(c.query("SELECT * FROM t", &[]).unwrap().rows.len(), ROWS as usize);
     assert_eq!(db.memory_used(), 0);
 }
+
+#[test]
+fn stream_over_budget_and_stop_on_callback_error() {
+    let db = db(MemLimits { query: LIMIT, database: HIGH, ..MemLimits::default() });
+    let mut c = db.connect();
+    fill(&mut c);
+    let sql = "SELECT id, v FROM t WHERE id >= ? ORDER BY id LIMIT 4500 OFFSET 127";
+    assert_eq!(c.query(sql, &[10.into()]).unwrap_err(), Error::OutOfMemory);
+    let mut seen = 0i64;
+    c.query_each(sql, &[10.into()], |row| {
+        let id = seen + 137;
+        assert_eq!(row, &[Value::Int(id), format!("v{id}").into()]);
+        seen += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(seen, 4500);
+    assert_eq!(db.memory_used(), 0);
+    let mut calls = 0;
+    let err = c
+        .query_each("SELECT * FROM t", &[], |_| {
+            calls += 1;
+            Err(Error::Txn("stop".into()))
+        })
+        .unwrap_err();
+    assert_eq!(err, Error::Txn("stop".into()));
+    assert_eq!(calls, 1);
+    assert_eq!(db.memory_used(), 0);
+    for sql in
+        ["SELECT v FROM t ORDER BY v", "SELECT DISTINCT g FROM t", "DELETE FROM t", "SELECT * FROM t; DELETE FROM t"]
+    {
+        assert!(matches!(c.query_each(sql, &[], |_| panic!("unexpected callback")), Err(Error::Unsupported(_))));
+    }
+    assert_eq!(int(&mut c, "SELECT count(*) FROM t"), ROWS);
+}
+
+/// Only the scan is bounded here. Opening the checkpoint still builds a
+/// full image, so this is deliberately not a bound on process memory.
+#[test]
+fn disk_scan_streams_ten_times_the_statement_budget_after_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = 1i64 << 15;
+    {
+        let db = Database::open(dir.path()).unwrap();
+        let mut c = db.connect();
+        c.execute("CREATE TABLE t (tenant TEXT, id INTEGER, PRIMARY KEY (tenant,id))").unwrap();
+        c.execute("BEGIN").unwrap();
+        c.execute("INSERT INTO t VALUES ('west', 0)").unwrap();
+        for bit in 0..15 {
+            c.execute_with("INSERT INTO t SELECT tenant, id + ? FROM t", &[(1i64 << bit).into()]).unwrap();
+        }
+        c.execute("COMMIT").unwrap();
+        db.checkpoint().unwrap();
+        c.execute_with("INSERT INTO t VALUES ('west', ?)", &[n.into()]).unwrap();
+    }
+    let opts = Options {
+        memory: MemLimits { query: LIMIT, database: HIGH, ..MemLimits::default() },
+        pool_pages: 1,
+        ..Options::default()
+    };
+    let vfs = Arc::new(clank::vfs::StdVfs::new(dir.path()).unwrap());
+    let db = Database::open_with(vfs, opts).unwrap();
+    let mut c = db.connect();
+    let sql = "SELECT id FROM t WHERE tenant='west'";
+    assert_eq!(c.query(sql, &[]).unwrap_err(), Error::OutOfMemory);
+    let mut seen = 0i64;
+    c.query_each(sql, &[], |row| {
+        assert_eq!(row, &[Value::Int(seen)]);
+        seen += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(seen, n + 1);
+    assert!(seen as usize * size_of::<Vec<Value>>() > 10 * LIMIT);
+    assert_eq!(int(&mut c, "SELECT sum(id) FROM t"), n * (n + 1) / 2);
+    assert_eq!(db.memory_used(), 0);
+}

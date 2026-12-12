@@ -321,7 +321,7 @@ proof fn lemma_rinv_replay(c: DiskM, sb: Superblock, t_gen: int, t1: Seq<Fact>, 
                 assert(recs[recs.len() - 1].0 == s1.ep + 1 + (recs.len() - 1));
             }
         },
-        FileId::Manifest => {},
+        FileId::Manifest | FileId::Pages => {},
     }
 }
 
@@ -726,51 +726,101 @@ proof fn lemma_logs(c: DiskM, d0: DiskM, g0: u64, e0: u64, wt: Seq<Fact>, hr: Se
             ),
         nack(wt) <= below(frs(wt), lo as int) + cat(c, lo, t_gen).len(),
 {
+    if lo <= cur_gen(g0, wt) {
+        lemma_logs_cur(c, d0, g0, e0, wt, hr, lo)
+    } else {
+        lemma_logs_past(c, d0, g0, e0, wt, hr, lo)
+    }
+}
+
+/// A run of `s` followed by a prefix of the next run is a longer run.
+proof fn lemma_sub_take(s: Seq<RecordV>, a: int, b: int, e: int, m: int)
+    requires
+        0 <= a <= b <= e <= s.len(),
+        0 <= m <= e - b,
+    ensures
+        s.subrange(a, b) + s.subrange(b, e).take(m) == s.subrange(a, b + m),
+{
+    assert(s.subrange(a, b) + s.subrange(b, e).take(m) =~= s.subrange(a, b + m));
+}
+
+/// Appending nothing changes nothing.
+proof fn lemma_add_none(s: Seq<RecordV>)
+    ensures
+        s + Seq::<RecordV>::empty() == s,
+{
+    assert(s + Seq::<RecordV>::empty() =~= s);
+}
+
+/// `lemma_logs` when generation `lo` is at most the writer's current one.
+proof fn lemma_logs_cur(c: DiskM, d0: DiskM, g0: u64, e0: u64, wt: Seq<Fact>, hr: Seq<RecordV>, lo: u64) -> (t_gen: int)
+    requires
+        lo <= cur_gen(g0, wt),
+        every(wt, wq(d0, g0, e0)),
+        g0 <= lo,
+        frs(wt).len() <= hr.len(),
+        forall|k: int| 0 <= k < frs(wt).len() ==> (#[trigger] frs(wt)[k]).2 == enc_record(hr[k]),
+        forall|i: int| 0 <= i < hr.len() ==> record_encodable(#[trigger] hr[i]),
+        forall|g: u64|
+            lo <= g <= cur_gen(g0, wt) ==> #[trigger] log_survives(c, g, pays(wt, g), marks(wt, g), acked_n(wt, g)),
+        forall|g: u64|
+            lo <= g < cur_gen(g0, wt) ==> #[trigger] log_survives(c, g, pays(wt, g), marks(wt, g), pays(wt, g).len()),
+        forall|g: u64| g >= lo && g > cur_gen(g0, wt) + 1 ==> !#[trigger] c.files.contains_key(FileId::Log(g)),
+        cur_gen(g0, wt) < u64::MAX && cur_gen(g0, wt) + 1 >= lo && c.files.contains_key(
+            FileId::Log((cur_gen(g0, wt) + 1) as u64),
+        ) ==> log_recs(c, (cur_gen(g0, wt) + 1) as u64) == Seq::<RecordV>::empty(),
+    ensures
+        lo <= t_gen <= u64::MAX + 1,
+        forall|g: u64| g >= lo ==> (#[trigger] c.files.contains_key(FileId::Log(g)) <==> g < t_gen),
+        forall|h: int|
+            lo <= h <= t_gen ==> below(frs(wt), lo as int) + (#[trigger] cat(c, lo, h)).len() <= frs(wt).len()
+                && cat(c, lo, h) == hr.subrange(
+                below(frs(wt), lo as int) as int,
+                (below(frs(wt), lo as int) + cat(c, lo, h).len()) as int,
+            ),
+        nack(wt) <= below(frs(wt), lo as int) + cat(c, lo, t_gen).len(),
+{
     let f = frs(wt);
     let cur = cur_gen(g0, wt);
     let b = below(f, lo as int);
     lemma_w_trace(d0, g0, e0, wt);
     lemma_below_eq(f, cur + 1, f.len() as int);
-    if lo <= cur {
-        lemma_logs_run(c, g0, e0, wt, hr, lo, cur as int);
-        lemma_pays_w(wt, hr, cur);
-        let w = hr.subrange(below(f, cur as int) as int, below(f, cur + 1) as int);
-        assert forall|i: int| 0 <= i < w.len() implies record_encodable(#[trigger] w[i]) by {
-            assert(w[i] == hr[below(f, cur as int) + i]);
-        }
-        assert(pl_blocks(cur, pays(wt, cur), marks(wt, cur)).len() <= u64::MAX);
-        assert(log_survives(c, cur, pays(wt, cur), marks(wt, cur), acked_n(wt, cur)));
-        let m = lemma_gen_recs(c, cur, w, marks(wt, cur), acked_n(wt, cur));
-        let n1 = below(f, cur as int) + m;
-        assert(cat(c, lo, cur + 1) == cat(c, lo, cur as int) + log_recs(c, cur));
-        assert(cat(c, lo, cur + 1) =~= hr.subrange(b as int, n1));
-        let t_gen = if cur < u64::MAX && c.files.contains_key(FileId::Log((cur + 1) as u64)) {
-            cur + 2
-        } else {
-            cur + 1
-        };
-        if t_gen == cur + 2 {
-            assert(cat(c, lo, cur + 2) == cat(c, lo, cur + 1) + log_recs(c, (cur + 1) as u64));
-            assert(cat(c, lo, cur + 2) =~= cat(c, lo, cur + 1));
-        }
-        assert forall|g: u64| g >= lo implies (#[trigger] c.files.contains_key(FileId::Log(g)) <==> g < t_gen) by {
-            if g <= cur {
-                assert(log_survives(c, g, pays(wt, g), marks(wt, g), acked_n(wt, g)));
-            }
-        }
-        assert forall|h: int| lo <= h <= t_gen implies b + (#[trigger] cat(c, lo, h)).len() <= f.len() && cat(
-            c,
-            lo,
-            h,
-        ) == hr.subrange(b as int, (b + cat(c, lo, h).len()) as int) by {
-            if h <= cur {
-                lemma_logs_run(c, g0, e0, wt, hr, lo, h);
-            }
-        }
-        t_gen
-    } else {
-        lemma_logs_past(c, d0, g0, e0, wt, hr, lo)
+    lemma_logs_run(c, g0, e0, wt, hr, lo, cur as int);
+    lemma_pays_w(wt, hr, cur);
+    let w = hr.subrange(below(f, cur as int) as int, below(f, cur + 1) as int);
+    assert forall|i: int| 0 <= i < w.len() implies record_encodable(#[trigger] w[i]) by {
+        assert(w[i] == hr[below(f, cur as int) + i]);
     }
+    assert(pl_blocks(cur, pays(wt, cur), marks(wt, cur)).len() <= u64::MAX);
+    assert(log_survives(c, cur, pays(wt, cur), marks(wt, cur), acked_n(wt, cur)));
+    let m = lemma_gen_recs(c, cur, w, marks(wt, cur), acked_n(wt, cur));
+    let n1 = below(f, cur as int) + m;
+    assert(cat(c, lo, cur + 1) == cat(c, lo, cur as int) + log_recs(c, cur));
+    lemma_sub_take(hr, b as int, below(f, cur as int) as int, below(f, cur + 1) as int, m);
+    let t_gen = if cur < u64::MAX && c.files.contains_key(FileId::Log((cur + 1) as u64)) {
+        cur + 2
+    } else {
+        cur + 1
+    };
+    if t_gen == cur + 2 {
+        assert(cat(c, lo, cur + 2) == cat(c, lo, cur + 1) + log_recs(c, (cur + 1) as u64));
+        lemma_add_none(cat(c, lo, cur + 1));
+    }
+    assert forall|g: u64| g >= lo implies (#[trigger] c.files.contains_key(FileId::Log(g)) <==> g < t_gen) by {
+        if g <= cur {
+            assert(log_survives(c, g, pays(wt, g), marks(wt, g), acked_n(wt, g)));
+        }
+    }
+    assert forall|h: int| lo <= h <= t_gen implies b + (#[trigger] cat(c, lo, h)).len() <= f.len() && cat(
+        c,
+        lo,
+        h,
+    ) == hr.subrange(b as int, (b + cat(c, lo, h).len()) as int) by {
+        if h <= cur {
+            lemma_logs_run(c, g0, e0, wt, hr, lo, h);
+        }
+    }
+    t_gen
 }
 
 /// Above the writer's current generation `cur`, a crash image of the real

@@ -24,6 +24,7 @@ const MISDIRECT: u8 = 2;
 #[derive(Default)]
 struct Lies {
     mode: AtomicU8,
+    reads: AtomicU64,
     /// The length of the last write at each offset of the page file.
     writes: Mutex<BTreeMap<u64, usize>>,
     /// Reads answered with another page's bytes.
@@ -52,6 +53,10 @@ impl LyingVfs {
 }
 
 impl Vfs for LyingVfs {
+    fn lock_database(&self) -> io::Result<clank::vfs::DatabaseLock> {
+        self.inner.lock_database()
+    }
+
     fn open(&self, name: &str) -> io::Result<Arc<dyn VFile>> {
         Ok(self.wrap(name, self.inner.open(name)?))
     }
@@ -74,6 +79,7 @@ impl Vfs for LyingVfs {
 
 impl VFile for LyingFile {
     fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.lies.reads.fetch_add(1, Ordering::SeqCst);
         match self.lies.mode.load(Ordering::SeqCst) {
             FLIP => {
                 let n = self.inner.read_at(off, buf)?;
@@ -175,4 +181,24 @@ fn checkpoint_from_a_wrong_page_fails() {
     lies.mode.store(MISDIRECT, Ordering::SeqCst);
     assert_corrupt(db.checkpoint());
     assert!(lies.misdirected.load(Ordering::SeqCst) > 0, "no read was misdirected");
+}
+
+#[test]
+fn limit_stops_page_reads_and_group_state_crosses_windows() {
+    let lies = Arc::new(Lies::default());
+    let (db, sum) = setup(&lies);
+    let mut c = db.connect();
+    lies.reads.store(0, Ordering::SeqCst);
+    assert_eq!(c.query("SELECT id FROM t ORDER BY id LIMIT 1", &[]).unwrap().rows, vec![vec![Value::Int(0)]]);
+    let first = lies.reads.swap(0, Ordering::SeqCst);
+    assert!(first <= 1);
+    let rows = c.query("SELECT count(*), count(DISTINCT a), sum(a) FROM t", &[]).unwrap().rows;
+    assert_eq!(rows, vec![vec![Value::Int(20000), 1000.into(), sum.into()]]);
+    let full = lies.reads.load(Ordering::SeqCst);
+    assert!(full > 4);
+    eprintln!("page reads for LIMIT 1 = {first}, full aggregation = {full}");
+    let rows = c.query("SELECT id FROM t WHERE a = 0 ORDER BY id LIMIT 3 OFFSET 7", &[]).unwrap().rows;
+    assert_eq!(rows, vec![vec![Value::Int(7000)], vec![8000.into()], vec![9000.into()]]);
+    let rows = c.query("SELECT a, count(*) FROM t GROUP BY a ORDER BY a", &[]).unwrap().rows;
+    assert_eq!(rows, (0..1000i64).map(|i| vec![i.into(), Value::Int(20)]).collect::<Vec<_>>());
 }

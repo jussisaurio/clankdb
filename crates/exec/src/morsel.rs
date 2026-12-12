@@ -10,10 +10,12 @@
 //! * `sel_rows` is `select_spec` over rows (`lemma_select_rows`). Without a
 //!   limit it splits over `++` (`lemma_sel_split`). Without WHERE, a limit
 //!   is a prefix of the input (`lemma_sel_limit`).
-//! * `select_morsels`, `project_morsels` and `join_morsels` cut the input
-//!   into morsels, run them through `par_map` and concatenate the results in
+//! * `select_morsels`, `sel_morsels` and `join_morsels` cut the input into
+//!   morsels, run them through `par_map` and concatenate the results in
 //!   input order. Each is proven equal to its sequential spec (`select_spec`,
 //!   `sel_rows`, `join_spec`), including which error is reported.
+//!   `project_morsels` is the same without WHERE, on the rows up to the
+//!   limit. `sel_limit` is `sel_rows` with a limit: it stops there.
 //! * `filter_morsels` evaluates WHERE on morsels through `par_map`, then
 //!   moves the kept rows to the front in order: proven equal to
 //!   `filter_spec`, errors included.
@@ -315,29 +317,36 @@ pub proof fn lemma_sel_limit(rows: Seq<Seq<Val>>, proj: Seq<Expr>, n: nat)
     }
 }
 
-/// One row: its projection, or the error.
-proof fn lemma_sel_one(row: Seq<Val>, proj: Seq<Expr>)
+/// One row: its projection if `pred` keeps it, none if `pred` drops it, or
+/// the error.
+proof fn lemma_sel_one(row: Seq<Val>, pred: Option<Expr>, proj: Seq<Expr>)
     ensures
-        sel_rows(seq![row], None, proj, None) == match eval_list(proj, row) {
+        sel_rows(seq![row], pred, proj, None) == match pred_holds(pred, row) {
             Err(e) => Err(e),
-            Ok(o) => Ok::<Seq<Seq<Val>>, EvalError>(seq![o]),
+            Ok(false) => Ok(Seq::empty()),
+            Ok(true) => match eval_list(proj, row) {
+                Err(e) => Err(e),
+                Ok(o) => Ok::<Seq<Seq<Val>>, EvalError>(seq![o]),
+            },
         },
 {
     let s = seq![row];
     assert(s[0] == row);
     assert(s.drop_first() =~= Seq::<Seq<Val>>::empty());
-    assert(sel_rows(Seq::<Seq<Val>>::empty(), None, proj, None) == Ok::<Seq<Seq<Val>>, EvalError>(
+    assert(sel_rows(Seq::<Seq<Val>>::empty(), pred, proj, None) == Ok::<Seq<Seq<Val>>, EvalError>(
         Seq::empty(),
     ));
-    assert(sel_rows(s, None, proj, None) == match eval_list(proj, row) {
-        Err(e) => Err(e),
-        Ok(o) => match sel_rows(s.drop_first(), None, proj, None) {
+    if let Ok(true) = pred_holds(pred, row) {
+        assert(sel_rows(s, pred, proj, None) == match eval_list(proj, row) {
             Err(e) => Err(e),
-            Ok(rest) => Ok::<Seq<Seq<Val>>, EvalError>(seq![o] + rest),
-        },
-    });
-    if let Ok(o) = eval_list(proj, row) {
-        assert(seq![o] + Seq::<Seq<Val>>::empty() =~= seq![o]);
+            Ok(o) => match sel_rows(s.drop_first(), pred, proj, None) {
+                Err(e) => Err(e),
+                Ok(rest) => Ok::<Seq<Seq<Val>>, EvalError>(seq![o] + rest),
+            },
+        });
+        if let Ok(o) = eval_list(proj, row) {
+            assert(seq![o] + Seq::<Seq<Val>>::empty() =~= seq![o]);
+        }
     }
 }
 
@@ -372,7 +381,7 @@ fn project_seq<A: Allocator>(rows: &[Vec<Value>], proj: &Vec<Expr>, alloc: A) ->
         proof {
             assert(vr.take(i + 1) =~= vr.take(i as int) + seq![row]);
             lemma_sel_split(vr.take(i as int), seq![row], None, proj@);
-            lemma_sel_one(row, proj@);
+            lemma_sel_one(row, None, proj@);
         }
         let rv = ValuesRow { vals: rows[i].as_slice() };
         assert(rv.row() == row);
@@ -394,6 +403,62 @@ fn project_seq<A: Allocator>(rows: &[Vec<Value>], proj: &Vec<Expr>, alloc: A) ->
                 }
                 assert(out.deep_view() =~= before + seq![od]);
             },
+        }
+        i += 1;
+    }
+    proof {
+        assert(vr.take(rows@.len() as int) =~= vr);
+    }
+    Ok(out)
+}
+
+/// The projection list over every row that `pred` keeps, in order.
+fn sel_seq<A: Allocator>(rows: &[Vec<Value>], pred: &Option<Expr>, proj: &Vec<Expr>, alloc: A) -> (r: Result<
+    Vec<Vec<Value>, A>,
+    EvalError,
+>)
+    ensures
+        or_oom(rows_view(r), sel_rows(vals_rows(rows@), *pred, proj@, None)),
+{
+    let ghost vr = vals_rows(rows@);
+    let mut out: Vec<Vec<Value>, A> = Vec::new_in(alloc);
+    if out.try_reserve_exact(rows.len()).is_err() {
+        return Err(EvalError::OutOfMemory);
+    }
+    let mut i: usize = 0;
+    proof {
+        assert(vr.take(0) =~= Seq::<Seq<Val>>::empty());
+        assert(out.deep_view() =~= Seq::<Seq<Val>>::empty());
+    }
+    while i < rows.len()
+        invariant
+            i <= rows@.len(),
+            vr == vals_rows(rows@),
+            sel_rows(vr.take(i as int), *pred, proj@, None) == Ok::<Seq<Seq<Val>>, EvalError>(
+                out.deep_view(),
+            ),
+        decreases rows.len() - i,
+    {
+        let ghost row = vr[i as int];
+        proof {
+            assert(vr.take(i + 1) =~= vr.take(i as int) + seq![row]);
+            lemma_sel_split(vr.take(i as int), seq![row], *pred, proj@);
+            lemma_sel_one(row, *pred, proj@);
+            assert(vr.take(i + 1) + vr.skip(i + 1) =~= vr);
+            lemma_sel_split(vr.take(i + 1), vr.skip(i + 1), *pred, proj@);
+        }
+        let rv = ValuesRow { vals: rows[i].as_slice() };
+        assert(rv.row() == row);
+        if pred_exec(pred, &rv)? {
+            let o = eval_list_exec(proj, &rv)?;
+            let ghost before = out.deep_view();
+            let ghost od = o.deep_view();
+            if try_push(&mut out, o).is_err() {
+                return Err(EvalError::OutOfMemory);
+            }
+            assert(out.deep_view() =~= before + seq![od]);
+        } else {
+            assert(out.deep_view() + Seq::<Seq<Val>>::empty() =~= out.deep_view());
         }
         i += 1;
     }
@@ -546,11 +611,140 @@ pub fn project_morsels<A: Allocator + Copy + Send + Sync>(
     concat_rows(parts, Ghost(specs), alloc)
 }
 
+/// The projection list over the rows that `pred` keeps, in order. Morsels
+/// of `morsel` rows run through `par_map` and their rows are concatenated
+/// in order.
+pub fn sel_morsels<A: Allocator + Copy + Send + Sync>(
+    rows: &[Vec<Value>],
+    pred: &Option<Expr>,
+    proj: &Vec<Expr>,
+    morsel: usize,
+    alloc: A,
+) -> (r: Result<Vec<Vec<Value>, A>, EvalError>)
+    ensures
+        or_oom(rows_view(r), sel_rows(vals_rows(rows@), *pred, proj@, None)),
+{
+    if pred.is_none() {
+        // Without WHERE, the projection loop tests no predicate per row.
+        return project_morsels(rows, proj, None, morsel, alloc);
+    }
+    if rows.len() <= morsel {
+        return sel_seq(rows, pred, proj, alloc);
+    }
+    let bounds = morsel_bounds_in(rows.len(), morsel, alloc)?;
+    let run = |b: (usize, usize)| -> (p: Result<Vec<Vec<Value>, A>, EvalError>)
+        requires
+            b.0 <= b.1 <= rows@.len(),
+        ensures
+            or_oom(rows_view(p), sel_rows(vals_rows(rows@.subrange(b.0 as int, b.1 as int)), *pred, proj@, None)),
+        { sel_seq(vstd::slice::slice_subrange(rows, b.0, b.1), pred, proj, alloc) };
+    assert forall|i: int| 0 <= i < bounds@.len() implies #[trigger] run.requires((bounds@[i],)) by {
+        assert(bounds@[i].0 <= bounds@[i].1 <= rows@.len());
+    }
+    let parts = par_map(bounds.as_slice(), run);
+    let ghost f = |rs: Seq<Seq<Val>>| sel_rows(rs, *pred, proj@, None);
+    let ghost chunks = Seq::new(
+        bounds@.len(),
+        |i: int| vals_rows(rows@.subrange(bounds@[i].0 as int, bounds@[i].1 as int)),
+    );
+    let ghost specs = Seq::new(bounds@.len(), |i: int| f(chunks[i]));
+    proof {
+        lemma_vals_chunks(rows@, bounds@, chunks, bounds@.len() as int);
+        assert(chunks.take(chunks.len() as int) =~= chunks);
+        assert(specs.take(specs.len() as int) =~= specs);
+        assert(rows@.subrange(0, rows@.len() as int) =~= rows@);
+        assert forall|a: Seq<Seq<Val>>, b: Seq<Seq<Val>>| #[trigger] f(a + b) == cat_res(f(a), f(b)) by {
+            lemma_sel_split(a, b, *pred, proj@);
+        }
+        lemma_chunks(f, chunks, specs, chunks.len() as int);
+        assert forall|i: int| 0 <= i < specs.len() implies or_oom(rows_view(#[trigger] parts@[i]), specs[i]) by {
+            assert(run.ensures((bounds@[i],), parts@[i]));
+        }
+    }
+    concat_rows(parts, Ghost(specs), alloc)
+}
+
+/// The projection list over the rows that `pred` keeps, up to `l` of them,
+/// in order (`sel_rows` with the limit `l`). It runs on one thread and
+/// stops at the limit, so rows after it are not evaluated.
+pub fn sel_limit<A: Allocator>(rows: &[Vec<Value>], pred: &Option<Expr>, proj: &Vec<Expr>, l: usize, alloc: A) -> (r:
+    Result<Vec<Vec<Value>, A>, EvalError>)
+    ensures
+        or_oom(rows_view(r), sel_rows(vals_rows(rows@), *pred, proj@, Some(l as nat))),
+{
+    let ghost vr = vals_rows(rows@);
+    let mut out: Vec<Vec<Value>, A> = Vec::new_in(alloc);
+    let mut i: usize = 0;
+    proof {
+        assert(vr.skip(0) =~= vr);
+        assert(out.deep_view() =~= Seq::<Seq<Val>>::empty());
+        if let Ok(b) = sel_rows(vr, *pred, proj@, Some(l as nat)) {
+            assert(Seq::<Seq<Val>>::empty() + b =~= b);
+        }
+    }
+    while i < rows.len() && out.len() < l
+        invariant
+            i <= rows@.len(),
+            out@.len() <= l,
+            vr == vals_rows(rows@),
+            sel_rows(vr, *pred, proj@, Some(l as nat)) == cat_res(
+                Ok::<Seq<Seq<Val>>, EvalError>(out.deep_view()),
+                sel_rows(vr.skip(i as int), *pred, proj@, Some((l - out@.len()) as nat)),
+            ),
+        decreases rows.len() - i,
+    {
+        let ghost row = vr[i as int];
+        let ghost rest = vr.skip(i as int);
+        let ghost n = (l - out@.len()) as nat;
+        let ghost next = vr.skip(i + 1);
+        proof {
+            assert(rest[0] == row);
+            assert(rest.drop_first() =~= next);
+            assert(sel_rows(rest, *pred, proj@, Some(n)) == match pred_holds(*pred, row) {
+                Err(e) => Err(e),
+                Ok(false) => sel_rows(next, *pred, proj@, Some(n)),
+                Ok(true) => match eval_list(proj@, row) {
+                    Err(e) => Err(e),
+                    Ok(o) => match sel_rows(next, *pred, proj@, Some((n - 1) as nat)) {
+                        Err(e) => Err(e),
+                        Ok(t) => Ok::<Seq<Seq<Val>>, EvalError>(seq![o] + t),
+                    },
+                },
+            });
+        }
+        let rv = ValuesRow { vals: rows[i].as_slice() };
+        assert(rv.row() == row);
+        if pred_exec(pred, &rv)? {
+            let o = eval_list_exec(proj, &rv)?;
+            let ghost before = out.deep_view();
+            let ghost od = o.deep_view();
+            if try_push(&mut out, o).is_err() {
+                return Err(EvalError::OutOfMemory);
+            }
+            proof {
+                assert(out.deep_view() =~= before + seq![od]);
+                assert((l - out@.len()) as nat == (n - 1) as nat);
+                if let Ok(t) = sel_rows(next, *pred, proj@, Some((n - 1) as nat)) {
+                    assert(before + (seq![od] + t) =~= (before + seq![od]) + t);
+                }
+            }
+        }
+        i += 1;
+    }
+    proof {
+        if i == rows.len() {
+            assert(vr.skip(i as int) =~= Seq::<Seq<Val>>::empty());
+        }
+        assert(out.deep_view() + Seq::<Seq<Val>>::empty() =~= out.deep_view());
+    }
+    Ok(out)
+}
+
 // ===================================================================
 // Join
 // ===================================================================
 
-proof fn lemma_rows_of_vals(s: Seq<Vec<Value>>)
+pub proof fn lemma_rows_of_vals(s: Seq<Vec<Value>>)
     ensures
         rows_of(s) == vals_rows(s),
 {
@@ -792,7 +986,7 @@ proof fn lemma_keep_rows_all<T>(rows: Seq<T>, ks: Seq<bool>)
 }
 
 /// Keeping from `a ++ b` with flags `ka ++ kb` keeps from `a`, then from `b`.
-proof fn lemma_keep_rows_cat<T>(a: Seq<T>, b: Seq<T>, ka: Seq<bool>, kb: Seq<bool>)
+pub proof fn lemma_keep_rows_cat<T>(a: Seq<T>, b: Seq<T>, ka: Seq<bool>, kb: Seq<bool>)
     requires
         ka.len() == a.len(),
         kb.len() >= b.len(),

@@ -2987,12 +2987,25 @@ fn tbl_scan_leaves(slices: &[LeafSlice], plan: &GroupAgg, nsets: usize) -> (r: R
             Err(e) => r == Err::<GroupTable, EvalError>(e),
         },
 {
+    tbl_continue(slices, plan, nsets, tbl_new(plan, nsets), Ghost(tbl_init(plan.q())))
+}
+
+fn tbl_continue(slices: &[LeafSlice], plan: &GroupAgg, nsets: usize, mut t: GroupTable, Ghost(init): Ghost<TblAbs>) -> (r: Result<GroupTable, EvalError>)
+    requires
+        forall|i: int| 0 <= i < slices@.len() ==> (#[trigger] slices@[i]).wf(),
+        plan.wf(),
+        tbl_rep(plan.q(), t, init, nsets),
+        nsets_ok(plan.calls@, nsets),
+    ensures
+        match tbl_rows_from(plan.q(), init, leaf_rows(slices@)) {
+            Ok(a) => r is Ok && tbl_rep(plan.q(), r->Ok_0, a, nsets),
+            Err(e) => r == Err::<GroupTable, EvalError>(e),
+        },
+{
     // Nothing here looks inside a predicate; unfolding them tripled the
     // cost of this proof.
     hide(pred_holds);
     let ghost q = plan.q();
-    let ghost init = tbl_init(q);
-    let mut t = tbl_new(plan, nsets);
     let mut buf: Vec<Value> = Vec::new();
     // The vector path: whether it is on, the argument lanes (allocated at
     // the first batch), and the small-key map.
@@ -3011,7 +3024,6 @@ fn tbl_scan_leaves(slices: &[LeafSlice], plan: &GroupAgg, nsets: usize) -> (r: R
             forall|i: int| 0 <= i < slices@.len() ==> (#[trigger] slices@[i]).wf(),
             plan.wf(),
             q == plan.q(),
-            init == tbl_init(q),
             tbl_rep(plan.q(), t, cur, nsets),
             tbl_rows_from(q, init, leaf_rows(slices@.take(si as int))) == Ok::<TblAbs, EvalError>(cur),
             vec_on ==> nsets == 0,
@@ -3032,8 +3044,7 @@ fn tbl_scan_leaves(slices: &[LeafSlice], plan: &GroupAgg, nsets: usize) -> (r: R
                 forall|i: int| 0 <= i < slices@.len() ==> (#[trigger] slices@[i]).wf(),
                 plan.wf(),
                 q == plan.q(),
-                init == tbl_init(q),
-                s == slices@[si as int],
+                    s == slices@[si as int],
                 leaf == &*s.leaf,
                 es == leaf.entries(),
                 end == s.end,
@@ -3137,6 +3148,86 @@ fn tbl_scan_leaves(slices: &[LeafSlice], plan: &GroupAgg, nsets: usize) -> (r: R
     }
     assert(slices@.take(si as int) =~= slices@);
     Ok(t)
+}
+
+/// A single aggregation across successive scan windows. Only the proof
+/// remembers the input. The live state owns groups and DISTINCT sets.
+pub struct GroupFold {
+    plan: GroupAgg,
+    table: GroupTable,
+    nsets: usize,
+    _input: Ghost<Seq<Seq<Val>>>,
+}
+
+impl GroupFold {
+    pub closed spec fn rows(&self) -> Seq<Seq<Val>> {
+        self._input@
+    }
+
+    pub closed spec fn query(&self) -> GroupQ {
+        self.plan.q()
+    }
+
+    #[verifier::type_invariant]
+    spec fn inv(&self) -> bool {
+        let q = self.query();
+        let a = tbl_rows_from(q, tbl_init(q), self.rows());
+        &&& self.plan.wf()
+        &&& a is Ok
+        &&& tbl_rep(q, self.table, a->Ok_0, self.nsets)
+    }
+
+    pub fn start(plan: GroupAgg) -> (r: Result<Self, EvalError>)
+        ensures
+            match r {
+                Ok(f) => plan.wf() && f.query() == plan.q() && f.rows().len() == 0,
+                Err(e) => !plan.wf() && e == EvalError::BadColumn,
+            },
+    {
+        if !plan.check_wf() {
+            return Err(EvalError::BadColumn);
+        }
+        let nsets = nsets_for(&plan.calls);
+        let table = tbl_new(&plan, nsets);
+        Ok(GroupFold { plan, table, nsets, _input: Ghost(Seq::empty()) })
+    }
+
+    pub fn feed(self, slices: &[LeafSlice]) -> (r: Result<Self, EvalError>)
+        requires
+            forall|i: int| 0 <= i < slices@.len() ==> (#[trigger] slices@[i]).wf(),
+        ensures
+            match r {
+                Ok(f) => f.query() == self.query() && f.rows() == self.rows() + leaf_rows(slices@),
+                Err(e) => group_agg_spec(self.query(), self.rows() + leaf_rows(slices@)) == Err::<Seq<Seq<Val>>, EvalError>(e),
+            },
+    {
+        proof {
+            use_type_invariant(&self);
+        }
+        let ghost q = self.query();
+        let ghost before = tbl_rows_from(q, tbl_init(q), self.rows())->Ok_0;
+        let ghost input = self.rows() + leaf_rows(slices@);
+        proof {
+            lemma_tbl_rows_concat(q, tbl_init(q), self.rows(), leaf_rows(slices@));
+        }
+        let plan = self.plan;
+        let table = self.table;
+        let nsets = self.nsets;
+        let table = tbl_continue(slices, &plan, nsets, table, Ghost(before))?;
+        Ok(GroupFold { plan, table, nsets, _input: Ghost(input) })
+    }
+
+    pub fn finish(self) -> (r: Result<Vec<Vec<Value>>, EvalError>)
+        ensures
+            rows_view(r) == group_agg_spec(self.query(), self.rows()),
+    {
+        proof {
+            use_type_invariant(&self);
+        }
+        let ghost q = self.query();
+        let ghost a = tbl_rows_from(q, tbl_init(q), self.rows())->Ok_0;
+        tbl_finish_exec(&self.plan, Ghost(self.nsets), self.table, Ghost(a))
+    }
 }
 
 /// Fold materialized rows into a new table.

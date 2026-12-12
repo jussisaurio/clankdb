@@ -13,6 +13,7 @@ crates/store/src/pages.rs | dead_code | ghost fields are erased in rustc builds,
 crates/store/src/pool.rs  | dead_code | ghost fields are erased in rustc builds, so they are never read
 crates/durable/src/ckpt.rs | dead_code | ghost fields are erased in rustc builds, so they are never read
 crates/durable/src/committer.rs | dead_code | ghost fields are erased in rustc builds, so they are never read
+crates/durable/src/pager.rs | dead_code | ghost fields are erased in rustc builds, so they are never read
 crates/durable/src/recovery.rs | dead_code | ghost fields are erased in rustc builds, so they are never read
 crates/durable/src/writer.rs | dead_code | ghost fields are erased in rustc builds, so they are never read
 crates/bench/src/bin/clank-bench/measure.rs | unsafe_code | GlobalAlloc is an unsafe trait: the perf gate's allocation count wraps the system allocator

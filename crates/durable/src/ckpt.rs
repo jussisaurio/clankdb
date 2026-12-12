@@ -429,6 +429,7 @@ pub fn is_named(s: &Superblock, f: FileId) -> (b: bool)
         FileId::Manifest => true,
         FileId::Ckpt(i) => i == s.ckpt_id,
         FileId::Log(g) => g >= s.log_gen,
+        FileId::Pages => true,
     }
 }
 

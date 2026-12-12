@@ -28,10 +28,10 @@ use crate::commit::{CommitJob, Ddl};
 use crate::error::{Error, Result};
 use crate::mem::{Budget, MemLimits};
 use crate::state::{Backend, DbState, Table};
-use clank_exec::{scan_where, BinOp, Expr};
+use clank_exec::{scan_bounds, BinOp, Expr};
 use clank_spec::{key_less, GKey, Key, KeyOp, KeyRange, TableDef, Value, CATALOG_KEY, CATALOG_TABLE};
 use clank_state::{IndexTree, Indexed};
-use clank_store::LeafSlice;
+use clank_store::{Keyed, LeafSlice, Storage};
 use clank_txn::{CommitRequest, OpRuns};
 use std::alloc::{Allocator, Global};
 use std::cmp::Ordering;
@@ -69,6 +69,63 @@ pub struct Txn {
     mem: Option<Arc<Budget>>,
     /// The limit of each statement's budget (inside `mem`).
     query_mem: usize,
+}
+
+/// Physical choices for a scan. The transaction supplies only eligible
+/// indexes, caps the window, computes bounds and records all reads. A policy
+/// cannot manufacture keys, skip a predicate or replace the snapshot.
+/// Use deterministic choices for repeatable simulations.
+pub trait ScanPolicy: std::fmt::Debug + Send + Sync {
+    /// Reduce the number of leaf slots read together. Clamped to 1..=cap.
+    fn window_pages(&self, _table: u32, cap: usize) -> usize {
+        cap
+    }
+
+    /// May this equality lookup use the given index? The first accepted
+    /// candidate wins. Decline all candidates to force a primary scan.
+    fn use_index(&self, _table: u32, _index: u32, _columns: &[usize]) -> bool {
+        true
+    }
+}
+
+/// A scan owns at most one window. Only a multi-window scan needs a
+/// continuation, and it always reads the same immutable table version.
+pub struct Scan<A: Allocator, S: Storage = Backend> {
+    pub slices: Vec<LeafSlice, A>,
+    next: Option<Box<Continuation<S>>>,
+}
+
+struct Continuation<S: Storage> {
+    table: Arc<Keyed<S>>,
+    lo: Key,
+    hi: Option<Key>,
+    pages: usize,
+}
+
+impl<A: Allocator + Copy, S: Storage> Scan<A, S> {
+    #[inline]
+    pub fn start(table: &Arc<Keyed<S>>, lo: &Key, hi: &Option<Key>, pages: usize, alloc: A) -> Result<Self> {
+        let (slices, split) = table.scan_window(lo, hi, pages, alloc)?;
+        let next = split.map(|lo| Box::new(Continuation { table: table.clone(), lo, hi: hi.clone(), pages }));
+        Ok(Self { slices, next })
+    }
+
+    pub fn more(&self) -> bool {
+        self.next.is_some()
+    }
+
+    pub fn advance(&mut self) -> Result<bool> {
+        let Some(mut c) = self.next.take() else { return Ok(false) };
+        let alloc = *self.slices.allocator();
+        self.slices = Vec::new_in(alloc);
+        let (slices, split) = c.table.scan_window(&c.lo, &c.hi, c.pages, alloc)?;
+        self.slices = slices;
+        if let Some(lo) = split {
+            c.lo = lo;
+            self.next = Some(c);
+        }
+        Ok(true)
+    }
 }
 
 /// Statement-level write buffer (statements are atomic).
@@ -225,32 +282,32 @@ impl Txn {
         tree_of(&self.snap, &self.tables, id)
     }
 
-    /// Scan the rows of a table that `pred` may keep, with the verified
-    /// `scan_where`: the key range of `pred` on the primary key, and the
-    /// residual predicate still to apply to the slices. Records the range
-    /// as the read. The slice vector is allocated with `alloc`. When
-    /// `pred` fixes every column of an index and fewer leading columns of
-    /// the primary key, the rows come from the index instead
-    /// (`index_lookup`).
-    pub fn scan_where<A: Allocator>(
+    /// Record the full predicate range once, even if a LIMIT stops early.
+    pub fn scan_where<A: Allocator + Copy>(
         &mut self,
         table: u32,
         pred: Option<Expr>,
+        pages: usize,
         alloc: A,
-    ) -> Result<(Vec<LeafSlice, A>, Option<Expr>)> {
+    ) -> Result<(Scan<A>, Option<Expr>)> {
         let t = indexed_of(&self.snap, &self.tables, table);
+        let cap = pages.clamp(1, self.snap.pages.window());
+        let policy = self.snap.scan_policy.as_deref();
+        let pages = policy.map_or(cap, |p| p.window_pages(table, cap).clamp(1, cap));
         if !t.indexes().is_empty() {
-            if let Some((j, p)) = pred.as_ref().and_then(|e| pick_index(t, e)) {
+            if let Some((j, p)) = pred.as_ref().and_then(|e| pick_index(table, t, e, policy)) {
                 let reads = if self.track { Some(&mut self.reads) } else { None };
-                let slices = index_lookup(reads, table, t, j, p, alloc)?;
-                return Ok((slices, pred));
+                if let Some(slices) = index_lookup(reads, table, t, j, p, pages, alloc)? {
+                    return Ok((Scan { slices, next: None }, pred));
+                }
             }
         }
-        let (slices, rest, lo, hi) = scan_where(&**t.rows(), pred, alloc)?;
+        let (lo, hi, rest) = scan_bounds(&**t.rows(), pred);
+        let scan = Scan::start(t.rows(), &lo, &hi, pages, alloc)?;
         if self.track {
             note_read(&mut self.reads, table, lo, hi);
         }
-        Ok((slices, rest))
+        Ok((scan, rest))
     }
 
     /// Point read. Records the key.
@@ -371,11 +428,11 @@ impl Txn {
             for op in batch {
                 let Some(row) = &op.row else { continue };
                 let Some((lo, hi)) = unique_range(ix, row) else { continue };
-                let n = count_rows(ix, &lo, &hi)?;
+                let repeated = duplicate(ix, &lo, &hi)?;
                 if self.track {
                     note_read(&mut self.reads, ix.id, lo, hi);
                 }
-                if n > 1 {
+                if repeated {
                     return Err(unique_failed(def));
                 }
             }
@@ -484,7 +541,7 @@ fn fixed_cols<'e>(e: &'e Expr, out: &mut Vec<(usize, &'e Value)>) {
 /// one whose every column `pred` fixes to a value that is not NULL, if
 /// `pred` fixes fewer leading columns of the primary key than the index
 /// has columns. The first such index.
-fn pick_index(t: &Indexed<Backend>, pred: &Expr) -> Option<(usize, Key)> {
+fn pick_index(table: u32, t: &Indexed<Backend>, pred: &Expr, policy: Option<&dyn ScanPolicy>) -> Option<(usize, Key)> {
     let mut fixed = Vec::new();
     fixed_cols(pred, &mut fixed);
     if fixed.is_empty() {
@@ -498,6 +555,9 @@ fn pick_index(t: &Indexed<Backend>, pred: &Expr) -> Option<(usize, Key)> {
     let width = t.rows().schema_exec().len();
     for (j, ix) in t.indexes().iter().enumerate() {
         if ix.def.idx.len() <= lead || !ix.def.idx.iter().all(|&c| value(c).is_some()) {
+            continue;
+        }
+        if policy.is_some_and(|p| !p.use_index(table, ix.id, &ix.def.idx)) {
             continue;
         }
         let mut row = vec![Value::Null; width];
@@ -524,9 +584,18 @@ fn unique_range(ix: &IndexTree<Backend>, row: &[Value]) -> Option<(Key, Option<K
     Some((lo, hi))
 }
 
-/// The number of keys of the index `ix` in `[lo, hi)`.
-fn count_rows(ix: &IndexTree<Backend>, lo: &Key, hi: &Option<Key>) -> Result<usize> {
-    Ok(ix.tree.scan(lo, hi, Global)?.iter().map(|s| s.end.saturating_sub(s.start)).sum())
+/// Whether two index entries share a unique prefix.
+fn duplicate(ix: &IndexTree<Backend>, lo: &Key, hi: &Option<Key>) -> Result<bool> {
+    let mut scan = Scan::start(&ix.tree, lo, hi, 1, Global)?;
+    let mut n = 0usize;
+    loop {
+        for s in &scan.slices {
+            n = n.saturating_add(s.end.saturating_sub(s.start));
+        }
+        if n > 1 || !scan.advance()? {
+            return Ok(n > 1);
+        }
+    }
 }
 
 fn unique_failed(def: &TableDef) -> Error {
@@ -535,18 +604,23 @@ fn unique_failed(def: &TableDef) -> Error {
 
 /// Refuse the new UNIQUE index `ix` (defined by `def`) of the rows
 /// `rows` if two rows share its key.
-fn check_unique_all(ix: &IndexTree<Backend>, rows: &Table, def: &TableDef) -> Result<()> {
-    for s in rows.scan(&Key::empty(), &None, Global)? {
-        for i in s.start..s.end {
-            let row = s.leaf.row(i)?;
-            if let Some((lo, hi)) = unique_range(ix, &row) {
-                if count_rows(ix, &lo, &hi)? > 1 {
-                    return Err(unique_failed(def));
+fn check_unique_all(ix: &IndexTree<Backend>, rows: &Arc<Table>, def: &TableDef) -> Result<()> {
+    let mut scan = Scan::start(rows, &Key::empty(), &None, 1, Global)?;
+    loop {
+        for s in &scan.slices {
+            for i in s.start..s.end {
+                let row = s.leaf.row(i)?;
+                if let Some((lo, hi)) = unique_range(ix, &row) {
+                    if duplicate(ix, &lo, &hi)? {
+                        return Err(unique_failed(def));
+                    }
                 }
             }
         }
+        if !scan.advance()? {
+            return Ok(());
+        }
     }
-    Ok(())
 }
 
 /// The rows of `t` (table `table`) whose key in its index `j` starts with
@@ -560,19 +634,30 @@ fn index_lookup<A: Allocator>(
     t: &Indexed<Backend>,
     j: usize,
     p: Key,
+    pages: usize,
     alloc: A,
-) -> Result<Vec<LeafSlice, A>> {
+) -> Result<Option<Vec<LeafSlice, A>>> {
     let ix = t.indexes().get(j).ok_or_else(|| Error::Corrupt("index out of range".into()))?;
     let rows = t.rows();
     let words = rows.key_def().is_none_or(|d| d.word());
     let pre = p.to_bytes();
     let lo = Key::B(pre.clone());
     let hi = lo.prefix_end();
-    let found = ix.tree.scan(&lo, &hi, Global)?;
+    // A wide secondary match could pin a different base page per hit.
+    // Fall back to the ordered table scan before fetching any base rows.
+    let (found, next) = ix.tree.scan_window(&lo, &hi, pages, Global)?;
+    if next.is_some() {
+        return Ok(None);
+    }
+    let hits = found.iter().map(|s| s.end.saturating_sub(s.start)).sum::<usize>();
+    if hits > pages {
+        return Ok(None);
+    }
     if let Some(r) = reads.as_deref_mut() {
         note_read(r, ix.id, lo, hi);
     }
     let mut out = Vec::new_in(alloc);
+    crate::mem::reserve(&mut out, hits)?;
     for s in &found {
         for i in s.start..s.end {
             let ik = s.leaf.key(i).to_bytes();
@@ -593,7 +678,7 @@ fn index_lookup<A: Allocator>(
             out.extend(hit);
         }
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 /// Sort and coalesce overlapping/adjacent ranges per table.

@@ -71,6 +71,10 @@ fn logs(vfs: &SimVfs) -> Vec<String> {
 struct NoCheckpoint(SimVfs);
 
 impl Vfs for NoCheckpoint {
+    fn lock_database(&self) -> io::Result<clank::vfs::DatabaseLock> {
+        self.0.lock_database()
+    }
+
     fn open(&self, name: &str) -> io::Result<Arc<dyn VFile>> {
         self.0.open(name)
     }
@@ -129,6 +133,10 @@ impl VFile for BadFile {
 }
 
 impl Vfs for BadRead {
+    fn lock_database(&self) -> io::Result<clank::vfs::DatabaseLock> {
+        self.vfs.lock_database()
+    }
+
     fn open(&self, name: &str) -> io::Result<Arc<dyn VFile>> {
         let f = self.vfs.open(name)?;
         if name != MANIFEST {

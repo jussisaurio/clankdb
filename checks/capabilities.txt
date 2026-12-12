@@ -26,10 +26,13 @@ committed transactions survive a crash | test crash_recovery_matches_model
 an I/O error fails the commit, and reopen recovers | test page_write_failure_in_commit_is_io
 a corrupt page read is detected, not used | test flipped_page_bit_is_detected
 a corrupt checkpoint is reported at open | test corrupt_checkpoint_is_reported
-a second open of the same files, from any process, is refused | missing file-lock
+a second open of the same files, from any process, is refused | test exclusive_open_before_truncation
+physical files retain indexed composite keys after checkpoint and log replay | test exclusive_open_before_truncation
+the simulator releases the exclusive lock on crash | test simulated_exclusive_open_and_crash_release
+bounded primary scan windows across internal nodes | test windows_cross_parents_without_skips_or_duplicate_pins
 a table larger than memory | missing pages-are-the-truth
 reopen without a replay of the whole database | missing pages-are-the-truth
-a checkpoint that writes only the changed pages | missing pages-are-the-truth
+a checkpoint that writes only the changed pages | missing pages-checkpoint
 a write that costs the size of its change | missing writes-cost-the-change
 
 # Transactions
@@ -91,6 +94,11 @@ EXPLAIN | missing explain
 a memory limit that fails a statement and leaves the database usable | test query_limit
 ORDER BY with LIMIT under a small memory budget | missing top-k
 a query whose state is larger than memory | missing spill
-results streamed, not built in memory | missing streaming-results
+disk scans stream a result over ten times the query budget after recovery | test disk_scan_streams_ten_times_the_statement_budget_after_recovery
+single-table projections stream over a finite result budget | test stream_over_budget_and_stop_on_callback_error
+streams keep their snapshot while writers commit | test byte_windows_keep_one_snapshot_through_reopen_and_concurrent_writes
+LIMIT stops page reads and grouped scans preserve DISTINCT | test limit_stops_page_reads_and_group_state_crosses_windows
+a replaceable scan policy on reads and writes | test scan_policy_can_decline_indexes_without_changing_results
+an iterator of result batches for general queries | missing streaming-results
 a large query runs on several threads | test large_joins_agree_with_sqlite
 load a CSV file | missing bulk-load

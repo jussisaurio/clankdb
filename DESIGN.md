@@ -57,9 +57,8 @@ backlog item.
    invariant of a table version (`Keyed::inv`, Storage), which a run-time
    check per written row (one compare for an INTEGER key) keeps where
    write batches apply. So the
-   restricted scan that the glue calls, `scan_where`, has no precondition:
-   its `ensures` says that the key range with the residual predicate
-   selects and aggregates as the whole table with the predicate does. Join
+   range extraction that the glue calls, `scan_bounds`, has no precondition:
+   it proves `restricts`, the premise of both refinement lemmas. Join
    keys and predicate pushdown follow one refinement rule (below). An
    optimized plan may succeed where the reference evaluation fails, never
    the reverse, and never with a different result. The rule applies to
@@ -81,7 +80,7 @@ None of the four is one Verus statement about the running engine yet:
 |---|---|---|
 | 1. Durability | yes, to the tables that the records recovery hands out give: `theorem_durable_tables`, over `DiskM`, every run of the engine machine and every crash image; they are the first recovery's tables with the submitted records applied, given that each checkpoint image gives the tables at its epoch (`images_hold`); one run meets all its hypotheses (`witness::witness_durable`) | the drivers that run the machines are glue; so are the loops that call the verified replay (recovery hands every record to `Tables::replay`, in order; the commit lane applies each epoch with `Tables::apply_parts`, in order), `checkpoint_image`, and the catalog |
 | 2. Serializability | yes, for the kernel: `theorem_serializable` over `decisions` | its hypothesis (read-set recording) is an argument in the trust ledger |
-| 3. Query results | yes, from the plan to the result: `theorem_query_results`; a run of a plan that means the same as the query's body (`Planned::plan`), whose result refines the plan's meaning (`run_plan`), gives through OFFSET, LIMIT and the width an outcome `allowed` on the snapshot, for each permutation of the rows sorted by the ORDER BY keys; `run_query` meets the hypotheses, sorting with `sort_rows`, and one run meets them all (`witness_query_results`) | the glue does not run plans yet: binding, planning and the composition of kernels are glue, and so is its ORDER BY sort (std's, with verified comparators) |
+| 3. Query results | yes, from the plan to the result: `theorem_query_results`; a run of a plan that means the same as the query's body (`Planned::plan`), whose result refines the plan's meaning (`run_plan`), gives through OFFSET, LIMIT and the width an outcome `allowed` on the snapshot, for each permutation of the rows sorted by the ORDER BY keys; `run_query` meets the hypotheses, sorting with `sort_rows`, and one run meets them all (`witness_query_results`) | the glue does not run plans yet: binding, planning and the composition of kernels are glue, and so is its ORDER BY sort (std's `sort_by`, or rayon's `par_sort_by` from `PAR_MIN_ROWS` rows, with verified comparators) |
 | 4. Resources | no: per kernel: the spec result or `OutOfMemory` | partial (Memory limits) |
 
 Most contracts are partial: they say what holds if the call succeeds.
@@ -173,13 +172,17 @@ proven (liveness, in the trust ledger).
    Stated from the plan to the result as `theorem_query_results`: a run
    of a plan that means the same as the query's body, whose result
    refines the plan's meaning (`run_plan`, over scans, filters, marks,
-   projection, cross products, hash nodes and DISTINCT), sorted by the
+   projection, cross products, hash nodes, LEFT, semi and anti joins,
+   aggregation and DISTINCT), sorted by the
    ORDER BY keys as a permutation of its rows, gives an outcome `allowed`
    on the snapshot. `run_query` sorts with `sort_rows`, a verified merge
-   sort. The glue does not run plans yet: binding and planning are glue,
-   and its ORDER BY and the sort of groups into key order use std's sorts
-   (trusted) with verified comparators, each proven to match a total
-   order.]
+   sort. Without ORDER BY, a projection at the top stops after OFFSET +
+   LIMIT rows, which are then good rows of the meaning (`lim_ok`,
+   `lemma_query_limited`). The glue does not run plans yet: binding and planning are glue.
+   Its ORDER BY uses std's `sort_by`, or rayon's `par_sort_by` from
+   `PAR_MIN_ROWS` rows, and the sort of groups into key order uses std's
+   `sort_unstable_by`. These sorts are trusted; their comparators are
+   verified, each proven to match a total order.]
 4. **Resources.** The engine stays within its memory limit and never aborts
    on allocation failure: an over-budget query fails with an error.
    [Partial. The verified scan, filter, projection, join and DISTINCT
@@ -300,6 +303,27 @@ same interface. Builds: `backlog/writes-cost-the-change.md`.
 
 ### S4. Cursors
 
+**Current implementation.** `Storage::split_scan` chooses an interior
+separator using metadata. `Keyed::scan_window` proves that the returned
+slices followed by the remaining range give the original range in order.
+It checks the slice count on success. The test
+`windows_cross_parents_without_skips_or_duplicate_pins` compares the
+actual leaf identities and offsets with a full scan. Temporary storage
+inside a backend and termination of the glue loop remain test obligations.
+
+The driver drops a window before reading the next from the same
+snapshot. A primary window holds between one and 1024 leaf slots, capped
+by the pool with one slot for read-through. A pushed LIMIT or
+`Connection::query_each` uses one. A secondary equality lookup may hold
+an index window and a base window. A wider match falls back to a
+primary scan. Index construction still uses an eager scan.
+`GroupFold::feed` carries a verified fold across windows. The final
+result equals the aggregation of their concatenation. Group and DISTINCT
+state can grow with the number of distinct values. The proof remembers
+prior input in ghost state only.
+
+**Target with delta pages.**
+
 A scan is a cursor over a key range. Each call gives one leaf: the main
 leaf's columns as a batch (Q3), with a selection that masks the rows
 that the delta deletes or replaces, then the delta's rows as a second
@@ -311,6 +335,31 @@ size holds a bounded number of pages. The obligation: the rows of the
 batches are the entries of the range, as a bag (unordered) or in key
 order (ordered). Builds: `backlog/pages-are-the-truth.md` (the cursor)
 and `backlog/column-batches.md` (the batches).
+
+### What the live engine must demonstrate
+
+Check each capability through the database API before marking it supported
+in [the capability list](checks/capabilities.txt). A kernel can refine its
+specification and still be unusable if every call can return an error, a
+scan retains its entire input, or SQL takes another path. The following
+boundaries keep those questions separate.
+
+| Boundary | Replaceable today | Evidence and limits |
+|---|---|---|
+| Files and scheduling | Vfs and VFile implementations, real threads or seeded simulation | Real files test process exclusion, checkpoint and log replay with a composite key and UNIQUE index. Simulation tests torn writes, crashes and failures. Both need the same exclusive-open contract. |
+| Tables and pages | Storage and Pages at compile time, with the concrete engine wired in state.rs | Entries are ordered byte keys. A backend supplies range partitions without exposing tree nodes. It must handle nonresident data, including gaps and parent boundaries. The production tree still keeps inner nodes in RAM. |
+| Access paths | Options.scan_policy at open | Policies can decline eligible indexes or shrink a window. The transaction retains control of bounds, snapshot identity, residuals and read tracking. Compare policies on identical reads and writes. |
+| Query planning | sqlparser AST, local binding and SQL execution, separate verified logical plan | A rewrite proposal is distinct from its correctness check. The logical plan theorem does not cover the whole SQL driver. The [subquery design](backlog/subqueries.md) describes the adapter boundary. |
+| Durability | Command-driven machines and interchangeable VFS drivers | The page checkpointer is tested separately. The live engine still checkpoints and replays whole images. A model of changed pages alone cannot establish bounded recovery. |
+
+For a claim of larger-than-memory operation, exercise loading, index
+creation, reads, writes, checkpoint, crash and reopen with a database
+larger than a measured process memory limit. Record peak resident bytes,
+page reads, checkpoint bytes and the log suffix replayed. A small buffer
+pool or statement budget alone does not establish this property. Include
+a long-lived reader and writes that change indexed columns. For a speed
+claim compare equivalent queries, results, durability and memory limits.
+The instruction gate measures regressions within ClankDB.
 
 ### S5. Checkpoint and restart
 
@@ -521,9 +570,9 @@ codec, the framing and the durability machines.
   verified:   clank-exec     eval, select, scan_where, aggregation, join, DISTINCT, order
               clank-store    Storage interface, Keyed, PAX leaves, leaf codec, COW B+tree, buffer pool
               clank-txn      validate_batch, coalesce, OpRuns, theorem_serializable
-              clank-durable  log writer, checkpointer, recovery, committer, engine (sans-I/O)
+              clank-durable  log writer, checkpointers (file, page), recovery, committer, engine
               clank-state    the tables: replay of records (Tables::replay, Tables::apply_parts)
-              clank-wal      record codec, block framing, recover, superblock, apply_log
+              clank-wal      record codec, block framing, recover, superblock, page frame, apply_log
               clank-spec     Val/Value, entries + apply_ops, catalog, keys, try_push
 ```
 
@@ -656,6 +705,12 @@ in one shard. The tree keeps no pointer to a loaded leaf (no swizzling).
 In a profile of 8-thread point lookups, the first version blocked in the
 kernel on shard locks. More shards and the brief spin removed that cost,
 and the lookup did not show in the profile after that.
+
+Before creating the page cache or recovering, `Vfs::lock_database`
+acquires exclusive access until the last handle shuts down the engine.
+StdVfs holds an advisory lock on LOCK, which stays in the directory.
+SimVfs shares ownership across clones. A simulated crash image has an
+independent lock. The VFS and filesystem must enforce this exclusion.
 
 The page file is a cache for one process only. `open` truncates it, and
 nothing syncs it. Durability stays with the log and the checkpoint: the
@@ -810,6 +865,20 @@ can bring back):
   `e0 + i + 1` with the `i`-th payload submitted (`lemma_co_frs`), and a
   generation's payloads (`pays`) are those of its frames
   (`lemma_pays_frs`).
+* **Page checkpointer** (`pager.rs`; built next to the checkpointer, to
+  replace it: `backlog/pages-checkpoint.md`). The page file holds 4 KiB
+  blocks, and each superblock reaches a page image. A run writes only
+  blocks that neither the current superblock nor the one before it
+  reaches, syncs the page file, then writes the next superblock into the
+  older manifest slot and syncs the manifest. After a failure from the
+  manifest write on, it starts no run until the database reopens. The
+  machine (`Pager`) keeps one bitmap per image to check a request's runs
+  against both, and every fact it records meets the safety properties
+  (`pager_ok`). After a crash at any point, the manifest names the current
+  or the next superblock, and the page file holds the page image of the
+  one it names (`pager::lemma_pages_survive`; `witness::witness_pages`
+  shows that its hypotheses hold together). No theorem uses it yet, and
+  no driver runs it: Theorem 1 will, once recovery reads pages.
 * **Composition** (`compose.rs`). The checkpointer never touches a log
   generation that its current superblock names (`lemma_ckpt_io`); the
   writer touches only log generations (`lemma_writer_io`). So the IO of
@@ -1153,13 +1222,13 @@ Not under a budget yet (`backlog/query-state-budget.md`):
   transaction, in another connection or earlier in the same text makes the
   next run bind again. There is no global version counter.
   `Connection::plans_built` counts the plans built.
-* **Single-table SELECT**: `scan_where` narrows the scan to the key range
+* **Single-table SELECT**: `scan_bounds` narrows the scan to the key range
   that `split_key_range` extracts from the WHERE clause and returns the
   residual predicate (the conjuncts the range does not decide, in order;
   for `id BETWEEN ? AND ?` nothing is left). That is for a table keyed by
   one INTEGER column; for any other key, the range is the byte prefix
   that equality conjuncts give the leading key columns, and the residual
-  is the whole predicate. Its `ensures` says that the
+  is the whole predicate. The eager reference `scan_where` proves that the
   slices with the residual give the result of the whole table with the
   predicate, for `select_spec` and `group_agg_spec`, whenever the latter
   succeeds; and, per row (`restricts`, which UPDATE, DELETE and the scans
@@ -1169,7 +1238,7 @@ Not under a budget yet (`backlog/query-state-budget.md`):
   (`Keyed::key_def`, Storage). `select`
   (verified: equal to a left-to-right fold over the scanned rows) does
   filter, projection and limit directly over leaf slices. Scans and
-  aggregations run as morsels (8 leaves, or 4096 materialized rows) on all
+  single-window aggregations run as morsels (8 leaves, or 4096 materialized rows) on all
   cores when the input has ≥ 32K rows; results are concatenated or merged
   in scan order. An aggregation over leaves uses larger morsels, a few per
   thread (`AGG_MORSELS_PER_THREAD`), because the morsel tables merge one
@@ -1211,7 +1280,8 @@ Not under a budget yet (`backlog/query-state-budget.md`):
   concatenates the results in scan order (`concat_rows`). It is proven
   equal to `select_spec`. When several morsels fail, it returns the error
   of the first one in scan order, the error the sequential scan returns.
-  `project_morsels` (projection over materialized rows, with LIMIT) and
+  `project_morsels` (projection over materialized rows, with LIMIT),
+  `sel_morsels` (WHERE and projection over materialized rows) and
   `filter_morsels` (WHERE over materialized rows; the kept rows move to the
   front in place) work the same way. `lemma_chunks` is the common step: a
   spec that splits over `a ++ b` (`lemma_sel_split`, `lemma_keep_split`,
@@ -1228,8 +1298,8 @@ Not under a budget yet (`backlog/query-state-budget.md`):
   `group_agg_spec` is a left fold over the scanned rows. Per row: WHERE,
   the argument list (its first values are the group key), then each
   aggregate of that row's group in order; the first error in row order
-  wins. Groups come out in first-occurrence order; std's sort puts them
-  into key order with `row_order` (see Order). A DISTINCT aggregate keeps
+  wins. Groups come out in first-occurrence order; std's
+  `sort_unstable_by` puts them into key order with `row_order` (see Order). A DISTINCT aggregate keeps
   the values it has taken: it skips NULL and values already taken, and
   passes every other value to the accumulator. Without GROUP BY there is
   one group: `lemma_group_scalar` proves the result equal to
@@ -1268,9 +1338,10 @@ Not under a budget yet (`backlog/query-state-budget.md`):
   first, and `Equal` exactly when they are equal. For `sort_order`, equal
   means equal on every key (`sort_eq`). Each relation is proven
   irreflexive, transitive and total, and `sort_lt` gives the same result
-  for rows that are `sort_eq` (`lemma_sort_eq_congr`). std's sorts need
-  this: since Rust 1.81 a sort may panic when its comparator is not a total
-  order. Text compares eight bytes at a time as big-endian words
+  for rows that are `sort_eq` (`lemma_sort_eq_congr`). The glue's sorts
+  need this: std's `sort_by` and `sort_unstable_by` and rayon's
+  `par_sort_by` sort as stated only by a total order, and since Rust 1.81
+  std's sorts may panic when the comparator is not one. Text compares eight bytes at a time as big-endian words
   (`bytes_cmp_exec`, proven equal to the bytewise `bytes_cmp`).
   `run_query` does not trust a sort: `sort_rows` (`clank_exec::lsort`) is
   a stable merge sort by `sort_order`, proven to keep its rows as a bag and
@@ -1306,13 +1377,13 @@ evaluating it as a residual on all pairs.
 | crate         | verified items | what is proven                                                     |
 |---------------|---------------:|--------------------------------------------------------------------|
 | `clank-spec`  | 274 | value model, the meaning of byte keys and of plans (`clank_spec::keyenc`, `clank_spec::plan`), the rewrites of plans, each proven to keep the meaning (`clank_spec::rewrite`, `clank_spec::congr`); the key encoding keeps the order of the values and is injective (`proof_enc_keeps_order`, `proof_enc_injective`); `Key` (a word or bytes, viewed as bytes) and its order `key_less`, on slices eight bytes at a time (`bytes_less`); `KeyDef::key_of` = `row_key`; `apply_ops`, catalog and key lemmas, `apply_ops` keeps `pk_consistent` (`lemma_apply_pk`) and its check `ops_pk_ok`, fallible growth (`try_push`, `try_filled`); the content of a secondary index (`clank_spec::index`): the index key of a row determines its table key (`lemma_index_key_injective`), and the changes `index_ops` of a sorted batch, applied to the index of a table, give the index of the changed table (`lemma_index_ops`) |
-| `clank-store` | 286 | `Storage` interface over byte keys; `Keyed` (type invariant `pk_consistent`: each tree key is the encoding of its row's key columns, kept by `Keyed::apply_checked`); PAX leaf (keys as words or as byte strings in one buffer, `Keys`, `BKeys`) and COW B+tree over a page store refine `entries`/`apply_ops`/`entries_in_range`; leaf codec (`decode` accepts exactly the encodings); buffer pool (capacity, no pinned or dirty eviction, refines a map from page to bytes) |
+| `clank-store` | 291 | `Storage` interface over byte keys; `Keyed` (type invariant `pk_consistent`: each tree key is the encoding of its row's key columns, kept by `Keyed::apply_checked`); PAX leaf (keys as words or as byte strings in one buffer, `Keys`, `BKeys`) and COW B+tree over a page store refine `entries`/`apply_ops`/`entries_in_range`; leaf codec (`decode` accepts exactly the encodings); buffer pool (capacity, no pinned or dirty eviction, refines a map from page to bytes) |
 | `clank-txn`   |  98 | `validate_batch` (its union of committed writes is a `WriteSet`, whose type invariant is the key order `History::push` needs), `coalesce` and `coalesce_checked`, `OpRuns` (`into_ops` = right-biased union of the batches pushed), `theorem_serializable` and its witness (`witness_serializable`) |
-| `clank-wal`   | 202 | codec round-trip (keys, key definitions and index definitions included), an encoding has one record (`lemma_record_inj`), `encode_parts` = `enc_record` of the parts' operations, `into_parts` makes well-formed parts with the given operations and well-formed parts are the grouping of their operations (`lemma_into_parts_inv`), block framing, `recover` under `crash_ok` and as a function (`scan`, `lemma_scan_crash`), no block past a crash's torn tail has a mark past it (`lemma_tail_crash`, checked by `tail_witness`), superblock codec; the tables a log gives, with the id and key columns of their indexes (`apply_log`, `replay`, `tables_of`; `lemma_apply_log_cat`, `lemma_replay_cat`) |
+| `clank-wal`   | 209 | codec round-trip (keys, key definitions and index definitions included), an encoding has one record (`lemma_record_inj`), `encode_parts` = `enc_record` of the parts' operations, `into_parts` makes well-formed parts with the given operations and well-formed parts are the grouping of their operations (`lemma_into_parts_inv`), block framing, `recover` under `crash_ok` and as a function (`scan`, `lemma_scan_crash`), no block past a crash's torn tail has a mark past it (`lemma_tail_crash`, checked by `tail_witness`), superblock codec, page frame codec (`encode_page`, `decode_page`: a frame decodes iff it is the frame of some payload at its block); the tables a log gives, with the id and key columns of their indexes (`apply_log`, `replay`, `tables_of`; `lemma_apply_log_cat`, `lemma_replay_cat`) |
 | `clank-state` | 48 | `Tables` of `Indexed` table versions (type invariant: the rows keep `Keyed::inv`, and each index tree holds exactly the index of the rows, `index_holds`); `Indexed::apply` applies a batch to the rows and its index changes, derived from the old rows (`index_ops_of`), to each index in the same version; `Indexed::add_index` builds an index from the rows; `Tables::apply_parts` gives `apply_log` of the parts' operations and `Tables::replay` gives `replay` of one record and returns its parts, each fails when the spec is `None`, fails with `ReplayError::Invalid` only then, and otherwise fails only with a storage error; a sorted batch does what its writes do one by one (`lemma_writes`) |
-| `clank-durable` | 356 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model; committer (P7, `lemma_seals`); engine machine (P8, `Engine::lemma_safe`, `cut_ok`; log GC through checkpoint plus recovery, `Engine::lemma_gc`); writer/checkpointer IO disjointness (`lemma_ckpt_keeps_writer`, `lemma_writer_keeps_ckpt`); the lift to one disk over every interleaving of their IO (P6, `Engine::lemma_lift`); recovery leaves no newer log generation or checkpoint (`Recovery::finish`); crash images of the log generations meet wal's `crash_ok` with every acknowledged payload durable (`Engine::lemma_crash`); crash images of the manifest name the start or a requested superblock, whose checkpoint survives with exactly its image (`Engine::lemma_crash_ck`); the frames carry the submitted payloads in epoch order (`Engine::lemma_safe`, `frs`, `co_frs`); recovery on a plan disk (`theorem_restart`) and on every crash image of every engine run, to the records it hands out (Theorem 1, `theorem_durable`) and to the tables they give (`theorem_durable_tables`, `images_hold`); payloads and checkpoint images framed by construction (`Payload`, `CkptImage`, `lemma_imgs_ok`); a run that meets every hypothesis of Theorem 1 (`witness::witness_durable`) |
-| `clank-exec`  | 614 | `eval`, `select`, `pred_exec`, `eval` and `pred_exec` refine the spec's `ev` and `holds` (`lemma_eval_refines`, `lemma_pred_refines`), `split_key_range`, `scan_where` (the restricted scan selects and aggregates as the whole table; a range of word keys, or the byte range of an equality prefix of the key columns, `lemma_prefix_restricts`), aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), morsel-parallel SELECT: `select_morsels` = `select_spec`, `project_morsels` = `sel_rows`, `filter_morsels` = `filter_spec`, `join_morsels` = `join_spec`, errors included (`lemma_chunks`, `concat_rows`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound`, the comparators `val_order`/`row_order`/`sort_order` match `val_lt`/`row_lt`/`sort_lt`, each a strict total order, and `keys_fit` checks `sort_order`'s precondition; the vector path: `vec_eval` = `eval` on every active lane, `vec_keep` = `pred_holds`, and the batch fold with direct-indexed keys = the per-row fold (`lemma_eval_list_lanes`, `lemma_dmap_keys`); the plan the executor runs (`LPlan`, a view to the spec plan) and `Planned`, which only the proven rewrites change (`Planned::apply`), so it keeps the meaning of the plan as bound; `run_plan` refines the meaning of the plan it runs (`rel_ok`), its hash node by a hash join on the side the node builds (`hash_rows`, `lemma_hash_rows`), its aggregate node by the morsel-parallel fold, which refines the spec's `aggregate` (`agg_rows`, `lemma_group_agg`), `sort_rows` (ORDER BY: a merge sort by `sort_order` that keeps the rows as a bag and leaves them sorted as the spec's `sorted`, `lemma_sorted_spec`), and `theorem_query_results` (Theorem 3) |
-| **total**     | **1878** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
+| `clank-durable` | 409 | log writer, checkpointer and recovery machines: P1–P5 (ack ⇒ durable, append-only, fail-stop, checkpoint and GC order, recovery replay order) over the `DiskM` disk model; committer (P7, `lemma_seals`); engine machine (P8, `Engine::lemma_safe`, `cut_ok`; log GC through checkpoint plus recovery, `Engine::lemma_gc`); writer/checkpointer IO disjointness (`lemma_ckpt_keeps_writer`, `lemma_writer_keeps_ckpt`); the lift to one disk over every interleaving of their IO (P6, `Engine::lemma_lift`); recovery leaves no newer log generation or checkpoint (`Recovery::finish`); crash images of the log generations meet wal's `crash_ok` with every acknowledged payload durable (`Engine::lemma_crash`); crash images of the manifest name the start or a requested superblock, whose checkpoint survives with exactly its image (`Engine::lemma_crash_ck`); the frames carry the submitted payloads in epoch order (`Engine::lemma_safe`, `frs`, `co_frs`); recovery on a plan disk (`theorem_restart`) and on every crash image of every engine run, to the records it hands out (Theorem 1, `theorem_durable`) and to the tables they give (`theorem_durable_tables`, `images_hold`); payloads and checkpoint images framed by construction (`Payload`, `CkptImage`, `lemma_imgs_ok`); a run that meets every hypothesis of Theorem 1 (`witness::witness_durable`); the page checkpointer's safety properties and crash invariant, built to replace the checkpointer: after a crash the manifest names the current or the next superblock, and the page file holds that superblock's page image (`pager::lemma_pages_survive`); the page checkpointer machine, whose every recorded fact meets them (`Pager`, `pager_ok`) |
+| `clank-exec`  | 659 | `eval`, `select`, `pred_exec`, `eval` and `pred_exec` refine the spec's `ev` and `holds` (`lemma_eval_refines`, `lemma_pred_refines`), `split_key_range`, `scan_where` (the restricted scan selects and aggregates as the whole table; a range of word keys, or the byte range of an equality prefix of the key columns, `lemma_prefix_restricts`), aggregate accumulators, `lemma_fold_merge`, morsel-parallel aggregation with GROUP BY and DISTINCT = `group_agg_spec` (`group_agg_*`, `lemma_group_merge`, `lemma_group_scalar`, `lemma_scalar_columns`), morsel-parallel SELECT: `select_morsels` = `select_spec`, `sel_morsels` and `project_morsels` = `sel_rows`, `filter_morsels` = `filter_spec`, `join_morsels` = `join_spec`, errors included (`lemma_chunks`, `concat_rows`), hash join = `join_spec`, `theorem_join_refines`, `distinct_rows` = `distinct_spec`, `theorem_pred_total_sound`, the comparators `val_order`/`row_order`/`sort_order` match `val_lt`/`row_lt`/`sort_lt`, each a strict total order, and `keys_fit` checks `sort_order`'s precondition; the vector path: `vec_eval` = `eval` on every active lane, `vec_keep` = `pred_holds`, and the batch fold with direct-indexed keys = the per-row fold (`lemma_eval_list_lanes`, `lemma_dmap_keys`); the plan the executor runs (`LPlan`, a view to the spec plan) and `Planned`, which only the proven rewrites change (`Planned::apply`), so it keeps the meaning of the plan as bound; `run_plan` refines the meaning of the plan it runs (`rel_ok`; a projection at the top under a limit may stop there, `lim_ok`, `sel_limit`, `lemma_sel_limit_refines`), its filters by `filter_morsels` and its projections, with the filter below them, by `sel_morsels`, over a scanned table's rows in place (`lemma_filter_spec_refines`, `lemma_sel_refines`), its hash node by a hash join that probes in morsels on the side the node builds (`hash_rows`, `lemma_hash_rows`), its LEFT, semi and anti join node by the rows of each left row (`join_exec`), whose candidates, when ON is a key equality, are the pairs the hash build of the right rows finds (`probe_row`, `lemma_eq_keys`), its aggregate node by the morsel-parallel fold, which refines the spec's `aggregate` (`agg_rows`, `lemma_group_agg`), `sort_rows` and `par_sort_rows` (ORDER BY: a merge sort by `sort_order` that keeps the rows as a bag and leaves them sorted as the spec's `sorted`, `lemma_sorted_spec`), and `theorem_query_results` (Theorem 3) |
+| **total**     | **1988** | 0 errors; two `external_body` items (`crc32c`, `par_map`)                 |
 
 `cargo xtask verify` runs Verus on each crate in the image that
 `crates/bench/Dockerfile` defines (linux/arm64 on every machine; the
@@ -1840,7 +1911,7 @@ system call, `vfs::barrier_fsync`, the only
   from it, with no precondition, that a scan restricted to a key range
   gives the whole table's successful result (SELECT, UPDATE, DELETE and
   the scans of a join). What remains is glue: that `scan_source` filters
-  the slices with the residual that `scan_where` returns, which is the
+  the windows with the residual that `scan_bounds` returns, which is the
   composition of kernels (Query results). A glue bug that writes a row
   whose key columns disagree with its key now fails the statement with
   `Error::Constraint` instead of corrupting later scans;

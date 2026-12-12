@@ -15,6 +15,8 @@ DESIGN.md says which top-level theorems are stated in Verus, and its trust
 ledger lists everything not proven.
 
 * Immutable columnar (PAX) copy-on-write B+tree snapshots. Readers never block.
+* Composite and text primary keys, secondary indexes and CREATE UNIQUE INDEX.
+* A database directory has one owner. Share the database handle across connections.
 * Serializable optimistic transactions with deterministic epoch-batched
   commit and group-commit fsync.
 * Morsel-parallel scans, aggregation and hash joins whose output does not
@@ -69,7 +71,22 @@ c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")?;
 c.execute_with("INSERT INTO t VALUES (?, ?)", &[1.into(), "one".into()])?;
 let r = c.query("SELECT v FROM t WHERE id = ?", &[1.into()])?;
 assert_eq!(r.rows[0][0], "one".into());
+c.query_each("SELECT v FROM t ORDER BY id", &[], |row| {
+    println!("{row:?}");
+    Ok(())
+})?;
 ```
+
+`query_each` streams a single-table projection in scan order, including
+WHERE, LIMIT and OFFSET. A callback can return an error to stop. If a
+later page fails, earlier callbacks have already run. Use `query` to
+collect results or to run joins, sorting, DISTINCT and aggregation.
+
+The page cache can be smaller than a table. SQL scans load bounded
+windows and aggregation retains group state between windows. Full
+checkpoints, recovery, index construction, large writes and blocking
+operators can still require memory proportional to their inputs.
+[Capabilities](checks/capabilities.txt) tracks these limits separately.
 
 ## Building and testing
 

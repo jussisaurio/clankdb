@@ -12,7 +12,7 @@ use clank_wal::*;
 // Used only by proofs, which rustc builds erase: import them only when
 // Verus keeps the ghost code.
 #[cfg(verus_keep_ghost)]
-use crate::{compose::*, rebuild::*, restart::*, writer::*};
+use crate::{compose::*, pager::*, rebuild::*, restart::*, writer::*};
 use vstd::prelude::*;
 
 verus! {
@@ -196,6 +196,7 @@ fn same(a: FileId, b: FileId) -> (r: bool)
             FileId::Ckpt(y) => x == y,
             _ => false,
         },
+        FileId::Pages => matches!(b, FileId::Pages),
     }
 }
 
@@ -324,6 +325,35 @@ proof fn lemma_crash_of(d: DiskM)
         == d.grave[f]) by {
         lemma_crash_self(f, d.files[f]);
     }
+}
+
+/// The hypotheses of `pager::lemma_pages_survive` hold together: a start
+/// disk whose manifest names superblock 1 over superblock 0, with an empty
+/// page file and page image, and its crash image.
+proof fn witness_pages() {
+    let s0 = Superblock { seq: 0, ckpt_epoch: 0, ckpt_id: 0, ckpt_blocks: 0, log_gen: 0 };
+    let s1 = Superblock { seq: 1, ckpt_epoch: 0, ckpt_id: 0, ckpt_blocks: 0, log_gen: 0 };
+    let m = slot_bytes(s0) + slot_bytes(s1);
+    let fm = FileM { data: m, durable: m, pending: Seq::empty() };
+    let d = DiskM {
+        files: Map::empty().insert(FileId::Manifest, fm).insert(FileId::Pages, empty_file()),
+        dnames: Set::empty().insert(FileId::Manifest).insert(FileId::Pages),
+        grave: Map::empty(),
+    };
+    let img = IMap::<int, Seq<u8>>::empty();
+    lemma_sb_layout(s0);
+    lemma_sb_layout(s1);
+    assert(m.subrange(0, SB_SIZE as int) =~= enc_superblock(s0));
+    assert(m.subrange(SB_SLOT as int, SB_SLOT + SB_SIZE) =~= enc_superblock(s1));
+    assert forall|o: Superblock| #[trigger] slot_sb(m, 0, o) implies o.seq < s1.seq by {
+        lemma_sb_inj(o, s0);
+    }
+    assert(names_sb(m, s1));
+    assert(d.files[FileId::Manifest] == fm);
+    assert(pages_clean(d, img));
+    assert(pg_start(d, s1, img));
+    lemma_crash_of(d);
+    lemma_pages_survive(s1, d, 0, img, Seq::empty(), crash_of(d));
 }
 
 impl MemDisk {
