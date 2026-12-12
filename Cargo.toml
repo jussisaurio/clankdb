@@ -41,3 +41,9 @@ unimplemented = "deny"
 debug = 1
 lto = "thin"
 codegen-units = 1
+
+# libduckdb-sys maps Cargo's debuginfo flag to C++ DEBUG, enabling
+# assertions and verification even at -O3. Keep profiling symbols in
+# ClankDB while benchmarking the bundled DuckDB in release mode.
+[profile.release.package.libduckdb-sys]
+debug = false

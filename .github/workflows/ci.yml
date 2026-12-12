@@ -134,9 +134,19 @@ jobs:
           key: clickbench-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: clickbench-${{ runner.os }}-
 
-      - name: Clippy on the bench with DuckDB
+      # The pinned libduckdb-sys maps Cargo debuginfo to C++ DEBUG.
+      # Check the resolved profile, including cached dependencies and env
+      # overrides. Reuse this native build for both timed reports.
+      - name: Clippy and DuckDB release profile check
         id: duckdb
-        run: cargo clippy -p clank-bench --all-targets --locked --features duckdb -- -D warnings
+        shell: bash
+        run: |
+          cargo clippy --release -p clank-bench --all-targets --locked --features duckdb \
+            --message-format=json-render-diagnostics -- -D warnings |
+            jq -se '
+              [.[] | select(.reason == "compiler-artifact" and .target.name == "libduckdb_sys") | .profile] |
+              length > 0 and all(.[]; .opt_level == "3" and (.debuginfo == 0 or .debuginfo == null))
+            '
 
       - name: Quick TPC-H-style and TPC-C-style comparison
         id: tpc
