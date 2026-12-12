@@ -24,7 +24,7 @@ const RECORDS: i64 = 5_000;
 const OPS: usize = 1_000;
 
 /// The workloads.
-pub const WORKLOADS: [&str; 23] = [
+pub const WORKLOADS: [&str; 24] = [
     "load",
     "lookup",
     "join_probe",
@@ -33,6 +33,7 @@ pub const WORKLOADS: [&str; 23] = [
     "group_serial",
     "group_limit",
     "distinct_text",
+    "distinct_int",
     "shifted_sums",
     "range",
     "commit",
@@ -175,6 +176,12 @@ pub fn run(name: &str) -> bool {
                 }),
                 "scan" => measured(|| w::t_scan(c)),
                 "group" => measured(|| w::t_group(c)),
+                "distinct_int" => measured(|| {
+                    // Each of 10,000 integers occurs twice. No text payload
+                    // can hide a separate allocation per distinct value.
+                    let sql = "SELECT count(DISTINCT id % 10000) FROM t";
+                    assert_eq!(c.rows(sql, &[]).unwrap(), vec![vec![crate::engine::V::Int(10_000)]]);
+                }),
                 "group_limit" => measured(|| {
                     // High cardinality, repeated text and ties at both boundaries.
                     let sql = "SELECT name, count(*) AS n FROM t GROUP BY name ORDER BY n DESC LIMIT 10 OFFSET 7";

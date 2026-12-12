@@ -664,6 +664,15 @@ fn group_agg_morsels_agree() {
         (None, grouped(), 1, dist.clone(), None),
         (Some(bin(Gt, col(0), int(10))), grouped(), 1, dist.clone(), None),
         (None, vec![col(2), bin(Rem, col(0), int(3)), col(0)], 2, all.clone(), None),
+        // Multi-column group keys and independent inline DISTINCT
+        // sets for repeated integers, text and nullable booleans.
+        (
+            None,
+            vec![text("group"), bin(Rem, col(0), int(2)), col(2), col(1), bin(Eq, col(2), int(1))],
+            2,
+            calls(&[(Count, Some(2), true), (Count, Some(3), true), (Count, Some(4), true)]),
+            None,
+        ),
         // DISTINCT without GROUP BY.
         (None, grouped(), 0, dist.clone(), None),
         // SUM over text: TypeMismatch at the first row.

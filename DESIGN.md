@@ -2020,6 +2020,10 @@ guards against building redundant partial tables on a single worker.
 `group_limit` ranks high-cardinality text groups by frequency,
 skips seven and returns ten. `distinct_text` counts 64 distinct phrases
 among 20,000 rows. Its allocation count catches a copy on every input.
+`distinct_int` counts 10,000 integers, each seen twice. It guards against
+a heap allocation for each singleton key. DISTINCT stores one value
+inline, while GROUP BY retains arbitrary-width keys. Both use the same
+verified insertion order and collision checks. Text payloads still allocate.
 
 The growth check follows the idea of measuring work over input sizes
 in [Goldsmith, Aiken and Wilkerson](https://theory.stanford.edu/~aiken/publications/papers/fse07.pdf)
