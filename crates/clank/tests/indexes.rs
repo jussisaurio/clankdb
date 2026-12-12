@@ -679,3 +679,34 @@ fn narrow_composite_prefix_beats_a_broad_secondary_range() {
     a.execute("UPDATE t SET v=7 WHERE k='b' AND id=4").unwrap();
     assert_eq!(a.execute("COMMIT").unwrap_err(), Error::Conflict);
 }
+
+#[test]
+fn split_join_tracks_each_probe_and_the_hash_suffix() {
+    for (last, write, conflict) in [
+        (2, "UPDATE item SET divisor=7 WHERE id=5", false),
+        (2, "UPDATE item SET divisor=7 WHERE id=2", true),
+        (2, "INSERT INTO item VALUES(6,'a',1,1)", true),
+        // The NULL binding loses the index range. The suffix must observe
+        // new matches for a later row as well as updates in the prefix.
+        (5, "INSERT INTO item VALUES(6,'absent',4,1)", true),
+        (5, "UPDATE item SET divisor=7 WHERE id=4", true),
+    ] {
+        let db = open(&SimVfs::new());
+        join_fixture(&db);
+        let mut a = db.connect();
+        let extra: Vec<_> = (10..210).map(|id| format!("({id},'other',1,1)")).collect();
+        a.execute(&format!("INSERT INTO item VALUES {}", extra.join(","))).unwrap();
+        let sql = PROBE_JOIN.replace("p.id = ?", "p.id <= ?");
+        a.execute("BEGIN").unwrap();
+        let mut want = ints(&[1, 4, 2]);
+        if last == 5 {
+            want.extend([vec![Value::Null], vec![int(5)], vec![Value::Null]]);
+        }
+        assert_eq!(a.query(&sql, &[int(last)]).unwrap().rows, want);
+        db.connect().execute(write).unwrap();
+        assert_eq!(a.query(&sql, &[int(last)]).unwrap().rows, want);
+        a.execute("UPDATE probe SET code=8 WHERE id=2").unwrap();
+        let expected = if conflict { Err(Error::Conflict) } else { Ok(()) };
+        assert_eq!(a.execute("COMMIT").map(|_| ()), expected, "{write}");
+    }
+}

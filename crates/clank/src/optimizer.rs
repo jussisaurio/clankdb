@@ -82,3 +82,30 @@ impl<T> Search<T> {
         self.winner
     }
 }
+
+/// Marginal prices for binding and executing separate right scans versus
+/// materializing and hashing the right input once. Shared output work is
+/// omitted. All prices use the same units within this comparison.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct JoinCosts {
+    pub build_row: u64,
+    pub primary_probe: u64,
+    pub secondary_probe: u64,
+    pub extra_hit: u64,
+}
+
+impl Default for JoinCosts {
+    fn default() -> Self {
+        Self { build_row: 50, primary_probe: 750, secondary_probe: 1300, extra_hit: 500 }
+    }
+}
+
+impl JoinCosts {
+    pub(crate) fn prefer_probes(self, left: usize, right: usize, primary: bool, hits: usize) -> bool {
+        let seek = if primary { self.primary_probe } else { self.secondary_probe };
+        let widen = |n: usize| u128::try_from(n).unwrap_or(u128::MAX);
+        let extra = widen(hits.saturating_sub(1)).saturating_mul(u128::from(self.extra_hit));
+        let probes = widen(left).saturating_mul(u128::from(seek).saturating_add(extra));
+        probes < widen(right).saturating_mul(u128::from(self.build_row))
+    }
+}

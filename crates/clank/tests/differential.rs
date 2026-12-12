@@ -1046,3 +1046,39 @@ fn singleton_join_probes_agree_with_sqlite() {
         }
     }
 }
+
+#[test]
+fn split_join_and_hash_suffix_agree_with_sqlite() {
+    let lite = rusqlite::Connection::open_in_memory().unwrap();
+    let db = Database::open_with(Arc::new(SimVfs::new()), Options { pool_pages: 2, ..Options::default() }).unwrap();
+    let mut c = db.connect();
+    let mut rng = SimRng::new(0xbada);
+    let mut right = vec!["(0, 'rare', 1)".to_owned(), "(1, 'rare', 1)".to_owned()];
+    for id in 2..2048 {
+        let k = rng.below(3);
+        right.push(format!("({id},'hot',{k})"));
+    }
+    for sql in [
+        "CREATE TABLE l(id INTEGER PRIMARY KEY, tag TEXT, k INTEGER)",
+        "CREATE TABLE r(id INTEGER PRIMARY KEY, tag TEXT, k INTEGER)",
+        "INSERT INTO l VALUES(0,'rare',1),(1,'missing',9),(2,'rare',1),(3,'hot',2),(4,NULL,1),(5,'rare',NULL)",
+        &format!("INSERT INTO r VALUES {}", right.join(",")),
+        "CREATE INDEX ix ON r(tag,k)",
+    ] {
+        c.execute(sql).unwrap();
+        lite.execute_batch(sql).unwrap();
+    }
+    for on in ["l.tag=r.tag AND l.k=r.k", "l.k=r.id", "l.tag=r.tag AND l.k=r.k AND r.id>l.id"] {
+        for kind in ["JOIN", "LEFT JOIN"] {
+            let sql = format!("SELECT l.id,r.id FROM l {kind} r ON {on} WHERE l.id<? ORDER BY l.id,r.id");
+            for n in [2, 3, 4, 6, 1, 0, 3] {
+                let args = [Value::Int(n)];
+                assert_eq!(
+                    c.query(&sql, &args).unwrap().rows,
+                    sqlite_rows_with(&lite, &sql, &args).unwrap(),
+                    "{sql}, {n}"
+                );
+            }
+        }
+    }
+}

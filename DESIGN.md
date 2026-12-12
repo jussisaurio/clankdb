@@ -1421,18 +1421,32 @@ driver recognizes the query shape, records a full-table read even for
 an empty table, and applies HAVING, projection and limits normally.
 The trust ledger exercises both the shape check and read registration.
 
-**Runtime join filtering.** If the left input has exactly one row and
-the right input has no pushed filter, its primary key or a secondary
-index may be searchable using that row. The planner calls
-`singleton_probe` with the current row on every execution and passes
-the resulting predicate through the usual snapshot scan and read tracking.
-The full join condition still runs. For any right input of the declared
-types, the proof compares the ordered results of `join_spec` before and
-after filtering, including duplicates, LEFT padding and residual errors.
-The fallback has the same contract. The driver remains responsible for
-passing the right schema and using the same snapshot and plan for both
-operations. `join_probe` in the performance gate measures 100 parameterized
-self-joins against 20,000 rows.
+**Runtime join filtering.** With no pushed right filter, a left row
+can bind a primary prefix or all columns of a secondary index. For a
+single left row this takes one scan either way. For multiple rows,
+`JoinCosts` compares the cost of separate probes with building a hash
+table for the whole right input. It uses the actual left cardinality
+and right snapshot count, including local writes. The initial estimate
+assumes one hit per probe. Reprice the remaining probes using the
+current range size. On an incomplete window, a full scan, an expensive
+range or a declined predicate, hash the entire right input once for
+the unprocessed left suffix. A discarded scan can add conservative
+read dependencies.
+
+Each probe uses `singleton_probe` with that row, the normal scan and
+read tracking, and the original join condition. For typed right inputs
+the proof preserves ordered results, duplicates, LEFT padding and
+residual errors. `lemma_join_split` gives the composition law for
+consecutive slices including the first error. The Rust loop still owes
+the correct partition, schema, plan, snapshot, scan and concatenation.
+`join_probe` in the performance gate measures 100 parameterized self-joins
+against 20,000 rows. Run
+`cargo run --release -p clank-bench --example join_prices` to compare
+forced hash, forced probes and the default choice across cardinalities.
+The default prices approximate warm integer lookups and build costs in
+nanoseconds. Cold reads, projection width, duplicate keys, parallelism
+and memory pressure can change the crossover. `ScanPolicy::join_costs`
+can replace the prices without controlling query semantics.
 
 **Join planning rule.** The reference semantics is the nested loop that
 evaluates each step's full ON on every pair and then WHERE on every row. A

@@ -27,7 +27,7 @@ use crate::catalog::Catalog;
 use crate::commit::{CommitJob, Ddl};
 use crate::error::{Error, Result};
 use crate::mem::{Budget, MemLimits};
-use crate::optimizer::{integer_span, CostModel, Search};
+use crate::optimizer::{integer_span, CostModel, JoinCosts, Search};
 use crate::state::{Backend, DbState, Table};
 use clank_exec::{scan_bounds, BinOp, Expr};
 use clank_spec::{key_less, GKey, Key, KeyOp, KeyRange, TableDef, Value, CATALOG_KEY, CATALOG_TABLE};
@@ -85,6 +85,11 @@ pub trait ScanPolicy: std::fmt::Debug + Send + Sync {
     /// Prices used when comparing legal physical alternatives.
     fn cost_model(&self) -> CostModel {
         CostModel::default()
+    }
+
+    /// Prices for choosing between repeated scans and one hash build.
+    fn join_costs(&self) -> JoinCosts {
+        JoinCosts::default()
     }
 
     /// May this equality lookup use the given index? Decline all
@@ -286,6 +291,12 @@ impl Txn {
 
     fn tree_ref(&self, id: u32) -> &Table {
         tree_of(&self.snap, &self.tables, id)
+    }
+
+    /// Planning estimates never supply query results or read dependencies.
+    pub(crate) fn join_inputs(&self, table: u32) -> (usize, JoinCosts) {
+        let costs = self.snap.scan_policy.as_deref().map_or_else(JoinCosts::default, ScanPolicy::join_costs);
+        (self.tree_ref(table).row_count(), costs)
     }
 
     /// An exact count observes every key and every gap, even for an

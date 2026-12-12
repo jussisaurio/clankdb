@@ -12,5 +12,6 @@ crates/clank/src/commit.rs
 crates/clank/src/pages.rs
 crates/clank/src/main.rs
 crates/bench/src/bin/clank-bench/main.rs
+crates/bench/examples/join_prices.rs
 crates/clank/tests/
 crates/xtask/src/main.rs

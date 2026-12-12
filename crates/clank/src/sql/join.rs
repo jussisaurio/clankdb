@@ -28,7 +28,7 @@
 //! (the hash join keeps nested-loop order). The plan can succeed where the
 //! reference fails, but not the reverse.
 use super::bind::*;
-use super::query::{morsel_size, object_name, project, scan_source, Rows, MORSEL_ROWS};
+use super::query::{morsel_size, object_name, project, scan_source, Rows, Source, MORSEL_ROWS};
 use crate::error::{Error, Result};
 use crate::txn::Txn;
 use clank_exec::{filter_morsels, join_morsels, pred_total, singleton_probe, BinOp, Expr, JoinPlan};
@@ -196,11 +196,69 @@ fn can_probe(txn: &Txn, def: &TableDef, keys: &[usize]) -> bool {
             || txn.catalog().indexes().any(|ix| ix.on == def.id && ix.pk.iter().all(fixed)))
 }
 
-/// One hash join step: the verified `join_morsels` builds the table on
-/// `right` and probes it with morsels of `left` on all cores.
-fn join<'q>(left: Rows<'q>, right: &[Vec<Value>], plan: &JoinPlan, alloc: Metered<'q>) -> Result<Rows<'q>> {
+/// The same plan is applied to consecutive left slices. lemma_join_split
+/// preserves order, duplicates, padding and the first residual error.
+fn join<'q>(left: &[Vec<Value>], right: &[Vec<Value>], plan: &JoinPlan, alloc: Metered<'q>) -> Result<Rows<'q>> {
     let morsel = morsel_size(left.len(), left.len(), MORSEL_ROWS);
-    Ok(join_morsels(&left, right, plan, morsel, alloc)?)
+    Ok(join_morsels(left, right, plan, morsel, alloc)?)
+}
+
+/// A single scan can always take a runtime filter without splitting the
+/// input. Charge the extra seeks and per-row execution for a split join.
+/// If a filter is declined or a range is wide, hash the untouched suffix.
+fn probe_join<'q>(
+    txn: &mut Txn,
+    def: &TableDef,
+    left: &[Vec<Value>],
+    plan: &JoinPlan,
+    types: &[ColType],
+    alloc: Metered<'q>,
+) -> Result<Rows<'q>> {
+    if left.len() == 1 {
+        let pred = singleton_probe(left, plan, types); // trust-site:planner.probe
+        let right = materialize(txn, def, pred, alloc)?;
+        return join(left, &right, plan, alloc);
+    }
+    let mut out = Vec::new_in(alloc);
+    let primary =
+        !def.pk.is_empty() && def.pk.iter().all(|c| usize::try_from(*c).is_ok_and(|i| plan.right_keys.contains(&i)));
+    let (right, prices) = txn.join_inputs(def.id);
+    let mut remaining = left;
+    if !prices.prefer_probes(left.len(), right, primary, 1) {
+        let all = materialize(txn, def, None, alloc)?;
+        return join(left, &all, plan, alloc);
+    }
+    while let Some((row, tail)) = remaining.split_first() {
+        let one = std::slice::from_ref(row);
+        let Some(pred) = singleton_probe(one, plan, types) else { break };
+        let src = scan_source(txn, def, Some(pred), alloc)?;
+        if let Source::Leaves { scan, .. } = &src {
+            let hits = scan.slices.iter().map(|s| s.end.saturating_sub(s.start)).sum();
+            if scan.more() || hits == right || !prices.prefer_probes(remaining.len(), right, primary, hits) {
+                break;
+            }
+        }
+        let proj = (0..def.cols.len()).map(Expr::Col).collect();
+        let found = project(src, proj, None, alloc)?;
+        let batch = join(one, &found, plan, alloc)?; // trust-site:planner.split
+        append(&mut out, batch)?;
+        remaining = tail;
+    }
+    if !remaining.is_empty() {
+        let all = materialize(txn, def, None, alloc)?;
+        append(&mut out, join(remaining, &all, plan, alloc)?)?;
+    }
+    Ok(out)
+}
+
+fn append<'q>(out: &mut Rows<'q>, batch: Rows<'q>) -> Result<()> {
+    if out.is_empty() {
+        *out = batch;
+    } else {
+        out.try_reserve(batch.len()).map_err(|_| Error::OutOfMemory)?;
+        out.extend(batch);
+    }
+    Ok(())
 }
 
 /// Evaluate FROM (two or more tables) with the ON conditions `ons` (one per
@@ -286,19 +344,14 @@ pub fn run_joins<'q>(
             right_width: from[i].def.cols.len(),
         };
         let def = &from[i].def;
-        // A single row can bind the other input's join keys. Keep an
-        // existing pushed filter intact and never cache a row's values.
-        let scan = if rows.len() == 1 && st.scan.is_empty() && can_probe(txn, def, &plan.right_keys) {
-            lay.offs
-                .get(i)
-                .and_then(|off| lay.types.get(*off..))
-                .and_then(|types| types.get(..def.cols.len()))
-                .and_then(|types| singleton_probe(&rows, &plan, types)) // trust-site:planner.probe
+        let schema =
+            lay.offs.get(i).and_then(|off| lay.types.get(*off..)).and_then(|types| types.get(..def.cols.len()));
+        rows = if let Some(types) = schema.filter(|_| st.scan.is_empty() && can_probe(txn, def, &plan.right_keys)) {
+            probe_join(txn, def, &rows, &plan, types, alloc)?
         } else {
-            and_all(st.scan)
+            let right = materialize(txn, def, and_all(st.scan), alloc)?;
+            join(&rows, &right, &plan, alloc)?
         };
-        let right = materialize(txn, def, scan, alloc)?;
-        rows = join(rows, &right, &plan, alloc)?;
         rows = filter_rows(rows, &and_all(st.post), alloc)?;
     }
     filter_rows(rows, &and_all(final_filter), alloc)
