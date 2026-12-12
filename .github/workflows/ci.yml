@@ -106,9 +106,9 @@ jobs:
             target/perf/out/
           if-no-files-found: warn
 
-  # ClickBench (the first 1M lines of hits.csv) on ClankDB, SQLite and
-  # DuckDB: a report, not a gate. The DuckDB build is checked here, because
-  # the lint builds the bench without it.
+  # Both reports reuse the same DuckDB-enabled release binary. Run them
+  # sequentially because xtask writes the same intermediate run-1.json.
+  # Check correctness and report completeness without timing thresholds.
   clickbench:
     runs-on: ubuntu-latest
     steps:
@@ -135,9 +135,28 @@ jobs:
           restore-keys: clickbench-${{ runner.os }}-
 
       - name: Clippy on the bench with DuckDB
+        id: duckdb
         run: cargo clippy -p clank-bench --all-targets --locked --features duckdb -- -D warnings
 
+      - name: Quick TPC-H-style and TPC-C-style comparison
+        id: tpc
+        run: |
+          cargo xtask bench --quick --threads 2 --groups tpch,tpcc --engines clank,sqlite,duckdb --runs 1 --out target/bench/tpc.json
+          jq -e '
+            (.workloads | map(.name)) as $names |
+            (["tpch_q1", "tpch_q6", "tpch_q3", "tpcc"] - $names | length == 0) and
+            all(.workloads[] | .clank, .sqlite, .duckdb; type == "number")
+          ' target/bench/tpc.json
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.tpc.outcome == 'success' }}
+        with:
+          name: tpc-quick
+          path: target/bench/tpc.json
+          if-no-files-found: error
+
       - name: ClickBench (report only)
+        if: ${{ !cancelled() && steps.duckdb.outcome == 'success' }}
         continue-on-error: true
         run: cargo xtask bench --groups clickbench --runs 1 --out target/bench/clickbench.json
 
