@@ -31,7 +31,7 @@
 #![expect(clippy::disallowed_methods, reason = "driver: listed in checks/effects.txt")]
 pub mod image;
 use crate::durability::FileKind;
-use crate::vfs::{VFile, Vfs};
+use crate::vfs::{DatabaseLock, VFile, Vfs};
 use clank_store::{Leaf, LeafRef, Pages, Pool, StorageError};
 use clank_wal::crc32c;
 use std::collections::HashMap;
@@ -117,6 +117,8 @@ struct Shared {
     frames: usize,
     /// In the simulator: count each page that fails validation.
     sim: bool,
+    // Page handles share this owner even after the last cache handle drops.
+    _lock: DatabaseLock,
 }
 
 /// A leaf is pinned while anyone besides the pool holds it.
@@ -245,6 +247,17 @@ impl PageCache {
     /// `frames` leaves in memory. In the simulator (`sim`), a page that
     /// fails validation is counted ([`FileKind::corrupt_counter`]).
     pub fn open(vfs: &Arc<dyn Vfs>, frames: usize, sim: bool) -> std::io::Result<PageCache> {
+        let guard = vfs.lock_database()?; // trust-site:cache.lock
+        Self::open_locked(vfs, frames, sim, guard)
+    }
+
+    /// Database startup already holds this VFS's lock through recovery.
+    pub(crate) fn open_locked(
+        vfs: &Arc<dyn Vfs>,
+        frames: usize,
+        sim: bool,
+        guard: DatabaseLock,
+    ) -> std::io::Result<PageCache> {
         let file = vfs.create(PAGE_FILE)?;
         let n = frames.clamp(1, SHARDS);
         let (each, extra) = (frames.checked_div(n).unwrap_or(0), frames.checked_rem(n).unwrap_or(0));
@@ -263,6 +276,7 @@ impl PageCache {
             window: frames.clamp(1, 1024),
             next: AtomicU64::new(0),
             sim,
+            _lock: guard,
         })))
     }
 }

@@ -151,7 +151,7 @@ impl Database {
     pub fn open_info(vfs: Arc<dyn Vfs>, opts: Options) -> Result<(Database, OpenInfo)> {
         let guard = vfs.lock_database()?; // trust-site:open.lock
         let sim = opts.sim.is_some();
-        let pages = pages::PageCache::open(&vfs, opts.pool_pages, sim)?;
+        let pages = pages::PageCache::open_locked(&vfs, opts.pool_pages, sim, guard.clone())?;
         let mut state = DbState::new(Arc::new(pages));
         state.scan_policy = opts.scan_policy.clone();
         let rec = durability::open_and_recover(&vfs, state, sim)?;

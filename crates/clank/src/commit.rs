@@ -140,7 +140,7 @@ impl EpochSignal {
     }
 }
 
-pub struct Tunables {
+pub(crate) struct Tunables {
     pub max_batch: usize,
     /// Keep at most this many epochs of write sets...
     pub history_epochs: usize,
@@ -227,7 +227,7 @@ pub struct Pipeline {
 }
 
 /// A started pipeline: commit requests go to `tx`.
-pub struct Started {
+pub(crate) struct Started {
     pub pipe: Arc<Pipeline>,
     pub tx: Sender<CMsg>,
     pub threads: Vec<JoinHandle<()>>,
@@ -235,10 +235,10 @@ pub struct Started {
 
 /// Start the pipeline on what recovery left: one thread per lane, or with
 /// `sim` (a seed) none.
-pub fn start(rec: Recovered, tun: Tunables, sim: Option<u64>) -> Result<Started> {
+pub(crate) fn start(rec: Recovered, tun: Tunables, sim: Option<u64>) -> Result<Started> {
     let Recovered { state, writer, log, ckpt, ckpt_files, .. } = rec;
     let head = Arc::new(state);
-    let eng = Engine::new(writer, ckpt, tun.checkpoint_bytes);
+    let eng = Engine::new(writer, ckpt, tun.checkpoint_bytes); // trust-site:recovery.handoff
     let builder = EpochBuilder::new(head.clone(), tun.history_epochs, tun.history_keys);
     let signal = EpochSignal::default();
     signal.validated.store(head.epoch, Ordering::Release);

@@ -129,7 +129,7 @@ impl FileKind {
 /// Executes the machines' IO commands against a [`Vfs`]: every command is
 /// carried out exactly as issued and its result reported back (`Res::Err`
 /// for any failure; the error itself is kept for the caller).
-pub struct Files {
+pub(crate) struct Files {
     vfs: Arc<dyn Vfs>,
     open: HashMap<FileId, Arc<dyn VFile>>,
     /// The most recent IO error.
@@ -232,7 +232,7 @@ impl Files {
 }
 
 /// Everything `open` needs to resume.
-pub struct Recovered {
+pub(crate) struct Recovered {
     pub state: DbState,
     /// The log writer, on a freshly created log generation, and that file.
     pub writer: LogWriter,
@@ -331,7 +331,7 @@ fn stage_checkpoint(
 /// Run recovery (`clank_durable::recovery`) on `vfs` and replay what it
 /// hands out onto the empty database `state`. In the simulator (`sim`), a
 /// failure that bad file contents explain is counted under the file's kind.
-pub fn open_and_recover(vfs: &Arc<dyn Vfs>, mut state: DbState, sim: bool) -> Result<Recovered> {
+pub(crate) fn open_and_recover(vfs: &Arc<dyn Vfs>, mut state: DbState, sim: bool) -> Result<Recovered> {
     let mut files = Files::new(vfs.clone());
     let mut m = Recovery::start();
     let mut replayed = 0u64;

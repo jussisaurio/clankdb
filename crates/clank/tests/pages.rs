@@ -1028,3 +1028,33 @@ fn snapshot_loader_checks_non_key_nulls() {
         assert!(matches!(result, Err(StorageError::Corrupt)));
     }
 }
+
+#[test]
+fn cache_and_database_exclude_each_other() {
+    use clank::pages::PageCache;
+    use clank_spec::{ColType, Key};
+    use clank_store::{Leaf, Pages};
+    let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new());
+    let open = || Database::open_with(vfs.clone(), Options { pool_pages: 0, ..Options::default() });
+    let cache = || PageCache::open(&vfs, 0, false);
+    let db = open().unwrap();
+    let mut c = db.connect();
+    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT)").unwrap();
+    c.execute("INSERT INTO t VALUES (1,'persist')").unwrap();
+    let second = cache();
+    let rows = c.query("SELECT s FROM t", &[]).unwrap().rows;
+    assert_eq!(rows, vec![vec![Value::from("persist")]]);
+    assert!(matches!(second, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    drop(c);
+    drop(db);
+    let pages = cache().unwrap();
+    let leaf = Leaf::from_rows(&[ColType::Int], &[Key::int(1)], &[vec![Value::Int(1)]]);
+    let page = pages.store(Arc::new(leaf)).unwrap();
+    assert!(open().is_err());
+    drop(pages);
+    assert!(matches!(cache(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    assert!(open().is_err());
+    drop(page);
+    let reopened = open().unwrap();
+    assert_eq!(reopened.connect().query("SELECT s FROM t", &[]).unwrap().rows, rows);
+}

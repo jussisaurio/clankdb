@@ -809,7 +809,13 @@ kernel on shard locks. More shards and the brief spin removed that cost,
 and the lookup did not show in the profile after that.
 
 Before creating the page cache or recovering, `Vfs::lock_database`
-acquires exclusive access until the last handle shuts down the engine.
+acquires exclusive access. Standalone caches take the same lock as
+database startup. Page handles keep the guard alive through their shared
+cache, so dropping the cache wrapper cannot expose a live page to truncation.
+Recovery and commit startup are crate-private. The normal open path hands
+the recovered state, machines and file handles to the pipeline together.
+Verus covers the machines returned by `Recovery::finish`. Pairing them
+with the correct files at startup still depends on the Rust caller.
 StdVfs opens the directory once. It uses that same handle for LOCK, file
 operations, listing and directory sync, including after a working directory
 change or a rename. The Unix driver uses rustix for descriptor-relative
