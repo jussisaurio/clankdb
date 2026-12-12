@@ -55,9 +55,13 @@ impl DbState {
     /// reference counts touched per statement live in memory private to
     /// one connection.
     pub fn private_copy(&self) -> DbState {
+        self.with_catalog(Arc::new(self.catalog.deep_clone()))
+    }
+
+    fn with_catalog(&self, catalog: Arc<Catalog>) -> DbState {
         DbState {
             epoch: self.epoch,
-            catalog: Arc::new(self.catalog.deep_clone()),
+            catalog,
             tables: self.tables.clone(),
             pages: self.pages.clone(),
             scan_policy: self.scan_policy.clone(),
@@ -71,6 +75,33 @@ impl DbState {
     pub fn table(&self, name: &str) -> Option<(&Arc<TableDef>, &Arc<Table>)> {
         let def = self.catalog.lookup(name)?;
         Some((def, self.tables.get(def.id)?))
+    }
+}
+
+/// Keep the published snapshot paired with a private copy derived only
+/// from that snapshot. Neither side can be replaced independently.
+#[derive(Default)]
+pub(crate) struct SessionSnapshot(Option<(Arc<DbState>, Arc<DbState>)>);
+
+impl SessionSnapshot {
+    pub(crate) fn lookup(&self, current: &Arc<DbState>) -> Option<Arc<DbState>> {
+        let (shared, private) = self.0.as_ref()?;
+        Arc::ptr_eq(shared, current).then(|| private.clone())
+    }
+
+    pub(crate) fn refresh(&mut self, current: Arc<DbState>) -> Arc<DbState> {
+        // The prior snapshot pins the catalog allocation. DDL uses
+        // Arc::make_mut, so identity covers scopes, indexes and next_id.
+        // Always take tables and epoch from the new publication.
+        let copy = match &self.0 {
+            Some((shared, private)) if Arc::ptr_eq(&shared.catalog, &current.catalog) => {
+                current.with_catalog(private.catalog.clone()) // trust-site:catalog.reuse
+            },
+            _ => current.private_copy(),
+        };
+        let private = Arc::new(copy);
+        self.0 = Some((current, private.clone()));
+        private
     }
 }
 

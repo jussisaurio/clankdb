@@ -45,15 +45,22 @@ pub fn parse(sql: &str) -> Result<Vec<Statement>> {
     Parser::new(&dialect).with_tokens_with_locations(tokens).parse_statements().map_err(|e| Error::Parse(e.to_string()))
 }
 
-/// A parsed statement and, once a SELECT ran, its plan.
+/// A parsed statement and its caches. The AST stays immutable for the
+/// lifetime of the SELECT, UPDATE and VALUES bindings derived from it.
 pub struct Prepared {
-    pub ast: Statement,
+    ast: Statement,
     plan: Option<query::QueryPlan>,
+    update: Option<Box<dml::UpdatePlan>>,
     /// The VALUES list of an INSERT, read once.
     values: Option<bind::ValuesPlan>,
 }
 
 impl Prepared {
+    /// The parsed statement. Prepare a new statement to change the SQL.
+    pub fn ast(&self) -> &Statement {
+        &self.ast
+    }
+
     /// A SELECT: it reads and writes nothing.
     pub fn is_query(&self) -> bool {
         matches!(self.ast, Statement::Query(_))
@@ -72,7 +79,7 @@ pub fn prepare(sql: &str) -> Result<Vec<Prepared>> {
                 },
                 _ => None,
             };
-            Prepared { ast, plan: None, values }
+            Prepared { ast, plan: None, update: None, values }
         })
         .collect())
 }
@@ -119,7 +126,7 @@ pub fn exec_stmt(
     match &p.ast {
         Statement::Query(q) => Ok(Output::Rows(query::run_cached(cx.txn, q, &mut p.plan, params, built)?)),
         Statement::Insert(i) => Ok(Output::Affected(dml::insert(&mut cx, i, p.values.as_ref())?)),
-        Statement::Update(u) => Ok(Output::Affected(dml::update(&mut cx, u)?)),
+        Statement::Update(u) => Ok(Output::Affected(dml::update_cached(&mut cx, u, &mut p.update)?)),
         Statement::Delete(d) => Ok(Output::Affected(dml::delete(&mut cx, d)?)),
         Statement::CreateTable(ct) => dml::create_table(&mut cx, ct).map(|_| Output::Ok),
         Statement::CreateIndex(ci) => dml::create_index(&mut cx, ci).map(|_| Output::Ok),
@@ -141,7 +148,7 @@ pub(crate) fn exec_final(
     let mut cx = dml::Ctx { txn: &mut txn, params, rowids };
     let (n, batches) = match &p.ast {
         Statement::Insert(i) => dml::insert_batches(&mut cx, i, p.values.as_ref())?,
-        Statement::Update(u) => dml::update_batches(&mut cx, u)?,
+        Statement::Update(u) => dml::update_batches(&mut cx, u, &mut p.update)?,
         Statement::Delete(d) => dml::delete_batches(&mut cx, d)?,
         _ => return Ok((exec_stmt(&mut txn, rowids, p, params, built)?, txn.finish())),
     };

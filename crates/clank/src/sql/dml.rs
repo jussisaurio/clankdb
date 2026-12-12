@@ -7,7 +7,7 @@
 //! for every key a statement creates: two transactions creating the same key
 //! cannot both commit.
 use super::bind::*;
-use super::query::{object_name, run_query, scan_source, scope_of, values_rows, Source};
+use super::query::{object_name, run_query, same_def, scan_source, scope_of, values_rows, Source};
 use crate::catalog::rowid_col;
 use crate::error::{Error, Result};
 use crate::txn::{Batches, KeySource, StmtWrites, Txn};
@@ -15,6 +15,7 @@ use clank_exec::{eval_list_exec, pred_exec, Expr, LeafRow};
 use clank_spec::{key_less, ColDef, ColType, Key, KeyDef, KeyOp, TableDef, Value};
 use sqlparser::ast;
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 pub struct Ctx<'a> {
     pub txn: &'a mut Txn,
@@ -287,11 +288,11 @@ fn single_table(twj: &ast::TableWithJoins) -> Result<(String, Option<String>)> {
     }
 }
 
-fn where_pred(b: &Binder, sel: &Option<ast::Expr>, params: &[Value]) -> Result<Option<Expr>> {
+fn bind_where(b: &Binder, sel: &Option<ast::Expr>) -> Result<Option<PExpr>> {
     match sel {
         None => Ok(None),
         Some(e) if contains_agg(e) => Err(Error::Bind("misuse of aggregate function in WHERE".into())),
-        Some(e) => Ok(Some(b.expr_with(e, params)?)),
+        Some(e) => Ok(Some(b.expr(e)?)),
     }
 }
 
@@ -313,61 +314,105 @@ fn for_each_match(src: Source, mut f: impl FnMut(&LeafRow<'_>) -> Result<()>) ->
     }
 }
 
+/// Only name binding and key shape depend on the target definition.
+/// Parameters, access paths and index maintenance belong to the current
+/// transaction, including when another connection has added an index.
+pub(super) struct UpdatePlan {
+    def: Arc<TableDef>,
+    assignments: Vec<(usize, PExpr)>,
+    pred: Option<PExpr>,
+    kind: RowKey,
+}
+
+impl UpdatePlan {
+    fn bind(cx: &Ctx, u: &ast::Update, def: &Arc<TableDef>, alias: Option<&str>) -> Result<(Self, Vec<Expr>)> {
+        let mut exprs = Vec::with_capacity(u.assignments.len());
+        let scope = scope_of(cx.txn, def, alias);
+        let b = Binder::new(&scope);
+        let mut assignments = Vec::with_capacity(u.assignments.len());
+        for a in &u.assignments {
+            let c = match &a.target {
+                ast::AssignmentTarget::ColumnName(n) => {
+                    let n = match n.0.as_slice() {
+                        [.., last] => last.as_ident().map(|i| i.value.as_str()).unwrap_or_default(),
+                        [] => "",
+                    };
+                    col_index(def, n)?
+                },
+                other => return Err(Error::Unsupported(format!("assignment to {other}"))),
+            };
+            if assignments.iter().any(|(i, _)| *i == c) {
+                return Err(Error::Bind(format!(
+                    "column {} assigned twice",
+                    String::from_utf8_lossy(&def.cols[c].name)
+                )));
+            }
+            if contains_agg(&a.value) {
+                return Err(Error::Bind("misuse of aggregate function in UPDATE".into()));
+            }
+            let expr = b.expr(&a.value)?;
+            // Lower before checking the next assignment or WHERE. An
+            // earlier missing parameter must win over later bind errors.
+            exprs.push(lower(&expr, cx.params)?);
+            assignments.push((c, expr));
+        }
+        let pred = bind_where(&b, &u.selection)?;
+        Ok((Self { def: def.clone(), assignments, pred, kind: RowKey::of(def) }, exprs))
+    }
+}
+
 pub fn update(cx: &mut Ctx, u: &ast::Update) -> Result<u64> {
-    let (n, batches) = update_batches(cx, u)?;
+    update_cached(cx, u, &mut None)
+}
+
+pub(super) fn update_cached(cx: &mut Ctx, u: &ast::Update, cache: &mut Option<Box<UpdatePlan>>) -> Result<u64> {
+    let (n, batches) = update_batches(cx, u, cache)?;
     cx.txn.apply_batches(batches)?;
     Ok(n)
 }
 
-pub(super) fn update_batches(cx: &mut Ctx, u: &ast::Update) -> Result<(u64, Batches)> {
+pub(super) fn update_batches(
+    cx: &mut Ctx,
+    u: &ast::Update,
+    cache: &mut Option<Box<UpdatePlan>>,
+) -> Result<(u64, Batches)> {
     if u.from.is_some() || u.returning.is_some() || u.or.is_some() || !u.order_by.is_empty() || u.limit.is_some() {
         return Err(Error::Unsupported(format!("UPDATE form: {u}")));
     }
     let (name, alias) = single_table(&u.table)?;
     let def = cx.txn.table(&name)?;
-    let scope = scope_of(cx.txn, &def, alias.as_deref());
-    let b = Binder::new(&scope);
-    let mut targets = Vec::with_capacity(u.assignments.len());
-    let mut exprs = Vec::with_capacity(u.assignments.len());
-    for a in &u.assignments {
-        let c = match &a.target {
-            ast::AssignmentTarget::ColumnName(n) => {
-                let n = match n.0.as_slice() {
-                    [.., last] => last.as_ident().map(|i| i.value.clone()).unwrap_or_default(),
-                    [] => String::new(),
-                };
-                col_index(&def, &n)?
-            },
-            other => return Err(Error::Unsupported(format!("assignment to {other}"))),
-        };
-        if targets.contains(&c) {
-            return Err(Error::Bind(format!("column {} assigned twice", String::from_utf8_lossy(&def.cols[c].name))));
-        }
-        if contains_agg(&a.value) {
-            return Err(Error::Bind("misuse of aggregate function in UPDATE".into()));
-        }
-        targets.push(c);
-        exprs.push(b.expr_with(&a.value, cx.params)?);
-    }
-    let pred = where_pred(&b, &u.selection, cx.params)?;
+    let (plan, exprs) = match cache {
+        Some(plan) if same_def(&plan.def, &def) => {
+            let mut exprs = Vec::with_capacity(plan.assignments.len());
+            for (_, expr) in &plan.assignments {
+                exprs.push(lower(expr, cx.params)?); // trust-site:planner.update
+            }
+            (plan, exprs)
+        },
+        _ => {
+            let (plan, exprs) = UpdatePlan::bind(cx, u, &def, alias.as_deref())?;
+            (cache.insert(Box::new(plan)), exprs)
+        },
+    };
+    let UpdatePlan { assignments, pred, kind, .. } = plan.as_ref();
+    let pred = lower_opt(pred, cx.params)?;
     let budget = cx.txn.query_budget();
     let src = scan_source(cx.txn, &def, pred, budget.alloc())?;
 
     // Evaluate every new row against the pre-statement state.
-    let kind = RowKey::of(&def);
     // If no assignment can change the key, each scanned row is already
     // a final operation. Both primary and secondary scans emit ascending
     // primary keys. apply_batches verifies order and row-key agreement.
-    let preserves_key = match &kind {
-        RowKey::Id(c) => c.is_none_or(|i| !targets.contains(&i)),
-        RowKey::Cols(d) => !d.idx.iter().any(|i| targets.contains(i)),
+    let preserves_key = match kind {
+        RowKey::Id(c) => c.is_none_or(|i| !assignments.iter().any(|(c, _)| *c == i)),
+        RowKey::Cols(d) => !d.idx.iter().any(|i| assignments.iter().any(|(c, _)| c == i)),
     };
     let mut batch = Vec::new();
     let mut changes: Vec<(Key, Key, Vec<Value>)> = Vec::new();
     for_each_match(src, |r| {
         let vals = eval_list_exec(&exprs, r)?;
         let mut row = r.leaf.row(r.i)?;
-        for (&c, v) in targets.iter().zip(vals) {
+        for (&(c, _), v) in assignments.iter().zip(vals) {
             row[c] = coerce(v, &def, c)?;
         }
         let old = r.leaf.key(r.i);
@@ -444,7 +489,7 @@ pub(super) fn delete_batches(cx: &mut Ctx, d: &ast::Delete) -> Result<(u64, Batc
     let def = cx.txn.table(&name)?;
     let scope = scope_of(cx.txn, &def, alias.as_deref());
     let b = Binder::new(&scope);
-    let pred = where_pred(&b, &d.selection, cx.params)?;
+    let pred = lower_opt(&bind_where(&b, &d.selection)?, cx.params)?;
     let budget = cx.txn.query_budget();
     let src = scan_source(cx.txn, &def, pred, budget.alloc())?;
     let mut w = StmtWrites::default();

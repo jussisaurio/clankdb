@@ -510,6 +510,21 @@ fn node_get<R, P: Pages<Page = R>>(
 {
     match n {
         Node::Leaf(lr) => {
+            // The resident upper bound proves a miss even for an evicted
+            // page. This is common while deriving index changes for appends.
+            if lr.last_below(Some(key)) {
+                proof {
+                    let e = lr.entries();
+                    assert(bytes_lt(e.last().0, key@));
+                    assert forall|i: int| 0 <= i < e.len() implies (#[trigger] e[i]).0 != key@ by {
+                        if i < e.len() - 1 {
+                            assert(bytes_lt(e[i].0, e.last().0));
+                        }
+                    }
+                    lemma_lookup_none(e, key@);
+                }
+                return Ok(None);
+            }
             let l = pages.load(lr)?;
             let ks = l.keys();
             proof {
@@ -3461,6 +3476,33 @@ mod tests {
                 Ok(r.page().clone())
             } else {
                 Err(StorageError::Corrupt)
+            }
+        }
+    }
+
+    #[test]
+    fn misses_above_a_leaf_require_no_page_read() {
+        for n in [1, LEAF_TARGET, LEAF_MAX + 1] {
+            for bytes in [false, true] {
+                let pages = Arc::new(FlakyPages { stores: AtomicUsize::new(usize::MAX), loads: AtomicUsize::new(0) });
+                let empty = Tree::new(&pages, vec![]).unwrap();
+                let key = |i: usize| {
+                    let k = Key::int(i as i64);
+                    if bytes {
+                        Key::B(k.to_bytes())
+                    } else {
+                        k
+                    }
+                };
+                let put = |i| KeyOp { key: key(i), row: Some(vec![]) };
+                let base = empty.apply(&(0..n).map(put).collect::<Vec<_>>()).unwrap();
+                for i in n..n + LEAF_TARGET {
+                    assert_eq!(base.get(&key(i)).unwrap(), None);
+                }
+                // Equality cannot be skipped. An unreadable page must fail.
+                assert!(matches!(base.get(&key(n - 1)), Err(StorageError::Corrupt)));
+                pages.loads.store(1, Ordering::SeqCst);
+                assert_eq!(base.get(&key(n - 1)).unwrap(), Some(vec![]));
             }
         }
     }

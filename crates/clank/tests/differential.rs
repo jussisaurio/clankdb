@@ -1215,3 +1215,30 @@ fn autocommit_conflict_replays_the_statement() {
         }
     }
 }
+
+#[test]
+fn cached_update_retry_observes_new_unique_index() {
+    for max_batch in [1, 2] {
+        let disk = SimVfs::new();
+        let opts = Options { sim: Some(41), max_batch, autocommit_retries: 1, pool_pages: 0, ..Options::default() };
+        let db = Database::open_with(Arc::new(disk.clone()), opts.clone()).unwrap();
+        let mut a = db.connect();
+        let mut b = db.connect();
+        a.execute("CREATE TABLE t(id INTEGER PRIMARY KEY,v INTEGER); INSERT INTO t VALUES(1,2),(2,3)").unwrap();
+        let update = "UPDATE t SET v=? WHERE id=1";
+        a.execute_with(update, &[4.into()]).unwrap();
+        let before = db.epoch();
+        b.execute("BEGIN; CREATE UNIQUE INDEX ix ON t(v)").unwrap();
+        let queued = b.commit_pending().unwrap();
+        assert_eq!(db.epoch(), before);
+        assert!(matches!(a.execute_with(update, &[3.into()]), Err(clank::Error::Constraint(_))));
+        queued.outcome().unwrap();
+        let recovered = Database::open_with(Arc::new(disk.crash_image(7)), opts).unwrap();
+        for snapshot in [&db, &recovered] {
+            assert_eq!(snapshot.epoch(), before + 1);
+            let mut c = snapshot.connect();
+            assert_eq!(c.query("SELECT id FROM t WHERE v=3", &[]).unwrap().rows, vec![vec![Value::Int(2)]]);
+            assert_eq!(c.query("SELECT id FROM t WHERE v=4", &[]).unwrap().rows, vec![vec![Value::Int(1)]]);
+        }
+    }
+}

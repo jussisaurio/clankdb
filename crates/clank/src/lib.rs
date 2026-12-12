@@ -178,7 +178,13 @@ impl Database {
 
     pub fn connect(&self) -> Connection {
         Connection {
-            sess: Session { inner: self.inner.clone(), txn: None, min_epoch: 0, snap: None, plans_built: 0 },
+            sess: Session {
+                inner: self.inner.clone(),
+                txn: None,
+                min_epoch: 0,
+                snap: Default::default(),
+                plans_built: 0,
+            },
             cache: HashMap::new(),
         }
     }
@@ -284,7 +290,7 @@ struct Session {
     /// The last published state seen, and this connection's private copy of
     /// it. Statements reference-count the private copy, so connections on
     /// different cores never write to a shared cache line to read.
-    snap: Option<(Arc<DbState>, Arc<DbState>)>,
+    snap: state::SessionSnapshot,
     /// SELECT plans built (see `Connection::plans_built`).
     plans_built: u64,
 }
@@ -298,8 +304,8 @@ impl Connection {
     }
 
     /// Execute with parameters. The parsed statements of `sql` are cached,
-    /// and so is the plan of each SELECT: running the same text again binds
-    /// and plans nothing while the tables it reads keep their definitions.
+    /// along with SELECT plans and UPDATE bindings. Each execution checks
+    /// definitions against its transaction and supplies fresh parameters.
     pub fn execute_with(&mut self, sql: &str, params: &[Value]) -> Result<Output> {
         self.with_prepared(sql, |session, stmts| session.run_all(stmts, params))
     }
@@ -387,16 +393,11 @@ impl Session {
                 drop(cur);
                 pipe.wait_published(self.min_epoch);
                 self.min_epoch = 0;
-            } else if let Some((shared, private)) = &self.snap {
-                if Arc::ptr_eq(shared, &cur) {
-                    return private.clone();
-                }
+            } else if let Some(private) = self.snap.lookup(&cur) {
+                return private;
             }
         }
-        let shared = pipe.state().load_full();
-        let private = Arc::new(shared.private_copy());
-        self.snap = Some((shared, private.clone()));
-        private
+        self.snap.refresh(pipe.state().load_full())
     }
 
     fn commit(&mut self, t: txn::Finished) -> Result<u64> {
@@ -409,7 +410,7 @@ impl Session {
     }
 
     fn run(&mut self, p: &mut sql::Prepared, params: &[Value]) -> Result<Output> {
-        if let Some(c) = sql::control(&p.ast)? {
+        if let Some(c) = sql::control(p.ast())? {
             return match c {
                 sql::Control::Begin => {
                     if self.txn.is_some() {

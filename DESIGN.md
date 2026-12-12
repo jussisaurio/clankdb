@@ -1435,7 +1435,13 @@ Not under a budget yet (`backlog/query-state-budget.md`):
   every field of its definition with the bound one. DDL in the same
   transaction, in another connection or earlier in the same text makes the
   next run bind again. There is no global version counter.
-  `Connection::plans_built` counts the plans built.
+  `Connection::plans_built` counts SELECT plans. UPDATE retains the bound
+  assignments, predicate and key shape for one immutable statement and
+  checks the same definition equality on every execution. A fresh binding
+  lowers each assignment before binding the next to preserve error order.
+  Index definitions can change independently of the table definition.
+  UPDATE always chooses access paths and applies constraints using the
+  current transaction.
 * **Single-table SELECT**: `scan_bounds` narrows the scan to the key range
   that `split_key_range` extracts from the WHERE clause and returns the
   residual predicate (the conjuncts the range does not decide, in order;
@@ -2242,7 +2248,13 @@ system call, `vfs::barrier_fsync`, the only
   proof, tested differentially) and `pred_total`'s use for pushdown;
 * the plan cache: that binding reads no parameter value, and that a plan
   bound against a definition equal to the current one is the plan that
-  binding afresh makes (tested in `tests/prepared.rs` and differentially);
+  binding afresh makes (tested in `tests/prepared.rs` and differentially).
+  `SessionSnapshot` pairs a published snapshot with its private copy. It
+  can reuse the private catalog across data changes because it pins the
+  prior published catalog and compares allocation identity. Catalog changes
+  use copy-on-write. The epoch and data roots always come from the new
+  publication. `cached_update_tracks_catalog_and_new_rows` checks concurrent
+  DDL, rolled-back table id reuse, new unique constraints and key changes;
 * LIMIT/OFFSET, DISTINCT placement, HAVING and the projection over the
   aggregation output;
 * the sort elision: `ORDER BY` the primary key, ascending, over one

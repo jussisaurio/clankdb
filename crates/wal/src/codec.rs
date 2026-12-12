@@ -3704,7 +3704,11 @@ fn parse_ops(b: &[u8], p: usize, n: usize) -> (r: Option<(Vec<LogOp>, usize)>)
                 (ops, q),
             ) && ops.deep_view() == s),
 {
-    let mut ops: Vec<LogOp> = Vec::new();
+    // The count is untrusted. Seed at most one block of operation
+    // storage and never more bytes than remain in the payload.
+    let bytes = (b.len() - p).min(crate::frame::BLOCK_SIZE);
+    let room = bytes / core::mem::size_of::<LogOp>().max(1);
+    let mut ops: Vec<LogOp> = Vec::with_capacity(n.min(room));
     let mut q = p;
     let mut i: usize = 0;
     assert(ops.deep_view() =~= Seq::<LogOpV>::empty());

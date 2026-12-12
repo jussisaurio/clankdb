@@ -579,7 +579,7 @@ pub(crate) fn stream(
 /// Run a query with the plan kept in `slot`. The plan in `slot` runs if it
 /// is current. Else the query is bound afresh, and the new plan replaces
 /// it. `built` counts the plans built.
-pub fn run_cached(
+pub(super) fn run_cached(
     txn: &mut Txn,
     q: &ast::Query,
     slot: &mut Option<QueryPlan>,
@@ -704,7 +704,7 @@ impl AggPlan {
 /// Equal definitions. A plan bound against one is the plan that binding
 /// against the other makes. The patterns name every field, so a new field
 /// does not compile until it is compared here.
-fn same_def(a: &Arc<TableDef>, b: &Arc<TableDef>) -> bool {
+pub(super) fn same_def(a: &Arc<TableDef>, b: &Arc<TableDef>) -> bool {
     let TableDef { id, name, cols, pk, on, unique } = &**a;
     let same_col = |x: &ColDef, y: &ColDef| {
         let ColDef { name, ty, not_null } = x;

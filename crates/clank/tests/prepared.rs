@@ -1,4 +1,4 @@
-//! Cached SELECT plans. A connection keeps the plan of each SELECT it ran.
+//! Cached SELECT plans and UPDATE bindings.
 //! A repeated query with new parameters must not bind or plan again, and it
 //! must give the rows and errors that binding afresh gives. A plan must not
 //! run after a table it read changed its definition.
@@ -433,4 +433,83 @@ fn placeholder_numbering_cannot_wrap() {
         c.query("SELECT ?, ?2, ?", &[1.into(), 2.into(), 3.into()]).unwrap().rows,
         vec![vec![Value::Int(1), Value::Int(2), Value::Int(3)]]
     );
+}
+
+#[test]
+fn cached_update_tracks_catalog_and_new_rows() {
+    let db = db();
+    let mut c = db.connect();
+    let mut other = db.connect();
+    other.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER); INSERT INTO t VALUES (1,10),(2,20)").unwrap();
+    let sql = "UPDATE t AS x SET a=x.a+? WHERE x.id=?";
+    c.execute_with(sql, &[1.into(), 1.into()]).unwrap();
+    other.execute("UPDATE t SET a=25 WHERE id=2").unwrap();
+    c.execute_with(sql, &[2.into(), 2.into()]).unwrap();
+    let rows = "SELECT a FROM t ORDER BY id";
+    assert_eq!(ints(&other.query(rows, &[]).unwrap()), [11, 27]);
+
+    // Adding an index leaves the base definition unchanged. A cached
+    // assignment still has to observe the new constraint and update the
+    // index, even when the transaction that warmed it saw no index.
+    other.execute("CREATE UNIQUE INDEX ix ON t(a)").unwrap();
+    assert!(matches!(c.execute_with(sql, &[16.into(), 1.into()]), Err(Error::Constraint(_))));
+    assert_eq!(ints(&other.query(rows, &[]).unwrap()), [11, 27]);
+    c.execute_with(sql, &[3.into(), 1.into()]).unwrap();
+    other.execute("INSERT INTO t VALUES (3,11)").unwrap();
+    assert!(matches!(other.execute("INSERT INTO t VALUES (4,14)"), Err(Error::Constraint(_))));
+
+    // Bind against an uncommitted replacement, roll back and let the
+    // other connection reuse that table id with a different layout.
+    c.execute("BEGIN; DROP TABLE t; CREATE TABLE t(id INTEGER PRIMARY KEY,a INTEGER); INSERT INTO t VALUES(4,40)")
+        .unwrap();
+    c.execute_with(sql, &[4.into(), 4.into()]).unwrap();
+    assert_eq!(ints(&c.query(rows, &[]).unwrap()), [44]);
+    c.execute("ROLLBACK").unwrap();
+    other.execute("DROP TABLE t").unwrap();
+    assert!(matches!(c.execute_with(sql, &[5.into(), 5.into()]), Err(Error::Bind(_))));
+    other.execute("CREATE TABLE t(a INTEGER PRIMARY KEY,id INTEGER); INSERT INTO t VALUES(50,5)").unwrap();
+    c.execute_with(sql, &[5.into(), 5.into()]).unwrap();
+    assert_eq!(ints(&other.query("SELECT id FROM t WHERE a=55", &[]).unwrap()), [5]);
+    assert!(other.query("SELECT id FROM t WHERE a=50", &[]).unwrap().rows.is_empty());
+}
+
+#[test]
+fn cached_update_preserves_error_order() {
+    let db = db();
+    let mut c = db.connect();
+    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY,a INTEGER,b INTEGER); INSERT INTO t VALUES(1,10,20)").unwrap();
+    let sql = "UPDATE t SET a=?, b=? WHERE id=?";
+    c.execute_with(sql, &[11.into(), 21.into(), 1.into()]).unwrap();
+    for n in 0..3 {
+        let params = &[12.into(), 22.into()][..n];
+        let error = c.execute_with(sql, params).unwrap_err();
+        assert_eq!(error, db.connect().execute_with(sql, params).unwrap_err());
+        assert_eq!(error, Error::Bind(format!("missing value for parameter ?{}", n + 1)));
+    }
+    for broken in [
+        "UPDATE t SET a=?, missing=1",
+        "UPDATE t SET a=?, a=1",
+        "UPDATE t SET a=?, b=count(*)",
+        "UPDATE t SET a=? WHERE count(*)>0",
+    ] {
+        assert_eq!(c.execute(broken).unwrap_err(), Error::Bind("missing value for parameter ?1".into()));
+        assert!(matches!(c.execute_with(broken, &[9.into()]), Err(Error::Bind(m)) if !m.contains("missing value")));
+    }
+    assert_eq!(c.query("SELECT a,b FROM t", &[]).unwrap().rows, vec![vec![Value::Int(11), Value::Int(21)]]);
+}
+
+#[test]
+fn cached_update_moves_composite_keys() {
+    let db = db();
+    let mut c = db.connect();
+    c.execute(
+        "CREATE TABLE t(k TEXT, id INTEGER, v INTEGER, PRIMARY KEY(k,id)); INSERT INTO t VALUES ('A',1,5),('B',1,6)",
+    )
+    .unwrap();
+    let sql = "UPDATE t SET k=?, v=v+? WHERE id=? AND k=?";
+    for (old, new) in [("A", "X"), ("X", "Y"), ("Y", "Z")] {
+        c.execute_with(sql, &[new.into(), 3.into(), 1.into(), old.into()]).unwrap();
+    }
+    assert!(matches!(c.execute_with(sql, &["B".into(), 2.into(), 1.into(), "Z".into()]), Err(Error::Constraint(_))));
+    assert_eq!(ints(&c.query("SELECT v FROM t ORDER BY k", &[]).unwrap()), [6, 14]);
 }
