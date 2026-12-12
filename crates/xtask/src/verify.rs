@@ -1,6 +1,6 @@
 //! `cargo xtask verify`: Verus on each crate in `checks/verified.txt`, in
 //! the gate image (`gate.rs`), with
-//! `cargo verus verify -- -V spinoff-all --output-json --time-expanded`.
+//! `cargo verus verify -p ... -- -V spinoff-all --output-json --time-expanded`.
 //! A crate passes when its report says success with no errors and its
 //! verified count equals its line.
 //!
@@ -66,9 +66,9 @@ fn reports(stdout: &str) -> Vec<Value> {
 
 /// The report of crate `krate` (its functions' paths start with the crate
 /// name in snake case) among Verus's standard output.
-pub fn parse(stdout: &str, krate: &str) -> Result<Report, String> {
+fn parse(reports: &[Value], krate: &str) -> Result<Report, String> {
     let prefix = format!("{}::", krate.replace('-', "_"));
-    for r in reports(stdout).iter().rev() {
+    for r in reports.iter().rev() {
         let mut functions: Vec<(u64, String)> = r
             .pointer("/times-ms/smt/smt-run-module-times")
             .and_then(Value::as_array)
@@ -104,19 +104,32 @@ pub fn run(cx: &mut Cx) {
     let Some(user) = gate::build(cx) else { return };
     let mut table =
         String::from("# Z3 resource count of each verified function (default limit 30M), heaviest first.\n");
-    for v in cx.verified() {
-        eprintln!("xtask: verify {} (in the gate image) ...", v.name);
-        // Fetching crates needs the network; Verus does not.
-        let env = [("CARGO_TARGET_DIR", "/work/target/verify"), ("PATH", "/opt/verus:/opt/cargo/bin:/usr/bin:/bin")];
-        let mut c = gate::run(&root, &user, true, &v.dir, &env);
-        c.args(["cargo", "verus", "verify", "--", "-V", "spinoff-all", "--output-json", "--time-expanded"]);
-        let out = match c.output() {
-            Ok(o) => o,
-            Err(e) => return cx.fail(format!("verify: could not run docker: {e}")),
-        };
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        match parse(&stdout, &v.name) {
-            Ok(r) if out.status.success() && r.success && r.errors == 0 => {
+    // One Cargo graph verifies shared dependencies once. Still require an
+    // independent, complete report for every listed crate.
+    let crates = cx.verified();
+    if crates.is_empty() {
+        return cx.fail("verify: empty checks/verified.txt".into());
+    }
+    let env = [("CARGO_TARGET_DIR", "/work/target/verify"), ("PATH", "/opt/verus:/opt/cargo/bin:/usr/bin:/bin")];
+    let mut c = gate::run(&root, &user, true, "", &env);
+    c.args(["cargo", "verus", "verify", "--locked"]);
+    for v in &crates {
+        c.args(["-p", &v.name]);
+    }
+    c.args(["--", "-V", "spinoff-all", "--output-json", "--time-expanded"]);
+    eprintln!("xtask: verify {} crates in the gate image", crates.len());
+    let out = match c.output() {
+        Ok(o) => o,
+        Err(e) => return cx.fail(format!("verify: could not run docker: {e}")),
+    };
+    if !out.status.success() {
+        eprintln!("{}", String::from_utf8_lossy(&out.stderr));
+        return cx.fail(format!("verify: cargo verus failed ({})", out.status));
+    }
+    let reports = reports(&String::from_utf8_lossy(&out.stdout));
+    for v in crates {
+        match parse(&reports, &v.name) {
+            Ok(r) if r.success && r.errors == 0 => {
                 if r.verified != v.count {
                     cx.fail(format!(
                         "verify: {} has {} verified items, checks/verified.txt says {}; update it and DESIGN.md",
@@ -131,15 +144,13 @@ pub fn run(cx: &mut Cx) {
                         format!("{} {} ({}%)", f.rsplit("::").next().unwrap_or(f), short(*n), n * 100 / LIMIT)
                     })
                     .collect();
-                eprintln!("xtask:   {} verified; heaviest: {}", r.verified, top.join(", "));
+                eprintln!("xtask:   {}: {} verified; heaviest: {}", v.name, r.verified, top.join(", "));
                 for (n, f) in &r.functions {
                     table.push_str(&format!("{n:>11} {f}\n"));
                 }
             },
-            _ => {
-                eprintln!("{}", String::from_utf8_lossy(&out.stderr));
-                cx.fail(format!("verify: {} failed (Verus's messages above)", v.name));
-            },
+            Ok(_) => cx.fail(format!("verify: {} failed or was only partially verified", v.name)),
+            Err(e) => cx.fail(format!("verify: {e}")),
         }
     }
     let _ = std::fs::create_dir_all(root.join("target/verify"));
@@ -161,16 +172,18 @@ mod tests {
     #[test]
     fn picks_the_crates_own_report() {
         let out = format!("{DEP}\nnoise {{ not json\n{OWN}\n{DEP}\n");
-        let r = parse(&out, "my-crate").unwrap();
+        let all = reports(&out);
+        assert_eq!(parse(&all, "dep").unwrap().verified, 9);
+        let r = parse(&all, "my-crate").unwrap();
         assert_eq!((r.success, r.verified, r.errors), (true, 2, 0));
         assert_eq!(r.functions, [(30, "my_crate::m::g".to_string()), (7, "my_crate::m::f".to_string())]);
-        assert!(parse(DEP, "my-crate").is_err());
-        assert!(parse("", "my-crate").is_err());
+        assert!(parse(&reports(DEP), "my-crate").is_err());
+        assert!(parse(&[], "my-crate").is_err());
     }
 
     #[test]
     fn a_partial_run_is_not_a_success() {
         let partial = OWN.replace(r#""is-verifying-entire-crate": true"#, r#""is-verifying-entire-crate": false"#);
-        assert!(!parse(&partial, "my-crate").unwrap().success);
+        assert!(!parse(&reports(&partial), "my-crate").unwrap().success);
     }
 }
