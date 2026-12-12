@@ -14,6 +14,7 @@
 //! the files as a crash at some earlier sync would have, so recovery returns
 //! an older prefix of the commit history (see DESIGN.md, Trust ledger).
 #![expect(clippy::disallowed_methods, clippy::disallowed_types, reason = "driver: listed in checks/effects.txt")]
+use rustix::fs::{openat, AtFlags, Mode, OFlags};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -107,7 +108,7 @@ pub enum SyncMode {
 
 /// Real files in one directory.
 pub struct StdVfs {
-    dir: std::path::PathBuf,
+    dir: std::fs::File,
     mode: SyncMode,
 }
 
@@ -117,9 +118,16 @@ impl StdVfs {
     }
 
     pub fn with_sync(dir: impl Into<std::path::PathBuf>, mode: SyncMode) -> io::Result<StdVfs> {
-        let dir = dir.into();
+        let dir = std::path::absolute(dir.into())?;
         std::fs::create_dir_all(&dir)?;
+        // Keep the directory itself, never re-resolve its name after locking.
+        let dir = std::fs::File::open(dir)?; // trust-site:open.directory
         Ok(StdVfs { dir, mode })
+    }
+
+    fn file(&self, name: &str, flags: OFlags) -> io::Result<std::fs::File> {
+        let flags = flags | OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        Ok(openat(&self.dir, name, flags, Mode::from_raw_mode(0o666))?.into()) // trust-site:open.relative
     }
 }
 
@@ -191,12 +199,7 @@ impl VFile for StdFile {
 impl Vfs for StdVfs {
     fn lock_database(&self) -> io::Result<DatabaseLock> {
         // Never unlink the lock file. Competing openers must lock one inode.
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(self.dir.join("LOCK"))?;
+        let file = self.file("LOCK", OFlags::CREATE)?;
         match file.try_lock() {
             Ok(()) => Ok(Arc::new(file)),
             Err(std::fs::TryLockError::WouldBlock) => Err(busy()),
@@ -205,41 +208,39 @@ impl Vfs for StdVfs {
     }
 
     fn open(&self, name: &str) -> io::Result<Arc<dyn VFile>> {
-        let f = std::fs::OpenOptions::new().read(true).write(true).open(self.dir.join(name))?;
-        Ok(Arc::new(StdFile(f, self.mode)))
+        Ok(Arc::new(StdFile(self.file(name, OFlags::empty())?, self.mode)))
     }
 
     fn create(&self, name: &str) -> io::Result<Arc<dyn VFile>> {
-        let f =
-            std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(self.dir.join(name))?;
-        Ok(Arc::new(StdFile(f, self.mode)))
+        Ok(Arc::new(StdFile(self.file(name, OFlags::CREATE | OFlags::TRUNC)?, self.mode)))
     }
 
     fn create_new(&self, name: &str) -> io::Result<Arc<dyn VFile>> {
-        let f = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(self.dir.join(name))?;
-        Ok(Arc::new(StdFile(f, self.mode)))
+        Ok(Arc::new(StdFile(self.file(name, OFlags::CREATE | OFlags::EXCL)?, self.mode)))
     }
 
     fn exists(&self, name: &str) -> bool {
-        self.dir.join(name).exists()
+        rustix::fs::statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW).is_ok()
     }
 
     fn remove(&self, name: &str) -> io::Result<()> {
-        std::fs::remove_file(self.dir.join(name))
+        Ok(rustix::fs::unlinkat(&self.dir, name, AtFlags::empty())?)
     }
 
     fn list(&self) -> io::Result<Vec<String>> {
         let mut v = Vec::new();
-        for e in std::fs::read_dir(&self.dir)? {
-            if let Some(n) = e?.file_name().to_str() {
-                v.push(n.to_string());
+        for entry in rustix::fs::Dir::read_from(&self.dir)? {
+            if let Ok(n) = entry?.file_name().to_str() {
+                if n != "." && n != ".." {
+                    v.push(n.to_owned());
+                }
             }
         }
         Ok(v)
     }
 
     fn sync_dir(&self) -> io::Result<()> {
-        sync_file(&std::fs::File::open(&self.dir)?, self.mode, std::fs::File::sync_all)
+        sync_file(&self.dir, self.mode, std::fs::File::sync_all)
     }
 }
 

@@ -502,7 +502,10 @@ impl MemDisk {
                     Res::Ok
                 },
             },
-            Io::Create(f) => {
+            Io::CreateNew(f) | Io::Create(f) => {
+                if matches!(io, Io::CreateNew(_)) && self.find(*f).is_some() {
+                    return Res::Err;
+                }
                 let ghost m = FileM { data: Seq::empty(), durable: Seq::empty(), pending: Seq::empty() };
                 match self.find(*f) {
                     Some(i) => {

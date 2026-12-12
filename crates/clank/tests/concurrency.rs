@@ -414,3 +414,65 @@ fn simulated_exclusive_open_and_crash_release() {
     drop((db, recovered));
     open().unwrap();
 }
+
+#[test]
+fn relative_database_path_survives_chdir() {
+    // Isolate the process-wide cwd change from the other tests.
+    const CHILD: &str = "CLANK_CHDIR_PROBE";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "relative_database_path_survives_chdir"])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let original = std::env::current_dir().unwrap();
+    let second = root.path().join("second");
+    std::fs::create_dir(&second).unwrap();
+    let create = |id: i64| {
+        let db = Database::open("db").unwrap();
+        let mut c = db.connect();
+        c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)").unwrap();
+        c.execute_with("INSERT INTO t VALUES (?)", &[id.into()]).unwrap();
+        db
+    };
+    std::env::set_current_dir(root.path()).unwrap();
+    let a = create(11);
+    std::env::set_current_dir(&second).unwrap();
+    let b = create(22);
+    b.checkpoint().unwrap();
+    a.checkpoint().unwrap();
+    drop((a, b));
+    std::env::set_current_dir(original).unwrap();
+    for (dir, id) in [(second.as_path(), 22), (root.path(), 11)] {
+        let db = Database::open(dir.join("db")).unwrap();
+        assert_eq!(one(&mut db.connect(), "SELECT id FROM t", &[]), id);
+    }
+}
+
+#[test]
+fn checkpoint_follows_locked_directory_across_rename() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("db");
+    let moved = root.path().join("moved");
+    let create = |id: i64| {
+        let db = Database::open(&path).unwrap();
+        let mut c = db.connect();
+        c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)").unwrap();
+        c.execute_with("INSERT INTO t VALUES (?)", &[id.into()]).unwrap();
+        db
+    };
+    let a = create(11);
+    std::fs::rename(&path, &moved).unwrap();
+    let b = create(22);
+    b.checkpoint().unwrap();
+    a.checkpoint().unwrap();
+    drop((a, b));
+    for (dir, id) in [(path, 22), (moved, 11)] {
+        let db = Database::open(dir).unwrap();
+        assert_eq!(one(&mut db.connect(), "SELECT id FROM t", &[]), id);
+    }
+}

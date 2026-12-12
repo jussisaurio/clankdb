@@ -14,6 +14,7 @@ clank | normal | clank-store
 clank | normal | clank-txn
 clank | normal | clank-wal
 clank | normal | rayon
+clank | normal | rustix
 clank | normal | sqlparser
 clank-bench | normal | clank
 clank-bench | normal | duckdb

@@ -344,6 +344,7 @@ dependencies = [
  "rand",
  "rayon",
  "rusqlite",
+ "rustix",
  "sqlparser",
  "tempfile",
 ]

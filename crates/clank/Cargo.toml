@@ -22,6 +22,7 @@ clank-state = { workspace = true }
 clank-exec = { workspace = true }
 arc-swap = "1.9.5"
 rayon = "1.12.0"
+rustix = { version = "1.1.6", features = ["fs"] }
 sqlparser = "0.64.0"
 
 [lints]

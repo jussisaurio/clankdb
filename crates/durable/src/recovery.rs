@@ -627,11 +627,21 @@ pub open spec fn why_ok(d0: DiskM, t: Seq<Fact>, why: RFail) -> bool {
     }
 }
 
+/// Independent of listing accuracy. No recovery command may truncate
+/// a log or an unlisted manifest, even when List omitted an existing file.
+pub open spec fn safe_create(s: RS, io: Io) -> bool {
+    match io {
+        Io::Create(f) => f == FileId::Manifest && listed(s, f),
+        Io::CreateNew(f) => !listed(s, f),
+        _ => true,
+    }
+}
+
 /// Command `c` is what trace `t` ends with; a failure is justified
 /// (`why_ok`) by the trace before it.
 pub open spec fn r_cmd_ok(d0: DiskM, t: Seq<Fact>, c: RCmd) -> bool {
     match c {
-        RCmd::Io(io) => t.len() > 0 && t.last() == Fact::Issue(io@),
+        RCmd::Io(io) => t.len() > 0 && t.last() == Fact::Issue(io@) && safe_create(rs(t), io),
         RCmd::Replay(f, recs) => t.len() > 0 && t.last() == Fact::Replay(f, records_view(recs@)),
         RCmd::Done(sb, g, e) => t.len() > 0 && t.last() == Fact::Recovered(sb, g, e),
         RCmd::Fail(why) => {
@@ -1295,6 +1305,7 @@ impl Recovery {
         requires
             every(old(self).trace@, rq(old(self).d0@)),
             rec_ok(old(self).d0@, old(self).trace@, Fact::Issue(io@)),
+            safe_create(rs(old(self).trace@), io),
         ensures
             final(self).trace@ == old(self).trace@.push(Fact::Issue(io@)),
             final(self).phase == ph,
@@ -1615,7 +1626,7 @@ impl Recovery {
                     proof {
                         assert(!has_data(s));
                     }
-                    self.issue(Io::Create(FileId::Manifest), RPhase::FCreate)
+                    self.issue(Io::CreateNew(FileId::Manifest), RPhase::FCreate)
                 }
             },
             Res::Err => self.fail_done(Ghost(rv), RFail::Io),
@@ -1902,7 +1913,7 @@ impl Recovery {
                     assert(listed(rs(self.trace@), FileId::Log(h)));
                     self.fail(RFail::StrayLog(h))
                 },
-                None => self.issue(Io::Create(FileId::Log(g)), RPhase::NewCreate),
+                None => self.issue(Io::CreateNew(FileId::Log(g)), RPhase::NewCreate),
             }
         }
     }

@@ -714,7 +714,11 @@ and the lookup did not show in the profile after that.
 
 Before creating the page cache or recovering, `Vfs::lock_database`
 acquires exclusive access until the last handle shuts down the engine.
-StdVfs holds an advisory lock on LOCK, which stays in the directory.
+StdVfs opens the directory once. It uses that same handle for LOCK, file
+operations, listing and directory sync, including after a working directory
+change or a rename. The Unix driver uses rustix for descriptor-relative
+operations and refuses to follow file symlinks. The advisory lock assumes
+cooperating processes that leave LOCK and the database files in place.
 SimVfs shares ownership across clones. A simulated crash image has an
 independent lock. The VFS and filesystem must enforce this exclusion.
 
@@ -1985,7 +1989,13 @@ system call, `vfs::barrier_fsync`, the only
   `Io` command is executed as issued, takes effect once and atomically
   between the call that hands it out and the report of its result, one at
   a time per lane, and its result is reported truthfully (`truthful`: a
-  complete listing; a read returns the page-cache contents);
+  complete listing and a read returning the page-cache contents).
+  The recovery machine also proves `safe_create` on each concrete command
+  independently of listing accuracy. It can only request truncation of a
+  listed manifest. For missing names it emits `CreateNew`. The driver must
+  refuse collisions without changing the existing file. Both operations
+  share the same success effect in the disk model. This extra check does
+  not establish restart correctness for arbitrary false listings.
 * the loops that call the verified replay, and `checkpoint_image`
   (`state.rs`, `durability.rs`, `epoch.rs`): that recovery hands the
   records of every `Replay` command to `Tables::replay`, in order, from

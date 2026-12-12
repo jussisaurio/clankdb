@@ -229,7 +229,8 @@ impl Disk {
                 Some(x) => Res::Data(x.data.clone()),
                 None => Res::Err,
             },
-            Io::Create(f) => {
+            Io::CreateNew(f) if self.files.contains_key(&key(*f)) => Res::Err,
+            Io::CreateNew(f) | Io::Create(f) => {
                 let k = key(*f);
                 let named = self.dnames.contains(&k);
                 let x = self.files.entry(k).or_default();
@@ -555,7 +556,7 @@ impl Sess {
     fn check(&self, io: &Io) {
         let d = &self.d;
         match io {
-            Io::Create(FileId::Log(g)) => {
+            Io::CreateNew(FileId::Log(g)) | Io::Create(FileId::Log(g)) => {
                 assert!(!self.existed.contains(g), "P2: log {g} existed at recovery");
                 assert!(!d.files.contains_key(&(1, *g)), "P2: log {g} exists");
             },
@@ -639,7 +640,10 @@ impl Sess {
             }
             c = match c {
                 RCmd::Io(io) => {
-                    if let Io::Create(f) = io {
+                    if let Io::Create(f) | Io::CreateNew(f) = io {
+                        if matches!(io, Io::Create(_)) {
+                            assert!(matches!(f, FileId::Manifest) && self.d.files.contains_key(&key(f)));
+                        }
                         let d = &self.d;
                         let durable = d.files.keys().all(|k| d.dnames.contains(k)) && d.grave.is_empty();
                         assert!(durable, "P5: recovery creates {f:?} before the directory it found is durable");

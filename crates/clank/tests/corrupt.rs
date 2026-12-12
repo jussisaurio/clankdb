@@ -106,7 +106,7 @@ enum Fault {
     Interrupted,
     Short,
     Overcount,
-    Omit,
+    Omit(usize),
 }
 
 struct BadRead {
@@ -148,7 +148,7 @@ impl VFile for BadFile {
             Fault::Interrupted => Err(io::ErrorKind::Interrupted.into()),
             Fault::Short => self.f.read_at(off, &mut buf[..1]),
             Fault::Overcount => Ok(buf.len() + 1),
-            Fault::Flip(_) | Fault::Omit => unreachable!(),
+            Fault::Flip(_) | Fault::Omit(_) => unreachable!(),
         }
     }
     fn write_at(&self, off: u64, data: &[u8]) -> io::Result<()> {
@@ -185,8 +185,17 @@ impl Vfs for BadRead {
     }
     fn list(&self) -> io::Result<Vec<String>> {
         let mut names = self.vfs.list()?;
-        if matches!(self.fault, Fault::Omit) && self.armed.swap(false, Ordering::SeqCst) {
-            names.retain(|n| !self.name.is_empty() && *n != self.name);
+        if let Fault::Omit(mut mask) = self.fault {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                names.retain(|n| {
+                    if n == clank::durability::DATA {
+                        return true;
+                    }
+                    let keep = mask & 1 == 0;
+                    mask >>= 1;
+                    keep
+                });
+            }
         }
         Ok(names)
     }
@@ -371,26 +380,40 @@ fn an_incomplete_listing_cannot_truncate_durable_files() {
         }
         insert(&db, 5..=8);
         drop(db);
-        let last = logs(&vfs).pop().unwrap();
-        for name in [last.clone(), String::new()] {
-            let before: Vec<_> = vfs
-                .list()
-                .unwrap()
-                .into_iter()
-                .filter(|n| clank::durability::file_id(n).is_some())
-                .map(|n| (n.clone(), read(&vfs, &n)))
-                .collect();
+        // A second generation makes omissions of middle logs possible.
+        let db = open(&vfs).unwrap();
+        insert(&db, 9..=10);
+        drop(db);
+        // SimVfs lists in sorted order. Exhaust every nonempty subset of
+        // missing durable names on an independent copy of the same disk.
+        let image = vfs.crash_image(7);
+        let before: Vec<_> = image
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter(|n| n != clank::durability::DATA)
+            .map(|n| (n.clone(), read(&image, &n)))
+            .collect();
+        let latest = before.iter().rposition(|(n, _)| n.starts_with("log.")).unwrap();
+        let expected = (1..=10).collect::<Vec<_>>();
+        for mask in 1..(1 << before.len()) {
+            let vfs = image.crash_image(7);
             let armed = Arc::new(AtomicBool::new(true));
-            let bad = BadRead { name, vfs: vfs.clone(), fault: Fault::Omit, armed: armed.clone() };
+            let bad = BadRead { name: String::new(), vfs: vfs.clone(), fault: Fault::Omit(mask), armed: armed.clone() };
             let result = Database::open_with(Arc::new(bad), Options::default());
             assert!(!armed.load(Ordering::SeqCst));
-            for (file, bytes) in before {
-                let after = read(&vfs, &file);
-                assert_eq!(after.len(), bytes.len(), "{file} changed length");
-                assert_eq!(after, bytes, "{file} changed contents");
+            if mask & (1 << latest) != 0 {
+                assert!(result.is_err(), "accepted missing latest log, mask {mask:b}");
             }
-            assert!(matches!(result, Err(Error::Io(_))));
-            assert_eq!(keys(&open(&vfs).unwrap()), (1..=8).collect::<Vec<_>>());
+            if let Ok(db) = result {
+                assert_eq!(keys(&db), expected, "mask {mask:b}");
+            }
+            for (file, bytes) in &before {
+                let after = read(&vfs, file);
+                assert_eq!(after.len(), bytes.len(), "{file} changed length, mask {mask:b}");
+                assert_eq!(&after, bytes, "{file} changed contents, mask {mask:b}");
+            }
+            assert_eq!(keys(&open(&vfs).unwrap()), expected, "retry after mask {mask:b}");
         }
     }
 }

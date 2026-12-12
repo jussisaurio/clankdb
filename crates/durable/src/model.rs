@@ -48,6 +48,10 @@ pub enum Io {
     Open(FileId),
     /// Read the whole file (result: its bytes).
     Read(FileId),
+    /// Fail if the name exists. Both creation operations have the same
+    /// disk effect on success. Recovery checks the concrete command mode
+    /// separately in r_cmd_ok, before the driver executes it.
+    CreateNew(FileId),
     /// Create or truncate.
     Create(FileId),
     WriteAt(FileId, u64, Vec<u8>),
@@ -75,6 +79,7 @@ impl View for Io {
             Io::List => IoV::List,
             Io::Open(f) => IoV::Open(*f),
             Io::Read(f) => IoV::Read(*f),
+            Io::CreateNew(f) => IoV::Create(*f),
             Io::Create(f) => IoV::Create(*f),
             Io::WriteAt(f, o, b) => IoV::WriteAt(*f, *o, b@),
             Io::Sync(f) => IoV::Sync(*f),
