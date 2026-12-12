@@ -1090,3 +1090,128 @@ fn split_join_and_hash_suffix_agree_with_sqlite() {
         }
     }
 }
+
+/// Compare terminal DML to a transaction that must expose its private
+/// state and to SQLite. Check both recovery and the published snapshot
+/// after every prefix, including no-ops and rejected statements.
+#[test]
+fn autocommit_matches_explicit_dml_and_recovery() {
+    use clank::Error;
+
+    let opts = Options { sim: Some(31), pool_pages: 0, ..Options::default() };
+    let open = |vfs| Database::open_with(Arc::new(vfs), opts.clone()).unwrap();
+    let disks = [SimVfs::new(), SimVfs::new()];
+    let dbs = disks.each_ref().map(|d| open(d.clone()));
+    let [mut auto, mut txn] = dbs.each_ref().map(Database::connect);
+    let lite = rusqlite::Connection::open_in_memory().unwrap();
+    let schema = "CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER NOT NULL);
+        CREATE TABLE p(k TEXT NOT NULL, n INTEGER NOT NULL, v INTEGER, PRIMARY KEY(k,n));
+        CREATE TABLE h(v INTEGER NOT NULL, tag TEXT)";
+    lite.execute_batch(schema).unwrap();
+    auto.execute(schema).unwrap();
+    txn.execute(schema).unwrap();
+    let project = [
+        "SELECT id,v FROM t ORDER BY id",
+        "SELECT k,n,v FROM p ORDER BY k,n",
+        "SELECT v,tag FROM h ORDER BY v,tag",
+        "SELECT id FROM t WHERE v=13 ORDER BY id",
+        "SELECT k,n FROM p WHERE v=7 ORDER BY k,n",
+        "SELECT v FROM h WHERE tag='x' ORDER BY v",
+    ];
+    let check = |c: &mut clank::Connection, step: &str| {
+        for q in project {
+            assert_eq!(c.query(q, &[]).unwrap().rows, sqlite_rows(&lite, q).unwrap(), "{step}\n{q}");
+        }
+    };
+    for (i, sql) in [
+        "INSERT INTO t VALUES (3,30),(1,10),(2,20)",
+        "INSERT INTO p VALUES ('ab',1,7),('a',1,7),('',-1,NULL)",
+        "INSERT INTO h VALUES (1,'x'),(1,'x'),(2,'y'),(3,NULL)",
+        "UPDATE t SET id=id+10, v=v+3 WHERE id<=2",
+        "UPDATE p SET k='m',n=n+1 WHERE k='a'",
+        "UPDATE h SET v=v+1 WHERE tag='x'",
+        "INSERT INTO t VALUES (4,40),(11,50)",
+        "UPDATE t SET id=11 WHERE id=12",
+        "UPDATE p SET k='ab',n=1 WHERE k='m'",
+        "INSERT INTO h VALUES (9,'new'),(NULL,'bad')",
+        "UPDATE t SET v=v WHERE id=11",
+        "UPDATE p SET v=99 WHERE k='absent'",
+        "DELETE FROM h WHERE v<0",
+        "DELETE FROM t WHERE id=3",
+        "INSERT INTO t(v) VALUES (41),(42)",
+        "INSERT INTO p SELECT 'copy',id,v FROM t",
+        "CREATE UNIQUE INDEX t_v ON t(v)",
+        "CREATE INDEX p_v ON p(v)",
+        "CREATE INDEX h_tag ON h(tag)",
+        "UPDATE t SET v=13 WHERE id=12",
+        "INSERT INTO t VALUES (101,77),(102,13)",
+        "UPDATE t SET id=-11 WHERE v=13",
+        "UPDATE p SET v=8 WHERE v=7",
+        "DELETE FROM p WHERE k='copy'",
+        "DELETE FROM h WHERE tag='x'",
+        "INSERT INTO h VALUES (5,'x')",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let before = dbs[0].epoch();
+        let a = auto.execute(sql);
+        txn.execute("BEGIN").unwrap();
+        assert_eq!(a, txn.execute(sql), "{sql}");
+        let changed = match (lite.execute(sql, []), a) {
+            (Ok(_), Ok(Output::Ok)) if sql.starts_with("CREATE") => true,
+            (Ok(n), Ok(Output::Affected(m))) if n as u64 == m => n != 0,
+            (Err(e), Err(Error::Constraint(_)))
+                if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) =>
+            {
+                false
+            },
+            mismatch => panic!("{sql}: {mismatch:?}"),
+        };
+        check(&mut txn, sql);
+        // Commit even after a failure so a partial write cannot hide in rollback.
+        txn.execute("COMMIT").unwrap();
+        for (disk, db) in disks.iter().zip(&dbs) {
+            if sql.starts_with("CREATE") {
+                db.checkpoint().unwrap();
+            }
+            let recovered = open(disk.crash_image(i as u64));
+            for snapshot in [db, &recovered] {
+                assert_eq!(snapshot.epoch(), before + u64::from(changed), "{sql}");
+                check(&mut snapshot.connect(), sql);
+            }
+        }
+    }
+}
+
+/// A queued writer wins after both statements read the same old row.
+/// The autocommit retry must re-evaluate the expression on the new snapshot.
+#[test]
+fn autocommit_conflict_replays_the_statement() {
+    for (max_batch, autocommit_retries) in [(1, 0), (1, 1), (2, 0), (2, 1)] {
+        let disk = SimVfs::new();
+        let opts = Options { sim: Some(41), max_batch, autocommit_retries, pool_pages: 0, ..Options::default() };
+        let db = Database::open_with(Arc::new(disk.clone()), opts.clone()).unwrap();
+        let mut a = db.connect();
+        let mut b = db.connect();
+        a.execute("CREATE TABLE t(id INTEGER PRIMARY KEY,v INTEGER); INSERT INTO t VALUES(1,2)").unwrap();
+        let before = db.epoch();
+        b.execute("BEGIN; UPDATE t SET v=v+1 WHERE id=1").unwrap();
+        let queued = b.commit_pending().unwrap();
+        assert_eq!(db.epoch(), before);
+        let result = a.execute("UPDATE t SET v=v*10 WHERE id=1");
+        let (epochs, value) = if autocommit_retries == 0 {
+            assert_eq!(result, Err(clank::Error::Conflict));
+            (1, 3)
+        } else {
+            assert_eq!(result, Ok(Output::Affected(1)));
+            (2, 30)
+        };
+        queued.outcome().unwrap();
+        let recovered = Database::open_with(Arc::new(disk.crash_image(7)), opts).unwrap();
+        for snapshot in [&db, &recovered] {
+            assert_eq!(snapshot.epoch(), before + epochs);
+            assert_eq!(snapshot.connect().query("SELECT v FROM t", &[]).unwrap().rows, vec![vec![Value::Int(value)]]);
+        }
+    }
+}

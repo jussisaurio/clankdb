@@ -102,3 +102,22 @@ fn a_table_without_a_key_takes_any_row() {
     assert_eq!(txn.get(T, &Key::int(5)).unwrap(), Some(row(Value::Int(6))));
     assert_eq!(txn.get(T, &Key::int(7)).unwrap(), Some(row(Value::Null)));
 }
+
+#[test]
+fn duplicate_table_batches_cannot_diverge_from_the_commit_job() {
+    for second in [vec![put(6, Value::Int(6))], vec![], vec![KeyOp { key: Key::int(4), row: None }]] {
+        let mut txn = Txn::begin(Arc::new(state(vec![1])), None, MemLimits::default());
+        txn.apply_batches(vec![(T, vec![put(2, Value::Int(2))])]).unwrap();
+        let err = txn.apply_batches(vec![(T, vec![put(4, Value::Int(4))]), (T, second)]).unwrap_err();
+        assert!(matches!(err, Error::Constraint(_)));
+        assert_eq!(txn.get(T, &Key::int(2)).unwrap(), Some(row(Value::Int(2))));
+        assert_eq!(txn.get(T, &Key::int(4)).unwrap(), None);
+        assert_eq!(txn.get(T, &Key::int(6)).unwrap(), None);
+        #[expect(clippy::disallowed_methods, reason = "test inspects the commit job before submission")]
+        let (reply, _) = std::sync::mpsc::sync_channel(1);
+        let job = txn.into_job(reply).unwrap();
+        assert_eq!(job.ops.len(), 1);
+        assert_eq!(job.ops[0].1.len(), 1);
+        assert_eq!(job.ops[0].1[0].key, Key::int(2));
+    }
+}

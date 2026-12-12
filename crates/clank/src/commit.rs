@@ -343,6 +343,10 @@ impl Pipeline {
     /// Send a transaction to the commit lane. A read-only transaction
     /// commits at its snapshot without it.
     pub fn send(&self, t: Txn, tx: &Sender<CMsg>) -> Pending {
+        self.send_finished(t.finish(), tx)
+    }
+
+    pub(crate) fn send_finished(&self, t: crate::txn::Finished, tx: &Sender<CMsg>) -> Pending {
         let epoch = t.epoch();
         if t.is_read_only() {
             return Pending::Done(Ok(epoch));

@@ -129,3 +129,21 @@ pub fn exec_stmt(
         other => Err(Error::Unsupported(format!("statement: {other}"))),
     }
 }
+
+/// Consume a one-statement transaction. No later SQL can observe it.
+pub(crate) fn exec_final(
+    mut txn: Txn,
+    rowids: &dyn KeySource,
+    p: &mut Prepared,
+    params: &[Value],
+    built: &mut u64,
+) -> Result<(Output, crate::txn::Finished)> {
+    let mut cx = dml::Ctx { txn: &mut txn, params, rowids };
+    let (n, batches) = match &p.ast {
+        Statement::Insert(i) => dml::insert_batches(&mut cx, i, p.values.as_ref())?,
+        Statement::Update(u) => dml::update_batches(&mut cx, u)?,
+        Statement::Delete(d) => dml::delete_batches(&mut cx, d)?,
+        _ => return Ok((exec_stmt(&mut txn, rowids, p, params, built)?, txn.finish())),
+    };
+    Ok((Output::Affected(n), txn.finish_dml(batches)?))
+}

@@ -251,6 +251,21 @@ impl<S: Storage> Keyed<S> {
         Ok((slices, next))
     }
 
+    /// Check the exact input contract of apply_checked without constructing
+    /// any pages. A terminal statement can leave application to the commit lane.
+    pub fn accepts_batch(&self, ops: &[KeyOp]) -> (ok: bool)
+        ensures
+            ok == (ops_sorted(ops_view(ops@)) && ops_fit(ops_view(ops@), self.schema())
+                && (self.key_view() matches Some(d) ==> ops_pk_consistent(ops_view(ops@), d))),
+    {
+        if let Some(d) = self.key_def() {
+            if !ops_pk_ok(ops, d) {
+                return false;
+            }
+        }
+        ops_valid(ops, self.schema_exec())
+    }
+
     /// Apply a batch behind the certifying checks: `None` exactly when
     /// `ops` is not strictly sorted, does not fit the schema (`ops_valid`),
     /// or has an upsert row whose key is not the op's key (`ops_pk_ok`).

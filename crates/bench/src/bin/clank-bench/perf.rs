@@ -24,8 +24,9 @@ const RECORDS: i64 = 5_000;
 const OPS: usize = 1_000;
 
 /// The workloads.
-pub const WORKLOADS: [&str; 24] = [
+pub const WORKLOADS: [&str; 25] = [
     "load",
+    "update_bulk",
     "lookup",
     "join_probe",
     "scan",
@@ -165,6 +166,16 @@ pub fn run(name: &str) -> bool {
             w::create(c, k, w::T_DDL);
             w::t_load(c, ROWS);
             match name {
+                "update_bulk" => {
+                    let before = c.rows("SELECT sum(val) FROM t", &[]).unwrap();
+                    c.exec("BEGIN", &[]).unwrap();
+                    measured(|| c.exec("UPDATE t SET val=val+1", &[]).unwrap());
+                    let crate::engine::V::Int(sum) = before[0][0] else { panic!("sum") };
+                    let after = vec![vec![crate::engine::V::Int(sum + ROWS)]];
+                    assert_eq!(c.rows("SELECT sum(val) FROM t", &[]).unwrap(), after);
+                    c.exec("COMMIT", &[]).unwrap();
+                    assert_eq!(c.rows("SELECT sum(val) FROM t", &[]).unwrap(), after);
+                },
                 "lookup" => measured(|| w::t_lookups(c, ROWS, 2_000, 42, None)),
                 "join_probe" => measured(|| {
                     // One left row supplies a different primary-key lookup on

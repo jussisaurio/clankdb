@@ -154,7 +154,38 @@ pub struct StmtWrites {
     pub tables: BTreeMap<u32, Ops>,
 }
 
+pub(crate) type Batches = Vec<(u32, Vec<KeyOp>)>;
+
+/// No row access after the final statement. Only the commit path can
+/// consume this pair, and only finish_dml may attach deferred operations.
+pub(crate) struct Finished {
+    txn: Txn,
+    deferred: Batches,
+}
+
+impl Finished {
+    pub(crate) fn epoch(&self) -> u64 {
+        self.txn.epoch()
+    }
+    pub(crate) fn tracks_reads(&self) -> bool {
+        self.txn.tracks_reads()
+    }
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.deferred.is_empty() && self.txn.is_read_only()
+    }
+    pub(crate) fn into_job(self, reply: crate::commit::Ack) -> Option<CommitJob> {
+        self.txn.make_job(reply, self.deferred)
+    }
+}
+
 impl StmtWrites {
+    pub(crate) fn batches(self) -> Batches {
+        self.tables
+            .into_iter()
+            .map(|(table, ops)| (table, ops.into_iter().map(|(key, row)| KeyOp { key, row }).collect()))
+            .collect()
+    }
+
     pub fn put(&mut self, table: u32, key: Key, row: Option<Vec<Value>>) {
         self.tables.entry(table).or_default().insert(key, row);
     }
@@ -462,12 +493,33 @@ impl Txn {
 
     /// Install a finished statement's writes.
     pub fn apply_stmt(&mut self, w: StmtWrites) -> Result<()> {
-        self.apply_batches(
-            w.tables
-                .into_iter()
-                .map(|(table, ops)| (table, ops.into_iter().map(|(key, row)| KeyOp { key, row }).collect()))
-                .collect(),
-        )
+        self.apply_batches(w.batches())
+    }
+
+    pub(crate) fn finish(self) -> Finished {
+        Finished { txn: self, deferred: Vec::new() }
+    }
+
+    pub(crate) fn finish_dml(mut self, batches: Batches) -> Result<Finished> {
+        if let [(id, ops)] = batches.as_slice() {
+            if self.tables.is_empty() && self.ddl.is_empty() {
+                let t = indexed_of(&self.snap, &self.tables, *id);
+                // No index writes or uniqueness reads to derive. Validation
+                // still observes the catalog, including concurrent CREATE INDEX.
+                if t.indexes().is_empty() {
+                    let valid = t.rows().accepts_batch(ops); // trust-site:terminal.validate
+                    if !valid {
+                        return Err(Error::Constraint("row does not match the table schema or its key".into()));
+                    }
+                    if ops.is_empty() {
+                        return Ok(self.finish());
+                    }
+                    return Ok(Finished { txn: self, deferred: batches });
+                }
+            }
+        }
+        self.apply_batches(batches)?;
+        Ok(self.finish())
     }
 
     /// Install a finished statement's writes, as one batch per table (each
@@ -475,6 +527,14 @@ impl Txn {
     /// its key column, which `Keyed::apply_checked` checks), with their
     /// changes to the tables' indexes (`Indexed::apply`).
     pub fn apply_batches(&mut self, batches: Vec<(u32, Vec<KeyOp>)>) -> Result<()> {
+        // Two batches for one table would both start from its old root,
+        // exposing only the last batch privately but logging both at commit.
+        if batches.len() > 1 {
+            let mut ids = std::collections::BTreeSet::new();
+            if batches.iter().any(|(id, _)| !ids.insert(*id)) {
+                return Err(Error::Constraint("multiple statement batches for one table".into()));
+            }
+        }
         // Validate everything first so a failing statement changes nothing.
         let mut staged = Vec::new();
         for (table, batch) in batches {
@@ -539,7 +599,11 @@ impl Txn {
     /// Build the commit job. `None` for read-only transactions, which commit
     /// trivially at their snapshot.
     pub fn into_job(self, reply: crate::commit::Ack) -> Option<CommitJob> {
-        if self.is_read_only() {
+        self.make_job(reply, Vec::new())
+    }
+
+    fn make_job(self, reply: crate::commit::Ack, mut ops: Batches) -> Option<CommitJob> {
+        if ops.is_empty() && self.is_read_only() {
             return None;
         }
         let mut reads = self.reads;
@@ -549,7 +613,9 @@ impl Txn {
         if !self.ddl.is_empty() {
             writes.push(GKey { table: CATALOG_TABLE, key: Key::int(CATALOG_KEY) });
         }
-        let mut ops = Vec::new();
+        for (table, batch) in &ops {
+            writes.extend(batch.iter().map(|op| GKey { table: *table, key: op.key.clone_key() }));
+        }
         let mut indexed = false;
         for (table, t) in self.tables {
             if t.ops.is_empty() {

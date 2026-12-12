@@ -1,9 +1,8 @@
 //! INSERT / UPDATE / DELETE / CREATE TABLE / DROP TABLE.
 //!
-//! Every write statement produces a `StmtWrites` (a sorted batch per table)
-//! that the transaction validates and applies with the verified
-//! `Keyed::apply_checked` (each row fits the schema and holds its key in the
-//! key column); a failing statement changes nothing.
+//! DML produces sorted batches. Transactions apply them privately through
+//! `Keyed::apply_checked`, or validate the last unindexed statement with
+//! `Keyed::accepts_batch` and let the commit lane apply it once.
 //! Key uniqueness under concurrency is enforced by recording a point read
 //! for every key a statement creates: two transactions creating the same key
 //! cannot both commit.
@@ -11,7 +10,7 @@ use super::bind::*;
 use super::query::{object_name, run_query, scan_source, scope_of, values_rows, Source};
 use crate::catalog::rowid_col;
 use crate::error::{Error, Result};
-use crate::txn::{KeySource, StmtWrites, Txn};
+use crate::txn::{Batches, KeySource, StmtWrites, Txn};
 use clank_exec::{eval_list_exec, pred_exec, Expr, LeafRow};
 use clank_spec::{key_less, ColDef, ColType, Key, KeyDef, KeyOp, TableDef, Value};
 use sqlparser::ast;
@@ -149,6 +148,12 @@ impl RowKey {
 
 /// Run an INSERT. `values` is the plan of its VALUES list, if it has one.
 pub fn insert(cx: &mut Ctx, ins: &ast::Insert, values: Option<&ValuesPlan>) -> Result<u64> {
+    let (n, batches) = insert_batches(cx, ins, values)?;
+    cx.txn.apply_batches(batches)?;
+    Ok(n)
+}
+
+pub(super) fn insert_batches(cx: &mut Ctx, ins: &ast::Insert, values: Option<&ValuesPlan>) -> Result<(u64, Batches)> {
     if ins.or.is_some() || ins.on.is_some() || ins.returning.is_some() || ins.overwrite || ins.table_alias.is_some() {
         return Err(Error::Unsupported(format!("INSERT form: {ins}")));
     }
@@ -257,7 +262,7 @@ pub fn insert(cx: &mut Ctx, ins: &ast::Insert, values: Option<&ValuesPlan>) -> R
     }
     if ascending {
         // Strictly ascending keys are distinct and already a sorted batch.
-        cx.txn.apply_batches(vec![(def.id, batch)])?;
+        Ok((n, vec![(def.id, batch)]))
     } else {
         let mut w = StmtWrites::default();
         for op in batch {
@@ -266,9 +271,8 @@ pub fn insert(cx: &mut Ctx, ins: &ast::Insert, values: Option<&ValuesPlan>) -> R
             }
             w.put(def.id, op.key, op.row);
         }
-        cx.txn.apply_stmt(w)?;
+        Ok((n, w.batches()))
     }
-    Ok(n)
 }
 
 fn single_table(twj: &ast::TableWithJoins) -> Result<(String, Option<String>)> {
@@ -310,6 +314,12 @@ fn for_each_match(src: Source, mut f: impl FnMut(&LeafRow<'_>) -> Result<()>) ->
 }
 
 pub fn update(cx: &mut Ctx, u: &ast::Update) -> Result<u64> {
+    let (n, batches) = update_batches(cx, u)?;
+    cx.txn.apply_batches(batches)?;
+    Ok(n)
+}
+
+pub(super) fn update_batches(cx: &mut Ctx, u: &ast::Update) -> Result<(u64, Batches)> {
     if u.from.is_some() || u.returning.is_some() || u.or.is_some() || !u.order_by.is_empty() || u.limit.is_some() {
         return Err(Error::Unsupported(format!("UPDATE form: {u}")));
     }
@@ -345,6 +355,14 @@ pub fn update(cx: &mut Ctx, u: &ast::Update) -> Result<u64> {
 
     // Evaluate every new row against the pre-statement state.
     let kind = RowKey::of(&def);
+    // If no assignment can change the key, each scanned row is already
+    // a final operation. Both primary and secondary scans emit ascending
+    // primary keys. apply_batches verifies order and row-key agreement.
+    let preserves_key = match &kind {
+        RowKey::Id(c) => c.is_none_or(|i| !targets.contains(&i)),
+        RowKey::Cols(d) => !d.idx.iter().any(|i| targets.contains(i)),
+    };
+    let mut batch = Vec::new();
     let mut changes: Vec<(Key, Key, Vec<Value>)> = Vec::new();
     for_each_match(src, |r| {
         let vals = eval_list_exec(&exprs, r)?;
@@ -353,6 +371,10 @@ pub fn update(cx: &mut Ctx, u: &ast::Update) -> Result<u64> {
             row[c] = coerce(v, &def, c)?;
         }
         let old = r.leaf.key(r.i);
+        if preserves_key {
+            batch.push(KeyOp { key: old, row: Some(row) });
+            return Ok(());
+        }
         let new = match (kind.key(&def, &row)?, kind.rowid().and_then(|c| def.cols.get(c))) {
             (Some(k), _) => k,
             (None, None) => old.clone_key(),
@@ -362,6 +384,10 @@ pub fn update(cx: &mut Ctx, u: &ast::Update) -> Result<u64> {
         Ok(())
     })?;
 
+    if preserves_key {
+        let n = u64::try_from(batch.len()).map_err(|_| Error::OutOfMemory)?;
+        return Ok((n, if batch.is_empty() { Vec::new() } else { vec![(def.id, batch)] }));
+    }
     // Set semantics for key changes: the final state must have unique keys.
     let mut w = StmtWrites::default();
     for (old, new, _) in &changes {
@@ -394,11 +420,16 @@ pub fn update(cx: &mut Ctx, u: &ast::Update) -> Result<u64> {
         }
         w.put(def.id, new, Some(row));
     }
-    cx.txn.apply_stmt(w)?;
-    Ok(n)
+    Ok((n, w.batches()))
 }
 
 pub fn delete(cx: &mut Ctx, d: &ast::Delete) -> Result<u64> {
+    let (n, batches) = delete_batches(cx, d)?;
+    cx.txn.apply_batches(batches)?;
+    Ok(n)
+}
+
+pub(super) fn delete_batches(cx: &mut Ctx, d: &ast::Delete) -> Result<(u64, Batches)> {
     if d.using.is_some() || d.returning.is_some() || !d.order_by.is_empty() || d.limit.is_some() || !d.tables.is_empty()
     {
         return Err(Error::Unsupported(format!("DELETE form: {d}")));
@@ -423,8 +454,7 @@ pub fn delete(cx: &mut Ctx, d: &ast::Delete) -> Result<u64> {
         n += 1;
         Ok(())
     })?;
-    cx.txn.apply_stmt(w)?;
-    Ok(n)
+    Ok((n, w.batches()))
 }
 
 pub fn create_table(cx: &mut Ctx, ct: &ast::CreateTable) -> Result<()> {

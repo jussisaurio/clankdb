@@ -400,9 +400,9 @@ impl Session {
         private
     }
 
-    fn commit(&mut self, t: Txn) -> Result<u64> {
+    fn commit(&mut self, t: txn::Finished) -> Result<u64> {
         let pipe = &self.inner.pipe;
-        let r = pipe.outcome(pipe.send(t, &self.inner.tx));
+        let r = pipe.outcome(pipe.send_finished(t, &self.inner.tx));
         if let Err(Error::Conflict) = &r {
             self.min_epoch = self.inner.pipe.validated();
         }
@@ -422,7 +422,7 @@ impl Session {
                 },
                 sql::Control::Commit => {
                     let t = self.txn.take().ok_or_else(|| Error::Txn("no transaction is active".into()))?;
-                    self.commit(t).map(|_| Output::Ok)
+                    self.commit(t.finish()).map(|_| Output::Ok)
                 },
                 sql::Control::Rollback => {
                     self.txn.take().ok_or_else(|| Error::Txn("no transaction is active".into()))?;
@@ -440,9 +440,18 @@ impl Session {
             self.inner.pipe.check()?;
             let snap = self.snapshot();
             let (mem, limits) = (self.inner.mem.as_ref(), self.inner.opts.memory);
-            // A query's reads are not recorded: it commits at its snapshot.
-            let mut t = if p.is_query() { Txn::begin_query(snap, mem, limits) } else { Txn::begin(snap, mem, limits) };
-            let out = sql::exec_stmt(&mut t, &self.inner.rowids, p, params, &mut self.plans_built)?;
+            // Queries commit at their snapshot. No read set, commit
+            // job, or retry is needed. Never let a query publish writes.
+            if p.is_query() {
+                let mut t = Txn::begin_query(snap, mem, limits);
+                let out = sql::exec_stmt(&mut t, &self.inner.rowids, p, params, &mut self.plans_built)?;
+                if !t.is_read_only() {
+                    return Err(Error::Txn("a query cannot write".into()));
+                }
+                return Ok(out);
+            }
+            let t = Txn::begin(snap, mem, limits);
+            let (out, t) = sql::exec_final(t, &self.inner.rowids, p, params, &mut self.plans_built)?;
             match self.commit(t) {
                 Ok(_) => return Ok(out),
                 Err(Error::Conflict) if attempt < self.inner.opts.autocommit_retries => {

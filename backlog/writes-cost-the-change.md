@@ -1,6 +1,7 @@
 # A write costs the size of its change
 
-A write of one row copies its whole leaf, twice: once into the
+Index-free autocommit now builds the leaf once, at commit. A single-row
+write in an explicit transaction or indexed table still copies the leaf twice, once into the
 transaction's private tree (`apply_checked` in
 `crates/clank/src/txn.rs`) and once at commit into the head state
 (`EpochBuilder::build`). The 256 KiB payload target limits copying on

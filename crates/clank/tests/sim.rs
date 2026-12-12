@@ -242,6 +242,8 @@ struct Faults {
     /// The fault to inject: at the first operation of its kind from
     /// operation `at` on.
     plan: Option<(u64, Kind)>,
+    /// Matching operations to let through before injecting the fault.
+    skip_matches: u64,
     /// The fault injected.
     fired: Option<Kind>,
     /// Bytes to leave behind when a planned write fails.
@@ -302,6 +304,10 @@ fn tick(f: &Mutex<Faults>, kind: Kind) -> io::Result<()> {
         k => k == kind,
     };
     if g.ops < at || !hit {
+        return Ok(());
+    }
+    if g.skip_matches > 0 {
+        g.skip_matches -= 1;
         return Ok(());
     }
     g.plan = None;
@@ -1385,6 +1391,84 @@ fn failed_writes_with_visible_bytes_preserve_acknowledged_rows() {
             let reopened = Database::open_with(Arc::new(disk), opts).unwrap();
             let full = kind == FileKind::Log && matches!(effect, WriteEffect::Complete);
             assert_eq!(read_all(&reopened), if full { committed } else { expected });
+        }
+    }
+}
+
+/// A terminal statement on an index-free table first builds its leaf
+/// in the commit lane. A page failure there precedes WAL submission,
+/// even if another table in the batch has already been materialized.
+#[test]
+fn terminal_page_failure_aborts_the_whole_epoch() {
+    for sql in ["INSERT INTO t VALUES (3,30,'new')", "UPDATE t SET id=3 WHERE id=2", "DELETE FROM t WHERE id=2"] {
+        for skip in [0, 1] {
+            for effect in [WriteEffect::None, WriteEffect::Prefix(0), WriteEffect::Complete] {
+                let disk = SimVfs::new();
+                let fv = FaultVfs::new(disk.clone(), &Arc::default());
+                let faults = fv.f.clone();
+                let opts = Options {
+                    sim: Some(33),
+                    pool_pages: 0,
+                    max_batch: 2,
+                    checkpoint_bytes: u64::MAX,
+                    ..Options::default()
+                };
+                let db = Database::open_with(Arc::new(fv), opts.clone()).unwrap();
+                let mut c = db.connect();
+                c.execute(
+                    "CREATE TABLE peer(id INTEGER PRIMARY KEY);
+                           CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b TEXT);
+                           INSERT INTO t VALUES (1,10,'checkpoint')",
+                )
+                .unwrap();
+                db.checkpoint().unwrap();
+                c.execute("INSERT INTO t VALUES (2,20,'log')").unwrap();
+                let rows = read_all(&db);
+                let before = (db.epoch(), db.log_bytes());
+
+                // In simulation no lane runs until the first wait. The
+                // two pending writers touch separate single-leaf tables.
+                let mut peer = db.connect();
+                peer.execute("BEGIN; INSERT INTO peer VALUES (9)").unwrap();
+                let pending = peer.commit_pending().unwrap();
+                let _ = clank::sim::take_counts();
+                {
+                    let mut g = faults.lock().unwrap();
+                    g.plan = Some((0, Kind::WriteTo(FileKind::Pages)));
+                    g.skip_matches = skip;
+                    g.write_effect = effect;
+                }
+                assert!(matches!(c.execute(sql), Err(Error::Io(_))), "{sql}, skip {skip}");
+                assert!(matches!(pending.outcome(), Err(Error::Io(_))));
+                assert_eq!(clank::sim::counted("commit.failed"), 1);
+                {
+                    let g = faults.lock().unwrap();
+                    assert_eq!(g.fired, Some(Kind::WriteTo(FileKind::Pages)));
+                    assert_eq!(
+                        g.applied,
+                        match effect {
+                            WriteEffect::None => None,
+                            WriteEffect::Prefix(_) => Some("write.prefix"),
+                            WriteEffect::Complete => Some("write.complete"),
+                        }
+                    );
+                }
+                assert_eq!((db.epoch(), db.log_bytes()), before);
+                assert!(db.checkpoint().is_err());
+                assert!(c.execute("INSERT INTO peer VALUES (10)").is_err());
+
+                let check = |vfs| {
+                    let reopened = Database::open_with(Arc::new(vfs), opts.clone()).unwrap();
+                    assert_eq!(reopened.epoch(), before.0);
+                    assert_eq!(read_all(&reopened), rows);
+                    assert!(reopened.connect().query("SELECT id FROM peer", &[]).unwrap().rows.is_empty());
+                };
+                for seed in 0..4 {
+                    check(disk.crash_image(seed));
+                }
+                drop((c, peer, db));
+                check(disk);
+            }
         }
     }
 }
