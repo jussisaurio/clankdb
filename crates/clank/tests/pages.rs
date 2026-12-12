@@ -1136,3 +1136,49 @@ fn wide_secondary_probe_does_not_repeat_the_local_primary_range() {
     let attempts = offers.0.load(Ordering::SeqCst);
     assert!(reads <= 16 && attempts <= 4, "{reads} page reads, {attempts} index offers");
 }
+
+#[test]
+fn filtered_join_build_survives_leaf_boundaries() {
+    let lies = Arc::new(Lies::default());
+    let vfs = LyingVfs { inner: SimVfs::new(), lies: lies.clone() };
+    let db = Database::open_with(Arc::new(vfs), Options { pool_pages: 0, ..Options::default() }).unwrap();
+    let mut c = db.connect();
+    c.execute(
+        "CREATE TABLE l(id INTEGER PRIMARY KEY); CREATE TABLE r(tenant INTEGER, id INTEGER, PRIMARY KEY(tenant,id))",
+    )
+    .unwrap();
+    let left: Vec<_> = (0..32).map(|id| format!("({id})")).collect();
+    c.execute(&format!("INSERT INTO l VALUES {}", left.join(","))).unwrap();
+    c.execute("BEGIN").unwrap();
+    for tenant in 0..50 {
+        let items: Vec<_> = (0..100).map(|id| format!("({tenant},{id})")).collect();
+        c.execute(&format!("INSERT INTO r VALUES {}", items.join(","))).unwrap();
+    }
+    c.execute("COMMIT").unwrap();
+
+    // Find equal-size ranges within and across leaves without assuming a split point.
+    let mut seen = [false; 2];
+    for tenant in 0..50 {
+        lies.reads.store(0, Ordering::SeqCst);
+        let rows = c.query("SELECT id FROM r WHERE tenant=?", &[Value::Int(tenant)]).unwrap().rows;
+        assert_eq!(rows.len(), 100);
+        let pages = lies.reads.load(Ordering::SeqCst);
+        if !(1..=2).contains(&pages) || seen[pages as usize - 1] {
+            continue;
+        }
+        seen[pages as usize - 1] = true;
+        for n in [16, 32] {
+            lies.reads.store(0, Ordering::SeqCst);
+            let sql = "SELECT l.id FROM l JOIN r ON l.id=r.id WHERE r.tenant=? AND l.id<?";
+            let rows = c.query(sql, &[Value::Int(tenant), Value::Int(n)]).unwrap().rows;
+            let reads = lies.reads.load(Ordering::SeqCst);
+            assert_eq!(rows, (0..n).map(|i| vec![Value::Int(i)]).collect::<Vec<_>>());
+            // One left leaf, one range estimate, and one pass over the tenant.
+            assert!(reads <= pages + 2, "{pages} tenant pages, {n} bindings, {reads} reads");
+        }
+        if seen == [true, true] {
+            break;
+        }
+    }
+    assert_eq!(seen, [true, true]);
+}

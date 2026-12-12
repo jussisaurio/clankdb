@@ -614,7 +614,7 @@ fn node_get<R, P: Pages<Page = R>>(
 }
 
 /// The view of an optional borrowed upper bound.
-spec fn hi_view(hi: Option<&Key>) -> Option<Seq<u8>> {
+pub open spec fn hi_view(hi: Option<&Key>) -> Option<Seq<u8>> {
     match hi {
         Some(h) => Some(h@),
         None => None,
@@ -2466,6 +2466,20 @@ impl<P: Pages> Tree<P> {
         match &self.root { Some(n) => node_pages(n), None => 0 }
     }
 
+    /// Estimated candidate rows and leaf visits for a half-open range.
+    pub fn range_cost(&self, lo: &Key, hi: Option<&Key>) -> (r: (usize, usize))
+        ensures capped_rows(entries_in_range(self.entries(), lo@, hi_view(hi)).len()) <= r.0,
+    {
+        proof { use_type_invariant(self); }
+        match &self.root {
+            None => {
+                proof { lemma_range_none(Seq::<Entry>::empty(), lo@, hi_view(hi)); }
+                (0, 0)
+            },
+            Some(n) => range_cost(n, lo, hi, true, hi.is_some(), Ghost(node_height(*n))),
+        }
+    }
+
     /// Snapshot cardinality in constant time without fetching a page.
     /// Counts beyond the addressable range saturate at `usize::MAX`.
     pub fn row_count(&self) -> (rows: usize)
@@ -2677,6 +2691,62 @@ impl<P: Pages> Storage for Tree<P> {
             }
         }
         None
+    }
+}
+
+/// Only the two boundary paths can be partially covered. Sum cached
+/// counters for interior children, charging each boundary leaf in full.
+/// Used only for pricing, never to skip a read or report a SQL result.
+fn range_cost<R>(
+    node: &Node<R>, lo: &Key, hi: Option<&Key>, left: bool, right: bool, Ghost(h): Ghost<nat>,
+) -> (res: (usize, usize))
+    requires node_height(*node) == h,
+    ensures capped_rows(entries_in_range(node_ents(*node), lo@, hi_view(hi)).len()) <= res.0,
+    decreases h,
+{
+    proof { node_ents(*node).lemma_filter_len(|e: Entry| in_range(e, lo@, hi_view(hi))); }
+    match node {
+        Node::Leaf(_) => (node_rows(node), 1),
+        Node::Inner(x) => {
+            proof { use_type_invariant(&**x); }
+            let (start, end) = kid_span(x, lo, hi);
+            let ghost kids = x.kids@;
+            proof {
+                lemma_cat_empty(node_fn::<R>());
+                assert(kids.subrange(start as int, start as int) =~= Seq::<Node<R>>::empty());
+                lemma_range_none(Seq::<Entry>::empty(), lo@, hi_view(hi));
+            }
+            let mut rows = 0usize;
+            let mut pages = 0usize;
+            let mut i = start;
+            while i < end
+                invariant
+                    start <= i <= end <= x.kids@.len(),
+                    kids == x.kids@,
+                    capped_rows(entries_in_range(nodes_cat(kids.subrange(start as int, i as int)), lo@, hi_view(hi)).len()) <= rows,
+                    x.inv(),
+                    x.ht@ == h,
+                decreases end - i,
+            {
+                let child = &x.kids[i];
+                let l = left && i == start;
+                let r = right && i + 1 == end;
+                let (n, p) = if l || r {
+                    range_cost(child, lo, hi, l, r, Ghost((h - 1) as nat))
+                } else {
+                    proof { node_ents(*child).lemma_filter_len(|e: Entry| in_range(e, lo@, hi_view(hi))); }
+                    (node_rows(child), node_pages(child))
+                };
+                proof {
+                    lemma_cat_range_step(kids, start as int, i as int, node_fn::<R>());
+                    lemma_range_add(nodes_cat(kids.subrange(start as int, i as int)), node_ents(*child), lo@, hi_view(hi));
+                }
+                rows = rows.saturating_add(n);
+                pages = pages.saturating_add(p);
+                i += 1;
+            }
+            (rows, pages)
+        },
     }
 }
 
@@ -3597,6 +3667,21 @@ mod tests {
         assert_eq!(changed.row_count(), snapshot.row_count());
         assert_eq!(merged.row_count(), 1);
         assert_eq!(drained.row_count(), 0);
+        assert_eq!(empty.range_cost(&Key::int(0), None), (0, 0));
+        let lengths = snapshot
+            .fold_pages(Vec::new(), &|mut lengths, leaf| {
+                lengths.push(leaf.len());
+                Ok::<_, StorageError>(lengths)
+            })
+            .unwrap();
+        let mut start = 0;
+        for (i, &len) in lengths.iter().enumerate() {
+            let lo = Key::int(start);
+            start += len as i64;
+            let hi = Key::int(start);
+            assert_eq!(snapshot.range_cost(&lo, Some(&hi)), (len, 1));
+            assert_eq!(snapshot.range_cost(&lo, None), (lengths[i..].iter().sum(), lengths.len() - i));
+        }
     }
 
     #[test]
@@ -3612,6 +3697,19 @@ mod tests {
         let old = empty.apply(&to_ops(&batch)).unwrap();
         let base = old.fold_pages(vec![], &handles).unwrap();
         assert!(base.len() > NODE_MAX);
+        // Price every aligned range against a linear walk of the leaf
+        // handles, including ranges spanning several internal nodes.
+        pages.loads.store(0, Ordering::SeqCst);
+        for (i, first) in base.iter().enumerate() {
+            let lo = first.key(0);
+            let mut rows = 0;
+            for (j, leaf) in base.iter().enumerate().skip(i) {
+                rows += leaf.len();
+                let hi = base.get(j + 1).map(|next| next.key(0));
+                assert_eq!(old.range_cost(&lo, hi.as_ref()), (rows, j - i + 1));
+            }
+        }
+        pages.loads.store(1, Ordering::SeqCst);
         let change = Batch::from([(50_000, Some(row_for(50_000, 2)))]);
         let new = old.apply(&to_ops(&change)).unwrap();
         let delta = |(i, rows, changed): (usize, i64, usize), r: &LeafRef<Leaf>| {

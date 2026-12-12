@@ -1323,10 +1323,39 @@ proof fn lemma_lst1_ext(kb1: Seq<usize>, kb2: Seq<usize>, b: int, k: int)
     }
 }
 
+/// A stored key viewed as a row. GROUP BY owns arbitrary-width rows.
+/// A DISTINCT argument is always a singleton, stored inline.
+trait StoredKey {
+    spec fn vals(&self) -> Seq<Val>;
+
+    fn as_values(&self) -> (r: &[Value])
+        ensures values_view(r@) == self.vals();
+}
+
+impl StoredKey for Vec<Value> {
+    closed spec fn vals(&self) -> Seq<Val> { self.deep_view() }
+
+    #[inline(always)]
+    fn as_values(&self) -> (r: &[Value]) {
+        proof { lemma_vv_deep(*self); }
+        self.as_slice()
+    }
+}
+
+impl StoredKey for [Value; 1] {
+    closed spec fn vals(&self) -> Seq<Val> { seq![self@[0]@] }
+
+    #[inline(always)]
+    fn as_values(&self) -> (r: &[Value]) {
+        assert(values_view(self@) =~= self.vals());
+        self.as_slice()
+    }
+}
+
 /// Insertion-ordered set of keys with a chained hash index. Each key is
 /// stored once, with its hash.
-struct KeyIndex {
-    keys: Vec<Vec<Value>>,
+struct KeyIndex<K> {
+    keys: Vec<K>,
     hashes: Vec<u64>,
     heads: Vec<usize>,
     next: Vec<usize>,
@@ -1402,9 +1431,9 @@ fn clone_vals(v: &[Value]) -> (r: Vec<Value>)
     o
 }
 
-impl KeyIndex {
+impl<K: StoredKey> KeyIndex<K> {
     spec fn kv(&self) -> Seq<Seq<Val>> {
-        self.keys.deep_view()
+        self.keys@.map_values(|v: K| v.vals())
     }
 
     spec fn wf(&self) -> bool {
@@ -1414,12 +1443,12 @@ impl KeyIndex {
         &&& chains_ok(self.hashes@, self.heads@, self.next@)
     }
 
-    fn new() -> (r: KeyIndex)
+    fn new() -> (r: KeyIndex<K>)
         ensures
             r.wf(),
             r.kv() == Seq::<Seq<Val>>::empty(),
     {
-        let r = KeyIndex { keys: Vec::new(), hashes: Vec::new(), heads: Vec::new(), next: Vec::new() };
+        let r: KeyIndex<K> = KeyIndex { keys: Vec::new(), hashes: Vec::new(), heads: Vec::new(), next: Vec::new() };
         assert(r.kv() =~= Seq::<Seq<Val>>::empty());
         r
     }
@@ -1469,10 +1498,7 @@ impl KeyIndex {
             decreases j1,
         {
             let j = j1 - 1;
-            proof {
-                lemma_vv_deep(self.keys@[j as int]);
-            }
-            if self.hashes[j] == h && row_eq_view(self.keys[j].as_slice(), key) {
+            if self.hashes[j] == h && row_eq_view(self.keys[j].as_values(), key) {
                 return Some(j);
             }
             proof {
@@ -1493,16 +1519,16 @@ impl KeyIndex {
     }
 
     /// Append a new key.
-    fn push(&mut self, key: Vec<Value>, h: u64)
+    fn push(&mut self, key: K, h: u64)
         requires
             old(self).wf(),
-            !old(self).kv().contains(key.deep_view()),
-            h == key_hash(key.deep_view()),
+            !old(self).kv().contains(key.vals()),
+            h == key_hash(key.vals()),
         ensures
             final(self).wf(),
-            final(self).kv() == old(self).kv().push(key.deep_view()),
+            final(self).kv() == old(self).kv().push(key.vals()),
     {
-        let ghost kd = key.deep_view();
+        let ghost kd = key.vals();
         let ghost hs0 = self.hashes@;
         let ghost kv0 = self.kv();
         let ghost heads0 = self.heads@;
@@ -1600,7 +1626,7 @@ proof fn lemma_wrap(s: Seq<Val>, v: Val)
 /// value set per aggregate.
 struct GeneralGrp {
     accs: Vec<Acc>,
-    sets: Vec<KeyIndex>,
+    sets: Vec<KeyIndex<[Value; 1]>>,
 }
 
 /// `nsets` is 0 when no aggregate is DISTINCT, else the number of
@@ -1611,7 +1637,7 @@ spec fn nsets_ok(cs: Seq<AggCall>, nsets: usize) -> bool {
 }
 
 /// Aggregate `i` of a group represents `s`.
-spec fn call_rep(c: AggCall, acc: Acc, sets: Seq<KeyIndex>, i: int, s: CallAbs) -> bool {
+spec fn call_rep(c: AggCall, acc: Acc, sets: Seq<KeyIndex<[Value; 1]>>, i: int, s: CallAbs) -> bool {
     &&& acc.inv()
     &&& acc.func() == c.f
     &&& acc.abs() == s.st
@@ -1647,7 +1673,7 @@ fn general_new(calls: &Vec<AggCall>, nsets: usize) -> (g: GeneralGrp)
         accs.push(Acc::new(calls[i].f));
         i += 1;
     }
-    let mut sets: Vec<KeyIndex> = Vec::new();
+    let mut sets: Vec<KeyIndex<[Value; 1]>> = Vec::new();
     let mut i: usize = 0;
     while i < nsets
         invariant
@@ -1687,7 +1713,7 @@ fn general_new(calls: &Vec<AggCall>, nsets: usize) -> (g: GeneralGrp)
 fn distinct_step<R: RowView>(
     Ghost(c): Ghost<AggCall>,
     acc: &mut Acc,
-    set: &mut KeyIndex,
+    set: &mut KeyIndex<[Value; 1]>,
     v: &R,
     h: u64,
     Ghost(s): Ghost<CallAbs>,
@@ -1722,7 +1748,7 @@ fn distinct_step<R: RowView>(
         return Ok(());
     }
     acc.update_ref(&x)?;
-    set.push(view_vals(v, 0), h);
+    set.push([ref_value(&x)], h);
     Ok(())
 }
 
@@ -1833,8 +1859,8 @@ fn general_step_exec(calls: &Vec<AggCall>, g: &mut GeneralGrp, buf: &Vec<Value>,
 fn distinct_merge(
     Ghost(c): Ghost<AggCall>,
     acc: &mut Acc,
-    set: &mut KeyIndex,
-    other: &KeyIndex,
+    set: &mut KeyIndex<[Value; 1]>,
+    other: &KeyIndex<[Value; 1]>,
     Ghost(sa): Ghost<CallAbs>,
     Ghost(sb): Ghost<CallAbs>,
     Ghost(m): Ghost<(int, int)>,
@@ -1892,7 +1918,7 @@ fn distinct_merge(
         let h = other.hashes[j];
         let ghost pre = bs.take(j + 1);
         proof {
-            lemma_vv_deep(other.keys@[j as int]);
+            assert(values_view(kref@) =~= other.keys@[j as int].vals());
             assert(values_view(kref@) == other.kv()[j as int]);
             assert(other.kv()[j as int] == seq![bs[j as int]]);
             assert(kref@.len() == 1);
@@ -2193,7 +2219,7 @@ fn grp_step_lanes<'a, const DISTINCT: bool>(
 /// (key `[]`) in `one`, and `idx` and `groups` stay empty, so a query
 /// allocates no index and hashes nothing.
 struct GroupTable {
-    idx: KeyIndex,
+    idx: KeyIndex<Vec<Value>>,
     groups: Vec<Grp>,
     one: Grp,
 }
@@ -2222,7 +2248,7 @@ fn tbl_new(plan: &GroupAgg, nsets: usize) -> (t: GroupTable)
         tbl_rep(plan.q(), t, tbl_init(plan.q()), nsets),
 {
     let ghost q = plan.q();
-    let idx = KeyIndex::new();
+    let idx: KeyIndex<Vec<Value>> = KeyIndex::new();
     let groups: Vec<Grp> = Vec::new();
     if plan.nkeys == 0 {
         let one = grp_new(&plan.calls, nsets);

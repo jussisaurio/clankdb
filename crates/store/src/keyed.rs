@@ -49,6 +49,14 @@ impl<P: Pages> Keyed<Tree<P>> {
         ensures r == self.leaf_pages(),
     { self.tree.page_count() }
 
+    /// Physical cost estimate only. No leaf payloads are read.
+    pub fn range_cost(&self, lo: &Key, hi: Option<&Key>) -> (r: (usize, usize))
+        ensures capped_rows(entries_in_range(self.entries(), lo@, hi_view(hi)).len()) <= r.0,
+    {
+        proof { use_type_invariant(self); }
+        self.tree.range_cost(lo, hi)
+    }
+
     /// Snapshot cardinality without page reads, saturated at `usize::MAX`.
     pub fn row_count(&self) -> (rows: usize)
         ensures

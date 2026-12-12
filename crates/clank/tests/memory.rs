@@ -365,3 +365,34 @@ fn local_tenant_completes_composite_join_probes() {
         }
     }
 }
+
+#[test]
+fn filtered_build_must_fit_budget() {
+    let db = db(MemLimits { query: LIMIT, database: HIGH, ..MemLimits::default() });
+    let mut c = db.connect();
+    fill(&mut c);
+    // Outer row handles fit the budget, but materializing the inner range does not.
+    // Probes of the disjoint primary keys can finish without a hash build.
+    let sql = "SELECT a.id FROM t a JOIN t b ON b.id=a.id WHERE a.id>=4000 AND a.id<4160 AND b.id<1100";
+    assert!(c.query(sql, &[]).unwrap().rows.is_empty());
+    assert_eq!(db.memory_used(), 0);
+}
+
+#[test]
+fn narrow_build_must_fit_alongside_hash_and_left_rows() {
+    for (kib, bound) in [(24, 320), (80, 1500)] {
+        let db = db(MemLimits { query: kib << 10, database: HIGH, ..MemLimits::default() });
+        let mut c = db.connect();
+        c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY); BEGIN").unwrap();
+        for start in (0..ROWS).step_by(100) {
+            let v: Vec<_> = (start..start + 100).map(|id| format!("({id})")).collect();
+            c.execute(&format!("INSERT INTO t VALUES {}", v.join(","))).unwrap();
+        }
+        c.execute("COMMIT").unwrap();
+        // On narrow rows the hash arrays and retained left rows can
+        // change the decision even when all right row cells fit.
+        let sql = "SELECT a.id FROM t a JOIN t b ON b.id=a.id WHERE a.id>=4000 AND a.id<4160 AND b.id<?";
+        assert!(c.query(sql, &[Value::Int(bound)]).unwrap().rows.is_empty());
+        assert_eq!(db.memory_used(), 0);
+    }
+}

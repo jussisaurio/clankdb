@@ -30,3 +30,19 @@ depending on the design. Record material findings, evidence and remaining
 risks in the relevant tests, design notes or backlog entry. If Astra is
 unavailable, explicitly flag the outstanding review and continue
 independent work.
+
+## Parallel work
+
+The lead owns dispatch, integration and the decision to ship. For ongoing
+development, use available subagents for independent, high-value work.
+Keep a next assignment ready for each active line of investigation.
+Check for completed work when results arrive and before starting or
+waiting on long builds, proof runs and pushes. Reassign free slots
+promptly when useful work is available. Reserve capacity for independent
+Astra review as changes become ready.
+
+Give each assignment a concrete result and a stopping point, such as a
+reproducer, a measured comparison, a verified patch or a review decision.
+Keep experiments separate from the checkout being validated. Avoid
+duplicate builds, overlapping edits and competing wall-clock benchmarks.
+Drop work that measurements show has little value.

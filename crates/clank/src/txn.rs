@@ -326,7 +326,13 @@ impl Txn {
 
     /// The price of probing depends on the physical tree. The competing
     /// build scans the right input under its local predicate alone.
-    pub(crate) fn join_inputs(&self, table: u32, primary: bool, local: Option<&Expr>) -> Result<JoinEstimate> {
+    pub(crate) fn join_inputs(
+        &self,
+        table: u32,
+        primary: bool,
+        local: Option<&Expr>,
+        left_bytes: usize,
+    ) -> Result<JoinEstimate> {
         let t = indexed_of(&self.snap, &self.tables, table);
         let tree = t.rows();
         let base =
@@ -341,7 +347,14 @@ impl Txn {
             base
         };
         let budget = self.mem.as_ref().map_or(self.query_mem, |b| self.query_mem.min(b.ceiling()));
-        Ok(JoinEstimate::new(base, build, primary, budget, self.snap.scan_policy.clone()))
+        Ok(JoinEstimate::new(
+            base,
+            build,
+            primary,
+            tree.schema_exec().len(),
+            budget.saturating_sub(left_bytes),
+            self.snap.scan_policy.clone(),
+        ))
     }
 
     fn window_pages(&self, table: u32, requested: usize) -> usize {
@@ -646,10 +659,14 @@ impl Access {
                     let (lo, hi, _) = scan_bounds(&**tree, Some(pred.clone()));
                     if hi.is_some() || (lo != Key::empty() && lo != Key::int(i64::MIN)) {
                         let scan = Scan::start(tree, &lo, &hi, 1, Global)?;
-                        if !scan.more() {
-                            let rows = scan.slices.iter().map(|s| s.end.saturating_sub(s.start)).sum();
-                            return Ok(JoinInputs { rows, leaves: base.leaves.min(1), ..base });
-                        }
+                        let first: usize = scan.slices.iter().map(|s| s.end.saturating_sub(s.start)).sum();
+                        let (rest, pages) =
+                            scan.next.as_ref().map_or((0, 0), |c| c.table.range_cost(&c.lo, c.hi.as_ref()));
+                        return Ok(JoinInputs {
+                            rows: rows.min(first.saturating_add(rest)),
+                            leaves: base.leaves.min(pages.saturating_add(1)),
+                            ..base
+                        });
                     }
                 }
                 (rows, 0)

@@ -36,11 +36,16 @@ execution, not a reason to prefer one join algorithm at every scale.
 The live search in `txn::pick_access` compares the primary scan against
 secondary equality ranges by estimated primary span and observed fanout.
 Filtered build pricing inspects at most one extra primary leaf to
-refine its candidate estimate. A two-leaf tenant can still inherit the
-whole table estimate. Compare reads on one- and two-leaf tenants with
-hundreds of missing probes under a finite budget. Replace the fallback
-estimate with subtree counts, prefix statistics and measured sequential
-costs. Allow a narrowed probe spanning windows to stream without forcing
+refine its candidate estimate. It prices the remaining range using
+cached subtree counts. A partial final page can still dominate a small
+tenant. Measure skew, variable-width payloads and available memory,
+including output growth and live allocations, before choosing a build.
+The fixed-width and hash estimate still misses some overlapping joins.
+For example, with 5,000 one-column integer keys starting at zero and a
+24 KiB query budget, join the first 160 keys to the first 150 on equality.
+Compare the default build to forced probes, including results, errors,
+read dependencies and peak charged bytes.
+Allow a narrowed probe spanning windows to stream without forcing
 a whole hash build. Before memoizing correlated alternatives, make
 outer bindings, order and observable errors explicit in equivalence
 checks. Test nullable and duplicate bindings with projected NOT IN

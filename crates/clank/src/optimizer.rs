@@ -175,8 +175,8 @@ impl JoinCosts {
     }
 }
 
-/// Keep eligibility outside the replaceable price function. The outer
-/// vector alone must fit for a build. The allocator checks actual use.
+/// Keep eligibility outside the replaceable price function. Check the
+/// estimated fixed footprint before comparing build and probe costs.
 pub(crate) struct JoinEstimate {
     input: JoinInputs,
     primary: bool,
@@ -191,11 +191,25 @@ impl JoinEstimate {
         input: JoinInputs,
         build: JoinInputs,
         primary: bool,
+        columns: usize,
         budget: usize,
         policy: Option<std::sync::Arc<dyn crate::ScanPolicy>>,
     ) -> Self {
         let mut estimate = Self { input, primary, build: None, scanned: 0, rereads: 0, policy };
-        let bytes = build.rows.checked_mul(std::mem::size_of::<Vec<clank_spec::Value>>());
+        // materialize projects every column. Price both the row handle
+        // and its cells, plus the heads and next arrays in join.rs.
+        // Payloads, vector growth, output and concurrent usage remain
+        // outside this estimate.
+        use clank_spec::Value;
+        let bytes = columns
+            .checked_mul(size_of::<Value>())
+            .and_then(|cells| cells.checked_add(size_of::<Vec<Value>>()))
+            .and_then(|width| build.rows.checked_mul(width))
+            .and_then(|rows| {
+                let heads = build.rows.checked_next_power_of_two()?;
+                let index = heads.checked_add(build.rows)?.checked_mul(size_of::<usize>())?;
+                rows.checked_add(index)
+            });
         if bytes.is_some_and(|n| n <= budget) {
             estimate.build = Some(estimate.price(build, JoinWork::Build));
         }

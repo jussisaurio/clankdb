@@ -226,7 +226,7 @@ fn probe_join<'q>(
         return join(left, &right, plan, alloc);
     }
     let mut out = Vec::new_in(alloc);
-    let mut prices = txn.join_inputs(def.id, path.primary, local.as_ref())?;
+    let mut prices = txn.join_inputs(def.id, path.primary, local.as_ref(), size_of_val(left))?;
     let mut remaining = left;
     if !prices.prefer_probes(probes, 1) {
         let all = materialize(txn, def, local, alloc)?;
