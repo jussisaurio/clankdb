@@ -282,6 +282,16 @@ impl Txn {
         tree_of(&self.snap, &self.tables, id)
     }
 
+    /// An exact count observes every key and every gap, even for an
+    /// empty table. Use the same version as a scan, including local writes.
+    pub(crate) fn table_count(&mut self, table: u32) -> Option<i64> {
+        let n = clank_exec::table_count(self.tree_ref(table))?;
+        if self.track {
+            note_read(&mut self.reads, table, Key::empty(), None); // trust-site:count.range
+        }
+        Some(n)
+    }
+
     /// Record the full predicate range once, even if a LIMIT stops early.
     pub fn scan_where<A: Allocator + Copy>(
         &mut self,

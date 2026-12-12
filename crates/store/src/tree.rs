@@ -54,6 +54,8 @@ struct Inner<R> {
     /// `mins[i]` is the smallest key of `kids[i]`.
     mins: Keys,
     kids: Vec<Node<R>>,
+    /// Number of rows under this immutable node, saturated at usize::MAX.
+    rows: usize,
     /// Ghost: the rows of this subtree (the concatenation of the children).
     ents: Ghost<Seq<Entry>>,
     /// Ghost: the schema of every row in this subtree.
@@ -66,6 +68,23 @@ spec fn node_ents<R>(n: Node<R>) -> Seq<Entry> {
     match n {
         Node::Leaf(l) => l.entries(),
         Node::Inner(x) => x.ents@,
+    }
+}
+
+pub open spec fn capped_rows(n: nat) -> usize {
+    if n <= usize::MAX { n as usize } else { usize::MAX }
+}
+
+fn node_rows<R>(n: &Node<R>) -> (rows: usize)
+    ensures
+        rows == capped_rows(node_ents(*n).len()),
+{
+    match n {
+        Node::Leaf(l) => l.len(),
+        Node::Inner(x) => {
+            proof { use_type_invariant(&**x); }
+            x.rows
+        },
     }
 }
 
@@ -127,6 +146,7 @@ impl<R> Inner<R> {
         &&& forall|i: int|
             0 <= i < self.kids@.len() ==> #[trigger] self.mins@[i] == node_first(self.kids@[i])
         &&& self.ents@ == nodes_cat(self.kids@)
+        &&& self.rows == capped_rows(self.ents@.len())
     }
 
     #[verifier::type_invariant]
@@ -1309,6 +1329,7 @@ fn make_inner<R>(
     }
     let mut mins = Keys::with_room(b - a, w, nb);
     let mut ks: Vec<Node<R>> = Vec::with_capacity(b - a);
+    let mut rows: usize = 0;
     i = a;
     while i < b
         invariant
@@ -1316,12 +1337,16 @@ fn make_inner<R>(
             kids_ok(kids@, sch, h),
             ks@ == kids@.subrange(a as int, i as int),
             mins@.len() == ks@.len(),
+            rows == capped_rows(nodes_cat(ks@).len()),
             forall|t: int| 0 <= t < ks@.len() ==> #[trigger] mins@[t] == node_first(ks@[t]),
         decreases b - i,
     {
         mins = mins.pushed_ref(first_ref(&kids[i], Ghost(sch), Ghost(h)));
+        let ghost prev = ks@;
+        rows = rows.saturating_add(node_rows(&kids[i]));
         ks.push(clone_node(&kids[i]));
         proof {
+            lemma_cat_push(prev, kids@[i as int], node_fn::<R>());
             assert(ks@ =~= kids@.subrange(a as int, i + 1));
         }
         i += 1;
@@ -1333,7 +1358,7 @@ fn make_inner<R>(
     }
     let ghost e = nodes_cat(ks@);
     Node::Inner(
-        Arc::new(Inner { mins, kids: ks, ents: Ghost(e), sch: Ghost(sch), ht: Ghost(h + 1) }),
+        Arc::new(Inner { mins, kids: ks, rows, ents: Ghost(e), sch: Ghost(sch), ht: Ghost(h + 1) }),
     )
 }
 
@@ -2203,6 +2228,19 @@ fn fold_node<R, A, E, F: Fn(A, &LeafRef<R>) -> Result<A, E>>(
 }
 
 impl<P: Pages> Tree<P> {
+    /// Snapshot cardinality in constant time without fetching a page.
+    /// Counts beyond the addressable range saturate at `usize::MAX`.
+    pub fn row_count(&self) -> (rows: usize)
+        ensures
+            rows == capped_rows(self.entries().len()),
+    {
+        proof { use_type_invariant(self); }
+        match &self.root {
+            Some(n) => node_rows(n),
+            None => 0,
+        }
+    }
+
     /// Walk immutable handles in key order. The consumer alone decides
     /// which pages to fetch. Traversal keeps only the root-to-leaf stack.
     pub fn fold_pages<A, E, F: Fn(A, &LeafRef<P::Page>) -> Result<A, E>>(
@@ -2680,6 +2718,7 @@ mod tests {
 
     /// Returns (height, leaves).
     fn check_shape(t: &MemTree, m: &Model) -> (usize, usize) {
+        assert_eq!(t.row_count(), m.len());
         match &t.root {
             None => {
                 assert!(m.is_empty());
@@ -3063,6 +3102,28 @@ mod tests {
                 Err(StorageError::Corrupt)
             }
         }
+    }
+
+    #[test]
+    fn snapshot_row_counts_survive_splits_and_merges_without_page_reads() {
+        use crate::keyed::Keyed;
+        let pages = Arc::new(FlakyPages { stores: AtomicUsize::new(usize::MAX), loads: AtomicUsize::new(usize::MAX) });
+        let empty = Keyed::<Tree<FlakyPages>>::new(&pages, schema(), None).unwrap();
+        let write = |tree: &Keyed<Tree<FlakyPages>>, b: Batch| tree.apply_checked(&to_ops(&b)).unwrap().unwrap();
+        let n = LEAF_MAX as i64;
+        let first = write(&empty, (0..n).map(|k| (k, Some(row_for(k, 1)))).collect());
+        let split = write(&first, (n..2 * n).map(|k| (k, Some(row_for(k, 1)))).collect());
+        let snapshot = split.snapshot();
+        let changed = write(&split, Batch::from([(0, Some(row_for(0, 2))), (-1, None)]));
+        let merged = write(&changed, (1..2 * n).map(|k| (k, None)).collect());
+        let drained = write(&merged, Batch::from([(0, None)]));
+        pages.loads.store(0, Ordering::SeqCst);
+        assert_eq!(empty.row_count(), 0);
+        assert_eq!(first.row_count(), LEAF_MAX);
+        assert_eq!(snapshot.row_count(), 2 * LEAF_MAX);
+        assert_eq!(changed.row_count(), snapshot.row_count());
+        assert_eq!(merged.row_count(), 1);
+        assert_eq!(drained.row_count(), 0);
     }
 
     #[test]

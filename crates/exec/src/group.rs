@@ -1221,6 +1221,68 @@ pub proof fn lemma_group_scalar(q: GroupQ, rows: Seq<Seq<Val>>)
 }
 
 
+/// The exact scalar query served from storage metadata. No grouping,
+/// argument expression, filter or DISTINCT is evaluated on this path.
+pub open spec fn count_query() -> GroupQ {
+    GroupQ {
+        pred: None, args: Seq::empty(), nkeys: 0,
+        cs: seq![AggCall { f: AggFn::CountStar, arg: None, distinct: false }],
+    }
+}
+
+spec fn counted(n: int) -> AggAbs {
+    AggAbs { n, sum: 0, ext: None }
+}
+
+proof fn lemma_count_fold(rows: Seq<Seq<Val>>)
+    requires rows.len() <= i64::MAX,
+    ensures
+        agg_rows_from(scalar_q(count_query()), calls_init(count_query().cs), rows)
+            == Ok::<Seq<AggAbs>, EvalError>(seq![counted(rows.len() as int)]),
+    decreases rows.len(),
+{
+    let q = scalar_q(count_query());
+    assert(q.cs.len() == 1);
+    if rows.len() == 0 {
+        assert(calls_init(q.cs) =~= seq![counted(0)]);
+    } else {
+        lemma_count_fold(rows.drop_last());
+        let st = seq![counted(rows.len() - 1)];
+        let vs = Seq::<Val>::empty();
+        assert(eval_list(q.args, rows.last()) == Ok::<Seq<Val>, EvalError>(vs));
+        assert(calls_step(q.cs, st, vs, 0) == Ok::<Seq<AggAbs>, EvalError>(Seq::empty()));
+        assert(calls_step(q.cs, st, vs, 1) == Ok::<Seq<AggAbs>, EvalError>(seq![counted(rows.len() as int)]));
+    }
+}
+
+/// Read the immutable root. On saturation or SQL integer overflow, decline
+/// the shortcut and let the normal aggregate handle the full input.
+pub fn table_count<P: Pages>(t: &Keyed<Tree<P>>) -> (r: Option<i64>)
+    ensures
+        r is Some <==> t.entries().len() < usize::MAX && t.entries().len() <= i64::MAX,
+        r matches Some(n) ==> n == t.entries().len() && group_agg_spec(count_query(), ents_rows(t.entries()))
+            == Ok::<Seq<Seq<Val>>, EvalError>(seq![seq![Val::Int(n)]]),
+{
+    let count = t.row_count();
+    if count == usize::MAX || count as u64 > i64::MAX as u64 {
+        return None;
+    }
+    proof {
+        let q = count_query();
+        let rows = ents_rows(t.entries());
+        assert(rows.len() == count);
+        assert forall|i: int| 0 <= i < q.cs.len() implies !(#[trigger] q.cs[i]).distinct by {
+            assert(i == 0);
+        }
+        lemma_group_scalar(q, rows);
+        lemma_count_fold(rows);
+        let st = seq![counted(count as int)];
+        assert(calls_finish(q.cs, st, 0) == Ok::<Seq<Val>, EvalError>(Seq::empty()));
+        assert(calls_finish(q.cs, st, 1) == Ok::<Seq<Val>, EvalError>(seq![Val::Int(count as i64)]));
+    }
+    Some(count as i64)
+}
+
 // ===================================================================
 // Executable: a key index (the distinct keys, in insertion order)
 // ===================================================================

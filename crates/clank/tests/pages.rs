@@ -256,3 +256,57 @@ fn page_handles_do_not_alias_across_caches() {
         assert_eq!(second.get(&Key::int(42)).unwrap(), Some(vec![Value::Int(22)]));
     }
 }
+
+#[test]
+fn count_reads_the_snapshot_root_without_fetching_leaves() {
+    let lies = Arc::new(Lies::default());
+    let (db, _) = setup(&lies);
+    let mut c = db.connect();
+    lies.reads.store(0, Ordering::SeqCst);
+    assert_eq!(c.query("SELECT count(*) FROM t", &[]).unwrap().rows, vec![vec![Value::Int(20_000)]]);
+    assert_eq!(c.query("SELECT count(*) + ? FROM t", &[3.into()]).unwrap().rows, vec![vec![Value::Int(20_003)]]);
+    assert!(c.query("SELECT count(*) FROM t LIMIT 1 OFFSET 1", &[]).unwrap().rows.is_empty());
+    assert_eq!(lies.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(c.query("SELECT count(*) FROM t WHERE a = 0", &[]).unwrap().rows, vec![vec![Value::Int(20)]]);
+    assert!(lies.reads.load(Ordering::SeqCst) > 0);
+}
+
+#[test]
+fn count_tracks_phantoms_and_local_changes_after_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let sql = "SELECT count(*) FROM t";
+    let count = |c: &mut clank::Connection, n: i64| {
+        assert_eq!(c.query(sql, &[]).unwrap().rows, vec![vec![Value::Int(n)]]);
+    };
+    {
+        let db = Database::open(dir.path()).unwrap();
+        let mut a = db.connect();
+        a.execute("CREATE TABLE t(k TEXT, id INTEGER, v INTEGER, PRIMARY KEY(k,id))").unwrap();
+        a.execute("CREATE INDEX i ON t(v)").unwrap();
+        a.execute("BEGIN").unwrap();
+        count(&mut a, 0);
+        db.connect().execute("INSERT INTO t VALUES ('A',1,NULL)").unwrap();
+        count(&mut a, 0);
+        a.execute("INSERT INTO t VALUES ('B',2,3)").unwrap();
+        count(&mut a, 1);
+        assert_eq!(a.execute("COMMIT").unwrap_err(), Error::Conflict);
+        count(&mut a, 1);
+        db.checkpoint().unwrap();
+        a.execute("INSERT INTO t VALUES ('C',3,4)").unwrap();
+    }
+    let db = Database::open(dir.path()).unwrap();
+    let mut c = db.connect();
+    count(&mut c, 2);
+    assert_eq!(c.query("SELECT count(v) FROM t", &[]).unwrap().rows, vec![vec![Value::Int(1)]]);
+    c.execute("BEGIN").unwrap();
+    c.execute("DELETE FROM t WHERE v = 4").unwrap();
+    count(&mut c, 1);
+    c.execute("ROLLBACK").unwrap();
+    count(&mut c, 2);
+    c.execute("BEGIN").unwrap();
+    count(&mut c, 2);
+    db.connect().execute("DELETE FROM t WHERE v = 4").unwrap();
+    count(&mut c, 2);
+    c.execute("INSERT INTO t VALUES ('B',2,3)").unwrap();
+    assert_eq!(c.execute("COMMIT").unwrap_err(), Error::Conflict);
+}

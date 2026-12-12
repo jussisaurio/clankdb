@@ -2039,7 +2039,7 @@ mod tests {
             .iter()
             .map(|k| {
                 vec![
-                    if k % 3 == 0 { Value::Null } else { Value::Int(k * (i64::MAX / 1000)) },
+                    if k % 3 == 0 { Value::Null } else { Value::Int(k.wrapping_mul(i64::MAX / 1000)) },
                     if k % 4 == 0 { Value::Null } else { Value::Text(format!("t{}", k).into_bytes()) },
                 ]
             })

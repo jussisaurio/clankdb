@@ -799,6 +799,30 @@ impl QueryPlan {
         self.from.iter().all(|t| txn.catalog().get(t.def.id).is_some_and(|d| same_def(d, &t.def)))
     }
 
+    #[inline]
+    fn source<'q>(
+        &self,
+        txn: &mut Txn,
+        params: &[Value],
+        pred: Option<Expr>,
+        alloc: Metered<'q>,
+        pushed: Option<u64>,
+    ) -> Result<Source<'q>> {
+        Ok(match self.from.as_slice() {
+            // One empty row, filtered by `pred`.
+            [] => {
+                let mut one = Vec::new_in(alloc);
+                push(&mut one, Vec::new())?;
+                Source::Rows(filter_rows(one, &pred, alloc)?)
+            },
+            [t] => scan_with_window(txn, &t.def, pred, alloc, if pushed.is_some() { 1 } else { usize::MAX })?,
+            from => {
+                let ons = self.from.iter().map(|t| lower_opt(&t.on, params)).collect::<Result<Vec<_>>>()?;
+                Source::Rows(run_joins(txn, from, ons, pred, alloc)?)
+            },
+        })
+    }
+
     /// Fill in `params` and run the plan.
     pub fn execute(&mut self, txn: &mut Txn, params: &[Value]) -> Result<QueryResult> {
         let budget = txn.query_budget();
@@ -815,37 +839,47 @@ impl QueryPlan {
         let sorted = self.keys.is_empty() || self.elide_sort;
         let pushed =
             if sorted && !self.distinct && self.agg.is_none() { limit.map(|l| l.saturating_add(offset)) } else { None };
-        // Source.
-        let src = match self.from.as_slice() {
-            // One empty row, filtered by `pred`.
-            [] => {
-                let mut one = Vec::new_in(alloc);
-                push(&mut one, Vec::new())?;
-                Source::Rows(filter_rows(one, &pred, alloc)?)
+        // The metadata result replaces only the aggregate. HAVING,
+        // projection, ordering and limits still run exactly as before.
+        let count = match (self.from.as_slice(), &self.agg) {
+            ([t], Some(a))
+                if pred.is_none()
+                    && a.nkeys == 0
+                    && agg_args.is_empty()
+                    && matches!(
+                        a.calls.as_slice(),
+                        [AggCall { f: AggFunc::CountStar, arg: None, distinct: false }]
+                    ) =>
+            {
+                txn.table_count(t.def.id) // trust-site:count.bind
             },
-            [t] => scan_with_window(txn, &t.def, pred, alloc, if pushed.is_some() { 1 } else { usize::MAX })?,
-            from => {
-                let ons = self.from.iter().map(|t| lower_opt(&t.on, params)).collect::<Result<Vec<_>>>()?;
-                Source::Rows(run_joins(txn, from, ons, pred, alloc)?)
-            },
+            _ => None,
         };
-
         let nproj = proj.len();
         let nout = self.columns.len();
         // A final projection that needs no trimming can return the kernel's
         // vector directly. Never bypass a finite parent budget.
-        if self.agg.is_none() && sorted && !self.distinct && offset == 0 && nproj == nout && budget.unlimited() {
-            if let Source::Leaves { scan, pred } = src {
-                let mut plan = SelectPlan { pred, proj, limit };
-                let rows = collect_windows(scan, &mut plan, Global)?;
-                plan.proj.clear();
-                self.scratch = plan.proj;
-                return Ok(QueryResult { columns: self.columns.clone(), rows });
-            }
-        }
         let mut rows = match &self.agg {
+            None => {
+                if sorted && !self.distinct && offset == 0 && nproj == nout && budget.unlimited() {
+                    if let [t] = self.from.as_slice() {
+                        let pages = if pushed.is_some() { 1 } else { usize::MAX };
+                        let (scan, pred) = txn.scan_where(t.def.id, pred, pages, alloc)?;
+                        let mut plan = SelectPlan { pred, proj, limit };
+                        let rows = collect_windows(scan, &mut plan, Global)?;
+                        plan.proj.clear();
+                        self.scratch = plan.proj;
+                        return Ok(QueryResult { columns: self.columns.clone(), rows });
+                    }
+                }
+                let src = self.source(txn, params, pred, alloc, pushed)?;
+                project(src, proj, pushed, alloc)?
+            },
             Some(a) => {
-                let groups = aggregate(src, agg_args, a.nkeys, &a.calls)?;
+                let groups = match count {
+                    Some(n) => vec![vec![Value::Int(n)]],
+                    None => aggregate(self.source(txn, params, pred, alloc, pushed)?, agg_args, a.nkeys, &a.calls)?,
+                };
                 // The fold already returns [keys..., calls...]. An identity
                 // projection needs neither a second evaluation nor a copy.
                 if having.is_none()
@@ -863,7 +897,6 @@ impl QueryPlan {
                 let groups = filter_rows(adopt(groups, alloc)?, &having, alloc)?;
                 project(Source::Rows(groups), proj, None, alloc)?
             },
-            None => project(src, proj, pushed, alloc)?,
         };
         if self.distinct {
             rows = distinct_rows(rows, alloc)?;

@@ -20,10 +20,36 @@ To run the plan without a loss of speed:
   `scan_where`), and filters, projections and aggregation over them as
   morsels (`select_morsels`, `filter_morsels`, `group_agg_leaves`), each
   with a lemma that it gives what `run_plan` gives;
-* in the glue, bind SQL to `Planned::new`; choose with `Planned::apply`
-  the join order and the build side by cardinality (the smaller input
-  builds) and push down each conjunct that reads one side; run `plan()`
-  through `run_query`.
+* bind SQL to `Planned::new`, enumerate legal alternatives with
+  `Planned::apply`, and run the chosen plan through `run_query`.
+
+## One cost model for competing plans
+
+Correctness checks decide which alternatives are legal. A shared cost
+model ranks them. A poor estimate must never authorize a rewrite,
+omit required transaction dependencies, or bypass a resource limit.
+Record the alternatives, input statistics and score components in an
+explainable plan. Keep physical limits such as buffer capacity and
+statement budgets explicit. A bound on pinned pages is a limit on
+execution, not a reason to prefer one join algorithm at every scale.
+
+Migrate the first-eligible secondary index in `txn::pick_index`, fixed
+FROM order and right-side hash build, and the parallelism cutoff in
+`sql/query.rs`. Compare whole plans, including interesting orders,
+startup cost for LIMIT, required sorts, materialization, hash build,
+spill and parallel scheduling. Use snapshot row counts, key statistics,
+estimates of distinct values and skew, projected widths and page I/O.
+Estimates cannot supply SQL results. Exact immutable tree counts can.
+
+Measure forced alternatives against each other and the chosen plan
+over different table sizes, fanout, cache budgets and parameter values.
+Check results, errors and transaction dependencies for each. The batch
+probe experiment crossed over at different points for primary and
+secondary indexes. Keep a single place for calibrated costs and expose
+estimation errors alongside actual operator work. Include cached queries
+whose best plan changes after writes or rebinding.
+
+## Current implementation
 
 Done so far (commits `exec: run_plan filters, projects and probes in
 morsels` and `exec: inline hash_ref`): `run_plan` runs a filter node with
@@ -60,6 +86,6 @@ width (`step_at` keeps `arity`). It runs on one thread; the glue's
 
 Area: query
 Done when: every SELECT runs through `run_query`; the planner chooses the
-join order and build side and pushes any conjunct down; the lines of
+join order, build side and access paths by cost and moves only legal predicates; the lines of
 `theorem_planner_join_refines` and `lemma_sty_prefix` in
 `checks/hypotheses.txt` are gone; `cargo xtask perf` shows no rise.

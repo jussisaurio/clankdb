@@ -31,6 +31,14 @@ pub struct Keyed<S: Storage> {
 }
 
 impl<P: Pages> Keyed<Tree<P>> {
+    /// Snapshot cardinality without page reads, saturated at `usize::MAX`.
+    pub fn row_count(&self) -> (rows: usize)
+        ensures
+            rows == capped_rows(self.entries().len()),
+    {
+        self.tree.row_count()
+    }
+
     /// Keep the key invariant private while streaming immutable leaf handles.
     pub fn fold_pages<A, E, F: Fn(A, &LeafRef<P::Page>) -> Result<A, E>>(
         &self, start: A, f: &F,
