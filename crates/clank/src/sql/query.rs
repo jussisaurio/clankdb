@@ -212,6 +212,9 @@ fn aggregate(
             // per group across windows until partial state is metered.
             let morsel = |scan: &Scan<Metered<'_>>| {
                 let slices = &scan.slices;
+                if slices.len() <= MORSEL_SLICES {
+                    return slices.len().max(1);
+                }
                 let rows: usize = slices.iter().map(|s| s.end.saturating_sub(s.start)).sum();
                 let workers = aggregate_workers(rows, growing, unlimited);
                 if workers == 1 || (multi && distinct) {
@@ -220,16 +223,8 @@ fn aggregate(
                     slices.len().div_ceil(workers).max(MORSEL_SLICES)
                 }
             };
-            // A single sum gets no cross-expression reuse. Preserve a
-            // parallel fold when the ordinary schedule can split the work.
-            // A later window can be larger than the first.
-            if q.calls.len() != 1
-                || (!multi && morsel(&scan) >= scan.slices.len())
-                || (multi && rayon::current_num_threads() == 1)
-            {
-                if let Some(rows) = super::sums::try_sums(&mut scan, &q)? {
-                    return Ok(rows);
-                }
+            if let Some(rows) = super::sums::try_sums(&mut scan, &q, morsel)? {
+                return Ok(rows);
             }
             if multi {
                 let mut fold = GroupFold::start(q)?;

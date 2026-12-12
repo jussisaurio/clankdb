@@ -618,15 +618,15 @@ fn first_ref<'a, R>(n: &'a Node<R>, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): G
 }
 
 /// O(height): the largest key of a subtree.
-fn last_key<R>(n: &Node<R>, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<nat>) -> (k: Key)
+fn last_key<R>(n: &Node<R>, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<nat>) -> (k: KeyHandle<'_>)
     requires
         node_good(*n, sch, h),
     ensures
-        k@ == node_last(*n),
+        k.value()@ == node_last(*n),
     decreases h,
 {
     match n {
-        Node::Leaf(l) => l.last(),
+        Node::Leaf(l) => l.last_handle(),
         Node::Inner(x) => {
             proof {
                 use_type_invariant(&**x);
@@ -2765,6 +2765,16 @@ impl<P: Pages> Storage for Tree<P> {
         ensures
             r is Ok,
     {
+        match self.max_key_handle()? {
+            Some(k) => Ok(Some(k.key().clone_key())),
+            None => Ok(None),
+        }
+    }
+
+    fn max_key_handle(&self) -> (r: Result<Option<KeyHandle<'_>>, StorageError>)
+        ensures
+            r is Ok,
+    {
         proof {
             use_type_invariant(self);
         }
@@ -3799,6 +3809,13 @@ mod tests {
                 };
                 let put = |i| KeyOp { key: key(i), row: Some(vec![]) };
                 let base = empty.apply(&(0..n).map(put).collect::<Vec<_>>()).unwrap();
+                assert!(empty.max_key_handle().unwrap().is_none());
+                let max = base.max_key_handle().unwrap().unwrap();
+                // Identical byte views must not turn a byte key into an
+                // integer floor. Neither shape may fault in the page.
+                assert_eq!(max.key(), &key(n - 1));
+                assert_eq!(max.key().as_int().is_none(), bytes);
+                assert_eq!(matches!(max, KeyHandle::Borrowed(_)), bytes);
                 for i in n..n + LEAF_TARGET {
                     assert_eq!(base.get(&key(i)).unwrap(), None);
                 }
@@ -3978,6 +3995,9 @@ mod tests {
                 .collect();
             let tree = empty.apply(&ops).unwrap();
             assert_eq!(leaf_count(&tree), 1, "promoted {count} giant keys");
+            let max = tree.max_key_handle().unwrap().unwrap();
+            assert!(matches!(max, KeyHandle::Borrowed(_)));
+            assert_eq!(max.key(), &ops.last().unwrap().key);
             let delete = KeyOp { key: ops[7].key.clone_key(), row: None };
             let next = tree.apply(&[delete]).unwrap();
             assert_eq!(leaf_count(&next), 1);

@@ -95,3 +95,38 @@ fn shared_sums_check_input_and_output_overflow_separately() {
     c.execute("INSERT INTO t VALUES (-9223372036854775807)").unwrap();
     assert_eq!(c.query(sql, &[1.into(), 0.into()]), Err(Error::Eval(EvalError::Overflow)));
 }
+
+#[test]
+fn shared_sums_parallel_partials_preserve_cancellation_and_row_errors() {
+    let db = Database::open_with(Arc::new(SimVfs::new()), Options::default()).unwrap();
+    let mut c = db.connect();
+    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, x INTEGER)").unwrap();
+    for start in (0..65536).step_by(512) {
+        let rows = (start..start + 512)
+            .map(|id| {
+                let v = match id {
+                    0 => "9223372036854775807",
+                    1 => "1",
+                    65535 => "-9223372036854775807",
+                    _ => "NULL",
+                };
+                format!("({id},{v})")
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        c.execute(&format!("INSERT INTO t VALUES {rows}")).unwrap();
+    }
+    for workers in [1, 4] {
+        rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap().install(|| {
+            let mut c = db.connect();
+            for cols in ["sum(x)", "sum(x), sum(x - 0)", "sum(x), sum(-1 + x)", "sum(x), sum(x + 1)", "sum(x + -2)"] {
+                let sql = format!("SELECT {cols} FROM t");
+                let reference = format!("{sql} WHERE x IS NULL OR x IS NOT NULL");
+                let expected = c.query(&reference, &[]);
+                assert!(matches!(expected, Ok(_) | Err(Error::Eval(EvalError::Overflow))), "{expected:?}");
+                assert_eq!(c.query(&sql, &[]), expected, "{workers} workers, {cols}");
+            }
+            assert_eq!(c.query("SELECT sum(x) FROM t", &[]).unwrap().rows, vec![vec![Value::Int(1)]]);
+        });
+    }
+}

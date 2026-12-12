@@ -32,7 +32,7 @@
 pub mod image;
 use crate::durability::FileKind;
 use crate::vfs::{DatabaseLock, VFile, Vfs};
-use clank_store::{Leaf, LeafRef, Pages, Pool, StorageError};
+use clank_store::{Leaf, LeafRef, Pages, ShardPool, StorageError};
 use clank_wal::crc32c;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -79,7 +79,7 @@ struct Extent {
 }
 
 struct Shard {
-    pool: Pool,
+    pool: ShardPool,
     /// The written pages of this shard.
     at: HashMap<u64, Extent>,
 }
@@ -198,8 +198,8 @@ impl Shared {
         Ok(buf)
     }
 
-    fn record(&self, s: &mut Shard, pno: u64, e: Extent) {
-        if let Some(old) = s.at.insert(pno, e) {
+    fn record(&self, at: &mut HashMap<u64, Extent>, pno: u64, e: Extent) {
+        if let Some(old) = at.insert(pno, e) {
             lock(&self.space).free(old);
         }
     }
@@ -207,18 +207,19 @@ impl Shared {
     /// Free one frame of a full shard, writing it back first if it is dirty.
     /// Does nothing when every frame is pinned.
     fn make_room(&self, s: &mut Shard) -> Result<(), StorageError> {
-        if !s.pool.is_full() {
+        let pool = s.pool.clock();
+        if !pool.is_full() {
             return Ok(());
         }
-        let Some(i) = s.pool.victim(&pinned) else {
+        let Some(i) = pool.victim(&pinned) else {
             return Ok(());
         };
-        if let Some((pno, leaf)) = s.pool.dirty(i) {
+        if let Some((pno, leaf)) = pool.dirty(i) {
             let e = self.write(pno, leaf)?;
-            self.record(s, pno, e);
-            s.pool.cleaned(i);
+            self.record(&mut s.at, pno, e);
+            pool.cleaned(i);
         }
-        drop(s.pool.evict(i, &pinned));
+        drop(pool.evict(i, &pinned));
         Ok(())
     }
 }
@@ -264,7 +265,7 @@ impl PageCache {
         let shards = (0..n)
             .map(|i| {
                 let cap = if i < extra { each.saturating_add(1) } else { each };
-                Mutex::new(Shard { pool: Pool::new(cap), at: HashMap::new() })
+                Mutex::new(Shard { pool: ShardPool::new(cap), at: HashMap::new() })
             })
             .collect();
         let space = Mutex::new(Space::default());
@@ -291,11 +292,17 @@ impl Pages for PageCache {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| StorageError::Io)?;
         let mut s = c.shard(pno)?;
+        let leaf = match s.pool.put_first(pno, leaf) {
+            Ok(()) => return Ok(Arc::new(Page { pno, cache: c.clone() })),
+            Err(leaf) => leaf,
+        };
         c.make_room(&mut s)?;
-        if let Err(leaf) = s.pool.put(pno, leaf) {
+        let Shard { pool, at } = &mut *s;
+        let clock = pool.clock();
+        if let Err(leaf) = clock.put(pno, leaf) {
             let e = c.write(pno, &leaf)?;
-            c.record(&mut s, pno, e);
-            s.pool.wrote(pno, &leaf);
+            c.record(at, pno, e);
+            clock.wrote(pno, &leaf);
         }
         Ok(Arc::new(Page { pno, cache: c.clone() }))
     }
@@ -319,7 +326,7 @@ impl Pages for PageCache {
         // leaf is then returned without a frame, so a read never fails
         // for want of room.
         if c.make_room(&mut s).is_ok() {
-            s.pool.fill(pno, leaf.clone());
+            s.pool.clock().fill(pno, leaf.clone());
         }
         Ok(leaf)
     }

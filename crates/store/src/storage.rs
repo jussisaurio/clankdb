@@ -52,6 +52,32 @@ pub enum StorageError {
     Corrupt,
 }
 
+/// A key that may live in immutable storage or need to be read out.
+/// Preserve the physical key kind even for eight-byte byte strings.
+pub enum KeyHandle<'a> {
+    Borrowed(&'a Key),
+    Owned(Key),
+}
+
+impl<'a> KeyHandle<'a> {
+    pub open spec fn value(&self) -> Key {
+        match self {
+            Self::Borrowed(k) => **k,
+            Self::Owned(k) => *k,
+        }
+    }
+
+    #[inline]
+    pub fn key(&self) -> (k: &Key)
+        ensures *k == self.value(),
+    {
+        match self {
+            Self::Borrowed(k) => *k,
+            Self::Owned(k) => k,
+        }
+    }
+}
+
 /// One version of a table. See the module documentation.
 pub trait Storage: Sized {
     /// What `new` needs besides the schema.
@@ -105,6 +131,19 @@ pub trait Storage: Sized {
                 Some(self.entries().last().0)
             }),
     ;
+
+    /// Borrow the largest key when resident. Backends without an
+    /// immutable endpoint keep their existing lookup and error behavior.
+    fn max_key_handle(&self) -> (r: Result<Option<KeyHandle<'_>>, StorageError>)
+        ensures
+            r matches Ok(Some(k)) ==> self.entries().len() > 0 && k.value()@ == self.entries().last().0,
+            r matches Ok(None) ==> self.entries().len() == 0,
+    {
+        match self.max_key()? {
+            Some(k) => Ok(Some(KeyHandle::Owned(k))),
+            None => Ok(None),
+        }
+    }
 
     /// Apply a sorted batch of upserts and deletes, producing a new version.
     fn apply(&self, ops: &[KeyOp]) -> (r: Result<Self, StorageError>)

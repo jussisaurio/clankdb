@@ -3,6 +3,7 @@
 mod common;
 mod corrupt;
 mod crash;
+mod deferred;
 mod differential;
 mod indexes;
 mod keyed;

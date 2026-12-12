@@ -623,6 +623,144 @@ impl Pool {
     }
 }
 
+/// A fresh shard stores its first dirty page inline. The enum reuses the
+/// space of the as-yet unallocated clock and page directory. Discarding
+/// that page leaves a fresh shard again. On a second simultaneous page
+/// the ordinary pool takes over permanently, before any file operations.
+enum Contents {
+    First(usize, Option<(u64, Arc<Leaf>)>),
+    Many(Pool),
+}
+
+pub struct ShardPool {
+    state: Contents,
+}
+
+impl ShardPool {
+    pub closed spec fn view(&self) -> Map<u64, Seq<u8>> {
+        match self.state {
+            Contents::First(_, Some((p,l))) => Map::empty().insert(p,l.bytes()),
+            Contents::First(_, None) => Map::empty(),
+            Contents::Many(pool) => pool.view(),
+        }
+    }
+
+    pub closed spec fn wf(&self) -> bool {
+        match self.state {
+            Contents::First(cap, slot) => slot is Some ==> cap > 0,
+            Contents::Many(pool) => pool.wf(),
+        }
+    }
+
+    pub closed spec fn capacity(&self) -> nat {
+        match self.state {
+            Contents::First(cap, _) => cap as nat,
+            Contents::Many(pool) => pool.capacity(),
+        }
+    }
+
+    pub closed spec fn holds(&self, p: u64) -> bool {
+        match self.state {
+            Contents::First(_, slot) => slot matches Some((q, _)) && p == q,
+            Contents::Many(pool) => pool.holds(p),
+        }
+    }
+
+    pub fn new(cap: usize) -> (r: Self)
+        ensures r.wf(), r.capacity() == cap, r.view() == Map::<u64,Seq<u8>>::empty(),
+    {
+        ShardPool { state: Contents::First(cap, None) }
+    }
+
+    pub fn get(&mut self, p: u64) -> (r: Option<Arc<Leaf>>)
+        requires old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).capacity() == old(self).capacity(),
+            final(self).view() == old(self).view(),
+            r is Some <==> old(self).holds(p),
+            r matches Some(l) ==> old(self).view().contains_key(p)
+                && old(self).view()[p] == l.bytes(),
+    {
+        match &mut self.state {
+            Contents::First(_, Some((q, leaf))) => if *q == p { Some(leaf.clone()) } else { None },
+            Contents::First(_, _) => None,
+            Contents::Many(pool) => pool.get(p),
+        }
+    }
+
+    pub fn remove(&mut self, p: u64) -> (r: Option<Arc<Leaf>>)
+        requires old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).capacity() == old(self).capacity(),
+            final(self).view() == old(self).view().remove(p),
+    {
+        let r = match &mut self.state {
+            Contents::First(_, slot) => {
+                if match slot { Some((n, _)) => *n == p, None => false } {
+                    let mut prev = None;
+                    core::mem::swap(&mut prev,slot);
+                    match prev {
+                        Some((_,l)) => Some(l),
+                        None => None,
+                    }
+                } else {
+                    None
+                }
+            },
+            Contents::Many(pool) => pool.remove(p),
+        };
+        proof { assert(self.view() =~= old(self).view().remove(p)); }
+        r
+    }
+
+    /// Refusal leaves the page and pool unchanged for the full clock path.
+    pub fn put_first(&mut self, p: u64, leaf: Arc<Leaf>) -> (r: Result<(),Arc<Leaf>>)
+        requires old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).capacity() == old(self).capacity(),
+            r is Ok ==> final(self).view() == old(self).view().insert(p,leaf.bytes()),
+            r matches Err(l) ==> l == leaf && *final(self) == *old(self),
+    {
+        match &self.state {
+            Contents::First(cap,None) if *cap > 0 => {
+                self.state = Contents::First(*cap, Some((p,leaf)));
+                Ok(())
+            },
+            _ => Err(leaf),
+        }
+    }
+
+    /// Promotion transfers the only page, still dirty and used. Return
+    /// the ordinary verified clock pool for all subsequent mutations.
+    pub fn clock(&mut self) -> (r: &mut Pool)
+        requires old(self).wf(),
+        ensures
+            r.wf(),
+            r.capacity() == old(self).capacity(),
+            r.view() == old(self).view(),
+            final(self).wf() == final(r).wf(),
+            final(self).capacity() == final(r).capacity(),
+            final(self).view() == final(r).view(),
+    {
+        if let Contents::First(cap, slot) = &mut self.state {
+            let mut pool = Pool::new(*cap);
+            let mut first = None;
+            core::mem::swap(&mut first,slot);
+            if let Some((p,leaf)) = first {
+                let _ = pool.put(p,leaf);
+            }
+            self.state = Contents::Many(pool);
+        }
+        match &mut self.state {
+            Contents::Many(pool) => pool,
+            Contents::First(_,_) => unreachable!(),
+        }
+    }
+}
+
 } // verus!
 
 #[cfg(test)]
@@ -640,6 +778,38 @@ mod tests {
 
     fn never(_: &Arc<Leaf>) -> bool {
         false
+    }
+
+    #[test]
+    fn inline_frame_hands_off_to_clock_without_changing_pins_or_capacity() {
+        assert!(size_of::<ShardPool>() <= size_of::<Pool>());
+        for cap in [0, 1, 7] {
+            let mut s = ShardPool::new(cap);
+            assert!(s.get(5).is_none());
+            let first = leaf(5);
+            if cap == 0 {
+                assert!(s.put_first(5, first).is_err());
+                assert!(s.clock().is_full());
+                continue;
+            }
+            assert!(s.put_first(5, first.clone()).is_ok());
+            assert!(Arc::ptr_eq(&s.get(5).unwrap(), &first));
+            assert!(s.remove(4).is_none());
+            assert!(Arc::ptr_eq(&s.remove(5).unwrap(), &first));
+            assert!(s.put_first(5, first.clone()).is_ok());
+            let second = s.put_first(6, leaf(6)).unwrap_err();
+            let clock = s.clock();
+            assert_eq!(clock.len(), 1);
+            assert_eq!(clock.is_full(), cap == 1);
+            assert!(Arc::ptr_eq(&clock.get(5).unwrap(), &first));
+            let (page, dirty) = clock.dirty(0).unwrap();
+            assert_eq!(page, 5);
+            assert!(Arc::ptr_eq(dirty, &first));
+            assert_eq!(clock.put(6, second).is_ok(), cap > 1);
+            assert_eq!(Arc::strong_count(&first), 2);
+            assert!(s.remove(5).is_some());
+            assert_eq!(Arc::strong_count(&first), 1);
+        }
     }
 
     #[test]

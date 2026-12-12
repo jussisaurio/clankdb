@@ -149,7 +149,7 @@ impl<P: Pages> TreeLoader<P> {
             assert(old_level.last() == old_level[count - 1]);
             assert(node_good(old_level[count - 1], sch, 0));
             let prev = last_key(&level[count - 1], Ghost(sch), Ghost(0));
-            if !key_less(&prev, &first) { return Err(StorageError::Corrupt); }
+            if !key_less(prev.key(), &first) { return Err(StorageError::Corrupt); }
         }
         if let Some(d) = &self.key {
             if !check_keys(&leaf, d) { return Err(StorageError::Corrupt); }

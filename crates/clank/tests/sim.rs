@@ -1472,3 +1472,51 @@ fn terminal_page_failure_aborts_the_whole_epoch() {
         }
     }
 }
+
+/// A failed first materialization must leave the entire pending write map
+/// available for retry. A commit failure must publish none of it.
+#[test]
+fn deferred_page_failure_preserves_private_map_and_atomic_publication() {
+    for during_commit in [false, true] {
+        for effect in [WriteEffect::None, WriteEffect::Prefix(0), WriteEffect::Complete] {
+            let disk = SimVfs::new();
+            let fv = FaultVfs::new(disk.clone(), &Arc::default());
+            let faults = fv.f.clone();
+            let opts = Options { sim: Some(43), pool_pages: 0, checkpoint_bytes: u64::MAX, ..Options::default() };
+            let db = Database::open_with(Arc::new(fv), opts.clone()).unwrap();
+            let mut c = db.connect();
+            c.execute(
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b TEXT);
+                INSERT INTO t VALUES (1,10,'checkpoint')",
+            )
+            .unwrap();
+            db.checkpoint().unwrap();
+            let before = (db.epoch(), db.log_bytes());
+            c.execute(
+                "BEGIN; INSERT INTO t VALUES (7,70,'seven');
+                INSERT INTO t VALUES (3,30,'three'); UPDATE t SET a=11 WHERE id=1",
+            )
+            .unwrap();
+            {
+                let mut g = faults.lock().unwrap();
+                g.plan = Some((0, Kind::WriteTo(FileKind::Pages)));
+                g.write_effect = effect;
+            }
+            let sql = if during_commit { "COMMIT" } else { "SELECT count(*) FROM t" };
+            assert!(matches!(c.execute(sql), Err(Error::Io(_))));
+            assert_eq!(faults.lock().unwrap().fired, Some(Kind::WriteTo(FileKind::Pages)));
+            assert_eq!((db.epoch(), db.log_bytes()), before);
+            if !during_commit {
+                assert_eq!(c.query("SELECT sum(a) FROM t", &[]).unwrap().rows, vec![vec![clank::Value::Int(111)]]);
+                c.execute("COMMIT").unwrap();
+            }
+            drop((c, db));
+            let reopened = Database::open_with(Arc::new(disk), opts).unwrap();
+            let expected = if during_commit { 10 } else { 111 };
+            assert_eq!(
+                reopened.connect().query("SELECT sum(a) FROM t", &[]).unwrap().rows,
+                vec![vec![clank::Value::Int(expected)]]
+            );
+        }
+    }
+}

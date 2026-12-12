@@ -56,7 +56,7 @@ pub(crate) proof fn lemma_entries_map_is_kv(s: Seq<Entry>)
     }
 }
 
-proof fn lemma_ops_map_is_kv(s: Seq<OpV>)
+pub(crate) proof fn lemma_ops_map_is_kv(s: Seq<OpV>)
     ensures
         ops_map(s) == kv_map(s),
     decreases s.len(),

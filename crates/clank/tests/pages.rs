@@ -147,6 +147,58 @@ impl VFile for LyingFile {
     }
 }
 
+#[test]
+fn one_frame_promotion_retries_dirty_writeback_and_pinned_bypass() {
+    use clank::pages::PageCache;
+    use clank_spec::{ColType, Key, KeyOp};
+    use clank_store::{Keyed, StorageError, Tree};
+    use std::alloc::Global;
+
+    for pinned in [false, true] {
+        let disk = SimVfs::new();
+        let lies = Arc::new(Lies::default());
+        let vfs: Arc<dyn Vfs> = Arc::new(LyingVfs { inner: disk.clone(), lies: lies.clone() });
+        let cache = Arc::new(PageCache::open(&vfs, 1, false).unwrap());
+        let empty = Keyed::<Tree<PageCache>>::new(&cache, vec![ColType::Int], None).unwrap();
+        // Two independent versions with identical keys and different payloads.
+        // Building the second never loads or pins the first.
+        let key = Key::int(7);
+        let build = |v| empty.apply_checked(&[KeyOp { key: key.clone_key(), row: Some(vec![Value::Int(v)]) }]).unwrap();
+        let first = build(11).unwrap();
+        let pin = pinned.then(|| first.scan(&key, &None, Global).unwrap());
+        assert_eq!(lies.written.load(Ordering::SeqCst), 0);
+        disk.fail_after(0);
+        assert!(matches!(build(22), Err(StorageError::Io)));
+        let attempted = lies.written.load(Ordering::SeqCst);
+        assert!(attempted > 0);
+        assert_eq!(first.get(&key).unwrap(), Some(vec![Value::Int(11)]));
+        assert_eq!(lies.reads.load(Ordering::SeqCst), 0);
+
+        // Permit exactly one write. Without a pin it must save the first
+        // dirty page. With a pin it must write the second page through.
+        disk.fail_after(1);
+        let second = build(22).unwrap();
+        assert_eq!(lies.written.load(Ordering::SeqCst), 2 * attempted);
+        let (resident, spilled, hot, cold) = if pinned { (&first, &second, 11, 22) } else { (&second, &first, 22, 11) };
+        assert_eq!(resident.get(&key).unwrap(), Some(vec![Value::Int(hot)]));
+        assert_eq!(lies.reads.load(Ordering::SeqCst), 0);
+        drop(pin);
+
+        // A read still succeeds when its attempt to evict the dirty
+        // resident fails. Neither page may be lost or swapped.
+        assert_eq!(spilled.get(&key).unwrap(), Some(vec![Value::Int(cold)]));
+        assert_eq!(lies.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(lies.written.load(Ordering::SeqCst), 3 * attempted);
+        assert_eq!(resident.get(&key).unwrap(), Some(vec![Value::Int(hot)]));
+        assert_eq!(lies.reads.load(Ordering::SeqCst), 1);
+        disk.fail_after(1);
+        assert_eq!(spilled.get(&key).unwrap(), Some(vec![Value::Int(cold)]));
+        assert_eq!(lies.written.load(Ordering::SeqCst), 4 * attempted);
+        assert_eq!(resident.get(&key).unwrap(), Some(vec![Value::Int(hot)]));
+        assert_eq!(lies.reads.load(Ordering::SeqCst), 3);
+    }
+}
+
 /// A database whose table spans many leaves, nearly all of them in the
 /// page file only. Returns it with the sum that the honest file gives.
 fn setup(lies: &Arc<Lies>) -> (Database, i64) {

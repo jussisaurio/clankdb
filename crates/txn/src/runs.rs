@@ -351,6 +351,7 @@ impl OpRuns {
                 ops_map(ops_view(batch@)),
             ),
             !ok ==> final(self).map() == old(self).map(),
+            puts_only(old(self).map()) && puts_only(ops_map(ops_view(batch@))) ==> puts_only(final(self).map()),
     {
         if !ops_are_sorted(&batch) {
             return false;
@@ -510,6 +511,310 @@ impl OpRuns {
         }
         acc
     }
+}
+
+/// A single run and a half-open query interval, or an exact point.
+/// The point variant compares byte views even across key representations.
+spec fn matches_probe(k: Seq<u8>, lo: Seq<u8>, hi: Option<Seq<u8>>, point: bool) -> bool {
+    if point { k == lo } else { key_in(k, lo, hi) }
+}
+
+proof fn lemma_run_domain(s: Seq<OpV>)
+    ensures
+        forall|k: Seq<u8>| #[trigger] ops_map(s).contains_key(k) <==> kv_has_key(s, k),
+{
+    lemma_ops_map_is_kv(s);
+    lemma_kv_map_dom(s);
+}
+
+fn run_hits(ops: &[KeyOp], lo: &Key, hi: &Option<Key>, point: bool) -> (r: bool)
+    requires
+        ops_sorted(ops_view(ops@)),
+    ensures
+        r == exists|k: Seq<u8>| #[trigger] ops_map(ops_view(ops@)).contains_key(k)
+            && matches_probe(k, lo@, opt_key_view(*hi), point),
+{
+    let ghost s = ops_view(ops@);
+    let mut l = 0usize;
+    let mut h = ops.len();
+    while l < h
+        invariant
+            l <= h <= ops@.len(),
+            s == ops_view(ops@),
+            ops_sorted(s),
+            forall|t: int| 0 <= t < l ==> bytes_lt((#[trigger] s[t]).0, lo@),
+            forall|t: int| h <= t < s.len() ==> !bytes_lt((#[trigger] s[t]).0, lo@),
+        decreases h - l,
+    {
+        let m = l + (h - l) / 2;
+        proof { assert(s[m as int] == ops@[m as int]@); }
+        if key_less(&ops[m].key, lo) {
+            proof {
+                assert forall|i: int| 0 <= i <= m implies bytes_lt((#[trigger] s[i]).0, lo@) by {
+                    if i < m { assert(bytes_lt(s[i].0, s[m as int].0)); }
+                }
+            }
+            l = m + 1;
+        } else {
+            proof {
+                assert forall|i: int| m <= i < s.len() implies !bytes_lt((#[trigger] s[i]).0, lo@) by {
+                    if m < i { assert(bytes_lt(s[m as int].0, s[i].0)); }
+                }
+            }
+            h = m;
+        }
+    }
+    let found = l < ops.len() && if point {
+        key_same(&ops[l].key, lo)
+    } else {
+        match hi {
+            Some(end) => key_less(&ops[l].key, end),
+            None => true,
+        }
+    };
+    proof {
+        lemma_run_domain(s);
+        if l < s.len() {
+            assert(s[l as int] == ops@[l as int]@);
+        }
+        if found {
+            assert(kv_has_key(s, s[l as int].0));
+            assert(ops_map(s).contains_key(s[l as int].0));
+            assert(matches_probe(s[l as int].0, lo@, opt_key_view(*hi), point));
+        } else {
+            assert forall|k: Seq<u8>| #[trigger] ops_map(s).contains_key(k)
+                implies !matches_probe(k, lo@, opt_key_view(*hi), point) by {
+                let i = choose|i: int| 0 <= i < s.len() && (#[trigger] s[i]).0 == k;
+                if l < i { assert(bytes_lt(s[l as int].0, s[i].0)); }
+            }
+        }
+    }
+    found
+}
+
+impl OpRuns {
+    fn touches(&self, lo: &Key, hi: &Option<Key>, point: bool) -> (r: bool)
+        ensures
+            r == exists|k: Seq<u8>| #[trigger] self.map().contains_key(k)
+                && matches_probe(k, lo@, opt_key_view(*hi), point),
+    {
+        proof { use_type_invariant(self); }
+        let ghost rs = self.runs@;
+        let mut i = 0usize;
+        let mut hit = false;
+        while i < self.runs.len()
+            invariant
+                rs == self.runs@,
+                runs_ok(rs),
+                i <= rs.len(),
+                hit == exists|k: Seq<u8>| #[trigger] runs_map(runs_view(rs.take(i as int))).contains_key(k)
+                    && matches_probe(k, lo@, opt_key_view(*hi), point),
+            decreases self.runs.len() - i,
+        {
+            proof {
+                let p = rs.take(i as int);
+                assert(rs.take(i + 1) =~= p.push(rs[i as int]));
+                lemma_runs_map_push(p, rs[i as int]);
+                assert(ops_sorted(ops_view(rs[i as int]@)));
+            }
+            let this = !hit && run_hits(&self.runs[i], lo, hi, point);
+            proof {
+                let a = runs_map(runs_view(rs.take(i as int)));
+                let b = ops_map(ops_view(rs[i as int]@));
+                let c = runs_map(runs_view(rs.take(i + 1)));
+                assert forall|k: Seq<u8>| #[trigger] c.contains_key(k) <==> a.contains_key(k) || b.contains_key(k) by {}
+                if hit {
+                    let k = choose|k: Seq<u8>| #[trigger] a.contains_key(k) && matches_probe(k, lo@, opt_key_view(*hi), point);
+                    assert(c.contains_key(k));
+                } else if this {
+                    let k = choose|k: Seq<u8>| #[trigger] b.contains_key(k) && matches_probe(k, lo@, opt_key_view(*hi), point);
+                    assert(c.contains_key(k));
+                }
+            }
+            hit = hit || this;
+            i += 1;
+        }
+        proof {
+            assert(rs.take(i as int) =~= rs);
+            let a = runs_map(runs_view(rs.take(i as int)));
+            assert(a == self.map());
+            if hit {
+                let k = choose|k: Seq<u8>| #[trigger] a.contains_key(k) && matches_probe(k, lo@, opt_key_view(*hi), point);
+                assert(self.map().contains_key(k));
+            } else {
+                assert forall|k: Seq<u8>| #[trigger] self.map().contains_key(k)
+                    implies !matches_probe(k, lo@, opt_key_view(*hi), point) by {
+                    assert(a.contains_key(k));
+                }
+            }
+        }
+        hit
+    }
+
+    /// The pending operations touch this key, including any tombstone.
+    pub fn contains_key(&self, key: &Key) -> (r: bool)
+        ensures
+            r == self.map().contains_key(key@),
+            puts_only(self.map()) ==> forall|base: Map<Seq<u8>, Seq<Val>>|
+                #[trigger] apply_ops_map(base, self.map()).contains_key(key@)
+                    == (r || base.contains_key(key@)),
+    {
+        let found = self.touches(key, &None, true);
+        proof {
+            if puts_only(self.map()) && found {
+                assert(self.map()[key@] is Some);
+            }
+        }
+        found
+    }
+
+    /// False certifies that a range scan of the base sees every change
+    /// inside the range: no pending operation affects any such key.
+    pub fn overlaps(&self, lo: &Key, hi: &Option<Key>) -> (r: bool)
+        ensures
+            r == exists|k: Seq<u8>| #[trigger] self.map().contains_key(k)
+                && key_in(k, lo@, opt_key_view(*hi)),
+            !r ==> forall|base: Map<Seq<u8>, Seq<Val>>, k: Seq<u8>|
+                #![trigger apply_ops_map(base, self.map()).contains_key(k)]
+                key_in(k, lo@, opt_key_view(*hi)) ==> {
+                    let updated = apply_ops_map(base, self.map());
+                    &&& updated.contains_key(k) == base.contains_key(k)
+                    &&& base.contains_key(k) ==> updated[k] == base[k]
+                },
+    {
+        self.touches(lo, hi, false)
+    }
+}
+
+impl OpRuns {
+    /// The largest pending key, including any tombstone. For put-only
+    /// runs the visible maximum is the greater of this and the base max.
+    pub fn largest_key(&self) -> (r: Option<&Key>)
+        ensures
+            r matches Some(k) ==> self.map().contains_key(k@),
+            forall|k: Seq<u8>| #[trigger] self.map().contains_key(k) ==>
+                (r matches Some(m) && !bytes_lt(m@, k)),
+    {
+        proof { use_type_invariant(self); }
+        let ghost rs = self.runs@;
+        let mut i = 0usize;
+        let mut best: Option<&Key> = None;
+        while i < self.runs.len()
+            invariant
+                rs == self.runs@,
+                runs_ok(rs),
+                i <= rs.len(),
+                best matches Some(m) ==> runs_map(runs_view(rs.take(i as int))).contains_key(m@),
+                forall|k: Seq<u8>| #[trigger] runs_map(runs_view(rs.take(i as int))).contains_key(k) ==>
+                    (best matches Some(m) && !bytes_lt(m@, k)),
+            decreases self.runs.len() - i,
+        {
+            let run = &self.runs[i];
+            let ghost s = ops_view(run@);
+            proof {
+                assert(rs[i as int] == *run);
+                assert(s.len() > 0);
+                assert(ops_sorted(s));
+                let p = rs.take(i as int);
+                assert(rs.take(i + 1) =~= p.push(*run));
+                lemma_runs_map_push(p, *run);
+                lemma_run_domain(s);
+                assert(kv_has_key(s, s[s.len()-1].0));
+                assert(ops_map(s).contains_key(s.last().0));
+                assert forall|k: Seq<u8>| #[trigger] ops_map(s).contains_key(k) implies !bytes_lt(s.last().0, k) by {
+                    let j = choose|j:int| 0 <= j < s.len() && (#[trigger] s[j]).0 == k;
+                    if j < s.len()-1 {
+                        assert(bytes_lt(s[j].0, s[s.len()-1].0));
+                    }
+                }
+            }
+            let key = &run[run.len()-1].key;
+            proof { assert(s[s.len()-1] == run@[s.len()-1]@); }
+            if match best { Some(m) => key_less(m, key), None => true } {
+                best = Some(key);
+            }
+            i += 1;
+        }
+        proof { assert(rs.take(i as int) =~= rs); }
+        best
+    }
+}
+
+impl OpRuns {
+    /// Borrow the coalesced writes without consuming them. The caller
+    /// keeps the same pending map even when storage application fails.
+    pub fn folded(&mut self) -> (r: &[KeyOp])
+        ensures
+            final(self).map() == old(self).map(),
+            ops_sorted(ops_view(r@)),
+            ops_map(ops_view(r@)) == old(self).map(),
+    {
+        let mut old_runs = OpRuns::empty();
+        core::mem::swap(self, &mut old_runs);
+        let batch = old_runs.into_ops();
+        if batch.len() == 0 {
+            proof {
+                assert(ops_view(batch@) =~= Seq::<OpV>::empty());
+                assert(ops_map(ops_view(batch@)) =~= Map::empty());
+            }
+            return &[];
+        }
+        let mut runs = Vec::new();
+        runs.push(batch);
+        proof {
+            let e = Seq::<Vec<KeyOp>>::empty();
+            assert(runs@ =~= e.push(batch));
+            lemma_runs_map_push(e, batch);
+            lemma_union_empty(ops_map(ops_view(batch@)));
+            assert(runs_ok(runs@));
+        }
+        *self = OpRuns { runs };
+        self.runs[0].as_slice()
+    }
+}
+
+/// A put-only map changes values but never removes existing keys.
+pub open spec fn puts_only(m: Map<Seq<u8>, Option<Seq<Val>>>) -> bool {
+    forall|k: Seq<u8>| #[trigger] m.contains_key(k) ==> m[k] is Some
+}
+
+proof fn lemma_put_batch(s: Seq<OpV>)
+    requires forall|i: int| 0 <= i < s.len() ==> (#[trigger] s[i]).1 is Some,
+    ensures puts_only(ops_map(s)),
+    decreases s.len(),
+{
+    if s.len() > 0 {
+        let d = s.drop_last();
+        assert forall|i: int| 0 <= i < d.len() implies (#[trigger] d[i]).1 is Some by {
+            assert(d[i] == s[i]);
+        }
+        lemma_put_batch(d);
+        assert(s[s.len()-1].1 is Some);
+        assert(ops_map(s) == ops_map(d).insert(s.last().0, s.last().1));
+    }
+}
+
+/// Certify the premise under which membership and maximum are additive.
+pub fn put_batch(batch: &[KeyOp]) -> (ok: bool)
+    ensures ok ==> puts_only(ops_map(ops_view(batch@))),
+{
+    let ghost s = ops_view(batch@);
+    let mut i = 0usize;
+    while i < batch.len()
+        invariant
+            s == ops_view(batch@),
+            i <= batch.len(),
+            forall|j: int| 0 <= j < i ==> (#[trigger] s[j]).1 is Some,
+        decreases batch.len() - i,
+    {
+        if batch[i].row.is_none() {
+            return false;
+        }
+        proof { assert(s[i as int] == batch@[i as int]@); }
+        i += 1;
+    }
+    proof { lemma_put_batch(s); }
+    true
 }
 
 } // verus!

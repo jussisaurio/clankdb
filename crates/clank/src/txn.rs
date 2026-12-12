@@ -34,7 +34,7 @@ use crate::state::{Backend, DbState, Table};
 use clank_exec::{scan_bounds, BinOp, Expr};
 use clank_spec::{key_less, GKey, Key, KeyOp, KeyRange, TableDef, Value, CATALOG_KEY, CATALOG_TABLE};
 use clank_state::{IndexTree, Indexed};
-use clank_store::{Keyed, LeafSlice, Storage};
+use clank_store::{KeyHandle, Keyed, LeafSlice, Storage};
 use clank_txn::{CommitRequest, OpRuns};
 use std::alloc::{Allocator, Global};
 use std::cmp::Ordering;
@@ -46,8 +46,11 @@ use std::sync::{Arc, Mutex};
 pub type Ops = BTreeMap<Key, Option<Vec<Value>>>;
 
 struct TxnTable {
-    /// Snapshot table, with its indexes, with this transaction's writes
-    /// applied.
+    /// Only explicit SQL transactions on an existing unindexed table can
+    /// defer. While deferred, cur is the base and ops contains only puts.
+    /// Once materialized, all further mutations stay eager for this table.
+    deferred: bool,
+    /// Snapshot table with all eager writes applied.
     cur: Indexed<Backend>,
     /// The statements' batches, folded into one at commit (verified).
     ops: OpRuns,
@@ -67,6 +70,10 @@ pub struct Txn {
     /// Whether reads are recorded: false for one autocommit query
     /// (`Txn::begin_query`).
     track: bool,
+    /// Low-level Txn callers retain synchronous application errors and
+    /// may supply mixed representations of a byte-equivalent key. Only
+    /// the SQL binder constructs keys canonically for this optimization.
+    defer_puts: bool,
     /// The budget this transaction's statements are counted in: its own,
     /// or the database's if it has no limit (none: no limit at all).
     mem: Option<Arc<Budget>>,
@@ -287,6 +294,7 @@ impl Txn {
             tables: BTreeMap::new(),
             reads: ReadLog::default(),
             track: true,
+            defer_puts: false,
             mem,
             query_mem: limits.query,
         }
@@ -295,6 +303,7 @@ impl Txn {
     pub(crate) fn begin_sql(snap: Arc<DbState>, db_mem: Option<&Arc<Budget>>, limits: MemLimits) -> Txn {
         let mut txn = Self::begin(snap, db_mem, limits);
         txn.reads.compact = true;
+        txn.defer_puts = true;
         txn
     }
 
@@ -337,6 +346,28 @@ impl Txn {
         self.catalog.lookup(name).cloned().ok_or_else(|| Error::Bind(format!("no such table: {name}")))
     }
 
+    /// Coalescing preserves the write map even if application fails.
+    /// On failure no root changes and the complete pending map survives.
+    fn materialize(&mut self, table: u32) -> Result<()> {
+        if let Some(t) = self.tables.get_mut(&table) {
+            if t.deferred {
+                let ops = t.ops.folded(); // trust-site:private.fold
+                let (next, _) = t.cur.apply(ops).ok_or_else(|| Error::Corrupt("invalid deferred puts".into()))??;
+                t.cur = next;
+                t.deferred = false;
+            }
+        }
+        Ok(())
+    }
+
+    fn pending(&self, table: u32) -> Option<&OpRuns> {
+        if self.defer_puts {
+            self.tables.get(&table).filter(|t| t.deferred).map(|t| &t.ops)
+        } else {
+            None
+        }
+    }
+
     fn tree_ref(&self, id: u32) -> &Table {
         tree_of(&self.snap, &self.tables, id)
     }
@@ -366,12 +397,14 @@ impl Txn {
     /// The price of probing depends on the physical tree. The competing
     /// build scans the right input under its local predicate alone.
     pub(crate) fn join_inputs(
-        &self,
+        &mut self,
         table: u32,
         primary: bool,
         local: Option<&Expr>,
         left_bytes: usize,
     ) -> Result<JoinEstimate> {
+        // Join fallback compares hits to the exact visible cardinality.
+        self.materialize(table)?;
         let t = indexed_of(&self.snap, &self.tables, table);
         let tree = t.rows();
         let base =
@@ -404,6 +437,7 @@ impl Txn {
     /// An exact count observes every key and every gap, even for an
     /// empty table. Use the same version as a scan, including local writes.
     pub(crate) fn table_count(&mut self, table: u32) -> Result<Option<i64>> {
+        self.materialize(table)?;
         let n = clank_exec::table_count(self.tree_ref(table));
         if self.track {
             note_read(&mut self.reads, table, Key::empty(), None)?; // trust-site:count.range
@@ -431,7 +465,16 @@ impl Txn {
             }
         }
         let (lo, hi, rest) = scan_bounds(&**t.rows(), pred);
-        let scan = Scan::start(t.rows(), &lo, &hi, pages, alloc)?;
+        // Unindexed primary bounds depend on the key definition, which
+        // applying puts preserves. A disjoint range sees the base verbatim.
+        let overlaps = self.pending(table).is_some_and(|ops| ops.overlaps(&lo, &hi)); // trust-site:private.range
+        let rows = if overlaps {
+            self.materialize(table)?;
+            indexed_of(&self.snap, &self.tables, table).rows()
+        } else {
+            t.rows()
+        };
+        let scan = Scan::start(rows, &lo, &hi, pages, alloc)?;
         if self.track {
             note_read(&mut self.reads, table, lo, hi)?;
         }
@@ -443,6 +486,7 @@ impl Txn {
         if self.track {
             note_key(&mut self.reads, table, key)?;
         }
+        self.materialize(table)?;
         Ok(self.tree_ref(table).get(key)?)
     }
 
@@ -450,15 +494,22 @@ impl Txn {
     /// the table's largest key, once.
     pub fn new_keys(&mut self, table: u32) -> Result<NewKeys<'_>> {
         let tree = tree_of(&self.snap, &self.tables, table);
-        let max = tree.max_key()?;
-        Ok(NewKeys { table, tree, max, reads: &mut self.reads })
+        let pending = self.tables.get(&table).filter(|t| t.deferred).map(|t| &t.ops);
+        let mut max = tree.max_key_handle()?;
+        if let Some(k) = pending.and_then(OpRuns::largest_key) {
+            if max.as_ref().is_none_or(|m| key_less(m.key(), k)) {
+                max = Some(KeyHandle::Borrowed(k));
+            }
+        }
+        Ok(NewKeys { pending, table, tree, max, reads: &mut self.reads })
     }
 
     pub fn create_table(&mut self, mut def: TableDef) -> Result<()> {
         def.id = self.catalog.next_id;
         let empty = Indexed::empty(&self.snap.pages, def.schema(), def.key_def())?;
         Arc::make_mut(&mut self.catalog).create(def.clone())?;
-        self.tables.insert(def.id, TxnTable { cur: empty, ops: OpRuns::empty(), ix_writes: Vec::new() });
+        self.tables
+            .insert(def.id, TxnTable { deferred: false, cur: empty, ops: OpRuns::empty(), ix_writes: Vec::new() });
         self.ddl.push(Ddl::Create(def));
         Ok(())
     }
@@ -469,6 +520,7 @@ impl Txn {
     pub fn create_index(&mut self, mut def: TableDef) -> Result<()> {
         def.id = self.catalog.next_id;
         let table = def.on;
+        self.materialize(table)?;
         let next =
             indexed_of(&self.snap, &self.tables, table).add_index(&self.snap.pages, def.id, def.index_def(), Global)?;
         if def.unique {
@@ -486,7 +538,7 @@ impl Txn {
         match self.tables.entry(table) {
             btree_map::Entry::Occupied(o) => o.into_mut().cur = next,
             btree_map::Entry::Vacant(v) => {
-                v.insert(TxnTable { cur: next, ops: OpRuns::empty(), ix_writes: Vec::new() });
+                v.insert(TxnTable { deferred: false, cur: next, ops: OpRuns::empty(), ix_writes: Vec::new() });
             },
         }
         self.ddl.push(Ddl::Create(def));
@@ -543,6 +595,46 @@ impl Txn {
                 return Err(Error::Constraint("multiple statement batches for one table".into()));
             }
         }
+        if self.defer_puts {
+            if let [(id, ops)] = batches.as_slice() {
+                let table = *id;
+                if self.tables.get(id).is_none_or(|t| t.deferred) && !ops.is_empty() && clank_txn::put_batch(ops) {
+                    let idx = indexed_of(&self.snap, &self.tables, table);
+                    if idx.indexes().is_empty() {
+                        if !idx.rows().accepts_batch(ops) {
+                            return Err(Error::Constraint("row does not match the table schema or its key".into()));
+                        }
+                        let Some((_, batch)) = batches.into_iter().next() else { return Ok(()) };
+                        let t = match self.tables.entry(table) {
+                            btree_map::Entry::Occupied(e) => e.into_mut(),
+                            btree_map::Entry::Vacant(e) => {
+                                let base = self
+                                    .snap
+                                    .tables
+                                    .indexed(table)
+                                    .ok_or_else(|| Error::Corrupt("missing deferred base".into()))?;
+                                e.insert(TxnTable {
+                                    deferred: true,
+                                    cur: base.clone(),
+                                    ops: OpRuns::empty(),
+                                    ix_writes: Vec::new(),
+                                })
+                            },
+                        };
+                        let staged = t.ops.push(batch); // trust-site:private.stage
+                        if !staged {
+                            return Err(Error::Constraint("write batch is not sorted".into()));
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            // Deletes, indexed writes, multi-table statements and DDL
+            // use the ordinary eager path on the complete private state.
+            for (table, _) in &batches {
+                self.materialize(*table)?;
+            }
+        }
         // Validate everything first so a failing statement changes nothing.
         let mut staged = Vec::new();
         for (table, batch) in batches {
@@ -563,7 +655,7 @@ impl Txn {
                     t
                 },
                 btree_map::Entry::Vacant(v) => {
-                    v.insert(TxnTable { cur: next, ops: OpRuns::empty(), ix_writes: Vec::new() })
+                    v.insert(TxnTable { deferred: false, cur: next, ops: OpRuns::empty(), ix_writes: Vec::new() })
                 },
             };
             // `apply_checked` checked that the batch is sorted, so `push`
@@ -657,9 +749,10 @@ impl Txn {
 /// which are inputs of the transaction, and skips lookups that would find
 /// nothing.
 pub struct NewKeys<'t> {
+    pending: Option<&'t OpRuns>,
     table: u32,
     tree: &'t Table,
-    max: Option<Key>,
+    max: Option<KeyHandle<'t>>,
     reads: &'t mut ReadLog,
 }
 
@@ -669,7 +762,7 @@ impl NewKeys<'_> {
     /// largest explicit key). Returns the first, and records all `n` as
     /// read.
     pub fn alloc(&mut self, ids: &dyn KeySource, above: Option<i64>, n: usize) -> Result<i64> {
-        let max = self.max.as_ref().and_then(Key::as_int);
+        let max = self.max.as_ref().and_then(|m| m.key().as_int());
         let floor = max.into_iter().chain(above).max().map_or(1, |m| i128::from(m).saturating_add(1));
         let first = ids.alloc(self.table, floor, n)?;
         let span = i64::try_from(n).unwrap_or(i64::MAX).saturating_sub(1);
@@ -684,7 +777,8 @@ impl NewKeys<'_> {
     pub fn taken(&mut self, key: &Key) -> Result<bool> {
         note_key(self.reads, self.table, key)?;
         // No key is above the largest: skip the lookup.
-        Ok(self.max.as_ref().is_some_and(|m| !key_less(m, key)) && self.tree.get(key)?.is_some())
+        Ok(self.max.as_ref().is_some_and(|m| !key_less(m.key(), key))
+            && (self.pending.is_some_and(|ops| ops.contains_key(key)) || self.tree.get(key)?.is_some()))
     }
 }
 
@@ -910,14 +1004,10 @@ fn index_lookup<A: Allocator>(
     crate::mem::reserve(&mut out, hits)?;
     for s in &found {
         for i in s.start..s.end {
-            let ik = s.leaf.key(i).to_bytes();
-            let rest = ik.get(prefix_len..).map(<[u8]>::to_vec).unwrap_or_default();
-            let k = if words {
-                let w: [u8; 8] = rest.try_into().map_err(|_| Error::Corrupt("index key of a word table".into()))?;
-                Key::W(u64::from_be_bytes(w))
-            } else {
-                Key::B(rest)
-            };
+            let k = s
+                .leaf
+                .primary_suffix(i, prefix_len, words)
+                .ok_or_else(|| Error::Corrupt("invalid secondary key suffix".into()))?;
             let hit = rows.scan(&k, &k.point_hi(), Global)?;
             if hit.iter().map(|s| s.end.saturating_sub(s.start)).sum::<usize>() != 1 {
                 return Err(Error::Corrupt("an index key without its row".into()));
@@ -1051,5 +1141,120 @@ fn repeated_sparse_reads_bound_the_live_buffer() {
             assert!(reads.ranges.capacity() <= (4 * distinct).max(4));
         }
         assert_eq!(merge_ranges(reads.ranges).len(), distinct);
+    }
+}
+
+#[test]
+fn deferred_statements_match_eager_execution_and_reopen() {
+    use crate::vfs::{SimRng, SimVfs};
+    use crate::{Database, Options, Output};
+
+    fn run(seed: u64, eager: bool) -> Vec<(String, Result<Output>)> {
+        let disk = Arc::new(SimVfs::new());
+        let open = || {
+            Database::open_with(
+                disk.clone(),
+                Options { sim: Some(seed), pool_pages: (seed % 3) as usize, ..Options::default() },
+            )
+            .unwrap()
+        };
+        let db = open();
+        let mut c = db.connect();
+        c.execute(
+            "CREATE TABLE a(id INTEGER PRIMARY KEY, v INTEGER);
+                   INSERT INTO a VALUES (0,0),(90,90);
+                   CREATE TABLE p(k TEXT,n INTEGER,v INTEGER, PRIMARY KEY(k,n));
+                   CREATE TABLE h(v INTEGER);
+                   CREATE TABLE i(id INTEGER PRIMARY KEY,v INTEGER);
+                   CREATE UNIQUE INDEX ix ON i(v)",
+        )
+        .unwrap();
+        if seed.is_multiple_of(2) {
+            db.checkpoint().unwrap();
+        }
+        c.execute("BEGIN").unwrap();
+        // Keep the SQL planner, read tracking and commit path identical.
+        // Only the private table update strategy differs.
+        if eager {
+            c.sess.txn.as_mut().unwrap().defer_puts = false;
+        }
+        c.execute(
+            "INSERT INTO a VALUES(10,1),(70,1);
+                   INSERT INTO p VALUES('x',10,1),('z',70,1);
+                   INSERT INTO h VALUES(1),(2)",
+        )
+        .unwrap();
+        let pending = c.sess.txn.as_ref().unwrap().tables.values().filter(|t| t.deferred).count();
+        assert_eq!(pending, if eager { 0 } else { 3 });
+        let mut rng = SimRng::new(seed);
+        let mut transcript = Vec::new();
+        let mut step = |sql: String| {
+            let r = c.execute(&sql);
+            assert!(matches!(r, Ok(_) | Err(Error::Constraint(_) | Error::Eval(_))), "seed {seed}: {sql}: {r:?}");
+            transcript.push((sql, r));
+        };
+        step("INSERT INTO a VALUES(11,2),(70,3)".into());
+        step("SELECT * FROM a WHERE id>=11 AND id<70 ORDER BY id".into());
+        for j in 0..24 {
+            let k = rng.below(8) * 10;
+            let v = rng.below(4);
+            let hi = k + rng.below(12);
+            step(match rng.below(14) {
+                0 | 1 => format!("INSERT INTO a VALUES({k},{v})"),
+                2 => format!("INSERT INTO p VALUES('x',{k},{v})"),
+                3 => format!("INSERT INTO h VALUES({j})"),
+                4 => format!("INSERT INTO i VALUES({j},{v})"),
+                5 => format!("UPDATE a SET id=id+1 WHERE id={k}"),
+                6 => format!("DELETE FROM p WHERE k='x' AND n={k}"),
+                7 => format!("UPDATE a SET v=99 WHERE id={k}"),
+                8 => format!("INSERT INTO a(v) VALUES({v})"),
+                9 => format!("UPDATE a SET v=1/(id-{k}) WHERE id<80"),
+                10 => format!("SELECT * FROM p WHERE k='x' AND n>={k} AND n<{hi} ORDER BY n"),
+                11 => format!("SELECT a.id,p.v FROM a JOIN p ON a.id=p.n WHERE a.id={k} ORDER BY p.k"),
+                _ => format!("SELECT * FROM a WHERE id>={k} AND id<{hi} ORDER BY id"),
+            });
+        }
+        match seed % 4 {
+            0 => step("CREATE UNIQUE INDEX u ON a(v)".into()),
+            1 => step("CREATE INDEX pkv ON p(v)".into()),
+            2 => step("DROP TABLE h; CREATE TABLE h(v INTEGER); INSERT INTO h VALUES (42)".into()),
+            _ => step("SELECT * FROM a WHERE id=10".into()),
+        }
+        let end = match seed % 5 {
+            0 => "ROLLBACK",
+            1 => {
+                db.connect().execute("INSERT INTO a VALUES(10,5)").unwrap();
+                "COMMIT"
+            },
+            _ => "COMMIT",
+        };
+        let outcome = c.execute(end);
+        assert_eq!(outcome, if seed % 5 == 1 { Err(Error::Conflict) } else { Ok(Output::Ok) });
+        transcript.push((end.into(), outcome));
+        let snapshot = |db: &Database| {
+            let mut reader = db.connect();
+            [
+                "a ORDER BY id",
+                "p ORDER BY k,n",
+                "h ORDER BY v",
+                "i ORDER BY id",
+                "i WHERE v=2",
+                "p WHERE v=1 ORDER BY k,n",
+            ]
+            .map(|from| reader.execute(&format!("SELECT * FROM {from}")).unwrap())
+        };
+        let committed = snapshot(&db);
+        drop(c);
+        drop(db);
+        assert_eq!(snapshot(&open()), committed, "reopen seed {seed}");
+        transcript.extend(committed.map(|r| ("reopen".into(), Ok(r))));
+        transcript
+    }
+    for seed in 0..64 {
+        let (actual, expected) = (run(seed, false), run(seed, true));
+        assert_eq!(actual.len(), expected.len());
+        for (got, want) in actual.into_iter().zip(expected) {
+            assert_eq!(got, want, "seed {seed}");
+        }
     }
 }

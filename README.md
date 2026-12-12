@@ -40,7 +40,7 @@ A proof of a kernel plus a test of its caller counts as tested.
 | Top-level theorem | Stated in Verus as | Hypotheses proven | checked at run time | argued or tested | open |
 |---|---|---|---|---|---|
 | Durability | `theorem_durable_tables` | 1 | 0 | 6 | 0 |
-| Serializability | `theorem_serializable` | 2 | 0 | 2 | 0 |
+| Serializability | `theorem_serializable` | 2 | 0 | 3 | 0 |
 | Query results | `theorem_query_results` | 0 | 1 | 7 | 0 |
 | Resources | not yet: a theorem per kernel (the spec result or `OutOfMemory`); the bound itself is open | 0 | 0 | 3 | 1 |
 <!-- /theorems -->

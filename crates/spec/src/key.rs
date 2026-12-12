@@ -1198,6 +1198,71 @@ pub proof fn lemma_prefix_range(p: Seq<u8>, k: Seq<u8>)
     }
 }
 
+/// The interval cannot admit unrelated keys, even when the prefix ends
+/// in a run of 0xff bytes and its exclusive bound is shorter or absent.
+pub proof fn lemma_range_prefix(p: Seq<u8>, k: Seq<u8>)
+    requires key_in(k, p, prefix_end(p)),
+    ensures has_prefix(k, p),
+    decreases p.len(),
+{
+    broadcast use group_bytes_lt;
+    if p.len() == 0 {
+        assert(k.take(0) =~= p);
+        return;
+    }
+    let q = p.drop_last();
+    let n = p.len() - 1;
+    assert(p.take(n) =~= q);
+    lemma_prefix_range(q, p);
+    if p.last() < 255 {
+        let e = q.push((p.last() + 1) as u8);
+        assert(e.take(n) =~= q);
+        lemma_prefix_range(q, e);
+        assert(bytes_lt(k, e));
+    }
+    assert(key_in(k, q, prefix_end(q)));
+    lemma_range_prefix(q, k);
+    let s = k.skip(n);
+    assert(k =~= q + s);
+    assert(p =~= q + seq![p.last()]);
+    lemma_common_prefix(q, s, seq![p.last()]);
+    assert(!bytes_lt(s, seq![p.last()]));
+    assert(s.len() > 0);
+    if p.last() < 255 {
+        let b = (p.last() + 1) as u8;
+        assert(q.push(b) =~= q + seq![b]);
+        lemma_common_prefix(q, s, seq![b]);
+        assert(bytes_lt(s, seq![b]));
+        assert(seq![b].drop_first().len() == 0);
+        assert(!bytes_lt(s.drop_first(), seq![b].drop_first()));
+        assert(s[0] < b);
+    }
+    assert(s[0] >= p.last());
+    assert(s[0] == p.last());
+    assert(k[n] == s[0]);
+    assert(k.take(p.len() as int) =~= p);
+}
+
+/// Decode a primary key from a borrowed secondary entry. Copy only the
+/// suffix for byte keys. Word keys need no allocation.
+#[inline]
+pub fn key_suffix(data: &[u8], start: usize, word: bool) -> (r: Option<Key>)
+    ensures
+        r is Some <==> start <= data.len() && (!word || data.len() == start + 8),
+        r matches Some(k) ==> k@ == data@.skip(start as int) && (k is W <==> word),
+{
+    if start > data.len() { return None; }
+    let rest = vstd::slice::slice_subrange(data, start, data.len());
+    if word {
+        if rest.len() != 8 { return None; }
+        Some(Key::W(be_word(rest)))
+    } else {
+        let mut bytes = Vec::with_capacity(rest.len());
+        bytes.extend_from_slice(rest);
+        Some(Key::B(bytes))
+    }
+}
+
 /// The encoding of a tuple is the encoding of its first `j` components
 /// followed by the encoding of the rest.
 pub proof fn lemma_enc_key_split(cols: Seq<KeyCol>, vals: Seq<Val>, j: int)

@@ -152,6 +152,29 @@ pub proof fn lemma_index_key_injective(d: KeyDefV, k1: Seq<u8>, r1: Seq<Val>, k2
     }
 }
 
+/// An exact secondary equality interval contains exactly the primary
+/// suffixes for that prefix. No primary key encoding is assumed.
+pub proof fn lemma_index_suffix(d: KeyDefV, probe: Seq<Val>, p: Seq<u8>, pk: Seq<u8>, row: Seq<Val>, b: Seq<u8>)
+    requires row_key(d, probe) == Some(p), index_key(d, pk, row) == Some(b),
+    ensures
+        key_in(b, p, prefix_end(p)) <==> row_key(d, row) == Some(p),
+        key_in(b, p, prefix_end(p)) ==> b.skip(p.len() as int) == pk,
+{
+    let n = p.len() as int;
+    if row_key(d, row) == Some(p) {
+        assert(b.take(n) =~= p);
+        lemma_prefix_range(p, b);
+    }
+    if key_in(b, p, prefix_end(p)) {
+        lemma_range_prefix(p, b);
+        assert(b =~= p + b.skip(n));
+        lemma_index_key_injective(d, pk, row, b.skip(n), probe);
+        let q = row_key(d, row)->Some_0;
+        assert(b.len() == q.len() + pk.len());
+        assert(b.take(n) =~= q);
+    }
+}
+
 /// `apply_ops_map` of two maps of ops is that of their union.
 pub proof fn lemma_apply_ops_map_compose(
     m: Map<Seq<u8>, Seq<Val>>,

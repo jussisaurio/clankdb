@@ -20,17 +20,20 @@ crates/state/src/index.rs | Indexed::empty | those of `Keyed::new`
 crates/state/src/index.rs | index_ops_of | those of `Keyed::get`
 crates/store/src/keyed.rs | Keyed::get | those of `Storage::get`
 crates/store/src/keyed.rs | Keyed::max_key | those of `Storage::max_key`
+crates/store/src/keyed.rs | Keyed::max_key_handle | those of `Storage::max_key` for the default implementation. The Tree implementation always succeeds.
 crates/store/src/keyed.rs | Keyed::new | those of `Storage::new` (`Tree::new` ensures `r is Ok`)
 crates/store/src/keyed.rs | Keyed::scan | those of `Storage::scan`
 crates/store/src/keyed.rs | Keyed::scan_window | those of Storage::scan, or Corrupt if the backend exceeds the requested window
 crates/store/src/leaf.rs | Leaf::row | `OutOfMemory`, when the row's vector cannot be reserved
 crates/store/src/pages.rs | Pages::load | `Io` (a page read) and `Corrupt` (checksum, page number, `Leaf::decode` or the leaf's keys), in the glue's `PageCache`
 crates/store/src/pool.rs | Pool::dirty | `None` when frame `i` does not exist or is clean
+crates/store/src/pool.rs | ShardPool::remove | the caller drops the removed frame, as with Pool::remove. The proof covers removal from the page map in both representations.
 crates/store/src/pool.rs | Pool::remove | the result is unconstrained (its one caller drops it); the code returns the leaf of the removed frame, or `None` when `p` was not cached
 crates/store/src/pool.rs | Pool::victim | `None` when the pool has no frames, or when two turns of the clock find only pinned frames
 crates/store/src/storage.rs | Storage::apply | `OutOfMemory`, and those of `Pages::store` and `Pages::load` on the paths it rewrites
 crates/store/src/storage.rs | Storage::get | those of `Pages::load` on the search path
 crates/store/src/storage.rs | Storage::max_key | those of `Pages::load` on the rightmost path
+crates/store/src/storage.rs | Storage::max_key_handle | those of `Storage::max_key` for the default implementation. The Tree implementation always succeeds.
 crates/store/src/storage.rs | Storage::new | none for `Tree` (`Tree::new` ensures `r is Ok`); the trait allows any
 crates/store/src/storage.rs | Storage::scan | `OutOfMemory` (the slice list), and those of `Pages::load`
 crates/store/src/storage.rs | Storage::split_scan | None means the final window. The bound is checked in Keyed::scan_window. Progress across parent and leaf boundaries is tested by windows_cross_parents_without_skips_or_duplicate_pins

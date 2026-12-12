@@ -176,6 +176,19 @@ impl<R> LeafRef<R> {
         }
     }
 
+    /// Words are inline. Byte keys already live in the immutable endpoints.
+    pub(crate) fn last_handle(&self) -> (k: KeyHandle<'_>)
+        ensures
+            self.entries().len() > 0,
+            k.value()@ == self.entries().last().0,
+    {
+        proof { use_type_invariant(self); }
+        match &self.ends {
+            Ends::W(_, b) => KeyHandle::Owned(Key::W(*b)),
+            Ends::B(p) => KeyHandle::Borrowed(&p.1),
+        }
+    }
+
     /// The smallest key is before `k`.
     #[inline]
     pub fn first_less(&self, k: &Key) -> (r: bool)

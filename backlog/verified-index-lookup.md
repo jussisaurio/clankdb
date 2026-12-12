@@ -6,11 +6,10 @@ glue (`pick_access` and `index_lookup` in `crates/clank/src/txn.rs`, a
 line of the trust ledger). `pick_access` builds the looked-up prefix from
 the conjuncts `column = literal` of the predicate. `index_lookup` scans
 the range of the prefix in the index and takes the rest of each index
-key as the key of a row. That the rest is the row's key follows from
-`lemma_enc_key_order`, but no verified function states it. The rows
-found are filtered by the whole predicate, so a wrong row is dropped,
-but a row that the lookup misses is not found, and only the tests catch
-it.
+key as the key of a row. `lemma_index_suffix` and
+`Leaf::primary_suffix` now establish this split for hits in a complete
+equality interval. The remaining work is to connect predicate extraction,
+interval choice and iteration to that proof for the same index and table.
 
 Move the lookup, with the choice of the values from the predicate,
 into a verified crate, as `scan_where` does for a key range: a function

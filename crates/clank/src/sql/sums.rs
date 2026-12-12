@@ -4,8 +4,9 @@
 use crate::error::{Error, Result};
 use crate::mem::reserve;
 use crate::txn::Scan;
-use clank_exec::{affine::AffineSum, AggFn, BinOp, Expr, GroupAgg};
+use clank_exec::{affine::AffineSum, morsel_bounds, par_map, AggFn, BinOp, Expr, GroupAgg};
 use clank_spec::{Column, Metered, Value};
+use clank_store::LeafSlice;
 
 fn shift(expr: &Expr) -> Option<(usize, i64)> {
     match expr {
@@ -40,7 +41,25 @@ fn family(q: &GroupAgg) -> Option<(usize, i64, i64)> {
     Some((col, lo, hi))
 }
 
-pub(super) fn try_sums(scan: &mut Scan<Metered<'_>>, q: &GroupAgg) -> Result<Option<Vec<Vec<Value>>>> {
+#[inline]
+fn feed(mut acc: AffineSum, slices: &[LeafSlice], col: usize) -> Result<AffineSum> {
+    for sl in slices {
+        let Some(column @ Column::Int { .. }) = sl.leaf.get_column(col) else {
+            return Err(Error::Corrupt("invalid integer aggregate column".into()));
+        };
+        // Scan returns valid slices. Only the non-NULL input count
+        // can exhaust the accumulator on an integer column.
+        let next = acc.feed(column, sl.start, sl.end); // trust-site:sum.feed
+        acc = next.ok_or(clank_exec::EvalError::Overflow)?;
+    }
+    Ok(acc)
+}
+
+pub(super) fn try_sums<'a>(
+    scan: &mut Scan<Metered<'a>>,
+    q: &GroupAgg,
+    morsel: impl Fn(&Scan<Metered<'a>>) -> usize,
+) -> Result<Option<Vec<Vec<Value>>>> {
     let Some((col, lo, hi)) = family(q) else { return Ok(None) };
     let Some(first) = scan.slices.first() else { return Ok(None) };
     if !matches!(first.leaf.get_column(col), Some(Column::Int { .. })) {
@@ -48,20 +67,20 @@ pub(super) fn try_sums(scan: &mut Scan<Metered<'_>>, q: &GroupAgg) -> Result<Opt
     }
     let mut acc = AffineSum::empty();
     loop {
-        for sl in &scan.slices {
-            let Some(column @ Column::Int { .. }) = sl.leaf.get_column(col) else {
-                return Err(Error::Corrupt("invalid integer aggregate column".into()));
-            };
-            // Scan returns valid slices. Only the non-NULL input count
-            // can exhaust the accumulator on an integer column.
-            let next = acc.feed(column, sl.start, sl.end); // trust-site:sum.feed
-            acc = next.ok_or(clank_exec::EvalError::Overflow)?;
+        let slices = scan.slices.as_slice();
+        let size = morsel(scan);
+        if slices.len() <= size {
+            acc = feed(acc, slices, col)?;
+        } else {
+            acc = parallel(acc, slices, size, col)?;
         }
         // Every intermediate x+k lies between x+lo and x+hi. Resolve
         // expression overflow before fetching another window. SUM itself
         // can still return to range through cancellation in later windows.
         acc.check(lo)?;
-        acc.check(hi)?;
+        if lo != hi {
+            acc.check(hi)?;
+        }
         if !scan.advance()? {
             break;
         }
@@ -73,4 +92,19 @@ pub(super) fn try_sums(scan: &mut Scan<Metered<'_>>, q: &GroupAgg) -> Result<Opt
         row.push(acc.finish(k)?);
     }
     Ok(Some(vec![row]))
+}
+
+#[inline(never)]
+fn parallel(mut acc: AffineSum, slices: &[LeafSlice], size: usize, col: usize) -> Result<AffineSum> {
+    // At most one fixed-size partial per worker. Join in scan
+    // order before advancing or checking any projected sum.
+    let bounds = morsel_bounds(slices.len(), size);
+    let parts = par_map(&bounds, |(a, b)| {
+        let part = slices.get(a..b).ok_or_else(|| Error::Corrupt("invalid sum partition".into()))?;
+        feed(AffineSum::empty(), part, col)
+    });
+    for part in parts {
+        acc = acc.merge(part?).ok_or(clank_exec::EvalError::Overflow)?; // trust-site:sum.merge
+    }
+    Ok(acc)
 }

@@ -1157,6 +1157,44 @@ impl Leaf {
         self.keys.get(i)
     }
 
+    /// Resolve a candidate from an exact secondary interval. The caller
+    /// provides the byte length of that interval's encoded lower bound.
+    /// No assumption on row index, prefix length or storage variant.
+    pub fn primary_suffix(&self, i: usize, start: usize, word: bool) -> (r: Option<Key>)
+        ensures
+            r is Some <==> i < self.entries().len() && start <= self.entries()[i as int].0.len()
+                && (!word || self.entries()[i as int].0.len() == start + 8),
+            r matches Some(k) ==> k@ == self.entries()[i as int].0.skip(start as int)
+                && (k is W <==> word),
+            r matches Some(k) ==> forall|d: KeyDefV, probe: Seq<Val>, pk: Seq<u8>, row: Seq<Val>|
+                (#[trigger] row_key(d, probe) matches Some(p)
+                    && p.len() == start
+                    && key_in(self.entries()[i as int].0, p, prefix_end(p))
+                    && #[trigger] index_key(d, pk, row) == Some(self.entries()[i as int].0))
+                ==> k@ == pk,
+    {
+        if i >= self.len() { return None; }
+        let b = self.keys().at_ref(i);
+        let out = match b {
+            KeyRef::B(data) => key_suffix(data, start, word),
+            KeyRef::W(w) => key_suffix(Key::W(w).to_bytes().as_slice(), start, word),
+        };
+        proof {
+            let bytes = self.entries()[i as int].0;
+            if let Some(k) = &out {
+                assert forall|d: KeyDefV, probe: Seq<Val>, pk: Seq<u8>, row: Seq<Val>|
+                    (#[trigger] row_key(d, probe) matches Some(p)
+                        && p.len() == start
+                        && key_in(bytes, p, prefix_end(p))
+                        && #[trigger] index_key(d, pk, row) == Some(bytes))
+                    implies k@ == pk by {
+                    lemma_index_suffix(d, probe, row_key(d, probe)->Some_0, pk, row, bytes);
+                }
+            }
+        }
+        out
+    }
+
     /// The first and the last key, if the leaf has rows.
     pub fn ends(&self) -> (r: Option<(Key, Key)>)
         ensures
@@ -2528,6 +2566,30 @@ mod tests {
         let shifted = Leaf::from_source(&schema, &plan, Some(&d));
         for i in 1..shifted.len() {
             assert_eq!(shifted.row(i).unwrap(), d.row(i - 1).unwrap());
+        }
+    }
+
+    #[test]
+    fn primary_suffix_agrees_with_bytes_at_every_cut() {
+        for key in [
+            Key::W(0),
+            Key::W(u64::MAX),
+            Key::int(-9),
+            Key::B(vec![]),
+            Key::B(vec![255; 32]),
+            Key::B((0..=255).collect()),
+        ] {
+            let bytes = key.to_bytes();
+            let leaf = Leaf::from_rows(&[], &[key], &[vec![]]);
+            for start in (0..=bytes.len() + 1).chain([usize::MAX]) {
+                for word in [false, true] {
+                    let want = bytes.get(start..).filter(|s| !word || s.len() == 8);
+                    let got = leaf.primary_suffix(0, start, word);
+                    assert_eq!(got.as_ref().map(Key::to_bytes).as_deref(), want);
+                    assert_eq!(matches!(got, Some(Key::W(_))), word && want.is_some());
+                    assert!(leaf.primary_suffix(1, start, word).is_none());
+                }
+            }
         }
     }
 

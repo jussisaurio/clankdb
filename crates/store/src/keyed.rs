@@ -203,6 +203,14 @@ impl<S: Storage> Keyed<S> {
         self.tree.max_key()
     }
 
+    pub fn max_key_handle(&self) -> (r: Result<Option<KeyHandle<'_>>, StorageError>)
+        ensures
+            r matches Ok(Some(k)) ==> self.entries().len() > 0 && k.value()@ == self.entries().last().0,
+            r matches Ok(None) ==> self.entries().len() == 0,
+    {
+        self.tree.max_key_handle()
+    }
+
     /// The rows with keys in the half-open range `[lo, hi)` (`hi` `None`:
     /// no upper bound), as morsels.
     pub fn scan<A: Allocator>(&self, lo: &Key, hi: &Option<Key>, alloc: A) -> (r: Result<

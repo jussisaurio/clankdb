@@ -66,6 +66,35 @@ proof fn prefix_count(col: Column, start: int, middle: int, end: int)
     }
 }
 
+pub open spec fn merge_shift(a: Result<AggAbs, EvalError>, b: Result<AggAbs, EvalError>)
+    -> Result<AggAbs, EvalError>
+{
+    match (a, b) {
+        (Err(e), _) => Err(e),
+        (Ok(_), Err(e)) => Err(e),
+        (Ok(x), Ok(y)) => agg_merge(AggFn::Sum, x, y),
+    }
+}
+
+/// A separately folded suffix can be appended to any existing summary.
+/// A failed addition or count overflow on either side remains an error.
+pub proof fn lemma_merge_shift_rows(left: AffineSum, right: AffineSum, col: Column, start: int, end: int, k: i64)
+    requires left.count() >= 0, col.wf(), col.ty() == ColType::Int, 0 <= start <= end <= col.spec_len(),
+    ensures
+        merge_shift(left.project(k), shift_rows(right.project(k), col, start, end, k))
+            == shift_rows(merge_shift(left.project(k), right.project(k)), col, start, end, k),
+    decreases end - start,
+{
+    if start < end {
+        lemma_merge_shift_rows(left, right, col, start, end - 1, k);
+        let prefix = shift_rows(right.project(k), col, start, end - 1, k);
+        let x = col.val(end - 1);
+        assert(x is Null || x is Int);
+        assert(merge_shift(left.project(k), shift_step(prefix, x, k))
+            == shift_step(merge_shift(left.project(k), prefix), x, k));
+    }
+}
+
 impl AffineSum {
     #[verifier::type_invariant]
     closed spec fn valid(&self) -> bool {
@@ -120,6 +149,7 @@ impl AffineSum {
 
     /// Decline malformed slices, non-integer sources, or too many non-NULL input
     /// rows. Callers must validate the source type before dispatch.
+    #[inline(never)]
     pub fn feed(self, col: &Column, start: usize, end: usize) -> (r: Option<Self>)
         ensures
             r is Some <==> col.wf() && col.ty() == ColType::Int && start <= end <= col.spec_len()
@@ -137,6 +167,36 @@ impl AffineSum {
         }
         let mut i = start;
         let mut s = self;
+        // Consume a dense prefix four rows at a time. One capacity
+        // check covers all four valid inputs. A NULL, short tail or
+        // near-full summary resumes at the same row in the scalar fold.
+        while end - i >= 4 && s.n <= i64::MAX - 4
+            && (valid[i] & valid[i + 1] & valid[i + 2] & valid[i + 3])
+            invariant
+                col matches Column::Int { vals: v, valid: m } && *vals == v && *valid == m,
+                start <= i <= end <= valid.len() == vals.len(),
+                s.count() == self.count() + present(*col, start as int, i as int),
+                forall|k: i64| #[trigger] s.project(k) == shift_rows(self.project(k), *col, start as int, i as int, k),
+            decreases end - i,
+        {
+            let ghost prev = s;
+            let a = s.push(vals[i]);
+            let b = a.push(vals[i + 1]);
+            let c = b.push(vals[i + 2]);
+            s = c.push(vals[i + 3]);
+            proof {
+                reveal_with_fuel(present, 5);
+                assert forall|k: i64| #[trigger] s.project(k)
+                    == shift_rows(self.project(k), *col, start as int, i + 4, k) by {
+                    reveal_with_fuel(shift_rows, 5);
+                    assert(prev.project(k) == shift_rows(self.project(k), *col, start as int, i as int, k));
+                    assert(a.project(k) == shift_step(prev.project(k), Val::Int(vals@[i as int]), k));
+                    assert(b.project(k) == shift_step(a.project(k), Val::Int(vals@[i+1]), k));
+                    assert(c.project(k) == shift_step(b.project(k), Val::Int(vals@[i+2]), k));
+                }
+            }
+            i += 4;
+        }
         while i < end
             invariant
                 col matches Column::Int { vals: v, valid: m } && *vals == v && *valid == m,
@@ -157,6 +217,33 @@ impl AffineSum {
                 assert(prev.project(k) == shift_rows(self.project(k), *col, start as int, i as int, k));
             }
             i += 1;
+        }
+        Some(s)
+    }
+
+    /// Combine partials before finalization. A local sum may be out of
+    /// range even though later terms bring the final result back in range.
+    pub fn merge(self, other: Self) -> (r: Option<Self>)
+        ensures
+            r is Some <==> self.count() + other.count() <= i64::MAX,
+            r matches Some(s) ==> s.count() == self.count() + other.count()
+                && forall|k: i64| #[trigger] s.project(k) == merge_shift(self.project(k), other.project(k)),
+    {
+        proof {
+            use_type_invariant(&self);
+            use_type_invariant(&other);
+        }
+        if self.n > i64::MAX - other.n {
+            return None;
+        }
+        let s = Self {
+            n: self.n + other.n,
+            sum: self.sum + other.sum,
+            min: if other.min < self.min { other.min } else { self.min },
+            max: if other.max > self.max { other.max } else { self.max },
+        };
+        assert forall|k: i64| #[trigger] s.project(k) == merge_shift(self.project(k), other.project(k)) by {
+            assert((self.n + other.n) * k == self.n * k + other.n * k) by (nonlinear_arith);
         }
         Some(s)
     }
@@ -209,6 +296,27 @@ mod tests {
     use crate::{arith_exec, Acc, AggFn, BinOp};
 
     #[test]
+    fn affine_dense_blocks_match_single_row_feeds_at_every_null_and_capacity_boundary() {
+        let vals = vec![97, i64::MIN, 2, 0, 3, 5, -8, -2, i64::MAX, 1, 41];
+        for mask in 0..512 {
+            let valid = (0..vals.len()).map(|i| (mask << 1) & (1 << i) == 0).collect();
+            let col = Column::Int { vals: vals.clone(), valid };
+            for room in 0..=9 {
+                let seed = || AffineSum { n: i64::MAX - room, sum: 0, min: 0, max: 0 };
+                let got = seed().feed(&col, 1, 10);
+                let reference = (1..10).try_fold(seed(), |s, i| s.feed(&col, i, i + 1));
+                assert_eq!(got.is_some(), reference.is_some(), "{mask}, {room}");
+                if let (Some(a), Some(b)) = (got, reference) {
+                    assert_eq!((a.n, a.sum, a.min, a.max), (b.n, b.sum, b.min, b.max));
+                    for k in [i64::MIN, -1, 0, 1, i64::MAX] {
+                        assert_eq!(a.finish(k), b.finish(k));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn affine_equals_checked_add_then_sum_with_arbitrary_windows() {
         let cases =
             [None, Some(i64::MIN), Some(i64::MIN + 1), Some(-1), Some(0), Some(1), Some(i64::MAX - 1), Some(i64::MAX)];
@@ -222,6 +330,9 @@ mod tests {
                     };
                     for split in 0..=input.len() {
                         let head = AffineSum::empty().feed(&col, 0, split).unwrap();
+                        let lhs = AffineSum::empty().feed(&col, 0, split).unwrap();
+                        let rhs = AffineSum::empty().feed(&col, split, input.len()).unwrap();
+                        let merged = lhs.merge(rhs).unwrap();
                         let all = head.feed(&col, split, input.len()).unwrap();
                         for k in [i64::MIN, -89, -1, 0, 1, 89, i64::MAX] {
                             let mut reference = Acc::new(AggFn::Sum);
@@ -229,6 +340,8 @@ mod tests {
                                 let val = arith_exec(BinOp::Add, x, k)?;
                                 reference.update(&Value::Int(val))
                             });
+                            assert_eq!(merged.check(k), all.check(k));
+                            assert_eq!(merged.finish(k), all.finish(k));
                             assert_eq!(all.check(k), step);
                             assert_eq!(
                                 all.finish(k),
@@ -250,7 +363,11 @@ mod tests {
         assert_eq!(full.finish(0), Ok(Value::Int(1)));
         assert_eq!(full.finish(1), Err(EvalError::Overflow));
         let full = full.feed(&col, 0, 1).unwrap();
+        let full = full.merge(AffineSum::empty()).unwrap();
         assert!(full.feed(&col, 3, 4).is_none());
+        let full = AffineSum { n: i64::MAX, sum: 0, min: 0, max: 0 };
+        let extra = AffineSum::empty().feed(&col, 3, 4).unwrap();
+        assert!(full.merge(extra).is_none());
     }
 
     #[test]
