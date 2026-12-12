@@ -11,8 +11,13 @@
 //! The protocol itself (recovery, the log writer, checkpoints) lives in the
 //! verified sans-io machines of `clank-durable`, which state and prove its
 //! safety properties. This module only executes their IO commands against a
-//! [`Vfs`] ([`Files`]: the one place where file ids meet file names) and
+//! [`Vfs`] (`Files`: the one place where file ids meet file names) and
 //! applies what recovery replays.
+//!
+//! Only the database may hand recovered files to the commit pipeline.
+//! ```compile_fail,E0603
+//! use clank::durability::open_and_recover;
+//! ```
 #![expect(clippy::disallowed_methods, reason = "driver: listed in checks/effects.txt")]
 use crate::error::{Error, Result};
 use crate::pages::PAGE_FILE;

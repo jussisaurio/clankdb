@@ -18,8 +18,9 @@
 //! deterministic by construction.
 //!
 //! Every statement gets a memory budget (`crate::mem`). The vectors it
-//! fills (scan slices, filtered and projected rows, join tables, DISTINCT
-//! sets, sort scratch) are charged to it; when a charge is refused the
+//! fills (scan slices, filtered and projected rows, join tables, sets
+//! for SELECT DISTINCT, sort scratch) are charged to it. Group tables and
+//! aggregate DISTINCT sets are still unmetered. When a charge is refused the
 //! statement fails with `Error::OutOfMemory`. The result rows are moved
 //! into a vector outside the budget when the statement returns them.
 use super::bind::*;
@@ -153,16 +154,33 @@ pub fn project<'q>(src: Source<'q>, proj: Vec<Expr>, limit: Option<u64>, alloc: 
 
 // ---------------------------------------------------------------- aggregation
 
-/// Morsels per thread for an aggregation over leaves.
-const AGG_MORSELS_PER_THREAD: usize = 4;
+/// A worker cannot overlap work with itself. For state that grows with
+/// cardinality, avoid replicating unmetered tables under any finite budget.
+/// This bounds replication only. The prefix still needs a metered allocator.
+fn aggregate_workers(rows: usize, growing: bool, unlimited: bool) -> usize {
+    if rows < PAR_MIN_ROWS || (growing && !unlimited) {
+        1
+    } else {
+        rayon::current_num_threads()
+    }
+}
 
-/// The morsel size (in slices) of a parallel aggregation. The morsel tables
-/// are merged one after another (`clank_exec::group`), so a morsel per few
-/// leaves would make the merge the bottleneck: a few morsels per thread
-/// keep the threads busy and the merge short.
-fn agg_morsel(slices: usize) -> usize {
-    let n = AGG_MORSELS_PER_THREAD.saturating_mul(rayon::current_num_threads()).max(1);
-    slices.div_ceil(n).max(MORSEL_SLICES)
+#[test]
+fn aggregate_replication_respects_enclosing_limits() {
+    use crate::mem::Budget;
+    let parent = std::sync::Arc::new(Budget::new(1 << 20, None));
+    let unlimited = Budget::new(usize::MAX, None);
+    for workers in [1, 4] {
+        rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap().install(|| {
+            for rows in [PAR_MIN_ROWS, usize::MAX] {
+                for budget in [Budget::new(1 << 20, None), Budget::new(usize::MAX, Some(parent.clone()))] {
+                    assert_eq!(aggregate_workers(rows, true, budget.unlimited()), 1);
+                    assert_eq!(aggregate_workers(rows, false, budget.unlimited()), workers);
+                }
+                assert_eq!(aggregate_workers(rows, true, unlimited.unlimited()), workers);
+            }
+        });
+    }
 }
 
 /// Run an aggregation: one output row per group, `[group keys.., aggs..]`,
@@ -175,7 +193,15 @@ fn agg_morsel(slices: usize) -> usize {
 /// (argument indices in range) at run time and refuses an ill-formed plan.
 ///
 /// `args` are the group-key expressions, then the aggregate arguments.
-fn aggregate(src: Source, args: Vec<Expr>, nkeys: usize, calls: &[AggCall]) -> Result<Vec<Vec<Value>>> {
+fn aggregate(
+    src: Source,
+    args: Vec<Expr>,
+    nkeys: usize,
+    calls: &[AggCall],
+    unlimited: bool,
+) -> Result<Vec<Vec<Value>>> {
+    let distinct = calls.iter().any(|call| call.distinct);
+    let growing = nkeys != 0 || distinct;
     let calls = calls.to_vec();
     let out = match src {
         Source::Leaves { mut scan, pred } => {
@@ -187,16 +213,14 @@ fn aggregate(src: Source, args: Vec<Expr>, nkeys: usize, calls: &[AggCall]) -> R
             // The prefix already holds all earlier groups. Limit extra
             // tables to one per worker and keep a single DISTINCT set
             // per group across windows until partial state is metered.
-            let distinct = q.calls.iter().any(|call| call.distinct);
             let morsel = |scan: &Scan<Metered<'_>>| {
                 let slices = &scan.slices;
                 let rows: usize = slices.iter().map(|s| s.end.saturating_sub(s.start)).sum();
-                if rows < PAR_MIN_ROWS || (multi && distinct) {
+                let workers = aggregate_workers(rows, growing, unlimited);
+                if workers == 1 || (multi && distinct) {
                     slices.len().max(1)
-                } else if multi {
-                    slices.len().div_ceil(rayon::current_num_threads()).max(MORSEL_SLICES)
                 } else {
-                    agg_morsel(slices.len())
+                    slices.len().div_ceil(workers).max(MORSEL_SLICES)
                 }
             };
             if multi {
@@ -214,7 +238,8 @@ fn aggregate(src: Source, args: Vec<Expr>, nkeys: usize, calls: &[AggCall]) -> R
         },
         Source::Rows(rows) => {
             let q = GroupAgg { pred: None, args, nkeys, calls };
-            let morsel = if rows.len() < PAR_MIN_ROWS { rows.len().max(1) } else { MORSEL_ROWS };
+            let workers = aggregate_workers(rows.len(), growing, unlimited);
+            let morsel = rows.len().div_ceil(workers).max(MORSEL_ROWS);
             group_agg_rows(&rows, &q, morsel)
         },
     };
@@ -1007,7 +1032,13 @@ impl QueryPlan {
             Some(a) => {
                 let mut groups = match count {
                     Some(n) => vec![vec![Value::Int(n)]],
-                    None => aggregate(self.source(txn, params, pred, alloc, pushed)?, agg_args, a.nkeys, &a.calls)?,
+                    None => aggregate(
+                        self.source(txn, params, pred, alloc, pushed)?,
+                        agg_args,
+                        a.nkeys,
+                        &a.calls,
+                        budget.unlimited(),
+                    )?,
                 };
                 if a.nkeys > 0 {
                     let range = result_range(groups.len(), limit, offset);

@@ -398,8 +398,16 @@ fn exclusive_open_before_truncation() {
     assert!(child.success());
     assert_eq!(files(), before);
     assert_eq!(one(&mut c, "SELECT sum(id) FROM t", &[]), 3);
+    c.execute("BEGIN").unwrap();
+    c.execute("INSERT INTO t VALUES ('a',3,'z')").unwrap();
+    let pending = c.commit_pending().unwrap();
     drop(c);
+    // The pending handle alone keeps the database locked, even if the lane
+    // has finished by the time the second open runs.
+    locked(Database::open(path));
+    pending.outcome().unwrap();
     let db = Database::open(path).unwrap();
+    assert_eq!(one(&mut db.connect(), "SELECT id FROM t WHERE v='z'", &[]), 3);
     assert_eq!(one(&mut db.connect(), "SELECT id FROM t WHERE v='y'", &[]), 2);
     assert!(matches!(db.connect().execute("INSERT INTO t VALUES ('b',3,'x')"), Err(Error::Constraint(_))));
 }

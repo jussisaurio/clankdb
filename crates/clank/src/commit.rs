@@ -23,6 +23,11 @@
 //! and its submission as two steps, so that other lanes run in between; it
 //! catches a lane's panic as the thread driver's guard does; and it counts
 //! the branches that the simulation test must reach ([`crate::sim`]).
+//!
+//! Only the database may hand recovered files to the commit pipeline.
+//! ```compile_fail,E0603
+//! use clank::commit::start;
+//! ```
 #![expect(clippy::disallowed_methods, clippy::disallowed_types, reason = "driver: listed in checks/effects.txt")]
 use crate::durability::{checkpoint_records, Files, Recovered};
 use crate::epoch::{Built, EpochBuilder};
@@ -265,15 +270,32 @@ pub(crate) fn start(rec: Recovered, tun: Tunables, sim: Option<u64>) -> Result<S
     }
     let pipe = Arc::new(pipe);
     // The only place a lane thread starts, so every lane runs under a guard.
-    let spawn = |name: &str, f: Box<dyn FnOnce(&Pipeline) + Send>| {
+    type Task = Box<dyn FnOnce(&Pipeline) + Send>;
+    let spawn = |lane: LaneId, f: Task| {
+        #[cfg(test)]
+        if FAIL_SPAWN.get() == Some(lane) {
+            return Err(std::io::Error::other("injected spawn failure"));
+        }
         let p = pipe.clone();
-        std::thread::Builder::new().name(name.into()).spawn(move || LaneGuard(&p).run(f)).map_err(Error::from)
+        std::thread::Builder::new().name(lane.names().0.into()).spawn(move || LaneGuard(&p).run(f))
     };
-    let threads = vec![
-        spawn(LaneId::Commit.names().0, Box::new(move |p| p.commit_loop(rx, builder)))?,
-        spawn(LaneId::Log.names().0, Box::new(move |p| p.log_loop(log)))?,
-        spawn(LaneId::Ckpt.names().0, Box::new(move |p| p.ck_loop(ck)))?,
+    // Commit starts first so shutdown can close every successfully started
+    // prefix. A detached lane could retain the database lock after open fails.
+    let lanes: [(LaneId, Task); 3] = [
+        (LaneId::Commit, Box::new(move |p| p.commit_loop(rx, builder))),
+        (LaneId::Log, Box::new(move |p| p.log_loop(log))),
+        (LaneId::Ckpt, Box::new(move |p| p.ck_loop(ck))),
     ];
+    let mut threads = Vec::with_capacity(lanes.len());
+    for (lane, task) in lanes {
+        match spawn(lane, task) {
+            Ok(thread) => threads.push(thread),
+            Err(e) => {
+                pipe.shutdown(&tx, threads);
+                return Err(e.into());
+            },
+        }
+    }
     Ok(Started { pipe, tx, threads })
 }
 
@@ -977,5 +999,27 @@ impl Pipeline {
             LaneId::Log => self.log_step(&mut s.log, lock(&self.sh)).1,
             LaneId::Ckpt => self.ck_step(&mut s.ck, lock(&self.sh)).1,
         }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_SPAWN: std::cell::Cell<Option<LaneId>> = const { std::cell::Cell::new(None) };
+}
+
+#[test]
+fn failed_lane_start_releases_database_before_returning() {
+    use crate::{vfs::SimVfs, Database, Options, Value};
+
+    let vfs = Arc::new(SimVfs::new());
+    let open = || Database::open_with(vfs.clone(), Options::default());
+    open().unwrap().connect().execute("CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES (7)").unwrap();
+    for lane in [LaneId::Commit, LaneId::Log, LaneId::Ckpt] {
+        FAIL_SPAWN.set(Some(lane));
+        let result = open();
+        FAIL_SPAWN.set(None);
+        assert!(matches!(result, Err(Error::Io(msg)) if msg.contains("injected spawn failure")));
+        let mut c = open().unwrap().connect();
+        assert_eq!(c.query("SELECT id FROM t", &[]).unwrap().rows, vec![vec![Value::Int(7)]]);
     }
 }
