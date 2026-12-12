@@ -31,3 +31,17 @@ Done when: the perf gate's YCSB update costs at most four times its read
 in instructions; a perf workload shows that the cost of a 1-row UPDATE
 does not grow with the width of the other rows of its leaf; the store
 proofs cover the delta and its merge.
+
+Disjoint word-key appends can now leave a half-full or denser tail
+untouched when the combined payload would exceed the byte target.
+On WAL replay of 131,072 rows with 512-byte values and zero frames
+against 9fb3483, page traffic fell from 139.5 to 71.7 MB read and
+211.2 to 143.4 MB written. Peak additional Rust heap fell from 1.32
+to 0.76 MB, with retained heap rising from 52 to 59 KB. These are
+page interface bytes, independent of physical I/O. With eight frames
+and 2,048 rows, page writes rose from 524 to 605 KB.
+
+Checking only incoming keys let alternating giant keys and short
+suffixes pin 6 MB of endpoints in 32 batches. The verified guard
+covers the entire old leaf and incoming range. Byte keys retain the
+old policy. Row-count splits can still retain giant endpoints.

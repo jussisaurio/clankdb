@@ -2341,6 +2341,39 @@ proof fn lemma_inner_step<R>(
     }
 }
 
+/// A byte split must not strand giant keys in the old leaf or expose
+/// any on later deletes. A word leaf certifies *all* its keys via the
+/// leaf reference, even with no cache frames. Check every suffix key too.
+fn crosses_target<R>(lr: &LeafRef<R>, ops: &[KeyOp], a: usize, b: usize) -> (yes: bool)
+    requires a < b <= ops.len(),
+    ensures
+        yes ==> !giant(lr.entries()),
+        yes ==> forall|i: int| a <= i < b ==> (#[trigger] ops@[i]).key@.len() <= ROUTING_KEY,
+{
+    if !lr.word_keys() { return false; }
+    let mut bytes = lr.payload();
+    let mut i = a;
+    while i < b
+        invariant
+            a <= i <= b <= ops.len(),
+            forall|k: int| a <= k < i ==> (#[trigger] ops@[k]).key@.len() <= ROUTING_KEY,
+        decreases b - i,
+    {
+        let op = &ops[i];
+        match &op.key {
+            Key::W(_w) => { proof { lemma_be_len(8, *_w as nat); } },
+            Key::B(_) => return false,
+        }
+        if bytes <= LEAF_PAYLOAD {
+            if let Some(row) = &op.row {
+                bytes = bytes.saturating_add(put_payload(&op.key, row.as_slice()));
+            }
+        }
+        i += 1;
+    }
+    bytes > LEAF_PAYLOAD
+}
+
 /// Apply `ops[a..b]` to subtree `n`, producing a run of subtrees of the same
 /// height.  Only children that receive ops are rebuilt; the others are shared.
 fn apply_node<R, P: Pages<Page = R>>(
@@ -2368,10 +2401,16 @@ fn apply_node<R, P: Pages<Page = R>>(
     let ghost o = ops_view(ops@);
     match n {
         Node::Leaf(lr) => {
-            // Leave a full page sealed on a strictly later batch. Require
-            // both targets: narrow pages can absorb a small suffix and
-            // a few giant rows must not force a new routing key per row.
-            if lr.payload() >= LEAF_PAYLOAD && lr.len() >= LEAF_TARGET && lr.last_below(Some(&ops[a].key)) {
+            // A full row-count page can stay sealed for a later batch.
+            // When a wide tail is already half full by bytes and the rows
+            // would fit by count, avoid constructing a combined leaf only
+            // to split it back into two pages. Preserve the existing split
+            // policy for single writes and large row-count batches.
+            let bytes = lr.payload();
+            let full = bytes >= LEAF_PAYLOAD && lr.len() >= LEAF_TARGET;
+            let wide = bytes >= LEAF_PAYLOAD / 2 && bytes < LEAF_PAYLOAD
+                && b - a > 1 && b - a <= LEAF_MAX.saturating_sub(lr.len());
+            if (full || wide) && lr.last_below(Some(&ops[a].key)) && (full || crosses_target(lr, ops, a, b)) {
                 let empty = Leaf::from_rows(sch, &[], &[]);
                 let ghost batch = o.subrange(a as int, b as int);
                 let ghost none = Seq::<Entry>::empty();
@@ -3967,6 +4006,68 @@ mod tests {
             let next = base.apply(&[put(n)]).unwrap();
             assert_eq!(next.page_count(), base.page_count());
             assert_eq!(next.row_count(), n + 1);
+        }
+    }
+
+    #[test]
+    fn disjoint_suffix_crossing_the_byte_target_preserves_the_tail() {
+        for (n, extra, width) in [(400, 96, 512), (48, 16, 4096)] {
+            for bytes in [false, true] {
+                let pages = Arc::new(FlakyPages { stores: AtomicUsize::new(2), loads: AtomicUsize::new(0) });
+                let empty = Tree::new(&pages, schema()).unwrap();
+                let put = |i: usize| {
+                    let k = Key::int(i as i64);
+                    let key = if bytes { Key::B(k.to_bytes()) } else { k };
+                    KeyOp { key, row: Some(vec![Value::Int(i as i64), Value::Text(vec![i as u8; width])]) }
+                };
+                let ops: Vec<_> = (0..n + extra).map(put).collect();
+                let base = empty.apply(&ops[..n]).unwrap();
+                // The largest fitting prefix still needs the old page.
+                // Replacing its last key needs it, regardless of bytes.
+                let fit = LEAF_PAYLOAD / (width + 26);
+                assert!(n + 1 < fit && fit < n + extra);
+                assert!(matches!(base.apply(&ops[n..fit]), Err(StorageError::Corrupt)));
+                assert!(matches!(base.apply(&ops[n - 1..]), Err(StorageError::Corrupt)));
+                if bytes {
+                    assert!(matches!(base.apply(&ops[n..]), Err(StorageError::Corrupt)));
+                    continue;
+                }
+                // A late byte key must disqualify even a prefix already over budget.
+                let mut mixed: Vec<_> = (n..n + extra).map(put).collect();
+                mixed.push(KeyOp {
+                    key: Key::B(vec![0xff; ROUTING_KEY + 1]),
+                    row: Some(vec![Value::Int(i64::MAX), Value::Text(vec![])]),
+                });
+                assert!(matches!(base.apply(&mixed), Err(StorageError::Corrupt)));
+                let next = base.apply(&ops[n..]).unwrap();
+                assert_eq!(next.page_count(), 2);
+                assert_eq!(next.row_count(), ops.len());
+                pages.loads.store(usize::MAX, Ordering::SeqCst);
+                for (i, op) in ops.iter().enumerate() {
+                    assert_eq!(next.get(&op.key).unwrap(), op.row);
+                    assert_eq!(base.get(&op.key).unwrap().is_some(), i < n);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_suffix_cannot_pin_one_giant_endpoint_per_batch() {
+        let mut tree = MemTree::new(&Arc::new(MemPages), vec![ColType::Text]).unwrap();
+        for group in 0..8u8 {
+            if group > 0 {
+                let mut key = vec![group, 0];
+                key.resize(190 * 1024, 0);
+                tree = tree.apply(&[KeyOp { key: Key::B(key), row: Some(vec![Value::Text(vec![])]) }]).unwrap();
+            }
+            // The first suffix plus a giant fits in one page, but the
+            // next suffix would cross the byte target with a giant last.
+            let suffix: Vec<_> = (1..=16)
+                .map(|j| KeyOp { key: Key::B(vec![group, j]), row: Some(vec![Value::Text(vec![j; 4096])]) })
+                .collect();
+            tree = tree.apply(&suffix).unwrap();
+            assert_eq!(tree.page_count(), 1);
+            assert_eq!(tree.row_count(), 17 * (group as usize + 1) - 1);
         }
     }
 

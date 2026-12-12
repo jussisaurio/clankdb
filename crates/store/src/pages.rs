@@ -93,6 +93,7 @@ impl<R> LeafRef<R> {
         &&& self.len > 0
         &&& self.ends.first() == self.ents@[0].0
         &&& self.ends.last() == self.ents@.last().0
+        &&& self.ends is W ==> forall|i: int| 0 <= i < self.ents@.len() ==> (#[trigger] self.ents@[i]).0.len() == 8
     }
 
     /// A reference to `page`, which holds a leaf with rows `ents`.
@@ -110,6 +111,7 @@ impl<R> LeafRef<R> {
             len > 0,
             first@ == ents[0].0,
             last@ == ents.last().0,
+            first is W ==> forall|i: int| 0 <= i < ents.len() ==> (#[trigger] ents[i]).0.len() == 8,
         ensures
             r.entries() == ents,
             r.stored_payload() == bytes,
@@ -128,6 +130,14 @@ impl<R> LeafRef<R> {
             *r == self.handle(),
     {
         &self.page
+    }
+
+    /// Inline endpoints certify the width of every key, including interior keys.
+    pub(crate) fn word_keys(&self) -> (yes: bool)
+        ensures yes ==> forall|i: int| 0 <= i < self.entries().len() ==> (#[trigger] self.entries()[i]).0.len() == 8,
+    {
+        proof { use_type_invariant(self); }
+        matches!(&self.ends, Ends::W(_, _))
     }
 
     /// The smallest key.

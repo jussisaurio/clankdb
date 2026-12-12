@@ -761,9 +761,18 @@ impl Keys {
             i < self@.len(),
         ensures
             k@ == self@[i as int],
+            k is W ==> forall|j: int| 0 <= j < self@.len() ==> (#[trigger] self@[j]).len() == 8,
     {
         match self {
-            Keys::W(v) => Key::W(v[i]),
+            Keys::W(v) => {
+                proof {
+                    assert forall|j: int| 0 <= j < self@.len() implies (#[trigger] self@[j]).len() == 8 by {
+                        assert(self@[j] == be_bytes(8, v@[j] as nat));
+                        lemma_be_len(8, v@[j] as nat);
+                    }
+                }
+                Key::W(v[i])
+            },
             Keys::B(b) => Key::B(bytes_vec(b.at(i))),
         }
     }
@@ -1150,6 +1159,7 @@ impl Leaf {
             i < self.entries().len(),
         ensures
             k@ == self.entries()[i as int].0,
+            k is W ==> forall|j: int| 0 <= j < self.entries().len() ==> (#[trigger] self.entries()[j]).0.len() == 8,
     {
         proof {
             use_type_invariant(self);
@@ -1200,6 +1210,8 @@ impl Leaf {
         ensures
             r is Some <==> self.entries().len() > 0,
             r matches Some((a, b)) ==> a@ == self.entries()[0].0 && b@ == self.entries().last().0,
+            r matches Some((Key::W(_), _)) ==> forall|j: int| 0 <= j < self.entries().len()
+                ==> (#[trigger] self.entries()[j]).0.len() == 8,
     {
         proof {
             use_type_invariant(self);
@@ -1208,7 +1220,7 @@ impl Leaf {
         if n == 0 {
             None
         } else {
-            Some((self.keys.get(0), self.keys.get(n - 1)))
+            Some((self.key(0), self.key(n - 1)))
         }
     }
 
