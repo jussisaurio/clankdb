@@ -406,7 +406,14 @@ pub fn eval_list_exec<R: RowView>(es: &Vec<Expr>, r: &R) -> (res: Result<Vec<Val
     {
         assert(es@.take(k + 1).drop_last() =~= es@.take(k as int));
         assert(es@.take(k + 1).last() == es@[k as int]);
-        match eval_in(&es[k], r) {
+        // Plain column projections need neither recursive expression
+        // dispatch nor an intermediate owned value. Keep bad references
+        // on the evaluator path so it supplies the same error.
+        let cell = match &es[k] {
+            Expr::Col(i) if *i < r.ncols() => Ok(r.col(*i)),
+            e => eval_in(e, r),
+        };
+        match cell {
             Ok(v) => {
                 let ghost old_out = out.deep_view();
                 if try_push(&mut out, to_value(v)).is_err() {
@@ -614,6 +621,17 @@ pub fn select<A: Allocator>(slices: &[LeafSlice], plan: &SelectPlan, alloc: A) -
     }
     if limit_exhausted(left) {
         return Ok(out);
+    }
+    // With no residual filter, at least this prefix of the first
+    // slice will be emitted on success. Use a small, reusable allocation
+    // class for the row handles, independent of the SQL limit's size.
+    if plan.pred.is_none() && !slices.is_empty() {
+        if let Some(n) = left {
+            let count = slices[0].end - slices[0].start;
+            let want = if n < count as u64 { n as usize } else { count };
+            let initial = if want < 16 { want } else { 16 };
+            if out.try_reserve_exact(initial).is_err() { return Err(EvalError::OutOfMemory); }
+        }
     }
     let mut vec_on = plan.pred.is_some() && rows_at_least(slices, VEC_MIN);
     let mut si: usize = 0;
