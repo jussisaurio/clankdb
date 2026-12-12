@@ -131,8 +131,10 @@ jobs:
             ~/.cargo/git
             target/debug
             target/release
-          key: clickbench-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: clickbench-${{ runner.os }}-
+          # Include native build settings. An exact cache hit prevents saving
+          # a rebuilt library, so a stale profile otherwise recompiles forever.
+          key: clickbench-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'Cargo.toml', 'crates/bench/Cargo.toml', '.cargo/config.toml') }}
+          restore-keys: clickbench-${{ runner.os }}-${{ runner.arch }}-
 
       # The pinned libduckdb-sys maps Cargo debuginfo to C++ DEBUG.
       # Check the resolved profile, including cached dependencies and env
