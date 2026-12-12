@@ -1319,6 +1319,14 @@ fn flush<'a, R, P: Pages<Page = R>>(
     }
 }
 
+/// Moving the next prefix from the unread plan to the current leaf
+/// preserves the concatenation of completed, pending and unread rows.
+proof fn lemma_move_rows(done: Seq<Entry>, cur: Seq<Entry>, taken: Seq<Entry>, rest: Seq<Entry>)
+    ensures done + (cur + taken) + rest == done + cur + (taken + rest),
+{
+    assert(done + (cur + taken) + rest =~= done + cur + (taken + rest));
+}
+
 /// Cut a plan into non-empty leaves of at most `LEAF_MAX` rows (about
 /// `LEAF_TARGET` rows each when the plan is larger than `LEAF_MAX`).
 fn build_leaves<'a, R, P: Pages<Page = R>>(pages: &P, sch: &[ColType], ps: &[Piece<'a>], source: Option<&Leaf>) -> (r: Result<
@@ -1411,7 +1419,7 @@ fn build_leaves<'a, R, P: Pages<Page = R>>(pages: &P, sch: &[ColType], ps: &[Pie
                     lemma_cat_push(cur0, Piece::Put(*k, *r), piece_fn());
                     lemma_plan_unfold(ps@, i as int);
                     rest = tail;
-                    assert(d0 + plan_ents(cur@) + rest =~= d0 + c0 + r0);
+                    lemma_move_rows(d0, c0, x, rest);
                 }
             },
             Piece::Run(l, s, e) => {
@@ -1456,7 +1464,8 @@ fn build_leaves<'a, R, P: Pages<Page = R>>(pages: &P, sch: &[ColType], ps: &[Pie
                 }
                 proof {
                     assert(plan_ents(cur@) == c0 + xs);
-                    assert(d0 + plan_ents(cur@) + rest =~= d0 + c0 + r0);
+                    assert(r0 =~= xs + rest);
+                    lemma_move_rows(d0, c0, xs, rest);
                 }
             },
         }

@@ -24,6 +24,16 @@ Before enabling partials under finite limits, charge them together. A stress cas
 with 16 and 512 pages per window and one and eight workers. Also cover
 single-window and materialized inputs, each capped at one partial per worker.
 
+A smaller reproducer on 59fe137 groups 20,000 distinct 35-byte text
+names, replacing every 61st with NULL and every remaining 53rd with
+empty text. Filter with `name <> ''`, group by name, order by count
+descending and take ten. At 64 KiB the query reached 4,775,132 extra
+live Rust heap bytes before refusal. At 1 MiB it succeeded with the
+same peak. A metered offset arena prototype refused at 79,365 bytes
+with the smaller budget and also refused at 1 MiB. Track peak live
+allocation separately from metered bytes. Correct accounting will
+need a spill path to keep serving large groups under small budgets.
+
 Area: memory
 After: column-batches
 Done when: a test shows that rows, text payloads, the aggregation tables

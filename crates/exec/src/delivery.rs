@@ -136,9 +136,13 @@ impl Delivery {
             let b = self@;
             assert(next@ == advance(b, n as nat));
             assert forall|i: nat| i < n implies (#[trigger] visible(b, i) <==> start <= i < start + len) by {}
-            assert forall|k: nat| #[trigger] visible(next@, k) == visible(b, n as nat + k)
-                && advance(next@, k) == advance(b, n as nat + k)
-                && len + emitted(next@, k) == emitted(b, n as nat + k) by {
+            assert forall|k: nat| #[trigger] visible(next@, k) == visible(b, n as nat + k) by {
+                split(b, n as nat, k);
+            }
+            assert forall|k: nat| #[trigger] advance(next@, k) == advance(b, n as nat + k) by {
+                split(b, n as nat, k);
+            }
+            assert forall|k: nat| len + #[trigger] emitted(next@, k) == emitted(b, n as nat + k) by {
                 split(b, n as nat, k);
             }
         }

@@ -2309,6 +2309,69 @@ fn build_int(Ghost(sch): Ghost<Seq<ColType>>, ps: &[Piece], c: usize, n: usize) 
     Column::Int { vals, valid }
 }
 
+spec fn text_capacity(ps: Seq<Piece>, c: usize) -> usize
+    decreases ps.len(),
+{
+    if ps.len() == 0 { 0 } else {
+        let n = match ps.last() {
+            Piece::Run(l, s, e) => match l.cols@[c as int] {
+                Column::Text { offsets, .. } => (offsets@[e as int] - offsets@[s as int]) as usize,
+                _ => 0,
+            },
+            Piece::Put(_, r) => match r@[c as int] {
+                Value::Text(t) => t@.len() as usize,
+                _ => 0,
+            },
+        };
+        text_capacity(ps.drop_last(), c).saturating_add(n)
+    }
+}
+
+/// A run contributes its byte span, irrespective of how many rows it
+/// contains. Reserve once so an appended value cannot double a copied
+/// prefix. The builder still grows safely if the hint is insufficient.
+fn text_bytes(Ghost(sch): Ghost<Seq<ColType>>, ps: &[Piece], c: usize) -> (bytes: usize)
+    requires
+        c < sch.len(),
+        forall|i: int| 0 <= i < ps@.len() ==> piece_ok(#[trigger] ps@[i], sch),
+    ensures bytes == text_capacity(ps@, c),
+{
+    let mut bytes = 0usize;
+    let mut i = 0;
+    while i < ps.len()
+        invariant
+            i <= ps.len(),
+            c < sch.len(),
+            forall|k: int| 0 <= k < ps@.len() ==> piece_ok(#[trigger] ps@[k], sch),
+            bytes == text_capacity(ps@.take(i as int), c),
+        decreases ps.len() - i,
+    {
+        let n = match &ps[i] {
+            Piece::Run(l, s, e) => {
+                proof { use_type_invariant(*l); }
+                assert(l.cols@[c as int].wf());
+                if let Column::Text { offsets, .. } = l.cols.at(c) {
+                    assert(offsets@[*s as int] <= offsets@[*e as int]);
+                    offsets[*e] - offsets[*s]
+                } else {
+                    0
+                }
+            },
+            Piece::Put(_, r) => match &r[c] {
+                Value::Text(t) => t.len(),
+                _ => 0,
+            },
+        };
+        let ghost next = ps@.take(i + 1);
+        assert(next.last() == ps@[i as int]);
+        assert(next.drop_last() =~= ps@.take(i as int));
+        bytes = bytes.saturating_add(n);
+        i += 1;
+    }
+    assert(ps@.take(ps.len() as int) =~= ps@);
+    bytes
+}
+
 /// Column `c`, of text, of the leaf that the plan `ps` builds, with room
 /// for `n` rows.
 fn build_text(Ghost(sch): Ghost<Seq<ColType>>, ps: &[Piece], c: usize, n: usize) -> (col: Column)
@@ -2330,7 +2393,7 @@ fn build_text(Ghost(sch): Ghost<Seq<ColType>>, ps: &[Piece], c: usize, n: usize)
         n
     });
     offsets.push(0);
-    let mut data: Vec<u8> = Vec::new();
+    let mut data: Vec<u8> = Vec::with_capacity(text_bytes(Ghost(sch), ps, c));
     let mut valid: Vec<bool> = Vec::with_capacity(n);
     let mut j: usize = 0;
     while j < ps.len()
@@ -2531,6 +2594,28 @@ mod tests {
             })
             .collect();
         (ints, keys, rows)
+    }
+
+    #[test]
+    fn text_run_and_put_plans_reserve_their_payload_once() {
+        let schema = [ColType::Int, ColType::Text];
+        let (_, keys, mut data) = rows(32);
+        for (i, row) in data.iter_mut().enumerate() {
+            row[1] = if i % 4 == 0 { Value::Null } else { Value::Text(vec![0xff; i * 31]) };
+        }
+        let leaf = Leaf::from_rows(&schema, &keys, &data);
+        for a in 0..data.len() {
+            for b in a..data.len() {
+                let ps =
+                    [Piece::Run(&leaf, 0, a), Piece::Put(&keys[b], &data[b]), Piece::Run(&leaf, b + 1, data.len())];
+                let built = Leaf::from_pieces(&schema, &ps);
+                let Column::Text { data: bytes, .. } = built.column(1) else { panic!("text column") };
+                assert_eq!(bytes.capacity(), bytes.len());
+                for (i, row) in data[..a].iter().chain(&data[b..]).enumerate() {
+                    assert_eq!(&built.row(i).unwrap(), row);
+                }
+            }
+        }
     }
 
     #[test]
