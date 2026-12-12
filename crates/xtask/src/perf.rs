@@ -160,16 +160,20 @@ pub fn lint(cx: &mut Cx) {
 }
 
 pub fn run(cx: &mut Cx, bless: bool) {
-    let root = cx.root.clone();
     let Some(user) = gate::build(cx) else { return };
+    in_image(cx, &user, bless);
+}
+
+pub fn in_image(cx: &mut Cx, user: &str, bless: bool) {
+    let root = cx.root.clone();
     // The build fetches crates; the measured runs have no network.
-    let mut build = gate::run(&root, &user, true, "", &[]);
+    let mut build = gate::run(&root, user, true, "", &[]);
     build.args(["cargo", "build", "--release", "--locked", "-p", "clank-bench", "--target-dir", BUILD]);
     cx.run("cargo build -p clank-bench (in the gate image)", build);
     if !cx.errors.is_empty() {
         return;
     }
-    let list = match output(gate::run(&root, &user, false, "", &[]).args([BIN, "perf", "--list"])) {
+    let list = match output(gate::run(&root, user, false, "", &[]).args([BIN, "perf", "--list"])) {
         Ok(s) => s,
         Err(e) => return cx.fail(format!("perf: clank-bench perf --list failed: {e}")),
     };
@@ -179,7 +183,7 @@ pub fn run(cx: &mut Cx, bless: bool) {
     let mut measured = Vec::new();
     for name in list.lines().map(str::trim).filter(|l| !l.is_empty()) {
         eprintln!("xtask: perf {name}");
-        let mut c = gate::run(&root, &user, false, "", &[]);
+        let mut c = gate::run(&root, user, false, "", &[]);
         c.args(["env", "-i", "PATH=/usr/bin:/bin", "LD_PRELOAD=/opt/clank-perf/fixed-random.so"]);
         c.args(["GLIBC_TUNABLES=glibc.cpu.name=generic", "valgrind", "--tool=callgrind", "--collect-atstart=no"]);
         c.arg(format!("--callgrind-out-file=/work/{OUT}/{name}.cg"));

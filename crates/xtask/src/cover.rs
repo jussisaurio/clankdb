@@ -142,7 +142,10 @@ pub fn run(cx: &mut Cx, obligations: &[Obligation]) {
             _ => return cx.fail(format!("covers: cannot build the tests of {krate} with coverage")),
         }
     }
-    for o in obligations {
+    // A single isolated run can witness several sites, including sites
+    // in different files. Never share profiles across binaries or tests.
+    let mut profiles = BTreeMap::new();
+    for (id, o) in obligations.iter().enumerate() {
         let src = match &o.target {
             Some(t) => cx.root.join(&o.krate).join("tests").join(format!("{t}.rs")),
             None => cx.root.join(&o.krate).join("src/lib.rs"),
@@ -152,15 +155,20 @@ pub fn run(cx: &mut Cx, obligations: &[Obligation]) {
             cx.fail(format!("{at}: cargo built no test binary for {}", src.display()));
             continue;
         };
-        match run_one(cx, &tools, Path::new(exe), o) {
+        let data = profiles.entry((exe, &o.test)).or_insert_with(|| run_one(cx, &tools, Path::new(exe), o, id));
+        let result = match data {
+            Ok(path) => check_sites(cx, &tools, Path::new(exe), o, path),
+            Err(e) => Err(e.clone()),
+        };
+        match result {
             Ok(()) => eprintln!("xtask: {at}: runs {}", o.file),
             Err(e) => cx.fail(format!("{at}: {e}")),
         }
     }
 }
 
-/// Run the test of `o` alone under coverage, and check its sites.
-fn run_one(cx: &Cx, tools: &Tools, exe: &Path, o: &Obligation) -> Result<(), String> {
+/// Run one test alone and return its merged profile.
+fn run_one(cx: &Cx, tools: &Tools, exe: &Path, o: &Obligation, id: usize) -> Result<PathBuf, String> {
     let cwd = cx.root.join(&o.krate);
     let listing = Command::new(exe)
         .args(["--list", "--format", "terse"])
@@ -168,8 +176,12 @@ fn run_one(cx: &Cx, tools: &Tools, exe: &Path, o: &Obligation) -> Result<(), Str
         .output()
         .map_err(|e| format!("cannot list the tests: {e}"))?;
     let name = pick(&String::from_utf8_lossy(&listing.stdout), &o.test)?;
-    let prof = cx.root.join("target/covers/profiles").join(o.at.to_string());
-    let _ = std::fs::remove_dir_all(&prof);
+    let prof = cx.root.join("target/covers/profiles").join(id.to_string());
+    if let Err(e) = std::fs::remove_dir_all(&prof) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!("cannot remove old profiles from {}: {e}", prof.display()));
+        }
+    }
     std::fs::create_dir_all(&prof).map_err(|e| format!("{}: {e}", prof.display()))?;
     let mut cmd = Command::new(exe);
     cmd.args(["--exact", name.as_str(), "--test-threads", "1"])
@@ -196,10 +208,15 @@ fn run_one(cx: &Cx, tools: &Tools, exe: &Path, o: &Obligation) -> Result<(), Str
     if !merged.is_ok_and(|s| s.success()) {
         return Err(format!("llvm-profdata could not merge the profiles in {}", prof.display()));
     }
+    Ok(data)
+}
+
+fn check_sites(cx: &Cx, tools: &Tools, exe: &Path, o: &Obligation, data: &Path) -> Result<(), String> {
+    let name = &o.test;
     let file = cx.root.join(&o.file);
     let lcov = Command::new(&tools.cov)
         .args(["export", "-format=lcov", "-instr-profile"])
-        .arg(&data)
+        .arg(data)
         .arg(exe)
         .arg(&file)
         .output()

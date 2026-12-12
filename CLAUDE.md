@@ -17,14 +17,17 @@ to win it back.
   rule in `checks/`. Run it before each commit (the pre-commit hook does).
 * `cargo xtask verify`: Verus on each verified crate, in Docker. The counts
   must equal `checks/verified.txt`.
-* `cargo xtask test`: the release test suite, then `cargo xtask covers`.
+* `cargo xtask test`: release tests and `cargo xtask covers` in parallel.
   Deep runs: `CLANK_CRASH_SEEDS=2000 CLANK_DIFF_SEEDS=2000 cargo xtask test`.
 * `cargo xtask covers`: run each `test` cover of a `call` or `impl` line
-  in `checks/hypotheses.txt` alone, under LLVM coverage. It fails unless
+  and each `exercise` in `checks/hypotheses.txt` alone under LLVM coverage. It fails unless
   the test passes and runs the guarded call. It needs the `llvm-tools`
   rustup component, and adds it if it is missing.
-* `cargo xtask all`: lint, verify, test (CI). The pre-push hook runs it,
-  then `cargo xtask perf`.
+* `cargo xtask all`: lint, then verify and test concurrently.
+* `cargo xtask check`: lint and test without Docker.
+* `cargo xtask gate`: all checks including perf. The pre-push hook runs
+  this command. Lint supplies the coverage sites. Release tests, coverage,
+  verification and perf use separate build directories and run concurrently.
 * `cargo xtask scan`: print what the code has (trust markers,
   suppressions, blocking calls, partial contracts, glue calls to verified
   functions), in the format of the lists in `checks/`.

@@ -28,8 +28,7 @@ jobs:
             target
           key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
 
-      - run: cargo xtask lint
-      - run: cargo xtask test
+      - run: cargo xtask check
 
   # Verus on every verified crate, in the image crates/bench/Dockerfile
   # defines (linux/arm64, the Verus release pinned by checksum), with each

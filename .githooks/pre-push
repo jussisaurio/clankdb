@@ -1,5 +1,5 @@
 #!/bin/sh
-# Before a push: lint, verify every verified crate, run the tests, then the
+# Before a push: lint, then run verification, tests and the
 # performance gate. Verify and perf run in the same pinned Docker image as
 # in CI, so a proof that fits Z3's limit here fits there, and a baseline in
 # checks/perf.txt that was measured on other code (a branch merged after
@@ -7,5 +7,4 @@
 # it does not skip a gate.
 # Enable once per clone: git config core.hooksPath .githooks
 set -e
-cargo xtask all
-cargo xtask perf
+exec cargo xtask gate

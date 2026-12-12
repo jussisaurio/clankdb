@@ -18,10 +18,12 @@
 //! * `verify`: `cargo verus verify` in each verified crate, in the pinned
 //!   linux/arm64 image (`verify.rs`, `gate.rs`); the counts must equal
 //!   `checks/verified.txt`.
-//! * `test`: `cargo test --release --workspace`, then `covers`.
+//! * `test`: `cargo test --release --workspace` and `covers` concurrently.
 //! * `covers`: run each `test` cover of a `call` or `impl` line under
 //!   coverage; it must run the guarded call (`cover.rs`).
-//! * `all`: lint, then verify, then test; stops at the first failing stage.
+//! * `all`: lint, then verify and test concurrently.
+//! * `gate`: like `all`, including perf. Runs checks only, no Git operations.
+//! * `check`: lint and test on the host without Docker.
 //! * `scan`: print every trust marker, lint suppression, blocking call and
 //!   glue call to a verified function with a `requires`, in the format of
 //!   the lists in `checks/`.
@@ -84,14 +86,17 @@ fn main() -> ExitCode {
     let mut cx = Cx { root, errors: Vec::new() };
     let bless = args.iter().any(|a| a == "--bless");
     match args.first().map(String::as_str) {
-        Some("lint") => cx.lint(bless),
+        Some("lint") => {
+            cx.lint(bless);
+        },
         Some("verify") => verify::run(&mut cx),
         Some("test") => cx.test(),
         Some("covers") => cx.covers(),
         Some("perf") => perf::run(&mut cx, bless),
         Some("bench") => bench::run(&mut cx, &args[1..]),
         Some("scan") => {
-            let s = cx.collect();
+            let sources = cx.scan_all();
+            let s = Cx::collect(&sources);
             for ((f, k, i), lines) in &s.markers {
                 for l in lines {
                     println!("trust: {f} | {k} | {i} |  (line {l})");
@@ -113,20 +118,36 @@ fn main() -> ExitCode {
             for (f, inner, l) in &s.effects {
                 println!("effect: {f}:{l}{}", if *inner { " (crate/module-wide)" } else { "" });
             }
-            cx.scan_hypotheses();
+            cx.scan_hypotheses(&sources);
         },
-        Some("all") => {
-            cx.lint(false);
+        Some(cmd @ ("all" | "gate" | "check")) => {
+            let sites = cx.lint(false);
             if cx.errors.is_empty() {
-                verify::run(&mut cx);
-            }
-            if cx.errors.is_empty() {
-                cx.test();
+                let host = |cx: &mut Cx| {
+                    cx.parallel("release tests", Cx::release_tests, "coverage", |c| cover::run(c, &sites))
+                };
+                if cmd == "check" {
+                    host(&mut cx);
+                } else {
+                    cx.parallel("host", host, "container", |c| {
+                        let Some(user) = gate::build(c) else { return };
+                        if cmd == "gate" {
+                            c.parallel(
+                                "proofs",
+                                |v| verify::in_image(v, &user),
+                                "perf",
+                                |p| perf::in_image(p, &user, false),
+                            );
+                        } else {
+                            verify::in_image(c, &user);
+                        }
+                    });
+                }
             }
         },
         _ => {
             eprintln!(
-                "usage: cargo xtask <lint [--bless] | verify | test | covers | all | scan | perf [--bless] | bench [options]>"
+                "usage: cargo xtask <lint [--bless] | verify | test | covers | check | all | gate | scan | perf [--bless] | bench [options]>"
             );
             return ExitCode::from(2);
         },
@@ -226,8 +247,29 @@ impl Cx {
             .collect()
     }
 
-    fn lint(&mut self, bless: bool) {
-        self.sources();
+    /// Join independent checks, keeping failures from either side. Each
+    /// job writes to a distinct target directory. Panics fail the command.
+    fn parallel(&mut self, a: &str, first: impl FnOnce(&mut Cx) + Send, b: &str, second: impl FnOnce(&mut Cx)) {
+        fn run(root: &Path, label: &str, job: impl FnOnce(&mut Cx)) -> Vec<String> {
+            let mut cx = Cx { root: root.to_owned(), errors: Vec::new() };
+            let start = std::time::Instant::now();
+            job(&mut cx);
+            eprintln!("xtask: {label} finished in {:.1}s", start.elapsed().as_secs_f64());
+            cx.errors
+        }
+        let root = &self.root;
+        let (left, right) = std::thread::scope(|scope| {
+            let left = scope.spawn(move || run(root, a, first));
+            let right = run(root, b, second);
+            (left.join().expect("check panicked"), right)
+        });
+        self.errors.extend(left);
+        self.errors.extend(right);
+    }
+
+    fn lint(&mut self, bless: bool) -> Vec<hyp::Obligation> {
+        let sources = self.scan_all();
+        self.sources(&sources);
         self.deps();
         self.design_counts();
         self.readme_layout();
@@ -241,45 +283,31 @@ impl Cx {
         clippy.args(["clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"]);
         self.run("cargo clippy (warnings are errors)", clippy);
         self.ratchet(bless);
-        let sources = self.scan_all();
-        self.hypotheses(&sources, bless);
+        let sites = self.hypotheses(&sources, bless);
         capabilities::lint(self, &sources, bless);
+        sites
     }
 
-    fn collect(&mut self) -> Found {
-        let verified = self.verified();
-        let mut files = Vec::new();
-        rs_files(&self.root.join("crates"), &mut files);
+    fn collect(sources: &[hyp::Source]) -> Found {
         let mut found = Found::default();
-        for path in &files {
-            let rel = path.strip_prefix(&self.root).unwrap_or(path).to_string_lossy().replace('\\', "/");
-            let src = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{rel}: {e}"));
-            let in_verified = verified.iter().any(|v| rel.starts_with(&format!("{}/", v.dir)));
-            let test_file = rel.ends_with("/tests.rs") || rel.contains("/tests/");
-            // The database's own waits; not the build tool's or a benchmark's.
-            let waits = !rel.starts_with("crates/xtask/") && !rel.contains("/src/bin/");
-            let scanned = match scan::scan(&src, in_verified, waits, test_file) {
-                Ok(s) => s,
-                Err(e) => {
-                    self.fail(format!("{rel}: {e}"));
-                    continue;
-                },
-            };
-            if in_verified && !test_file {
+        for src in sources {
+            let rel = &src.rel;
+            let scanned = &src.scan;
+            if src.verified && !rel.ends_with("/tests.rs") && !rel.contains("/tests/") {
                 for d in scanned.defs.iter().filter(|d| scan::partial(d)) {
                     let name = d.owner.as_ref().map_or_else(|| d.name.clone(), |o| format!("{o}::{}", d.name));
                     found.partial.entry((rel.clone(), name)).or_default().push(d.line);
                 }
             }
-            for w in scanned.waits {
-                found.waits.entry((rel.clone(), w.item, w.call)).or_default().push(w.line);
+            for w in &scanned.waits {
+                found.waits.entry((rel.clone(), w.item.clone(), w.call.clone())).or_default().push(w.line);
             }
-            for m in scanned.markers {
-                found.markers.entry((rel.clone(), m.kind, m.item)).or_default().push(m.line);
+            for m in &scanned.markers {
+                found.markers.entry((rel.clone(), m.kind.clone(), m.item.clone())).or_default().push(m.line);
             }
-            for a in scanned.allows {
+            for a in &scanned.allows {
                 let (eff, rest): (Vec<String>, Vec<String>) =
-                    a.lints.into_iter().partition(|l| EFFECT_LINTS.contains(&l.as_str()));
+                    a.lints.iter().cloned().partition(|l| EFFECT_LINTS.contains(&l.as_str()));
                 if !eff.is_empty() {
                     found.effects.push((rel.clone(), a.inner, a.line));
                 }
@@ -292,8 +320,8 @@ impl Cx {
     }
 
     /// Trust markers, lint suppressions and effect permissions.
-    fn sources(&mut self) {
-        let Found { markers, allows, effects, waits, partial } = self.collect();
+    fn sources(&mut self, sources: &[hyp::Source]) {
+        let Found { markers, allows, effects, waits, partial } = Self::collect(sources);
 
         // Trust allowlist: exact multiset match.
         let mut listed: BTreeMap<(String, String, String), usize> = BTreeMap::new();
@@ -621,7 +649,8 @@ impl Cx {
             let Some((dir, in_crate)) = rel.strip_prefix("crates/").and_then(|r| r.split_once('/')) else { continue };
             let v = verified.iter().find(|v| rel.starts_with(&format!("{}/", v.dir)));
             let test_file = rel.ends_with("/tests.rs") || rel.contains("/tests/");
-            match scan::scan(&src, v.is_some(), false, test_file) {
+            let waits = !rel.starts_with("crates/xtask/") && !rel.contains("/src/bin/");
+            match scan::scan(&src, v.is_some(), waits, test_file) {
                 Ok(scan) => out.push(hyp::Source {
                     krate: v.map_or_else(|| dir.to_string(), |v| v.name.replace('-', "_")),
                     verified: v.is_some(),
@@ -663,7 +692,7 @@ impl Cx {
 
     /// `checks/hypotheses.txt`, `checks/covers.txt` and the code DESIGN.md and backlog items
     /// cites (see hyp.rs).
-    fn hypotheses(&mut self, sources: &[hyp::Source], bless: bool) {
+    fn hypotheses(&mut self, sources: &[hyp::Source], bless: bool) -> Vec<hyp::Obligation> {
         eprintln!("xtask: hypotheses and citations");
         let design = std::fs::read_to_string(self.root.join("DESIGN.md")).expect("DESIGN.md");
         for e in hyp::citations(sources, "DESIGN.md", &design) {
@@ -680,18 +709,18 @@ impl Cx {
             self.fail(e);
         }
         self.covers_ratchet(&list, bless);
-        let Some((callees, clippy)) = self.glue_calls(sources) else { return };
+        let Some((callees, clippy)) = self.glue_calls(sources) else { return Vec::new() };
         for e in hyp::check(sources, &callees, &clippy, &list, &design) {
             self.fail(e);
         }
+        self.sites(sources, &callees, &clippy, &list)
     }
 
     /// Print the glue's calls and their callees' preconditions in the
     /// format of `checks/hypotheses.txt`.
-    fn scan_hypotheses(&mut self) {
-        let sources = self.scan_all();
-        let Some((callees, clippy)) = self.glue_calls(&sources) else { return };
-        let calls = hyp::calls(&sources, &callees, &clippy);
+    fn scan_hypotheses(&mut self, sources: &[hyp::Source]) {
+        let Some((callees, clippy)) = self.glue_calls(sources) else { return };
+        let calls = hyp::calls(sources, &callees, &clippy);
         let called: BTreeSet<&str> = calls.keys().map(|(_, _, c)| c.as_str()).collect();
         for c in callees.iter().filter(|c| called.contains(c.id.as_str())) {
             println!("hypotheses: requires | {} | {}", c.id, c.clause);
@@ -702,7 +731,7 @@ impl Cx {
             }
         }
         let list = std::fs::read_to_string(self.root.join("checks/hypotheses.txt")).unwrap_or_default();
-        let (sites, errors) = hyp::trust_sites(&sources, &list);
+        let (sites, errors) = hyp::trust_sites(sources, &list);
         for e in errors {
             self.fail(e);
         }
@@ -716,7 +745,7 @@ impl Cx {
             .filter_map(|s| s.target)
             .map(|t| t.rsplit("::").next().unwrap_or(&t).to_string())
             .collect();
-        for l in hyp::unreached_lemmas(&sources, &roots) {
+        for l in hyp::unreached_lemmas(sources, &roots) {
             println!("hypotheses: requires | {} | {}", l.id, l.clause);
             println!("hypotheses: lemma | {} |  ({})", l.id, l.at);
         }
@@ -823,20 +852,59 @@ impl Cx {
         let sources = self.scan_all();
         let list = std::fs::read_to_string(self.root.join("checks/hypotheses.txt")).expect("checks/hypotheses.txt");
         let Some((callees, clippy)) = self.glue_calls(&sources) else { return };
-        match hyp::obligations(&sources, &callees, &clippy, &list) {
-            Ok(o) => cover::run(self, &o),
+        let sites = self.sites(&sources, &callees, &clippy, &list);
+        cover::run(self, &sites);
+    }
+
+    fn sites(
+        &mut self,
+        sources: &[hyp::Source],
+        callees: &[hyp::Callee],
+        clippy: &hyp::Clippy,
+        list: &str,
+    ) -> Vec<hyp::Obligation> {
+        match hyp::obligations(sources, callees, clippy, list) {
+            Ok(o) => o,
             Err(errs) => {
                 for e in errs {
                     self.fail(format!("covers: {e}"));
                 }
+                Vec::new()
             },
         }
     }
 
     fn test(&mut self) {
+        self.parallel("release tests", Cx::release_tests, "coverage", Cx::covers);
+    }
+
+    fn release_tests(&mut self) {
         let mut cmd = self.cargo();
         cmd.args(["test", "--release", "--workspace", "--locked"]);
         self.run("cargo test --release --workspace", cmd);
-        self.covers();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_checks_join_and_preserve_both_failures() {
+        let mut cx = Cx { root: PathBuf::new(), errors: Vec::new() };
+        let barrier = std::sync::Barrier::new(2);
+        cx.parallel(
+            "first",
+            |a| {
+                barrier.wait();
+                a.fail("host".into());
+            },
+            "second",
+            |b| {
+                barrier.wait();
+                b.fail("image".into());
+            },
+        );
+        assert_eq!(cx.errors, ["host", "image"]);
     }
 }

@@ -100,8 +100,12 @@ fn short(n: u64) -> String {
 }
 
 pub fn run(cx: &mut Cx) {
-    let root = cx.root.clone();
     let Some(user) = gate::build(cx) else { return };
+    in_image(cx, &user);
+}
+
+pub fn in_image(cx: &mut Cx, user: &str) {
+    let root = cx.root.clone();
     let mut table =
         String::from("# Z3 resource count of each verified function (default limit 30M), heaviest first.\n");
     // One Cargo graph verifies shared dependencies once. Still require an
@@ -111,7 +115,7 @@ pub fn run(cx: &mut Cx) {
         return cx.fail("verify: empty checks/verified.txt".into());
     }
     let env = [("CARGO_TARGET_DIR", "/work/target/verify"), ("PATH", "/opt/verus:/opt/cargo/bin:/usr/bin:/bin")];
-    let mut c = gate::run(&root, &user, true, "", &env);
+    let mut c = gate::run(&root, user, true, "", &env);
     c.args(["cargo", "verus", "verify", "--locked"]);
     for v in &crates {
         c.args(["-p", &v.name]);
