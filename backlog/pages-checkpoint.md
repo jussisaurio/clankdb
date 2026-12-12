@@ -21,6 +21,18 @@ restores two cuts with a zero-frame cache. The power-cut test interrupts
 each image write and sync, with the old token already safe. A separate
 test applies a later epoch to a restored indexed table.
 
+The two experimental interfaces cannot be connected directly. A Pager
+root of zero at epoch 42 was accepted as an empty database at epoch zero
+by logical recovery. Nonzero roots alias logical checkpoint file ids.
+Changing the magic alone could let an old reader select the older slot
+after log retirement. Test mixed-version opens on both slot parities
+with missing and colliding checkpoint files before publishing page roots.
+Ensure the data file has a durable directory entry before switching
+slots. A page root must identify a validated snapshot descriptor and
+bind the database identity, cut and log generation. Contiguous epochs
+alone cannot detect a suffix from another database or a missing final
+generation. Exercise those cases alongside empty rotations and torn tails.
+
 Automatic checkpoints still need pager-owned publication and recovery
 of the token, safe log retirement and end-to-end WAL suffix replay under
 fault injection. Replace resident directories with paged routing nodes,

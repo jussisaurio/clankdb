@@ -55,7 +55,7 @@ enum Node<R> {
 #[allow(dead_code)]
 struct Inner<R> {
     /// `mins[i]` is the smallest key of `kids[i]`.
-    mins: Keys,
+    mins: Mins,
     kids: Vec<Node<R>>,
     /// Number of rows under this immutable node, saturated at usize::MAX.
     rows: usize,
@@ -67,6 +67,165 @@ struct Inner<R> {
     sch: Ghost<Seq<ColType>>,
     /// Ghost: the height of this node (leaves have height 0).
     ht: Ghost<nat>,
+}
+
+/// Oversized directories borrow the same immutable endpoints as the
+/// children, so copying a path never copies a fanout of long keys.
+enum Mins {
+    Packed(Keys),
+    Shared(Vec<Ends>),
+}
+
+impl View for Mins {
+    type V = Seq<Seq<u8>>;
+    closed spec fn view(&self) -> Seq<Seq<u8>> {
+        match self {
+            Self::Packed(k) => k@,
+            Self::Shared(v) => v@.map_values(|e: Ends| e.first()),
+        }
+    }
+}
+
+impl Mins {
+    fn len(&self) -> (n: usize)
+        ensures n == self@.len(),
+    {
+        match self {
+            Self::Packed(k) => k.len(),
+            Self::Shared(v) => v.len(),
+        }
+    }
+
+    fn at_ref(&self, i: usize) -> (k: KeyRef<'_>)
+        requires i < self@.len(),
+        ensures k@ == self@[i as int],
+    {
+        match self {
+            Self::Packed(k) => k.at_ref(i),
+            Self::Shared(v) => match &v[i] {
+                Ends::W(a, _) => KeyRef::W(*a),
+                Ends::B(pair) => KeyRef::of(&pair.0),
+            },
+        }
+    }
+
+    fn get(&self, i: usize) -> (k: Key)
+        requires i < self@.len(),
+        ensures k@ == self@[i as int],
+    {
+        match self {
+            Self::Packed(k) => k.get(i),
+            Self::Shared(v) => match &v[i] {
+                Ends::W(a, _) => Key::W(*a),
+                Ends::B(pair) => pair.0.clone_key(),
+            },
+        }
+    }
+
+    fn before_at(&self, k: &Key, i: usize) -> (r: bool)
+        requires i < self@.len(),
+        ensures r == bytes_lt(k@, self@[i as int]),
+    {
+        match self {
+            Self::Packed(keys) => keys.before_at(k, i),
+            Self::Shared(v) => match &v[i] {
+                Ends::W(a, _) => key_less(k, &Key::W(*a)),
+                Ends::B(pair) => key_less(k, &pair.0),
+            },
+        }
+    }
+
+    /// The upper bound when upper, otherwise the lower bound.
+    fn partition(&self, lo: usize, hi: usize, k: &Key, upper: bool) -> (r: usize)
+        requires lo <= hi <= self@.len(), keys_strict_in(self@, lo as int, hi as int),
+        ensures
+            lo <= r <= hi,
+            forall|i: int| lo <= i < r ==> (if upper { !bytes_lt(k@, #[trigger] self@[i]) }
+                else { bytes_lt(#[trigger] self@[i], k@) }),
+            forall|i: int| r <= i < hi ==> (if upper { bytes_lt(k@, #[trigger] self@[i]) }
+                else { !bytes_lt(#[trigger] self@[i], k@) }),
+    {
+        let v = match self {
+            Self::Packed(keys) => return if upper { keys.upper_bound(lo, hi, k) } else { span_end(keys, lo, hi, k) },
+            Self::Shared(v) => v,
+        };
+        let mut a = lo;
+        let mut b = hi;
+        while a < b
+            invariant
+                lo <= a <= b <= hi <= self@.len(),
+                self@ == v@.map_values(|e: Ends| e.first()),
+                keys_strict_in(self@, lo as int, hi as int),
+                forall|i: int| lo <= i < a ==> (if upper { !bytes_lt(k@, #[trigger] self@[i]) }
+                    else { bytes_lt(#[trigger] self@[i], k@) }),
+                forall|i: int| b <= i < hi ==> (if upper { bytes_lt(k@, #[trigger] self@[i]) }
+                    else { !bytes_lt(#[trigger] self@[i], k@) }),
+            decreases b - a,
+        {
+            // As in span_end, try the next child first for narrow
+            // ranges. Probe the midpoint on every subsequent step.
+            let m = if !upper && a == lo && b == hi && b - a > 1 {
+                a + 1
+            } else {
+                a + (b - a) / 2
+            };
+            let left = if upper { !self.before_at(k, m) } else {
+                match &v[m] {
+                    Ends::W(x, _) => key_less(&Key::W(*x), k),
+                    Ends::B(pair) => key_less(&pair.0, k),
+                }
+            };
+            assert(self@[m as int] == v@[m as int].first());
+            if left {
+                assert forall|i: int| lo <= i < m + 1 implies (if upper { !bytes_lt(k@, #[trigger] self@[i]) }
+                    else { bytes_lt(#[trigger] self@[i], k@) }) by {
+                    if i < m { assert(bytes_lt(self@[i], self@[m as int])); }
+                }
+                a = m + 1;
+            } else {
+                assert forall|i: int| m <= i < hi implies (if upper { bytes_lt(k@, #[trigger] self@[i]) }
+                    else { !bytes_lt(#[trigger] self@[i], k@) }) by {
+                    if m < i { assert(bytes_lt(self@[m as int], self@[i])); }
+                }
+                b = m;
+            }
+        }
+        a
+    }
+
+    fn pushed<R>(self, n: &Node<R>, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<nat>) -> (m: Self)
+        requires node_good(*n, sch, h),
+        ensures m@ == self@.push(node_first(*n)),
+    {
+        match self {
+            Self::Packed(k) => Self::Packed(k.pushed_ref(first_ref(n, Ghost(sch), Ghost(h)))),
+            Self::Shared(mut v) => {
+                let e = first_ends(n, Ghost(sch), Ghost(h));
+                v.push(e);
+                let m = Self::Shared(v);
+                assert(m@ =~= self@.push(node_first(*n)));
+                m
+            },
+        }
+    }
+}
+
+/// Follow the resident left spine. No page fetch or byte copies.
+fn first_ends<R>(n: &Node<R>, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<nat>) -> (e: Ends)
+    requires node_good(*n, sch, h),
+    ensures e.first() == node_first(*n),
+    decreases h,
+{
+    match n {
+        Node::Leaf(l) => l.shared_ends(),
+        Node::Inner(x) => {
+            proof {
+                use_type_invariant(&**x);
+                lemma_kids(x.kids@, x.sch@, (x.ht@ - 1) as nat);
+            }
+            first_ends(&x.kids[0], Ghost(sch), Ghost((h - 1) as nat))
+        },
+    }
 }
 
 spec fn page_count<R>(n: Node<R>) -> usize {
@@ -575,7 +734,7 @@ fn node_get<R, P: Pages<Page = R>>(
             proof {
                 x.lemma_mins();
             }
-            let u = mins.upper_bound(0, mins.len(), key);
+            let u = mins.partition(0, mins.len(), key, true);
             if u == 0 {
                 proof {
                     lemma_kids(kids, sch, hk);
@@ -765,14 +924,14 @@ fn kid_span<R>(x: &Inner<R>, lo: &Key, hi: Option<&Key>) -> (r: (usize, usize))
     let ghost hk = (x.ht@ - 1) as nat;
     let mins = &x.mins;
     let m = x.kids.len();
-    let u = mins.upper_bound(0, m, lo);
+    let u = mins.partition(0, m, lo, true);
     let c0 = if u == 0 {
         0
     } else {
         u - 1
     };
     let c1 = match hi {
-        Some(hb) => span_end(mins, c0, m, hb),
+        Some(hb) => mins.partition(c0, m, hb, false),
         None => m,
     };
     proof {
@@ -1505,8 +1664,8 @@ fn make_inner<R>(
         node_good(r, sch, h + 1),
         node_ents(r) == nodes_cat(kids@.subrange(a as int, b as int)),
 {
-    // The room for the first keys: words when each is one, else their
-    // bytes, so that the keys are one allocation (two for bytes).
+    // Pack word and short byte directories. Share the endpoints when
+    // the total key length exceeds the packed directory target.
     let mut w = true;
     let mut nb: usize = 0;
     let mut i = a;
@@ -1527,7 +1686,11 @@ fn make_inner<R>(
         }
         i += 1;
     }
-    let mut mins = Keys::with_room(b - a, w, nb);
+    let mut mins = if nb > ROUTING_KEY && !w {
+        Mins::Shared(Vec::with_capacity(b - a))
+    } else {
+        Mins::Packed(Keys::with_room(b - a, w, nb))
+    };
     let mut ks: Vec<Node<R>> = Vec::with_capacity(b - a);
     let mut rows: usize = 0;
     let mut leaves: usize = 0;
@@ -1543,7 +1706,7 @@ fn make_inner<R>(
             forall|t: int| 0 <= t < ks@.len() ==> #[trigger] mins@[t] == node_first(ks@[t]),
         decreases b - i,
     {
-        mins = mins.pushed_ref(first_ref(&kids[i], Ghost(sch), Ghost(h)));
+        mins = mins.pushed(&kids[i], Ghost(sch), Ghost(h));
         let ghost prev = ks@;
         rows = rows.saturating_add(node_rows(&kids[i]));
         leaves = leaves.saturating_add(node_pages(&kids[i]));
@@ -1889,7 +2052,7 @@ fn append_nodes<R, P: Pages<Page = R>>(
 }
 
 /// First index in `[j, b)` whose op key is not below `bound`.
-fn ops_lower_bound(ops: &[KeyOp], j: usize, b: usize, mins: &Keys, i: usize) -> (r: usize)
+fn ops_lower_bound(ops: &[KeyOp], j: usize, b: usize, mins: &Mins, i: usize) -> (r: usize)
     requires
         j <= b <= ops@.len(),
         ops_sorted(ops_view(ops@)),
@@ -2888,10 +3051,21 @@ mod tests {
             for k in source {
                 keys = keys.pushed(k);
             }
+            let mins = Mins::Shared(
+                source
+                    .iter()
+                    .map(|k| match k {
+                        Key::W(w) => Ends::W(*w, *w),
+                        Key::B(_) => Ends::B(Arc::new((k.clone_key(), k.clone_key()))),
+                    })
+                    .collect(),
+            );
             for hi in words.iter().chain(&bytes).chain([&Key::W(2), &Key::B(vec![0, 1])]) {
                 for end in 0..=source.len() {
                     for start in 0..=end {
                         assert_eq!(span_end(&keys, start, end, hi), keys.lower_bound(start, end, hi));
+                        assert_eq!(mins.partition(start, end, hi, false), keys.lower_bound(start, end, hi));
+                        assert_eq!(mins.partition(start, end, hi, true), keys.upper_bound(start, end, hi));
                     }
                 }
             }
@@ -3741,6 +3915,54 @@ mod tests {
         let changed = tree.apply(&deletes).unwrap();
         assert_eq!(changed.row_count(), 64);
         assert_eq!(changed.page_count(), 1);
+    }
+
+    #[test]
+    fn oversized_minima_share_endpoints_across_pinned_versions() {
+        // Only the first key of each candidate is wide. This makes the
+        // directory much larger than the rest of the narrow keys.
+        let key = |i: usize| {
+            let mut k = i.to_be_bytes().to_vec();
+            if i % LEAF_TARGET == 0 {
+                k.resize(ROUTING_KEY + 1, 255);
+            }
+            Key::B(k)
+        };
+        let empty = MemTree::new(&Arc::new(MemPages), vec![]).unwrap();
+        let put = |i| KeyOp { key: key(i), row: Some(vec![]) };
+        let n = (NODE_MAX + 2) * LEAF_TARGET;
+        let base = empty.apply(&(0..n).map(put).collect::<Vec<_>>()).unwrap();
+        assert_eq!(base.page_count(), NODE_MAX + 1);
+        let k = LEAF_TARGET * 5;
+        let next = base.apply(&[KeyOp { key: key(k + 1), row: None }]).unwrap();
+        assert_eq!(next.get(&key(k + 1)).unwrap(), None);
+        assert_eq!(base.get(&key(k + 1)).unwrap(), Some(vec![]));
+        for tree in [&base, &next] {
+            let Some(Node::Inner(root)) = &tree.root else { panic!("expected multiple levels") };
+            let Mins::Shared(mins) = &root.mins else { panic!("copied wide routing keys") };
+            for (i, child) in root.kids.iter().enumerate() {
+                let Node::Inner(x) = child else { panic!("expected inner child") };
+                let Mins::Shared(kids) = &x.mins else { panic!("copied wide child keys") };
+                let (Ends::B(a), Ends::B(b)) = (&mins[i], &kids[0]) else { panic!("expected bytes") };
+                assert!(Arc::ptr_eq(a, b));
+                for (j, leaf) in x.kids.iter().enumerate() {
+                    let Node::Leaf(l) = leaf else { panic!("expected leaf") };
+                    let (Ends::B(a), Ends::B(b)) = (&kids[j], l.shared_ends()) else { panic!("expected bytes") };
+                    assert!(Arc::ptr_eq(a, &b));
+                }
+            }
+            let mut lo = Key::empty();
+            let mut seen = 0;
+            loop {
+                let hi = tree.split_scan(&lo, &None, 1);
+                let pages = tree.scan(&lo, &hi, std::alloc::Global).unwrap();
+                assert_eq!(pages.len(), 1);
+                seen += pages[0].end - pages[0].start;
+                let Some(end) = hi else { break };
+                lo = end;
+            }
+            assert_eq!(seen, tree.row_count());
+        }
     }
 
     #[test]

@@ -38,13 +38,13 @@ pub trait Pages {
 /// words (every leaf of an integer-keyed tree), shared otherwise, so that
 /// [`LeafRef::share`] copies them without allocating and dropping a word
 /// leaf's reference frees nothing.
-enum Ends {
+pub(crate) enum Ends {
     W(u64, u64),
     B(Arc<(Key, Key)>),
 }
 
 impl Ends {
-    spec fn first(&self) -> Seq<u8> {
+    pub(crate) open spec fn first(&self) -> Seq<u8> {
         match self {
             Ends::W(a, _) => Key::W(*a)@,
             Ends::B(p) => p.0@,
@@ -232,6 +232,16 @@ impl<R> LeafRef<R> {
     pub(crate) fn payload(&self) -> (r: usize)
         ensures r == self.stored_payload(),
     { self.bytes }
+
+    pub(crate) fn shared_ends(&self) -> (r: Ends)
+        ensures self.entries().len() > 0, r.first() == self.entries()[0].0,
+    {
+        proof { use_type_invariant(self); }
+        match &self.ends {
+            Ends::W(a, b) => Ends::W(*a, *b),
+            Ends::B(p) => Ends::B(p.clone()),
+        }
+    }
 
     /// Another reference to the same page.
     pub fn share(&self) -> (r: Self)
