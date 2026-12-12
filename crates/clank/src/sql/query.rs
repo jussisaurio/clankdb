@@ -405,8 +405,15 @@ fn lower_projection(es: &[PExpr], scratch: &mut Vec<Expr>, params: &[Value]) -> 
 /// ORDER BY permits skipping the sort on a primary-key scan, but the
 /// ordered query contract still observes faults beyond the output range.
 /// Check after parameter substitution, before access-path selection.
-fn scan_stop(ordered: bool, def: &TableDef, pred: &Option<Expr>, proj: &[Expr], requested: Option<u64>) -> Option<u64> {
-    requested.filter(|_| !ordered || clank_exec::join::scan_total(pred, proj, &def.schema()))
+fn scan_stop(
+    txn: &Txn,
+    ordered: bool,
+    table: u32,
+    pred: &Option<Expr>,
+    proj: &[Expr],
+    requested: Option<u64>,
+) -> Option<u64> {
+    requested.filter(|_| !ordered || clank_exec::join::scan_total(pred, proj, txn.scan_schema(table)))
 }
 
 /// The evaluation limit in `plan` and the output range are independent.
@@ -464,7 +471,7 @@ pub(crate) fn stream(
     let proj = lower_projection(&p.proj, &mut p.scratch, params)?;
     let (limit, offset) = p.bounds(params)?;
     let requested = limit.map(|n| n.saturating_add(offset));
-    let stop = scan_stop(p.elide_sort, &t.def, &pred, &proj, requested); // trust-site:limit.stream
+    let stop = scan_stop(txn, p.elide_sort, t.def.id, &pred, &proj, requested); // trust-site:limit.stream
     let (scan, pred) = txn.scan_where(t.def.id, pred, 1, alloc)?;
     let mut plan = SelectPlan { pred, proj, limit: stop };
     let result = deliver(scan, &mut plan, (limit, offset), p.columns.len(), alloc, |row| visit(&row));
@@ -870,9 +877,9 @@ impl QueryPlan {
             if sorted && !self.distinct && self.agg.is_none() { limit.map(|l| l.saturating_add(offset)) } else { None };
         if pushed.is_some() {
             if let [t] = self.from.as_slice() {
-                let stop = scan_stop(self.elide_sort, &t.def, &pred, &proj, pushed); // trust-site:limit.collect
-                                                                                     // Discard OFFSET rows per window instead of accumulating
-                                                                                     // the entire prefix against the statement budget.
+                let stop = scan_stop(txn, self.elide_sort, t.def.id, &pred, &proj, pushed); // trust-site:limit.collect
+                                                                                            // Discard OFFSET rows per window instead of accumulating
+                                                                                            // the entire prefix against the statement budget.
                 if stop.is_none() || offset != 0 {
                     let (scan, pred) = txn.scan_where(t.def.id, pred, 1, alloc)?;
                     let mut plan = SelectPlan { pred, proj, limit: stop };

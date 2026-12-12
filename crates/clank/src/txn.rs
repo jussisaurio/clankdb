@@ -301,6 +301,11 @@ impl Txn {
         tree_of(&self.snap, &self.tables, id)
     }
 
+    /// Borrow the schema of the exact tree that scan_where will read.
+    pub(crate) fn scan_schema(&self, table: u32) -> &[clank_spec::ColType] {
+        self.tree_ref(table).schema_exec()
+    }
+
     /// Planning estimates never supply query results or read dependencies.
     pub(crate) fn join_inputs(&self, table: u32, primary: bool) -> JoinEstimate {
         let input = JoinInputs { table, rows: self.tree_ref(table).row_count(), frames: self.snap.pages.frames() };
