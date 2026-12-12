@@ -33,9 +33,10 @@ explainable plan. Keep physical limits such as buffer capacity and
 statement budgets explicit. A bound on pinned pages is a limit on
 execution, not a reason to prefer one join algorithm at every scale.
 
-The first live search compares eligible secondary equality ranges in
-`txn::pick_index` by observed fanout. Extend it to include the primary
-range and scan, then migrate fixed FROM order, hash build side and the
+The live search in `txn::pick_index` compares the primary scan against
+secondary equality ranges by estimated primary span and observed fanout.
+Replace the pessimistic scan estimate with leaf density, prefix counts
+and measured sequential costs. Migrate fixed FROM order, hash build side and the
 parallelism cutoff in
 `sql/query.rs`. Compare whole plans, including interesting orders,
 startup cost for LIMIT, required sorts, materialization, hash build,

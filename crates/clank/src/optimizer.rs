@@ -2,12 +2,12 @@
 //! The caller owns eligibility and materialization. The model sees only
 //! work estimates and cannot synthesize a plan, keys or predicate.
 //!
-//! The first search is over complete equality ranges of secondary indexes.
-//! Each delivers base keys in primary-key order with the full predicate
-//! left to check. The range is already in hand when we price its remaining
-//! work: one base lookup per actual hit. A competing range costs at least
-//! an index descent to inspect. This is a local model of tree seeks, not a
-//! latency predictor. See backlog/plan-in-glue.md for the wider plan search.
+//! Compare the primary range against complete secondary equality ranges.
+//! Each delivers rows in primary-key order. Price remaining work only.
+//! Secondary ranges in hand need one base lookup per actual hit. A new
+//! range costs at least an index descent to inspect. The primary range
+//! still needs its initial seek and sequential scan. These local prices
+//! omit cache residency and projected widths. See backlog/plan-in-glue.md.
 
 /// Relative cost of a B+tree descent, in consistent units. Default to
 /// counting tree descents. A database may supply measured weights.
@@ -24,8 +24,27 @@ impl Default for CostModel {
 }
 
 impl CostModel {
+    /// Pessimistic scan estimate until page-density statistics are
+    /// available. Charge one table access per potentially occupied key,
+    /// including the initial seek even for a missing key. The span can
+    /// only reduce the estimate. It never restricts execution.
+    pub(crate) fn primary_range(self, rows: usize, span: Option<u128>) -> u128 {
+        let n = u128::try_from(rows).unwrap_or(u128::MAX);
+        let visits = span.map_or(n, |width| width.min(n)).max(1);
+        visits.saturating_mul(u128::from(self.table_seek))
+    }
+
     pub(crate) fn table_lookups(self, hits: usize) -> u128 {
         u128::from(self.table_seek).saturating_mul(u128::try_from(hits).unwrap_or(u128::MAX))
+    }
+}
+
+/// Inclusive signed endpoints can cover 2^64 distinct keys.
+pub(crate) fn integer_span((lo, hi): (i64, i64)) -> u128 {
+    if hi < lo {
+        0
+    } else {
+        u128::from(hi.abs_diff(lo)).saturating_add(1)
     }
 }
 
@@ -33,27 +52,29 @@ impl CostModel {
 /// incumbent and the challenger. Ties keep the earlier plan for stable
 /// execution and reproducible simulation.
 pub(crate) struct Search<T> {
-    winner: Option<(u128, T)>,
+    cost: u128,
+    winner: T,
 }
 
 impl<T> Search<T> {
-    pub(crate) fn new() -> Self {
-        Self { winner: None }
+    pub(crate) fn new(cost: u128, winner: T) -> Self {
+        Self { cost, winner }
     }
 
     /// The best possible challenger would have zero remaining work.
     /// Stop if even that saving cannot pay for inspecting it.
     pub(crate) fn worth_exploring(&self, inspection: u128) -> bool {
-        self.winner.as_ref().is_none_or(|(cost, _)| inspection < *cost)
+        inspection < self.cost
     }
 
     pub(crate) fn offer(&mut self, cost: u128, plan: T) {
-        if self.winner.as_ref().is_none_or(|(best, _)| cost < *best) {
-            self.winner = Some((cost, plan));
+        if cost < self.cost {
+            self.cost = cost;
+            self.winner = plan;
         }
     }
 
-    pub(crate) fn finish(self) -> Option<T> {
-        self.winner.map(|(_, plan)| plan)
+    pub(crate) fn finish(self) -> T {
+        self.winner
     }
 }

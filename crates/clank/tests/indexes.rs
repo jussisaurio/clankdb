@@ -595,7 +595,7 @@ fn cost_estimates_only_choose_legal_paths() {
             true
         }
     }
-    for (index_seek, table_seek, expected) in [(0, u64::MAX, 2), (u64::MAX, 1, 1), (0, 0, 1)] {
+    for (index_seek, table_seek, expected) in [(0, u64::MAX, 2), (u64::MAX, 1, 0), (0, 0, 0)] {
         let p = Arc::new(Prices { costs: CostModel { index_seek, table_seek }, inspected: AtomicUsize::new(0) });
         let db = Database::open_with(
             Arc::new(SimVfs::new()),
@@ -618,4 +618,44 @@ fn cost_estimates_only_choose_legal_paths() {
         c.execute("ROLLBACK").unwrap();
         assert_eq!(c.query(q, &[int(10)]).unwrap().rows, ints(&[1]));
     }
+}
+
+/// The same statement can prefer a primary interval or a secondary
+/// equality range as its endpoints change. Check which dependencies
+/// survive planning using writes in the losing range only.
+#[test]
+fn primary_range_competes_with_wider_secondary_keys() {
+    let db = open(&SimVfs::new());
+    let mut a = db.connect();
+    a.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, x INTEGER, y INTEGER, v INTEGER)").unwrap();
+    a.execute("CREATE INDEX xy ON t(x,y)").unwrap();
+    a.execute("INSERT INTO t VALUES (1,1,1,10),(2,1,1,20),(3,1,1,30),(4,2,2,40),(5,9,9,50)").unwrap();
+    let sql = "SELECT id FROM t WHERE id>=? AND id<=? AND x=1 AND y=1";
+    for (lo, hi, want, other) in [(1, 1, vec![1], 3), (1, 2, vec![1, 2], 3), (1, 5, vec![1, 2, 3], 4)] {
+        a.execute("BEGIN").unwrap();
+        assert_eq!(a.query(sql, &[int(lo), int(hi)]).unwrap().rows, ints(&want));
+        db.connect().execute_with("UPDATE t SET v=v+1 WHERE id=?", &[int(other)]).unwrap();
+        a.execute("UPDATE t SET v=v+1 WHERE id=5").unwrap();
+        a.execute("COMMIT").unwrap();
+    }
+    // A missing primary key still carries the dependency on its gap.
+    a.execute("BEGIN").unwrap();
+    assert!(a.query(sql, &[int(6), int(6)]).unwrap().rows.is_empty());
+    db.connect().execute("INSERT INTO t VALUES (6,1,1,60)").unwrap();
+    a.execute("UPDATE t SET v=v+1 WHERE id=5").unwrap();
+    assert_eq!(a.execute("COMMIT").unwrap_err(), Error::Conflict);
+}
+
+#[test]
+fn selective_secondary_can_beat_a_composite_primary_prefix() {
+    let db = open(&SimVfs::new());
+    let mut a = db.connect();
+    a.execute("CREATE TABLE t(k TEXT, id INTEGER, x INTEGER, v INTEGER, PRIMARY KEY(k,id))").unwrap();
+    a.execute("CREATE INDEX ix ON t(x)").unwrap();
+    a.execute("INSERT INTO t VALUES ('a',1,1,1),('a',2,2,2),('a',3,2,3),('b',4,4,4)").unwrap();
+    a.execute("BEGIN").unwrap();
+    assert_eq!(rows(&mut a, "SELECT id FROM t WHERE k='a' AND x=1"), ints(&[1]));
+    db.connect().execute("UPDATE t SET v=5 WHERE k='a' AND id=2").unwrap();
+    a.execute("UPDATE t SET v=6 WHERE k='b' AND id=4").unwrap();
+    a.execute("COMMIT").unwrap();
 }

@@ -415,11 +415,16 @@ compares eligible ranges in the current snapshot before fetching base
 rows. The measured number of hits prices the remaining base-tree seeks.
 `optimizer::Search` stops if inspecting another index would cost at
 least that much even if the next range were empty. `ScanPolicy::cost_model`
-supplies the relative seek prices. The default counts tree descents.
+supplies the relative seek prices. The initial candidate is the primary
+scan. Its estimated visits are capped by the snapshot row count and by
+the span of an integer range or a fully bound unique primary key. Charge
+at least the initial seek. Charging a seek per potential row overprices
+sequential scans, especially sparse ranges and partial composite keys.
+These estimates only rank alternatives. The primary path always gets
+its actual bounds and residual predicate from `scan_bounds`.
 Incomplete or over-budget ranges cannot win. The search keeps at most
 two index windows, then the winning window and its bounded base hits.
-When none fits, the normal primary scan runs. The current primary-prefix
-eligibility rule remains separate from this local comparison.
+Ties favor the incumbent. Column count does not decide eligibility.
 
 `index_lookup` resolves the winning keys in order and the full
 predicate is still applied. The lookup records

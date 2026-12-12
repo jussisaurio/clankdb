@@ -27,7 +27,7 @@ use crate::catalog::Catalog;
 use crate::commit::{CommitJob, Ddl};
 use crate::error::{Error, Result};
 use crate::mem::{Budget, MemLimits};
-use crate::optimizer::{CostModel, Search};
+use crate::optimizer::{integer_span, CostModel, Search};
 use crate::state::{Backend, DbState, Table};
 use clank_exec::{scan_bounds, BinOp, Expr};
 use clank_spec::{key_less, GKey, Key, KeyOp, KeyRange, TableDef, Value, CATALOG_KEY, CATALOG_TABLE};
@@ -562,7 +562,7 @@ struct IndexRange {
     hits: usize,
 }
 
-/// Compare only eligible paths with identical order and residuals.
+/// Compare eligible paths delivering the same order and filtered rows.
 /// Inspection uses the current transaction's immutable trees. Only the
 /// winner supplies rows and read dependencies. A wide range cannot pin
 /// arbitrarily many base pages, so keep looking for another index.
@@ -579,18 +579,25 @@ fn pick_index(
         return Ok(None);
     }
     let value = |c: usize| fixed.iter().find(|(x, v)| *x == c && !matches!(v, Value::Null)).map(|(_, v)| *v);
-    let lead = match t.rows().key_def() {
-        Some(d) => d.idx.iter().take_while(|&&c| value(c).is_some()).count(),
-        None => 0,
-    };
+    // A longer list of equality columns says nothing about relative
+    // fanout. An exact primary key spans at most one row, for every
+    // encoding. Integer ranges also give a bound for inequalities.
+    let span = t.rows().key_def().and_then(|d| {
+        if d.idx.iter().all(|&c| value(c).is_some()) {
+            Some(1)
+        } else {
+            d.word_col().map(|col| integer_span(clank_exec::extract_key_range(pred, col)))
+        }
+    });
     let width = t.rows().schema_exec().len();
     let costs = policy.map_or_else(CostModel::default, ScanPolicy::cost_model);
-    let mut search = Search::new();
+    // None selects the ordinary verified scan_bounds path.
+    let mut search = Search::new(costs.primary_range(t.rows().row_count(), span), None);
     for ix in t.indexes() {
         if !search.worth_exploring(u128::from(costs.index_seek)) {
             break;
         }
-        if ix.def.idx.len() <= lead || !ix.def.idx.iter().all(|&c| value(c).is_some()) {
+        if !ix.def.idx.iter().all(|&c| value(c).is_some()) {
             continue;
         }
         if policy.is_some_and(|p| !p.use_index(table, ix.id, &ix.def.idx)) {
@@ -614,7 +621,7 @@ fn pick_index(
         let hits = found.iter().map(|s| s.end.saturating_sub(s.start)).sum::<usize>();
         if hits <= pages {
             let path = IndexRange { id: ix.id, lo, hi, prefix_len, found, hits };
-            search.offer(costs.table_lookups(hits), path); // trust-site:planner.access
+            search.offer(costs.table_lookups(hits), Some(path)); // trust-site:planner.access
         }
     }
     Ok(search.finish())
