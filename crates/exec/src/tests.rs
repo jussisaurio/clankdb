@@ -695,6 +695,19 @@ fn group_agg_morsels_agree() {
         for m in [1, 2, 3, 7, 50, 1000] {
             assert_eq!(group_agg_rows(&rows, &q, m), want, "rows m={m} {:?} {nkeys}", q.pred);
         }
+        // The second window either adopts its first partial or appends
+        // every partial directly into the preceding fold. Vary both the
+        // split and the scan mode, including empty windows and errors.
+        for split in 0..=slices.len() {
+            for (first, next) in [(1, 1), (2, 1), (1, usize::MAX), (usize::MAX, 1)] {
+                let plan = GroupAgg { pred: q.pred.clone(), args: q.args.clone(), nkeys, calls: q.calls.clone() };
+                let got = GroupFold::start(plan)
+                    .and_then(|f| f.feed(&slices[..split], first))
+                    .and_then(|f| f.feed(&slices[split..], next))
+                    .and_then(GroupFold::finish);
+                assert_eq!(got, want, "split={split} first={first} next={next} {:?} {nkeys}", q.pred);
+            }
+        }
     }
     let q = GroupAgg { pred: None, args: cols(), nkeys: 0, calls: all };
     let got = group_agg_leaves(&slices, &q, 1).unwrap();

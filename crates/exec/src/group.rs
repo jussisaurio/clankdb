@@ -3340,17 +3340,10 @@ impl GroupFold {
         // Finish only after the last window. A partial SUM can be wider
         // than i64, and DISTINCT values can recur in later windows.
         let table = if count.is_some() && morsel > 0 && morsel < slices.len() {
-            proof {
-                lemma_group_merge(q, self.rows(), leaf_rows(slices@));
-            }
-            let part = parallel_leaves(slices, &plan, nsets, morsel)?;
-            let ghost right = tbl_rows_from(q, tbl_init(q), leaf_rows(slices@))->Ok_0;
-            let mut accumulated = table;
-            tbl_merge_exec(
-                &plan, Ghost(nsets), &mut accumulated, part, Ghost(before), Ghost(right),
-                Ghost((self.rows().len() as int, leaf_rows(slices@).len() as int)),
-            );
-            accumulated
+            // Combine each morsel straight into the preceding fold. For a
+            // fresh fold adopt the first worker's table without probing it.
+            let seed = if self.count == Some(0) { None } else { Some(table) };
+            parallel_leaves(slices, &plan, nsets, morsel, seed, Ghost(self.rows()))?
         } else {
             tbl_continue(slices, &plan, nsets, table, Ghost(before))?
         };
@@ -3920,7 +3913,8 @@ pub fn group_agg_leaves(slices: &[LeafSlice], plan: &GroupAgg, morsel: usize) ->
     }
     let nsets = nsets_for(&plan.calls);
     let t = if count_rows(slices).is_some() {
-        parallel_leaves(slices, plan, nsets, morsel)?
+        assert(Seq::<Seq<Val>>::empty() + leaf_rows(slices@) =~= leaf_rows(slices@));
+        parallel_leaves(slices, plan, nsets, morsel, None, Ghost(Seq::empty()))?
     } else {
         tbl_scan_leaves(slices, plan, nsets)?
     };
@@ -3928,15 +3922,26 @@ pub fn group_agg_leaves(slices: &[LeafSlice], plan: &GroupAgg, morsel: usize) ->
     tbl_finish_exec(plan, Ghost(nsets), t, Ghost(a))
 }
 
-fn parallel_leaves(slices: &[LeafSlice], plan: &GroupAgg, nsets: usize, morsel: usize)
+fn parallel_leaves(
+    slices: &[LeafSlice],
+    plan: &GroupAgg,
+    nsets: usize,
+    morsel: usize,
+    seed: Option<GroupTable>,
+    Ghost(prefix): Ghost<Seq<Seq<Val>>>,
+)
     -> (r: Result<GroupTable, EvalError>)
     requires
         forall|i: int| 0 <= i < slices@.len() ==> (#[trigger] slices@[i]).wf(),
         plan.wf(),
         nsets_ok(plan.calls@, nsets),
-        leaf_rows(slices@).len() <= i64::MAX,
+        prefix.len() + leaf_rows(slices@).len() <= i64::MAX,
+        match seed {
+            None => prefix.len() == 0,
+            Some(t) => gpart_ok(plan.q(), nsets, Ok(t), tbl_rows_from(plan.q(), tbl_init(plan.q()), prefix)),
+        },
     ensures
-        gpart_ok(plan.q(), nsets, r, tbl_rows_from(plan.q(), tbl_init(plan.q()), leaf_rows(slices@))),
+        gpart_ok(plan.q(), nsets, r, tbl_rows_from(plan.q(), tbl_init(plan.q()), prefix + leaf_rows(slices@))),
 {
     let bounds = morsel_bounds(slices.len(), morsel);
     let run = |b: (usize, usize)| -> (p: Result<GroupTable, EvalError>)
@@ -3977,7 +3982,69 @@ fn parallel_leaves(slices: &[LeafSlice], plan: &GroupAgg, nsets: usize, morsel: 
             assert(run.ensures((bounds@[i],), parts@[i]));
         }
     }
-    combine(plan, nsets, parts, Ghost(chunks))
+    if let Some(t) = seed {
+        // A later worker may already have failed. Inspect only the
+        // result tags in scan order before growing the prefix table.
+        let ghost q = plan.q();
+        let ghost init = tbl_init(q);
+        let mut i = 0usize;
+        assert(prefix + concat_all(chunks.take(0)) =~= prefix);
+        while i < parts.len()
+            invariant
+                i <= parts@.len() == chunks.len(),
+                concat_all(chunks) == leaf_rows(slices@),
+                prefix.len() + concat_all(chunks).len() <= i64::MAX,
+                q == plan.q(), init == tbl_init(q),
+                tbl_rows_from(q, init, prefix + concat_all(chunks.take(i as int))) is Ok,
+                forall|j: int| i <= j < chunks.len() ==> gpart_ok(
+                    q, nsets, #[trigger] parts@[j], tbl_rows_from(q, init, chunks[j])),
+            decreases parts.len() - i,
+        {
+            proof {
+                let left = prefix + concat_all(chunks.take(i as int));
+                let next = chunks.take(i + 1);
+                assert(next.drop_last() =~= chunks.take(i as int));
+                assert(next.last() == chunks[i as int]);
+                assert(prefix + concat_all(next) =~= left + chunks[i as int]);
+                lemma_concat_all_split(chunks, i + 1);
+                lemma_group_merge(q, left, chunks[i as int]);
+                let rest = concat_all(chunks.skip(i + 1));
+                assert(prefix + concat_all(chunks) =~= (left + chunks[i as int]) + rest);
+                lemma_tbl_rows_concat(q, init, left + chunks[i as int], rest);
+            }
+            if let Err(e) = &parts[i] { return Err(*e); }
+            i += 1;
+        }
+        // Treat all earlier windows as the first part. Only the small
+        // array of table handles moves here, independent of group count.
+        let ghost prior = parts@;
+        let mut parts = parts;
+        parts.insert(0, Ok(t));
+        let ghost all = seq![prefix] + chunks;
+        proof {
+            lemma_concat_all_split(all, 1);
+            assert(all.take(1) =~= seq![prefix]);
+            assert(all.skip(1) =~= chunks);
+            assert(all.take(1).drop_last() =~= Seq::<Seq<Seq<Val>>>::empty());
+            assert(all.take(1).last() == prefix);
+            assert(concat_all(all.take(1).drop_last()) == Seq::<Seq<Val>>::empty());
+            assert(concat_all(all.take(1)) == concat_all(all.take(1).drop_last()) + prefix);
+            assert(concat_all(all.take(1)) =~= prefix);
+            assert forall|i: int| 0 <= i < all.len() implies gpart_ok(
+                plan.q(), nsets, #[trigger] parts@[i],
+                tbl_rows_from(plan.q(), tbl_init(plan.q()), all[i]),
+            ) by {
+                if i > 0 {
+                    assert(parts@[i] == prior[i - 1]);
+                    assert(all[i] == chunks[i - 1]);
+                }
+            }
+        }
+        combine(plan, nsets, parts, Ghost(all))
+    } else {
+        assert(prefix + leaf_rows(slices@) =~= leaf_rows(slices@));
+        combine(plan, nsets, parts, Ghost(chunks))
+    }
 }
 
 /// Aggregate materialized rows, with or without GROUP BY: morsels of
