@@ -28,6 +28,7 @@ const FALSE_EOF: u8 = 7;
 const OVERSIZED_READ: u8 = 8;
 /// Validate the root, then lose access to a directory or leaf below it.
 const FAIL_BELOW_ROOT: u8 = 9;
+const FAIL_READ_NUMBER: u8 = 10;
 
 /// How the page file lies, and what it saw.
 #[derive(Default)]
@@ -91,9 +92,12 @@ impl<V: Vfs> Vfs for LyingVfs<V> {
 
 impl VFile for LyingFile {
     fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
-        self.lies.reads.fetch_add(1, Ordering::SeqCst);
+        let prior = self.lies.reads.fetch_add(1, Ordering::SeqCst);
         self.lies.requested.fetch_add(buf.len() as u64, Ordering::Relaxed);
         match self.lies.mode.load(Ordering::SeqCst) {
+            FAIL_READ_NUMBER if prior == self.lies.claimed.load(Ordering::SeqCst) => {
+                Err(io::Error::other("injected late read failure"))
+            },
             FAIL_BELOW_ROOT if off < self.lies.claimed.load(Ordering::SeqCst) => {
                 Err(io::Error::other("unreadable child"))
             },
@@ -1306,4 +1310,45 @@ fn selective_join_orders_fit_a_small_budget() {
             result.unwrap();
         }
     }
+}
+
+/// An aggregate argument fails on the first row. Every later page must
+/// still be read, and a storage error must win over the pending fault.
+#[test]
+fn aggregate_join_keeps_reading_after_argument_fault() {
+    let lies = Arc::new(Lies::default());
+    let db = Database::open_with(
+        Arc::new(LyingVfs { inner: SimVfs::new(), lies: lies.clone() }),
+        Options {
+            memory: clank::MemLimits { query: 65536, database: 1 << 30, ..Default::default() },
+            pool_pages: 0,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    let mut c = db.connect();
+    c.execute(
+        "CREATE TABLE a(id INTEGER PRIMARY KEY, k INTEGER);
+        CREATE TABLE b(id INTEGER PRIMARY KEY, k INTEGER);
+        INSERT INTO b VALUES(1,1)",
+    )
+    .unwrap();
+    for start in (0..4096).step_by(256) {
+        let vs = (start..start + 256).map(|id| format!("({id},1)")).collect::<Vec<_>>().join(",");
+        c.execute(&format!("INSERT INTO a VALUES {vs}")).unwrap();
+    }
+    let sql = "SELECT sum(1 / (a.id + ?)) FROM a JOIN b ON a.k=b.k";
+    lies.reads.store(0, Ordering::SeqCst);
+    assert_eq!(c.query(sql, &[1.into()]).unwrap().rows, vec![vec![Value::Int(1)]]);
+    let reads = lies.reads.load(Ordering::SeqCst);
+    assert!(reads > 3);
+    for failure in 2..reads {
+        lies.reads.store(0, Ordering::SeqCst);
+        lies.claimed.store(failure, Ordering::SeqCst);
+        lies.mode.store(FAIL_READ_NUMBER, Ordering::SeqCst);
+        assert!(matches!(c.query(sql, &[0.into()]), Err(Error::Io(_))));
+        assert_eq!(db.memory_used(), 0);
+    }
+    lies.mode.store(HONEST, Ordering::SeqCst);
+    assert_eq!(c.query(sql, &[0.into()]).unwrap_err(), Error::Eval(clank_exec::EvalError::DivByZero));
 }

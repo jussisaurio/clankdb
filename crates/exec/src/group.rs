@@ -811,6 +811,16 @@ pub proof fn lemma_tbl_rows_concat(q: GroupQ, t: TblAbs, r1: Seq<Seq<Val>>, r2: 
     }
 }
 
+/// Only a row-step error can be preserved before the last batch. A
+/// finish-only error such as narrowing a wide SUM might disappear.
+pub proof fn lemma_group_error_suffix(q: GroupQ, prefix: Seq<Seq<Val>>, suffix: Seq<Seq<Val>>)
+    ensures
+        tbl_rows_from(q, tbl_init(q), prefix) matches Err(e) ==>
+            group_agg_spec(q, prefix + suffix) == Err::<Seq<Seq<Val>>, EvalError>(e),
+{
+    lemma_tbl_rows_concat(q, tbl_init(q), prefix, suffix);
+}
+
 /// Merging the initial table in is the identity.
 proof fn lemma_merge_init_tbl(q: GroupQ, a: TblAbs, m: int)
     requires
@@ -3544,6 +3554,47 @@ impl GroupFold {
         Ok(GroupFold { plan, table, nsets, count, _input: Ghost(input) })
     }
 
+    /// Consume a batch in input order without building a partial table.
+    /// The caller can release the rows after this call. As for leaf
+    /// windows, only finish checks final SUM narrowing.
+    pub fn feed_rows(self, rows: &[Vec<Value>]) -> (r: Result<Self, EvalError>)
+        ensures
+            match r {
+                Ok(f) => f.query() == self.query() && f.rows() == self.rows() + vals_rows(rows@),
+                Err(e) => tbl_rows_from(self.query(), tbl_init(self.query()), self.rows() + vals_rows(rows@))
+                    == Err::<TblAbs, EvalError>(e)
+                    && group_agg_spec(self.query(), self.rows() + vals_rows(rows@)) == Err::<Seq<Seq<Val>>, EvalError>(e)
+                    && forall|suffix: Seq<Seq<Val>>| #[trigger] group_agg_spec(
+                        self.query(), self.rows() + vals_rows(rows@) + suffix,
+                    ) == Err::<Seq<Seq<Val>>, EvalError>(e),
+            },
+    {
+        proof { use_type_invariant(&self); }
+        let ghost q = self.query();
+        let ghost before = tbl_rows_from(q, tbl_init(q), self.rows())->Ok_0;
+        let ghost input = self.rows() + vals_rows(rows@);
+        proof {
+            lemma_tbl_rows_concat(q, tbl_init(q), self.rows(), vals_rows(rows@));
+        }
+        let plan = self.plan;
+        let nsets = self.nsets;
+        let count = match self.count {
+            Some(n) if rows.len() as u64 <= i64::MAX as u64 - n => Some(n + rows.len() as u64),
+            _ => None,
+        };
+        let table = match tbl_continue_rows(rows, &plan, nsets, self.table, Ghost(before)) {
+            Ok(t) => t,
+            Err(e) => {
+                assert forall|suffix: Seq<Seq<Val>>| #[trigger] group_agg_spec(q, input + suffix)
+                    == Err::<Seq<Seq<Val>>, EvalError>(e) by {
+                    lemma_group_error_suffix(q, input, suffix);
+                }
+                return Err(e);
+            },
+        };
+        Ok(GroupFold { plan, table, nsets, count, _input: Ghost(input) })
+    }
+
     pub fn finish(self) -> (r: Result<Vec<Vec<Value>>, EvalError>)
         ensures
             rows_view(r) == group_agg_spec(self.query(), self.rows()),
@@ -3568,9 +3619,27 @@ fn tbl_scan_rows(rows: &[Vec<Value>], plan: &GroupAgg, nsets: usize) -> (r: Resu
             Err(e) => r == Err::<GroupTable, EvalError>(e),
         },
 {
+    tbl_continue_rows(rows, plan, nsets, tbl_new(plan, nsets), Ghost(tbl_init(plan.q())))
+}
+
+fn tbl_continue_rows(
+    rows: &[Vec<Value>],
+    plan: &GroupAgg,
+    nsets: usize,
+    mut t: GroupTable,
+    Ghost(init): Ghost<TblAbs>,
+) -> (r: Result<GroupTable, EvalError>)
+    requires
+        plan.wf(),
+        nsets_ok(plan.calls@, nsets),
+        tbl_rep(plan.q(), t, init, nsets),
+    ensures
+        match tbl_rows_from(plan.q(), init, vals_rows(rows@)) {
+            Ok(a) => r is Ok && tbl_rep(plan.q(), r->Ok_0, a, nsets),
+            Err(e) => r == Err::<GroupTable, EvalError>(e),
+        },
+{
     let ghost q = plan.q();
-    let ghost init = tbl_init(q);
-    let mut t = tbl_new(plan, nsets);
     let mut buf: Vec<Value> = Vec::new();
     let ghost mut cur = init;
     let mut i: usize = 0;
@@ -3580,7 +3649,6 @@ fn tbl_scan_rows(rows: &[Vec<Value>], plan: &GroupAgg, nsets: usize) -> (r: Resu
             i <= rows@.len(),
             plan.wf(),
             q == plan.q(),
-            init == tbl_init(q),
             tbl_rep(plan.q(), t, cur, nsets),
             tbl_rows_from(q, init, vals_rows(rows@.take(i as int))) == Ok::<TblAbs, EvalError>(cur),
         decreases rows.len() - i,

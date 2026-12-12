@@ -24,7 +24,7 @@
 //! statement fails with `Error::OutOfMemory`. The result rows are moved
 //! into a vector outside the budget when the statement returns them.
 use super::bind::*;
-use super::join::{filter_rows, parse_from, run_joins, BoundTable, FromTable};
+use super::join::{filter_rows, parse_from, run_joins, BoundTable, Consumer, FromTable};
 use crate::error::{Error, Result};
 use crate::mem::{push, reserve};
 use crate::txn::{Scan, Txn};
@@ -86,7 +86,7 @@ pub(crate) fn morsel_size(n: usize, rows: usize, m: usize) -> usize {
 /// The same verified selector for streaming, budgeted intermediate
 /// results and direct delivery to the caller.
 #[inline]
-fn select_window<A: Allocator + Copy + Send + Sync>(
+pub(super) fn select_window<A: Allocator + Copy + Send + Sync>(
     scan: &Scan<Metered<'_>>,
     plan: &SelectPlan,
     alloc: A,
@@ -1022,7 +1022,15 @@ impl QueryPlan {
                     && !self.distinct
                     && self.limit.is_none()
                     && self.offset.is_none();
-                Source::Rows(run_joins(txn, from, ons, pred, consumer, alloc, unordered_count)?)
+                Source::Rows(run_joins(
+                    txn,
+                    from,
+                    ons,
+                    pred,
+                    Consumer { live: consumer, emit: None },
+                    alloc,
+                    unordered_count,
+                )?)
             },
         })
     }
@@ -1104,6 +1112,37 @@ impl QueryPlan {
             Some(a) => {
                 let mut groups = match count {
                     Some(n) => vec![vec![Value::Int(n)]],
+                    None if self.from.len() == 2 && !budget.unlimited() => {
+                        let ons = self.from.iter().map(|t| lower_opt(&t.on, params)).collect::<Result<Vec<_>>>()?;
+                        // Start on first delivery. A materialized fallback
+                        // retains its normal parallel aggregation policy.
+                        // Remember a row error until all upstream I/O succeeds.
+                        let mut fold = None;
+                        let mut emit = |batch: &[Vec<Value>]| {
+                            let state = fold.take().unwrap_or_else(|| {
+                                GroupFold::start(GroupAgg {
+                                    pred: None,
+                                    args: agg_args.clone(),
+                                    nkeys: a.nkeys,
+                                    calls: a.calls.clone(),
+                                })
+                            });
+                            fold = Some(state.and_then(|f| f.feed_rows(batch)));
+                        };
+                        let tail = run_joins(
+                            txn,
+                            &self.from,
+                            ons,
+                            pred,
+                            Consumer { live: &agg_args, emit: Some(&mut emit) },
+                            alloc,
+                            false,
+                        )?;
+                        match fold {
+                            Some(state) => state?.feed_rows(&tail)?.finish()?,
+                            None => aggregate(Source::Rows(tail), agg_args, a.nkeys, &a.calls, false)?,
+                        }
+                    },
                     None => aggregate(
                         self.source(txn, params, pred, alloc, pushed, &agg_args)?,
                         agg_args,

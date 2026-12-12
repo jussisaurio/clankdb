@@ -643,3 +643,132 @@ fn borrowed_projection_reserves_only_after_a_match() {
     }
     assert_eq!(int(&mut c, "SELECT id FROM t"), 1);
 }
+
+/// The left input alone exceeds the query budget. The unindexed right
+/// key has duplicate matches, an unmatched NULL, and a NULL payload.
+/// Compare each windowed fold against the unlimited materialized query.
+#[test]
+fn aggregate_join_streams_left_windows() {
+    use clank_exec::EvalError;
+    let vfs = Arc::new(SimVfs::new());
+    let queries = [
+        "SELECT count(*), count(r.x), sum(r.x), sum(DISTINCT r.x) FROM l JOIN r ON l.g=r.g",
+        "SELECT l.g, count(*), sum(l.id), count(DISTINCT r.x) FROM l JOIN r ON l.g=r.g
+         AND l.id>r.id GROUP BY l.g ORDER BY l.g",
+        "SELECT l.g, count(*), count(r.id), sum(r.x), count(DISTINCT r.id)
+         FROM l LEFT JOIN r ON l.g=r.g GROUP BY l.g ORDER BY l.g",
+        // Padded rows pass this filter. A hit rejected by WHERE must not be padded.
+        "SELECT l.g, count(*), sum(l.id), sum(DISTINCT r.x) FROM l LEFT JOIN r ON l.g=r.g
+         WHERE r.id IS NULL OR r.x>0 GROUP BY l.g ORDER BY l.g",
+        "SELECT count(*), sum(l.id) FROM l JOIN r ON l.g=r.g AND r.x>100",
+    ];
+    // Both arguments eventually fail. The running second SUM already
+    // exceeds i64, but its final narrowing must wait until all rows pass.
+    let faults = [(4700, EvalError::DivByZero), (4900, EvalError::Overflow)];
+    let fault = "SELECT sum(1/(l.id-?)), sum(l.id+9223372036854771007) FROM l JOIN r ON l.g=r.g";
+    let expected = {
+        let db = Database::open_with(vfs.clone(), Options::default()).unwrap();
+        let mut c = db.connect();
+        c.execute(
+            "CREATE TABLE l(id INTEGER PRIMARY KEY, g INTEGER);
+                   CREATE TABLE r(id INTEGER PRIMARY KEY, g INTEGER, x INTEGER);
+                   INSERT INTO r VALUES (1,0,10),(2,0,10),(3,1,NULL),(4,2,-4),(5,NULL,77)",
+        )
+        .unwrap();
+        for start in (0..ROWS).step_by(100) {
+            let rows: Vec<_> = (start..start + 100)
+                .map(|id| if id % 5 == 4 { format!("({id},NULL)") } else { format!("({id},{})", id % 5) })
+                .collect();
+            c.execute(&format!("INSERT INTO l VALUES {}", rows.join(","))).unwrap();
+        }
+        for (at, err) in faults {
+            assert_eq!(c.query(fault, &[Value::Int(at)]).unwrap_err(), Error::Eval(err));
+        }
+        queries.map(|sql| c.query(sql, &[]).unwrap().rows)
+    };
+    assert_eq!(expected[0], vec![vec![4000.into(), 3000.into(), 16000.into(), 6.into()]]);
+    let memory = MemLimits { query: LIMIT, database: HIGH, ..MemLimits::default() };
+    let db = Database::open_with(vfs, Options { memory, pool_pages: 1, ..Options::default() }).unwrap();
+    let mut c = db.connect();
+    assert_eq!(c.query("SELECT id FROM l", &[]).unwrap_err(), Error::OutOfMemory);
+    assert_eq!(db.memory_used(), 0);
+    for (sql, want) in queries.into_iter().zip(expected) {
+        let got = c.query(sql, &[]);
+        assert_eq!(db.memory_used(), 0, "{sql}");
+        assert_eq!(got.map(|q| q.rows), Ok(want), "{sql}");
+    }
+    for (at, err) in faults {
+        assert_eq!(c.query(fault, &[Value::Int(at)]).unwrap_err(), Error::Eval(err));
+        assert_eq!(db.memory_used(), 0);
+    }
+    assert_eq!(int(&mut c, "SELECT count(*) FROM l"), ROWS);
+}
+
+/// Each left page produces substantially more than 64 KiB of joined
+/// rows. A failed probe must not count any of its prefix twice.
+#[test]
+fn aggregate_join_splits_hot_batches_without_replaying_rows() {
+    let db = db(MemLimits { query: LIMIT, database: HIGH, ..MemLimits::default() });
+    let mut c = db.connect();
+    c.execute(
+        "CREATE TABLE a(id INTEGER PRIMARY KEY, k INTEGER);
+        CREATE TABLE b(id INTEGER PRIMARY KEY, k INTEGER)",
+    )
+    .unwrap();
+    let vals: Vec<_> = (0..32).map(|id| format!("({id},1)")).collect();
+    c.execute(&format!("INSERT INTO b VALUES {}", vals.join(","))).unwrap();
+    for start in (0..3000).step_by(100) {
+        let vals: Vec<_> =
+            (start..start + 100).map(|i| if i < 1500 { format!("({i},NULL)") } else { format!("({i},1)") }).collect();
+        c.execute(&format!("INSERT INTO a VALUES {}", vals.join(","))).unwrap();
+    }
+    for (kind, padded) in [("LEFT JOIN", 1500), ("JOIN", 0)] {
+        let q = format!("SELECT count(*), count(b.id), sum(b.id), sum(a.id) FROM a {kind} b ON a.k=b.k");
+        let sum = padded * (padded - 1) / 2 + 32 * (1500..3000).sum::<i64>();
+        assert_eq!(
+            c.query(&q, &[]).unwrap().rows,
+            vec![vec![(padded + 48000).into(), 48000.into(), (1500 * 496).into(), sum.into()]]
+        );
+        assert_eq!(db.memory_used(), 0);
+    }
+}
+
+/// The primary scan batch size must not disable multi-hit equality
+/// lookups. A table scan would conflict with the disjoint deletion.
+#[test]
+fn aggregate_join_keeps_secondary_probe_range() {
+    let db = Database::open_with(
+        Arc::new(SimVfs::new()),
+        Options {
+            memory: MemLimits { query: LIMIT, database: HIGH, ..MemLimits::default() },
+            pool_pages: 64,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    let mut c = db.connect();
+    c.execute(
+        "CREATE TABLE a(id INTEGER PRIMARY KEY, tag INTEGER, k INTEGER);
+        CREATE TABLE b(id INTEGER PRIMARY KEY, k INTEGER);
+        INSERT INTO b VALUES(1,1)",
+    )
+    .unwrap();
+    for start in (0..4096).step_by(128) {
+        let vals: Vec<_> = (start..start + 128).map(|i| format!("({i},{},1)", i % 2048)).collect();
+        c.execute(&format!("INSERT INTO a VALUES {}", vals.join(","))).unwrap();
+    }
+    c.execute("CREATE INDEX tags ON a(tag)").unwrap();
+    for (victim, conflict) in [(0, false), (2055, true)] {
+        c.execute("BEGIN").unwrap();
+        assert_eq!(int(&mut c, "SELECT count(*) FROM a JOIN b ON a.k=b.k WHERE a.tag=7"), 2);
+        db.connect().execute(&format!("DELETE FROM a WHERE id={victim}")).unwrap();
+        c.execute(&format!("INSERT INTO a VALUES ({},8,1)", 5000 + victim)).unwrap();
+        let result = c.execute("COMMIT");
+        if conflict {
+            assert_eq!(result.unwrap_err(), Error::Conflict);
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(db.memory_used(), 0);
+    }
+}

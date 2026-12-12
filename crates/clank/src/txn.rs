@@ -141,10 +141,16 @@ impl<A: Allocator + Copy, S: Storage> Scan<A, S> {
         self.next.is_some()
     }
 
+    /// Release both the leaf pins and their vector after projection.
+    /// The continuation owns the next key independently.
+    pub(crate) fn release_window(&mut self) {
+        self.slices = Vec::new_in(*self.slices.allocator());
+    }
+
     pub fn advance(&mut self) -> Result<bool> {
         let Some(mut c) = self.next.take() else { return Ok(false) };
         let alloc = *self.slices.allocator();
-        self.slices = Vec::new_in(alloc);
+        self.release_window();
         let (slices, split) = c.table.scan_window(&c.lo, &c.hi, c.pages, alloc)?;
         self.slices = slices;
         if let Some(lo) = split {
@@ -519,6 +525,20 @@ impl Txn {
         pages: usize,
         alloc: A,
     ) -> Result<(Scan<A>, Option<Expr>)> {
+        self.scan_batched(table, pred, pages, pages, alloc)
+    }
+
+    /// Keep index alternatives independent of how many primary leaves
+    /// the downstream operator can process at once. Secondary lookups
+    /// still have to complete inside the configured access window.
+    pub(crate) fn scan_batched<A: Allocator + Copy>(
+        &mut self,
+        table: u32,
+        pred: Option<Expr>,
+        pages: usize,
+        primary_batch: usize,
+        alloc: A,
+    ) -> Result<(Scan<A>, Option<Expr>)> {
         let t = indexed_of(&self.snap, &self.tables, table);
         let pages = self.window_pages(table, pages);
         let policy = self.snap.scan_policy.as_deref();
@@ -540,7 +560,7 @@ impl Txn {
         } else {
             t.rows()
         };
-        let scan = Scan::start(rows, &lo, &hi, pages, alloc)?;
+        let scan = Scan::start(rows, &lo, &hi, primary_batch.clamp(1, pages), alloc)?;
         if self.track {
             note_read(&mut self.reads, table, lo, hi)?;
         }

@@ -34,6 +34,11 @@ with the smaller budget and also refused at 1 MiB. Track peak live
 allocation separately from metered bytes. Correct accounting will
 need a spill path to keep serving large groups under small budgets.
 
+Batched join aggregation removes the previous left-vector refusal.
+Include a large probe with `count(DISTINCT l.id)` against one matching
+build row. The set can now grow to the whole probe cardinality, even
+when only one leaf of the probe is projected at a time.
+
 Area: memory
 After: column-batches
 Done when: a test shows that rows, text payloads, the aggregation tables

@@ -715,6 +715,17 @@ fn group_agg_morsels_agree() {
         // every partial directly into the preceding fold. Vary both the
         // split and the scan mode, including empty windows and errors.
         for split in 0..=slices.len() {
+            // Ordered row batches can also seed a parallel leaf suffix.
+            // Every split must preserve the first error and DISTINCT sets.
+            let prefix: usize = slices[..split].iter().map(|s| s.end - s.start).sum();
+            let plan = GroupAgg { pred: q.pred.clone(), args: q.args.clone(), nkeys, calls: q.calls.clone() };
+            let got = rows[..prefix]
+                .chunks(3)
+                .try_fold(GroupFold::start(plan).unwrap(), |f, batch| f.feed_rows(batch))
+                .and_then(|f| f.feed_rows(&[]))
+                .and_then(|f| f.feed(&slices[split..], 1))
+                .and_then(GroupFold::finish);
+            assert_eq!(got, want, "row prefix={prefix} {:?} {nkeys}", q.pred);
             for (first, next) in [(1, 1), (2, 1), (1, usize::MAX), (usize::MAX, 1)] {
                 let plan = GroupAgg { pred: q.pred.clone(), args: q.args.clone(), nkeys, calls: q.calls.clone() };
                 let got = GroupFold::start(plan)
@@ -736,6 +747,21 @@ fn group_agg_morsels_agree() {
     let keys: Vec<Value> = got.iter().map(|r| r[0].clone()).collect();
     assert_eq!(keys, vec![Value::Int(3), Value::Int(0), Value::Null, Value::Int(2), Value::Int(1)]);
     assert!(got.iter().all(|r| r[1] == Value::Int(7)), "{got:?}");
+}
+
+#[test]
+fn row_batches_only_narrow_the_final_sum() {
+    let plan = GroupAgg {
+        pred: None,
+        args: vec![col(0)],
+        nkeys: 0,
+        calls: vec![AggCall { f: AggFn::Sum, arg: Some(0), distinct: false }],
+    };
+    let mut fold = GroupFold::start(plan).unwrap();
+    for x in [i64::MAX, 1, -1] {
+        fold = fold.feed_rows(&[vec![Value::Int(x)]]).unwrap();
+    }
+    assert_eq!(fold.finish().unwrap(), vec![vec![Value::Int(i64::MAX)]]);
 }
 
 // ===================================================================

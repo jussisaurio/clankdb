@@ -28,11 +28,14 @@
 //! (the hash join keeps nested-loop order). The plan can succeed where the
 //! reference fails, but not the reverse.
 use super::bind::*;
-use super::query::{morsel_size, object_name, project, scan_source, Rows, Source, MORSEL_ROWS};
+use super::query::{morsel_size, object_name, project, scan_source, select_window, Rows, Source, MORSEL_ROWS};
 use crate::error::{Error, Result};
 use crate::optimizer::ProbePaths;
 use crate::txn::Txn;
-use clank_exec::{filter_morsels, join_morsels, join_probes, pred_total, singleton_probe, BinOp, Expr, JoinPlan};
+use clank_exec::{
+    filter_morsels, join_morsels, join_probes, pred_total, probe, singleton_probe, BinOp, Expr, JoinPlan, JoinTable,
+    SelectPlan,
+};
 use clank_spec::{ColType, Metered, TableDef, Value};
 use sqlparser::ast;
 use std::collections::HashSet;
@@ -126,6 +129,20 @@ struct Step {
     residual_rest: Vec<Expr>,
     /// Evaluated on this step's output (after LEFT JOIN padding).
     post: Vec<Expr>,
+}
+
+impl Step {
+    fn plan(&mut self, right: &BoundTable) -> JoinPlan {
+        let mut residual = std::mem::take(&mut self.residual_total);
+        residual.append(&mut self.residual_rest);
+        JoinPlan {
+            left_keys: self.keys.iter().map(|k| k.0).collect(),
+            right_keys: self.keys.iter().map(|k| k.1).collect(),
+            residual: and_all(residual),
+            left_outer: right.kind == JoinKind::Left,
+            right_width: right.def.cols.len(),
+        }
+    }
 }
 
 struct Layout {
@@ -320,18 +337,29 @@ fn layout(from: &[BoundTable]) -> Layout {
     Layout { offs, types }
 }
 
+type Emit<'a> = dyn FnMut(&[Vec<Value>]) + 'a;
+
+/// A sink sees a prefix in nested-loop order. The return value of
+/// run_joins holds the unconsumed suffix. Only private, discardable
+/// state may be updated until the entire join succeeds.
+pub(super) struct Consumer<'a> {
+    pub live: &'a [Expr],
+    pub emit: Option<&'a mut Emit<'a>>,
+}
+
 /// Evaluate FROM (two or more tables) with the ON conditions `ons` (one per
 /// table, with parameters filled in) and WHERE `pred` (bound over all the
 /// tables' columns in order). The rows are allocated with `alloc`.
-pub fn run_joins<'q>(
+pub(super) fn run_joins<'q>(
     txn: &mut Txn,
     from: &[BoundTable],
     ons: Vec<Option<Expr>>,
     pred: Option<Expr>,
-    consumer: &[Expr],
+    sink: Consumer,
     alloc: Metered<'q>,
     unordered_count: bool,
 ) -> Result<Rows<'q>> {
+    let consumer = sink.live;
     let n = from.len();
     let lay = layout(from);
     let width = lay.types.len();
@@ -423,6 +451,51 @@ pub fn run_joins<'q>(
         }
     }
 
+    if let (Some(emit), [left, right], [first, last]) = (sink.emit, from, steps.as_mut_slice()) {
+        // Keep searchable joins under the existing cost model. All
+        // predicates here are total, so a later filter cannot overtake
+        // a residual error. Neither trial planning nor retry emits rows.
+        if final_filter.is_empty() && last.residual_rest.is_empty() && !last.keys.is_empty() {
+            let keys: Vec<_> = last.keys.iter().map(|k| k.1).collect();
+            let local = and_all(std::mem::take(&mut last.scan));
+            if txn.probe_path(right.def.id, local.as_ref(), &keys).is_none() {
+                let (ll, rl) = used.split_at(left.def.cols.len());
+                let (mut scan, pred) =
+                    txn.scan_batched(left.def.id, and_all(std::mem::take(&mut first.scan)), usize::MAX, 1, alloc)?;
+                let select = SelectPlan { pred, proj: clank_exec::join_projection(ll)?, limit: None };
+                let plan = last.plan(right);
+                let post = and_all(std::mem::take(&mut last.post));
+                // Delay the right read until the first usable key. A
+                // NULL-only prefix still contributes LEFT padding.
+                let mut batch = loop {
+                    let rows = select_window(&scan, &select, alloc)?;
+                    scan.release_window();
+                    if join_probes(&rows, &plan) != 0 {
+                        break rows;
+                    }
+                    if plan.left_outer {
+                        emit(&filter_rows(join(&rows, &[], &plan, alloc)?, &post, alloc)?);
+                    }
+                    if !scan.advance()? {
+                        return Ok(Vec::new_in(alloc));
+                    }
+                };
+                let build = materialize(txn, &right.def, local, rl, alloc)?;
+                let table = JoinTable::build(&build, &plan.right_keys, alloc)?;
+                loop {
+                    feed_batch(&table, &batch, &plan, &post, alloc, emit)?; // trust-site:planner.batch
+                    drop(batch);
+                    if !scan.advance()? {
+                        return Ok(Vec::new_in(alloc));
+                    }
+                    batch = select_window(&scan, &select, alloc)?;
+                    scan.release_window();
+                }
+            }
+            last.scan.extend(local);
+        }
+    }
+
     execute_steps(txn, from, lay, steps, final_filter, used, alloc)
 }
 
@@ -445,21 +518,13 @@ fn execute_steps<'q>(
     let mut steps = steps.into_iter();
     let first = steps.next().expect("two or more tables");
     let mut rows = materialize(txn, &from[0].def, and_all(first.scan), columns(0)?, alloc)?;
-    for (i, st) in steps.enumerate().map(|(i, s)| (i + 1, s)) {
+    for (i, mut st) in steps.enumerate().map(|(i, s)| (i + 1, s)) {
         if rows.is_empty() {
             // Nothing can come out of the remaining joins, whatever those
             // tables hold: the result does not depend on them.
             return Ok(rows);
         }
-        let mut residual = st.residual_total;
-        residual.extend(st.residual_rest);
-        let plan = JoinPlan {
-            left_keys: st.keys.iter().map(|k| k.0).collect(),
-            right_keys: st.keys.iter().map(|k| k.1).collect(),
-            residual: and_all(residual),
-            left_outer: from[i].kind == JoinKind::Left,
-            right_width: from[i].def.cols.len(),
-        };
+        let plan = st.plan(&from[i]);
         let def = &from[i].def;
         let live = columns(i)?;
         let schema =
@@ -486,4 +551,30 @@ fn execute_steps<'q>(
         rows = filter_rows(rows, &and_all(st.post), alloc)?;
     }
     filter_rows(rows, &and_all(final_filter), alloc)
+}
+
+/// lemma_join_split permits any contiguous partition. A refused batch
+/// has emitted nothing. Bisect only on memory pressure, and stop if a
+/// single left row fans out beyond the remaining budget.
+fn feed_batch<'q>(
+    table: &JoinTable<'_, Metered<'q>>,
+    rows: &[Vec<Value>],
+    plan: &JoinPlan,
+    post: &Option<Expr>,
+    alloc: Metered<'q>,
+    emit: &mut Emit<'_>,
+) -> Result<()> {
+    let result =
+        probe(table, rows, plan, alloc).map_err(Error::from).and_then(|joined| filter_rows(joined, post, alloc));
+    match result {
+        Err(Error::OutOfMemory) if rows.len() > 1 => {
+            let (a, b) = rows.split_at(rows.len() / 2);
+            feed_batch(table, a, plan, post, alloc, emit)?;
+            feed_batch(table, b, plan, post, alloc, emit)
+        },
+        other => {
+            emit(&other?);
+            Ok(())
+        },
+    }
 }
