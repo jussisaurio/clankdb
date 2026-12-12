@@ -386,9 +386,12 @@ impl Txn {
         let next =
             indexed_of(&self.snap, &self.tables, table).add_index(&self.snap.pages, def.id, def.index_def(), Global)?;
         if def.unique {
-            if let Some(ix) = next.indexes().last() {
-                check_unique_all(ix, next.rows(), &def)?;
-            }
+            let ix = next
+                .indexes()
+                .last()
+                .filter(|ix| ix.id == def.id)
+                .ok_or_else(|| Error::Corrupt("missing new unique index".into()))?;
+            check_unique_all(ix, &def)?;
         }
         Arc::make_mut(&mut self.catalog).create(def.clone())?;
         if self.track {
@@ -714,24 +717,13 @@ fn unique_failed(def: &TableDef) -> Error {
     Error::Constraint(format!("UNIQUE constraint failed: index {}", def.name_str()))
 }
 
-/// Refuse the new UNIQUE index `ix` (defined by `def`) of the rows
-/// `rows` if two rows share its key.
-pub(crate) fn check_unique_all(ix: &IndexTree<Backend>, rows: &Arc<Table>, def: &TableDef) -> Result<()> {
-    let mut scan = Scan::start(rows, &Key::empty(), &None, 1, Global)?;
-    loop {
-        for s in &scan.slices {
-            for i in s.start..s.end {
-                let row = s.leaf.row(i)?;
-                if let Some((lo, hi)) = unique_range(ix, &row) {
-                    if duplicate(ix, &lo, &hi)? {
-                        return Err(unique_failed(def));
-                    }
-                }
-            }
-        }
-        if !scan.advance()? {
-            return Ok(());
-        }
+/// The new secondary tree already contains every projected key, in
+/// order. DML still needs predicate reads for conflict detection.
+pub(crate) fn check_unique_all(ix: &IndexTree<Backend>, def: &TableDef) -> Result<()> {
+    if ix.unique(Global)? {
+        Ok(())
+    } else {
+        Err(unique_failed(def))
     }
 }
 

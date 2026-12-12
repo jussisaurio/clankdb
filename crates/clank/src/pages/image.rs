@@ -345,7 +345,7 @@ impl TreeFile {
                 if def.unique {
                     let base = state.tables.indexed(def.on).ok_or_else(corrupt)?;
                     let ix = base.indexes().iter().find(|x| x.id == id).ok_or_else(corrupt)?;
-                    crate::txn::check_unique_all(ix, base.rows(), def).map_err(|e| match e {
+                    crate::txn::check_unique_all(ix, def).map_err(|e| match e {
                         Error::Constraint(_) => corrupt(),
                         other => other,
                     })?;

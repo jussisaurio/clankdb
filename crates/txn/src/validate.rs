@@ -408,7 +408,7 @@ pub fn reads_hit(reads: &[KeyRange], ws: &[GKey]) -> (b: bool)
 }
 
 /// Sorted, duplicate-free union of two sorted key sequences (linear merge).
-pub fn merge_union(a: &[GKey], b: &[GKey]) -> (m: Vec<GKey>)
+pub fn merge_union(a: Vec<GKey>, b: Vec<GKey>) -> (m: Vec<GKey>)
     requires
         gkeys_sorted(gkeys_view(a@)),
         gkeys_sorted(gkeys_view(b@)),
@@ -421,6 +421,14 @@ pub fn merge_union(a: &[GKey], b: &[GKey]) -> (m: Vec<GKey>)
 {
     let ghost av = gkeys_view(a@);
     let ghost bv = gkeys_view(b@);
+    if a.len() == 0 {
+        return b;
+    }
+    if b.len() == 0 {
+        return a;
+    }
+    let mut a = a;
+    let mut b = b;
     let cap = if a.len() <= usize::MAX - b.len() {
         a.len() + b.len()
     } else {
@@ -431,8 +439,10 @@ pub fn merge_union(a: &[GKey], b: &[GKey]) -> (m: Vec<GKey>)
     let mut j: usize = 0;
     while i < a.len() || j < b.len()
         invariant
-            av == gkeys_view(a@),
-            bv == gkeys_view(b@),
+            av.len() == a@.len(),
+            bv.len() == b@.len(),
+            forall|t: int| i <= t < a@.len() ==> av[t] == #[trigger] a@[t]@,
+            forall|t: int| j <= t < b@.len() ==> bv[t] == #[trigger] b@[t]@,
             0 <= i <= a@.len(),
             0 <= j <= b@.len(),
             gkeys_sorted(av),
@@ -458,18 +468,19 @@ pub fn merge_union(a: &[GKey], b: &[GKey]) -> (m: Vec<GKey>)
                 assert(bv[j as int] == b@[j as int]@);
             }
         }
-        let x: GKey;
+        // Only the unread suffix is live. Swap the chosen key out without allocating.
+        let mut x = GKey { table: 0, key: Key::W(0) };
         if j == b.len() || (i < a.len() && gkey_lt_exec(&a[i], &b[j])) {
-            x = a[i].clone_gkey();
+            a.set_and_swap(i, &mut x);
             i += 1;
         } else if i == a.len() || gkey_lt_exec(&b[j], &a[i]) {
-            x = b[j].clone_gkey();
+            b.set_and_swap(j, &mut x);
             j += 1;
         } else {
             proof {
                 assert(av[i as int] == bv[j as int]);
             }
-            x = a[i].clone_gkey();
+            a.set_and_swap(i, &mut x);
             i += 1;
             j += 1;
         }
@@ -587,33 +598,6 @@ pub fn merge_union(a: &[GKey], b: &[GKey]) -> (m: Vec<GKey>)
         assert(bv.take(bv.len() as int) =~= bv);
     }
     out
-}
-
-fn copy_keys(s: &[GKey]) -> (v: Vec<GKey>)
-    ensures
-        gkeys_view(v@) == gkeys_view(s@),
-{
-    let mut v: Vec<GKey> = Vec::with_capacity(s.len());
-    let mut i: usize = 0;
-    while i < s.len()
-        invariant
-            0 <= i <= s@.len(),
-            gkeys_view(v@) == gkeys_view(s@).take(i as int),
-        decreases s.len() - i,
-    {
-        let ghost v0 = gkeys_view(v@);
-        let c = s[i].clone_gkey();
-        v.push(c);
-        i += 1;
-        proof {
-            assert(gkeys_view(v@) =~= v0.push(s@[i - 1]@));
-            assert(gkeys_view(v@) =~= gkeys_view(s@).take(i as int));
-        }
-    }
-    proof {
-        assert(gkeys_view(s@).take(s@.len() as int) =~= gkeys_view(s@));
-    }
-    v
 }
 
 // ---------------------------------------------------------------------------
@@ -802,7 +786,7 @@ fn runs_push(runs: &mut Vec<Vec<GKey>>, v: Vec<GKey>)
                         assert(s0[s0.len() - 2] == x);
                     }
                 }
-                let m = merge_union(x.as_slice(), y.as_slice());
+                let m = merge_union(x, y);
                 runs.push(m);
                 proof {
                     assert forall|k: GKeyV| #[trigger] runs_contain(runs@, k) <==> runs_contain(r0, k) || vv.contains(k) by {
@@ -863,8 +847,19 @@ fn runs_union(runs: Vec<Vec<GKey>>) -> (u: Vec<GKey>)
                         assert(runs@[r] == s0[r]);
                     }
                 }
-                let m = merge_union(x.as_slice(), acc.as_slice());
-                acc = m;
+                if runs.len() == 0 && acc.len() == 0 {
+                    // A lone run can still own the request's pre-deduplication
+                    // allocation. Bound history storage by its live keys, as
+                    // a two-way merge does. Only move the key headers.
+                    let mut lone = x;
+                    acc = Vec::with_capacity(lone.len());
+                    acc.append(&mut lone);
+                    proof {
+                        assert(acc@ =~= x@);
+                    }
+                } else {
+                    acc = merge_union(x, acc);
+                }
                 proof {
                     assert forall|k: GKeyV|
                         gkeys_view(acc@).contains(k) || runs_contain(runs@, k) <==> runs_contain(
@@ -1018,7 +1013,7 @@ impl History {
 
 /// `req_ok` against the history: O(|writes|) for the sortedness check plus
 /// O(|reads| log |W_e|) for each epoch `e` after the snapshot.
-fn hist_ok(h: &History, r: &CommitRequest) -> (b: bool)
+pub fn hist_ok(h: &History, r: &CommitRequest) -> (b: bool)
     requires
         h.wf(),
     ensures
@@ -1068,7 +1063,7 @@ fn hist_ok(h: &History, r: &CommitRequest) -> (b: bool)
 /// per history epoch after its snapshot, and O(|reads| log^2 W) against the
 /// runs of earlier committed writes; maintaining the runs and the final union
 /// costs O(W log W) for W committed keys.
-pub fn validate_batch(h: &History, reqs: &[CommitRequest]) -> (r: (Vec<bool>, WriteSet))
+pub fn validate_batch(h: &History, reqs: Vec<CommitRequest>) -> (r: (Vec<bool>, WriteSet))
     requires
         h.wf(),
     ensures
@@ -1084,10 +1079,12 @@ pub fn validate_batch(h: &History, reqs: &[CommitRequest]) -> (r: (Vec<bool>, Wr
         assert(rv.take(0) =~= Seq::<ReqV>::empty());
         assert(dec@ =~= decisions(h@, rv.take(0)));
     }
+    let mut reqs = reqs;
     while i < reqs.len()
         invariant
             h.wf(),
-            rv == reqs_view(reqs@),
+            rv.len() == reqs@.len(),
+            forall|t: int| i <= t < reqs@.len() ==> rv[t] == #[trigger] reqs@[t]@,
             0 <= i <= reqs@.len(),
             dec@ == decisions(h@, rv.take(i as int)),
             dec@.len() == i,
@@ -1095,7 +1092,8 @@ pub fn validate_batch(h: &History, reqs: &[CommitRequest]) -> (r: (Vec<bool>, Wr
             forall|k: GKeyV| runs_contain(runs@, k) <==> committed_write(rv.take(i as int), dec@, k),
         decreases reqs.len() - i,
     {
-        let r = &reqs[i];
+        let mut r = CommitRequest { snapshot: 0, reads: Vec::new(), writes: Vec::new() };
+        reqs.set_and_swap(i, &mut r);
         proof {
             assert(rv[i as int] == r@);
             lemma_decisions_step(h@, rv, i as int);
@@ -1112,11 +1110,10 @@ pub fn validate_batch(h: &History, reqs: &[CommitRequest]) -> (r: (Vec<bool>, Wr
                 }
             }
         }
-        let ok = hist_ok(h, r) && !runs_hit(&runs, r.reads.as_slice());
+        let ok = hist_ok(h, &r) && !runs_hit(&runs, r.reads.as_slice());
         let ghost runs0 = runs@;
         if ok && r.writes.len() > 0 {
-            let w = copy_keys(r.writes.as_slice());
-            runs_push(&mut runs, w);
+            runs_push(&mut runs, r.writes);
         }
         proof {
             assert forall|k: GKeyV| runs_contain(runs@, k) <==> committed_write(rv.take(i + 1), dec@.push(ok), k) by {
@@ -1226,7 +1223,7 @@ mod tests {
             // Snapshot 10 read ranges that miss t1:5 and t2:7 -> commit.
             req(10, vec![rg(1, 6, 100), rg(2, 0, 6), rg(2, 8, 8), rg(3, 0, 9)], vec![]),
         ];
-        let (dec, all) = validate_batch(&h, &reqs);
+        let (dec, all) = validate_batch(&h, reqs);
         assert_eq!(dec, vec![false, true, false, true]);
         assert_eq!(all.keys, vec![k(9, 2)]);
     }
@@ -1247,7 +1244,7 @@ mod tests {
             // Fine.
             req(12, vec![], vec![k(1, 4)]),
         ];
-        let (dec, all) = validate_batch(&h, &reqs);
+        let (dec, all) = validate_batch(&h, reqs);
         assert_eq!(dec, vec![false, false, false, false, true]);
         assert_eq!(all.keys, vec![k(1, 4)]);
     }
@@ -1266,7 +1263,7 @@ mod tests {
             // Reads t3:[0,0] -> abort.
             req(0, vec![rg(3, 0, 0)], vec![]),
         ];
-        let (dec, all) = validate_batch(&h, &reqs);
+        let (dec, all) = validate_batch(&h, reqs);
         assert_eq!(dec, vec![true, false, true, true, false]);
         assert_eq!(all.keys, vec![k(0, 0), k(1, 5), k(1, 6), k(3, 0)]);
     }
@@ -1292,7 +1289,7 @@ mod tests {
         if let Some(m) = &miss {
             reqs.push(req(0, vec![KeyRange::point(1, &m.key)], vec![]));
         }
-        let (dec, all) = validate_batch(&h, &reqs);
+        let (dec, all) = validate_batch(&h, reqs);
         assert!(dec[..200].iter().all(|&d| d));
         assert!(!dec[200]);
         if miss.is_some() {
@@ -1302,10 +1299,41 @@ mod tests {
     }
 
     #[test]
+    fn history_does_not_retain_a_sparse_request_allocation() {
+        let mut h = History::new(0);
+        let mut writes = Vec::with_capacity(1_000_000);
+        writes.extend([k(1, 1), k(1, 2), k(1, 3)]);
+        let (dec, all) = validate_batch(&h, vec![req(0, vec![], writes)]);
+        assert_eq!(dec, [true]);
+        assert!(h.push(all));
+        assert_eq!(h.sets[0], [k(1, 1), k(1, 2), k(1, 3)]);
+        assert!(h.sets[0].capacity() <= 2 * h.sets[0].len());
+    }
+
+    #[test]
+    fn validation_moves_byte_keys_through_run_compaction() {
+        let h = History::new(0);
+        let mut reqs = Vec::new();
+        let mut buffers = Vec::new();
+        for i in 0..65u8 {
+            let bytes = vec![i; 4096];
+            buffers.push(bytes.as_ptr());
+            reqs.push(req(0, vec![], vec![GKey { table: 1, key: Key::B(bytes) }]));
+        }
+        let (dec, all) = validate_batch(&h, reqs);
+        assert_eq!(dec, vec![true; buffers.len()]);
+        assert_eq!(all.len(), buffers.len());
+        for (g, original) in all.keys.iter().zip(buffers) {
+            let Key::B(bytes) = &g.key else { panic!("expected byte key") };
+            assert_eq!(bytes.as_ptr(), original);
+        }
+    }
+
+    #[test]
     fn merge_union_dedups() {
-        let a = [k(1, 1), k(1, 3), k(2, 0)];
-        let b = [k(1, 2), k(1, 3), k(3, 0)];
-        assert_eq!(merge_union(&a, &b), vec![k(1, 1), k(1, 2), k(1, 3), k(2, 0), k(3, 0)]);
+        let a = vec![k(1, 1), k(1, 3), k(2, 0)];
+        let b = vec![k(1, 2), k(1, 3), k(3, 0)];
+        assert_eq!(merge_union(a, b), vec![k(1, 1), k(1, 2), k(1, 3), k(2, 0), k(3, 0)]);
     }
 
     #[test]

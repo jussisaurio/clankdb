@@ -53,6 +53,7 @@ pub mod congr;
 pub mod entries;
 pub mod index;
 pub mod key;
+pub mod key_split;
 pub mod keyenc;
 pub mod keys;
 pub mod mem;

@@ -86,6 +86,7 @@ requires | clank_store::pool::Pool::evict | old(self).wf(), forall|l: &Arc<Leaf>
 requires | clank_store::pool::Pool::remove | old(self).wf()
 requires | clank_txn::validate::History::push | old(self).wf()
 requires | clank_txn::validate::History::prune | old(self).wf()
+requires | clank_txn::validate::hist_ok | h.wf()
 requires | clank_txn::validate::validate_batch | h.wf()
 
 # The calls. The engine's machines, the buffer pool and the history are
@@ -120,7 +121,7 @@ call | crates/clank/src/durability.rs | open_and_recover | clank_durable::recove
 call | crates/clank/src/durability.rs | open_and_recover | clank_durable::recovery::Recovery::step | invariant Recovery::inv
 call | crates/clank/src/epoch.rs | build | clank_txn::validate::History::push | invariant History::wf
 call | crates/clank/src/epoch.rs | build | clank_txn::validate::validate_batch | invariant History::wf
-call | crates/clank/src/epoch.rs | conflicts_alone | clank_txn::validate::validate_batch | invariant History::wf
+call | crates/clank/src/epoch.rs | conflicts_alone | clank_txn::validate::hist_ok | invariant History::wf
 call | crates/clank/src/epoch.rs | prune | clank_txn::validate::History::prune | invariant History::wf
 call | crates/clank/src/pages.rs | drop | clank_store::pool::Pool::remove | invariant Pool::wf
 call | crates/clank/src/pages.rs | load | clank_store::pool::Pool::fill | invariant Pool::wf; design Trust ledger (the page cache bullet: the leaf is decoded from the bytes last written for the page, so the pool's view holds the page with those bytes)
@@ -141,7 +142,6 @@ call | crates/clank/src/sql/query.rs | aggregate | clank_exec::group::GroupFold:
 call | crates/clank/src/sql/query.rs | aggregate | clank_exec::group::group_agg_leaves | ensures Keyed::scan_window; ensures Keyed::scan (the slices of a Source::Leaves come from Txn::scan_where, through scan_source, unchanged: from Keyed::scan_window, or through an index from Keyed::scan in index_lookup)
 call | crates/clank/src/sql/query.rs | execute | clank_exec::order::sort_order | check keys_fit (execute refuses rows that do not fit the keys before it sorts)
 call | crates/clank/src/sql/query.rs | select_window | clank_exec::morsel::select_morsels | ensures Keyed::scan_window; ensures Keyed::scan (the slices of a Source::Leaves come from Txn::scan_where, through scan_source, unchanged: from Keyed::scan_window, or through an index from Keyed::scan in index_lookup)
-call | crates/clank/src/txn.rs | check_unique_all | clank_store::leaf::Leaf::row | ensures Keyed::scan_window (each slice is wf, so its rows start..end lie in its leaf)
 call | crates/clank/src/txn.rs | index_lookup | clank_store::leaf::Leaf::key | ensures Keyed::scan_window (each slice is wf, so its rows start..end lie in its leaf)
 
 # The trait methods the glue implements for verified code.

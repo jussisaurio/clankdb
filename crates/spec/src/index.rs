@@ -397,6 +397,68 @@ proof fn lemma_entries_map_key(s: Seq<Entry>, k: Seq<u8>)
     }
 }
 
+/// Only rows with a well-typed projection participate in index_map.
+/// A NULL in any indexed position exempts the pair from uniqueness.
+pub open spec fn unique_projected(m: Map<Seq<u8>, Seq<Val>>, d: KeyDefV) -> bool {
+    forall|p: Seq<u8>, q: Seq<u8>| #[trigger] m.contains_key(p) && #[trigger] m.contains_key(q)
+        && p != q && row_key(d, m[p]) is Some && row_key(d, m[q]) is Some ==>
+        project(m[p], d.idx) != project(m[q], d.idx) || project(m[q], d.idx).contains(Val::Null)
+}
+
+proof fn key_at(s: Seq<Entry>, i: int)
+    requires 0 <= i < s.len(),
+    ensures entries_map(s).contains_key(s[i].0),
+    decreases s.len(),
+{
+    if i < s.len() - 1 {
+        key_at(s.drop_last(), i);
+        assert(s.drop_last()[i] == s[i]);
+    }
+}
+
+/// Relate the physical all-pairs check to values in the base table.
+pub proof fn lemma_unique_index(ix: Seq<Entry>, base: Seq<Entry>, d: KeyDefV)
+    requires keys_sorted(ix), index_holds(ix, base, d),
+    ensures crate::key_split::unique_entries(d.cols, ix) == unique_projected(entries_map(base), d),
+{
+    let m = entries_map(base);
+    if crate::key_split::unique_entries(d.cols, ix) {
+        assert forall|p: Seq<u8>, q: Seq<u8>| #[trigger] m.contains_key(p) && #[trigger] m.contains_key(q)
+            && p != q && row_key(d, m[p]) is Some && row_key(d, m[q]) is Some implies
+            project(m[p], d.idx) != project(m[q], d.idx) || project(m[q], d.idx).contains(Val::Null) by {
+            let a = index_key(d, p, m[p])->Some_0;
+            let b = index_key(d, q, m[q])->Some_0;
+            if a == b { lemma_index_key_injective(d, p, m[p], q, m[q]); }
+            lemma_index_map(m, d, a);
+            lemma_index_map(m, d, b);
+            lemma_entries_map_key(ix, a);
+            lemma_entries_map_key(ix, b);
+            let i = choose|i: int| 0 <= i < ix.len() && (#[trigger] ix[i]).0 == a;
+            let j = choose|j: int| 0 <= j < ix.len() && (#[trigger] ix[j]).0 == b;
+            let x = project(m[p], d.idx);
+            let y = project(m[q], d.idx);
+            if i < j {
+                crate::key_split::lemma_unique_conflict(d.cols, x, y, p, q);
+            } else {
+                crate::key_split::lemma_unique_conflict(d.cols, y, x, q, p);
+            }
+        }
+    } else if unique_projected(m, d) {
+        assert forall|i: int, j: int| 0 <= i < j < ix.len() implies
+            !crate::key_split::unique_conflict(d.cols, (#[trigger] ix[i]).0, (#[trigger] ix[j]).0) by {
+            key_at(ix, i);
+            key_at(ix, j);
+            lemma_index_map(m, d, ix[i].0);
+            lemma_index_map(m, d, ix[j].0);
+            let p = choose|p: Seq<u8>| #[trigger] m.contains_key(p) && index_key(d, p, m[p]) == Some(ix[i].0);
+            let q = choose|q: Seq<u8>| #[trigger] m.contains_key(q) && index_key(d, q, m[q]) == Some(ix[j].0);
+            assert(p != q);
+            crate::key_split::lemma_unique_conflict(d.cols, project(m[p], d.idx), project(m[q], d.idx), p, q);
+        }
+    }
+}
+
+
 /// Lookup in rows `a` then rows `b`.
 proof fn lemma_lookup_cat(a: Seq<Entry>, b: Seq<Entry>, k: Seq<u8>)
     ensures

@@ -13,6 +13,7 @@
 //! (`index_ops_of`, from the old version's row). `lemma_index_ops` shows
 //! that the changed index is the index of the changed rows.
 mod merge;
+mod unique;
 use clank_spec::*;
 use clank_store::*;
 #[cfg(verus_keep_ghost)]

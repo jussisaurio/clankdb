@@ -78,8 +78,7 @@ impl EpochBuilder {
 
     /// Whether `req` conflicts with the history alone (as a batch of one).
     pub fn conflicts_alone(&self, req: &CommitRequest) -> bool {
-        let (decided, _) = validate_batch(&self.history, std::slice::from_ref(req));
-        decided.first() != Some(&true)
+        !clank_txn::hist_ok(&self.history, req)
     }
 
     /// Decide a batch, build its epoch record and advance the head state.
@@ -92,7 +91,7 @@ impl EpochBuilder {
         }
         // Verified: decisions are exactly `decisions(history, reqs)` and
         // `union` is the sorted union of the committed write sets.
-        let (decided, union) = validate_batch(&self.history, &reqs);
+        let (decided, union) = validate_batch(&self.history, reqs);
 
         // Serial order = batch order. DML of consecutive committed txns is
         // merged per table (verified `OpRuns`: later wins); a txn with DDL

@@ -975,3 +975,56 @@ fn aggregate_is_independent_of_window_partition() {
         assert_eq!(c.query(fail, &[]).unwrap_err(), error);
     }
 }
+
+#[test]
+fn unique_build_scans_pages_instead_of_probing_rows() {
+    let lies = Arc::new(Lies::default());
+    let vfs = LyingVfs { inner: SimVfs::new(), lies: lies.clone() };
+    let db = Database::open_with(Arc::new(vfs), Options { pool_pages: 0, ..Options::default() }).unwrap();
+    let mut c = db.connect();
+    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, label TEXT, n INTEGER)").unwrap();
+    let values = (0..4096).map(|i| format!("({i},'x{}',{})", i % 16, i / 16)).collect::<Vec<_>>();
+    c.execute(&format!("INSERT INTO t VALUES {}", values.join(","))).unwrap();
+    lies.reads.store(0, Ordering::SeqCst);
+    c.execute("CREATE UNIQUE INDEX ux ON t(label,n)").unwrap();
+    let reads = lies.reads.load(Ordering::SeqCst);
+    eprintln!("4096 rows, {reads} page reads");
+    assert!(reads < 32);
+    assert!(matches!(c.execute("INSERT INTO t VALUES (5000,'x0',0)"), Err(Error::Constraint(_))));
+}
+
+#[test]
+fn snapshot_loader_checks_non_key_nulls() {
+    use clank::pages::PageCache;
+    use clank_spec::{ColDef, ColType, Key, TableDef};
+    use clank_state::TableLoader;
+    use clank_store::{Leaf, StorageError};
+
+    let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new());
+    let cache = Arc::new(PageCache::open(&vfs, 0, false).unwrap());
+    for (ty, value) in [(ColType::Text, Value::from("")), (ColType::Int, Value::Int(0))] {
+        let mut def = TableDef {
+            id: 1,
+            name: b"t".to_vec(),
+            cols: vec![
+                ColDef { name: b"id".to_vec(), ty: ColType::Int, not_null: true },
+                ColDef { name: b"v".to_vec(), ty, not_null: false },
+            ],
+            pk: vec![0],
+            on: 0,
+            unique: false,
+        };
+        let schema = [ColType::Int, ty];
+        let first = Arc::new(Leaf::from_rows(&schema, &[Key::int(0)], &[vec![Value::Int(0), value.clone()]]));
+        let leaf = Arc::new(Leaf::from_rows(
+            &schema,
+            &[Key::int(1), Key::int(2)],
+            &[vec![Value::Int(1), value], vec![Value::Int(2), Value::Null]],
+        ));
+        TableLoader::new(cache.clone(), &def).unwrap().push(leaf.clone()).unwrap();
+        def.cols[1].not_null = true;
+        let loader = TableLoader::new(cache.clone(), &def).unwrap().push(first).unwrap();
+        let result = loader.push(leaf);
+        assert!(matches!(result, Err(StorageError::Corrupt)));
+    }
+}
