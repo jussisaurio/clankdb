@@ -543,6 +543,62 @@ fn deliver(
     })
 }
 
+pub(crate) enum Visitor<'a> {
+    Rows(&'a mut dyn FnMut(&[Value]) -> Result<()>),
+    Refs(&'a mut dyn FnMut(&[clank_exec::ValRef<'_>]) -> Result<()>),
+}
+
+/// Borrow only within the pinned window. The evaluation limit can be
+/// larger than the delivery range: ordered projections must report
+/// arithmetic failures even on rows discarded by OFFSET or LIMIT.
+fn deliver_refs(
+    mut scan: Scan<Metered<'_>>,
+    plan: &SelectPlan,
+    (limit, mut offset): (Option<u64>, u64),
+    width: usize,
+    alloc: Metered<'_>,
+    visit: &mut dyn FnMut(&[clank_exec::ValRef<'_>]) -> Result<()>,
+) -> Result<()> {
+    let mut remaining = limit.unwrap_or(u64::MAX);
+    let mut stop = plan.limit;
+    if stop == Some(0) {
+        return Ok(());
+    }
+    loop {
+        {
+            let mut row = Vec::new_in(alloc);
+            for sl in &scan.slices {
+                for i in sl.start..sl.end {
+                    if plan.pred.is_some()
+                        && !clank_exec::pred_exec(&plan.pred, &clank_exec::LeafRow { leaf: &sl.leaf, i })?
+                    {
+                        continue;
+                    }
+                    if row.capacity() < plan.proj.len() {
+                        reserve(&mut row, plan.proj.len())?;
+                    }
+                    clank_exec::project_refs(&sl.leaf, i, &plan.proj, &mut row)?;
+                    if offset > 0 {
+                        offset = offset.saturating_sub(1);
+                    } else if remaining > 0 {
+                        visit(row.get(..width).ok_or_else(|| Error::Bind("short projection".into()))?)?;
+                        remaining = remaining.saturating_sub(1);
+                    }
+                    if let Some(n) = &mut stop {
+                        *n = n.saturating_sub(1);
+                        if *n == 0 {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        if !scan.advance()? {
+            return Ok(());
+        }
+    }
+}
+
 /// Stream a single ordered scan. Reject blocking operators before emitting
 /// any rows. No retries after delivery, even if a later page fails.
 pub(crate) fn stream(
@@ -550,7 +606,7 @@ pub(crate) fn stream(
     stmts: &mut [super::Prepared],
     params: &[Value],
     built: &mut u64,
-    mut visit: impl FnMut(&[Value]) -> Result<()>,
+    visit: Visitor,
 ) -> Result<()> {
     let unsupported = || {
         Error::Unsupported(
@@ -573,7 +629,10 @@ pub(crate) fn stream(
     let stop = scan_stop(txn, p.elide_sort, t.def.id, &pred, &proj, requested); // trust-site:limit.stream
     let (scan, pred) = txn.scan_where(t.def.id, pred, 1, alloc)?;
     let mut plan = SelectPlan { pred, proj, limit: stop };
-    let result = deliver(scan, &mut plan, (limit, offset), p.columns.len(), alloc, |row| visit(&row));
+    let result = match visit {
+        Visitor::Rows(f) => deliver(scan, &mut plan, (limit, offset), p.columns.len(), alloc, |row| f(&row)),
+        Visitor::Refs(f) => deliver_refs(scan, &plan, (limit, offset), p.columns.len(), alloc, f),
+    };
     plan.proj.clear();
     p.scratch = plan.proj;
     result
@@ -953,7 +1012,23 @@ impl QueryPlan {
             [t] => scan_with_window(txn, &t.def, pred, alloc, if pushed.is_some() { 1 } else { usize::MAX })?,
             from => {
                 let ons = self.from.iter().map(|t| lower_opt(&t.on, params)).collect::<Result<Vec<_>>>()?;
-                Source::Rows(run_joins(txn, from, ons, pred, alloc)?)
+                let unordered_count = from.len() >= 3
+                    && self.agg.as_ref().is_some_and(|a| {
+                        a.nkeys == 0
+                            && a.args.is_empty()
+                            && matches!(
+                                a.calls.as_slice(),
+                                [AggCall { f: AggFunc::CountStar, arg: None, distinct: false }]
+                            )
+                    })
+                    && matches!(self.proj.as_slice(), [PExpr::Col(0)])
+                    && self.columns.len() == 1
+                    && self.having.is_none()
+                    && self.keys.is_empty()
+                    && !self.distinct
+                    && self.limit.is_none()
+                    && self.offset.is_none();
+                Source::Rows(run_joins(txn, from, ons, pred, alloc, unordered_count)?)
             },
         })
     }

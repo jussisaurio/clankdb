@@ -32,6 +32,7 @@ pub mod state;
 pub mod txn;
 pub mod vfs;
 
+pub use clank_exec::ValRef as ValueRef;
 pub use clank_spec::{ColType, TableDef, Value};
 pub use error::{Error, Result};
 pub use mem::MemLimits;
@@ -339,7 +340,30 @@ impl Connection {
     /// a single-table SELECT in scan order with WHERE, LIMIT and OFFSET.
     /// Blocking operators, joins and multiple statements are rejected.
     /// An error stops delivery. Earlier callbacks may already have run.
-    pub fn query_each(&mut self, sql: &str, params: &[Value], visit: impl FnMut(&[Value]) -> Result<()>) -> Result<()> {
+    pub fn query_each(
+        &mut self,
+        sql: &str,
+        params: &[Value],
+        mut visit: impl FnMut(&[Value]) -> Result<()>,
+    ) -> Result<()> {
+        self.visit_rows(sql, params, sql::query::Visitor::Rows(&mut visit))
+    }
+
+    /// Like query_each, with text columns borrowed for the duration of a
+    /// callback. Rows are delivered individually. Earlier callbacks may
+    /// have run before an error, even within the same leaf. A callback
+    /// error stops evaluation before any later SQL error. Computed text
+    /// may be owned and its payload is outside the statement budget.
+    pub fn query_each_ref(
+        &mut self,
+        sql: &str,
+        params: &[Value],
+        mut visit: impl FnMut(&[ValueRef<'_>]) -> Result<()>,
+    ) -> Result<()> {
+        self.visit_rows(sql, params, sql::query::Visitor::Refs(&mut visit))
+    }
+
+    fn visit_rows(&mut self, sql: &str, params: &[Value], visit: sql::query::Visitor<'_>) -> Result<()> {
         self.with_prepared(sql, |session, stmts| {
             if let Some(txn) = &mut session.txn {
                 return sql::query::stream(txn, stmts, params, &mut session.plans_built, visit);

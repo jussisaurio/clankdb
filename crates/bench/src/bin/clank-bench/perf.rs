@@ -24,7 +24,7 @@ const RECORDS: i64 = 5_000;
 const OPS: usize = 1_000;
 
 /// The workloads.
-pub const WORKLOADS: [&str; 25] = [
+pub const WORKLOADS: [&str; 27] = [
     "load",
     "update_bulk",
     "lookup",
@@ -49,6 +49,8 @@ pub const WORKLOADS: [&str; 25] = [
     "ycsb_b",
     "ycsb_c",
     "ycsb_e",
+    "ycsb_c_refs",
+    "ycsb_e_refs",
     "tpcc",
 ];
 
@@ -147,16 +149,22 @@ pub fn run(name: &str) -> bool {
                 _ => measured(|| c.scan(w::TPCH_Q3, &[]).expect("Q3")),
             }
         },
-        "ycsb_a" | "ycsb_b" | "ycsb_c" | "ycsb_e" => {
+        "ycsb_a" | "ycsb_b" | "ycsb_c" | "ycsb_e" | "ycsb_c_refs" | "ycsb_e_refs" => {
             let y = match name {
                 "ycsb_a" => w::Ycsb::A,
                 "ycsb_b" => w::Ycsb::B,
-                "ycsb_c" => w::Ycsb::C,
+                "ycsb_c" | "ycsb_c_refs" => w::Ycsb::C,
                 _ => w::Ycsb::E,
             };
             w::ycsb_load(c, k, RECORDS);
             let mut ops = w::ycsb_ops(y, RECORDS, OPS, 0);
-            measured(|| w::ycsb_run(c, &mut ops, OPS, RECORDS, None));
+            // Preserve the original owned-result controls. Exercise the
+            // same SQL and seeds through the borrowed scan interface.
+            if name.ends_with("_refs") {
+                measured(|| w::ycsb_run::<true>(c, &mut ops, OPS, RECORDS, None));
+            } else {
+                measured(|| w::ycsb_run::<false>(c, &mut ops, OPS, RECORDS, None));
+            }
         },
         "tpcc" => {
             w::tpcc_load(c, k, 1);

@@ -299,6 +299,20 @@ fn append<'q>(out: &mut Rows<'q>, batch: Rows<'q>) -> Result<()> {
     Ok(())
 }
 
+mod reorder;
+
+fn layout(from: &[BoundTable]) -> Layout {
+    let n = from.len();
+    let mut offs = Vec::with_capacity(n.saturating_add(1));
+    offs.push(0);
+    let mut types = Vec::with_capacity(from.iter().map(|t| t.def.cols.len()).sum());
+    for t in from {
+        offs.push(offs.last().unwrap() + t.def.cols.len());
+        types.extend(t.def.cols.iter().map(|c| c.ty));
+    }
+    Layout { offs, types }
+}
+
 /// Evaluate FROM (two or more tables) with the ON conditions `ons` (one per
 /// table, with parameters filled in) and WHERE `pred` (bound over all the
 /// tables' columns in order). The rows are allocated with `alloc`.
@@ -308,16 +322,31 @@ pub fn run_joins<'q>(
     ons: Vec<Option<Expr>>,
     pred: Option<Expr>,
     alloc: Metered<'q>,
+    unordered_count: bool,
 ) -> Result<Rows<'q>> {
     let n = from.len();
-    let mut offs = Vec::with_capacity(n.saturating_add(1));
-    offs.push(0);
-    let mut types = Vec::with_capacity(from.iter().map(|t| t.def.cols.len()).sum());
-    for t in from {
-        offs.push(offs.last().unwrap() + t.def.cols.len());
-        types.extend(t.def.cols.iter().map(|c| c.ty));
+    let lay = layout(from);
+    if unordered_count {
+        if let Some((tables, clauses)) = reorder::propose(txn, from, &ons, &pred, &lay, alloc) {
+            // No rows have escaped. Keep conservative dependencies on
+            // retry, and never suppress a storage or evaluation error.
+            let target = layout(&tables);
+            let mut steps: Vec<Step> = (0..n).map(|_| Step::default()).collect();
+            // The checker establishes totality of every conjunct on
+            // this schema. Place by reference, independent of ON slots.
+            for clause in clauses {
+                let mut terms = Vec::new();
+                conjuncts(clause, &mut terms);
+                for term in terms {
+                    place_total(term, &tables, &target, &mut steps);
+                }
+            }
+            let result = execute_steps(txn, &tables, target, steps, Vec::new(), alloc); // trust-site:planner.reorder
+            if !matches!(result, Err(Error::OutOfMemory)) {
+                return result;
+            }
+        }
     }
-    let lay = Layout { offs, types };
     let mut steps: Vec<Step> = (0..n).map(|_| Step::default()).collect();
 
     // ON clauses: the planner checked they hold no aggregate.
@@ -363,6 +392,17 @@ pub fn run_joins<'q>(
         }
     }
 
+    execute_steps(txn, from, lay, steps, final_filter, alloc)
+}
+
+fn execute_steps<'q>(
+    txn: &mut Txn,
+    from: &[BoundTable],
+    lay: Layout,
+    steps: Vec<Step>,
+    final_filter: Vec<Expr>,
+    alloc: Metered<'q>,
+) -> Result<Rows<'q>> {
     let mut steps = steps.into_iter();
     let first = steps.next().expect("two or more tables");
     let mut rows = materialize(txn, &from[0].def, and_all(first.scan), alloc)?;

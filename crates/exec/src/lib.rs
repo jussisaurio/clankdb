@@ -83,6 +83,7 @@ pub mod morsel;
 pub mod order;
 pub mod par;
 pub mod refine;
+pub mod remap;
 pub mod scalar;
 pub mod select;
 pub mod vector;

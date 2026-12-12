@@ -43,6 +43,14 @@ impl<P: Pages> Keyed<Tree<P>> {
         Keyed { tree, key }
     }
 
+    /// Optional resident lower endpoint for pricing signed integer
+    /// spans. Byte keys need no conversion or allocation.
+    pub fn first_word(&self) -> (r: Option<i64>)
+        ensures r matches Some(x) ==> self.entries().len() > 0 && self.entries()[0].0 == enc_int(x),
+    {
+        self.tree.first_word()
+    }
+
     pub closed spec fn leaf_pages(&self) -> usize { self.tree.leaf_pages() }
 
     pub fn page_count(&self) -> (r: usize)

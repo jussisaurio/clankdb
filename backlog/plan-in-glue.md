@@ -3,8 +3,8 @@
 The glue does not use the plan. `execute` in
 `crates/clank/src/sql/query.rs` is a fixed pipeline: it scans with
 `scan_where`, runs `select_morsels`, `group_agg_leaves` or
-`group_agg_rows`, joins in FROM order with `join_morsels` (the right
-table builds), pushes down only the conjuncts that cannot fail
+`group_agg_rows`, executes left-deep joins with hash builds or
+index probes, pushes down only the conjuncts that cannot fail
 (`pred_total`), and sorts with std's `sort_by` or rayon's `par_sort_by`.
 So `theorem_query_results` covers no query that the database runs, and
 the planner obligations of `theorem_planner_join_refines` and
@@ -55,7 +55,8 @@ Allow a narrowed probe spanning windows to stream without forcing
 a whole hash build. Before memoizing correlated alternatives, make
 outer bindings, order and observable errors explicit in equivalence
 checks. Test nullable and duplicate bindings with projected NOT IN
-and correlated COUNT(*) over empty groups. Migrate fixed FROM order, hash build side and the
+and correlated COUNT(*) over empty groups. Extend costed ordering beyond scalar counts on connected unique keys.
+Migrate the fixed hash build side and the
 parallelism cutoff in
 `sql/query.rs`. Compare whole plans, including interesting orders,
 startup cost for LIMIT, required sorts, materialization, hash build,

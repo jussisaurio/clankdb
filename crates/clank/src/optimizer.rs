@@ -196,6 +196,13 @@ impl JoinEstimate {
         policy: Option<std::sync::Arc<dyn crate::ScanPolicy>>,
     ) -> Self {
         let mut estimate = Self { input, primary, build: None, scanned: 0, rereads: 0, policy };
+        if Self::fits(build.rows, columns, budget) {
+            estimate.build = Some(estimate.price(build, JoinWork::Build));
+        }
+        estimate
+    }
+
+    pub(crate) fn fits(rows: usize, columns: usize, budget: usize) -> bool {
         // materialize projects every column. Price both the row handle
         // and its cells, plus the heads and next arrays in join.rs.
         // Payloads, vector growth, output and concurrent usage remain
@@ -204,16 +211,13 @@ impl JoinEstimate {
         let bytes = columns
             .checked_mul(size_of::<Value>())
             .and_then(|cells| cells.checked_add(size_of::<Vec<Value>>()))
-            .and_then(|width| build.rows.checked_mul(width))
-            .and_then(|rows| {
-                let heads = build.rows.checked_next_power_of_two()?;
-                let index = heads.checked_add(build.rows)?.checked_mul(size_of::<usize>())?;
-                rows.checked_add(index)
+            .and_then(|width| rows.checked_mul(width))
+            .and_then(|matrix| {
+                let heads = rows.checked_next_power_of_two()?;
+                let index = heads.checked_add(rows)?.checked_mul(size_of::<usize>())?;
+                matrix.checked_add(index)
             });
-        if bytes.is_some_and(|n| n <= budget) {
-            estimate.build = Some(estimate.price(build, JoinWork::Build));
-        }
-        estimate
+        bytes.is_some_and(|n| n <= budget)
     }
 
     fn price(&self, input: JoinInputs, work: JoinWork) -> u128 {
@@ -312,3 +316,5 @@ fn probe_paths_require_strictly_more_key_information() {
         }
     }
 }
+
+pub(crate) mod order;

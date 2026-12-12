@@ -398,6 +398,70 @@ pub open spec fn row_result_view(r: Result<Vec<Value>, EvalError>) -> Result<Seq
     }
 }
 
+/// Evaluate one projected row into reusable callback storage. Plain
+/// columns borrow text from the pinned leaf. Expressions can create
+/// temporary strings, so detach their bytes from the temporary RowView.
+pub fn project_refs<'a, A: Allocator>(
+    leaf: &'a Leaf,
+    row: usize,
+    es: &Vec<Expr>,
+    out: &mut Vec<ValRef<'a>, A>,
+) -> (res: Result<(), EvalError>)
+    requires row < leaf.entries().len(),
+    ensures
+        res is Ok ==> eval_list(es@, leaf.entries()[row as int].1)
+            == Ok::<Seq<Val>,EvalError>(final(out)@.map_values(|v: ValRef<'a>| v@)),
+        res matches Err(e) ==> e == EvalError::OutOfMemory
+            || eval_list(es@, leaf.entries()[row as int].1) == Err::<Seq<Val>,EvalError>(e),
+{
+    let r = LeafRow { leaf, i: row };
+    proof { lemma_leaf_row_len(leaf, row as int); }
+    out.clear();
+    let mut k: usize = 0;
+    assert(es@.take(0) =~= Seq::<Expr>::empty());
+    assert(out@.map_values(|v: ValRef<'a>| v@) =~= Seq::<Val>::empty());
+    while k < es.len()
+        invariant
+            k <= es@.len(),
+            row < leaf.entries().len(),
+            r == (LeafRow { leaf, i:row }),
+            r.wf(),
+            r.row().len() == leaf.schema().len(),
+            eval_list(es@.take(k as int), r.row())
+                == Ok::<Seq<Val>, EvalError>(out@.map_values(|v: ValRef<'a>| v@)),
+        decreases es.len() - k,
+    {
+        assert(es@.take(k + 1).drop_last() =~= es@.take(k as int));
+        assert(es@.take(k + 1).last() == es@[k as int]);
+        let cell = match &es[k] {
+            Expr::Col(i) if *i < leaf.ncols() => Ok(column_lane(leaf.column(*i),row)),
+            e => match eval_in(e, &r) {
+                Ok(v) => Ok(match to_value(v) {
+                    Value::Int(i) => ValRef::Int(i),
+                    Value::Null => ValRef::Null,
+                    Value::Bool(b) => ValRef::Bool(b),
+                    Value::Text(t) => ValRef::Owned(t),
+                }),
+                Err(e) => Err(e),
+            },
+        };
+        match cell {
+            Ok(v) => {
+                let ghost prev = out@.map_values(|x: ValRef<'a>| x@);
+                if try_push(out, v).is_err() { return Err(EvalError::OutOfMemory); }
+                assert(out@.map_values(|x: ValRef<'a>| x@) =~= prev.push(v@));
+            },
+            Err(x) => {
+                proof { lemma_eval_list_err_extends(es@, k + 1, r.row()); }
+                return Err(x);
+            },
+        }
+        k += 1;
+    }
+    assert(es@.take(k as int) =~= es@);
+    Ok(())
+}
+
 /// Evaluate the projection list, left to right, materializing the output row.
 pub fn eval_list_exec<R: RowView>(es: &Vec<Expr>, r: &R) -> (res: Result<Vec<Value>, EvalError>)
     requires

@@ -499,7 +499,14 @@ pub fn ycsb_ops(w: Ycsb, records: i64, n: usize, client: u64) -> Vec<Op> {
 /// Runs `n` operations, cycling through `ops`; returns how many ran.
 /// Inserts take the keys `first_key`, `first_key + 1`, and so on, so a run
 /// that cycles never inserts a key twice.
-pub fn ycsb_run(c: &mut dyn Conn, ops: &mut [Op], n: usize, first_key: i64, until: Until) -> usize {
+pub fn ycsb_run<const BORROW: bool>(c: &mut dyn Conn, ops: &mut [Op], n: usize, first_key: i64, until: Until) -> usize {
+    let scan = |c: &mut dyn Conn, sql: &str, params: &[Value]| {
+        if BORROW {
+            c.scan_ordered(sql, params)
+        } else {
+            c.scan(sql, params)
+        }
+    };
     let mut key = first_key;
     for i in 0..n {
         if over(i, until) {
@@ -507,11 +514,11 @@ pub fn ycsb_run(c: &mut dyn Conn, ops: &mut [Op], n: usize, first_key: i64, unti
         }
         match &mut ops[i % ops.len()] {
             Op::Read(k) => {
-                c.scan(YCSB_READ, &[Value::Int(*k)]).expect("read");
+                scan(c, YCSB_READ, &[Value::Int(*k)]).expect("read");
             },
             Op::Update(f, v, k) => exec_retry(c, YCSB_UPDATE[*f], &[v.clone(), Value::Int(*k)]),
             Op::Scan(k, n) => {
-                c.scan(YCSB_SCAN, &[Value::Int(*k), Value::Int(*n)]).expect("scan");
+                scan(c, YCSB_SCAN, &[Value::Int(*k), Value::Int(*n)]).expect("scan");
             },
             Op::Insert(row) => {
                 row[0] = Value::Int(key);

@@ -841,3 +841,110 @@ fn compacted_sql_reads_keep_early_dependencies_and_gaps() {
         }
     }
 }
+
+/// Three aliases but only two catalog ids. An order change must move the
+/// entire column range of each alias, including columns used only in ON.
+#[test]
+fn scalar_count_join_orders_match_sqlite() {
+    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+
+    // Observe the first execution scan so a permanent fallback to FROM
+    // order cannot accidentally pass all the result comparisons.
+    #[derive(Debug, Default)]
+    struct First(AtomicU32);
+    impl clank::ScanPolicy for First {
+        fn window_pages(&self, table: u32, cap: usize) -> usize {
+            let _ = self.0.compare_exchange(0, table, SeqCst, SeqCst);
+            cap
+        }
+    }
+
+    let first = Arc::new(First::default());
+    let db = Database::open_with(
+        Arc::new(SimVfs::new()),
+        Options { scan_policy: Some(first.clone()), ..Options::default() },
+    )
+    .unwrap();
+    let mut c = db.connect();
+    let sqlite = rusqlite::Connection::open_in_memory().unwrap();
+    let mut people = Vec::new();
+    let mut links = Vec::new();
+    for i in 0..256 {
+        let code = match i % 13 {
+            1 => "NULL".to_owned(),
+            5 => (2000 + i).to_string(),
+            _ => ((17 * i + 1) % 256).to_string(),
+        };
+        let target = match i % 11 {
+            7 => "NULL".to_owned(),
+            8 => (1000 + i).to_string(),
+            _ => i.to_string(),
+        };
+        let score = if i % 7 == 3 { "NULL".to_owned() } else { (i % 19).to_string() };
+        people.push(format!("({i},{code},'g{}',{score},{})", i % 3, i % 7));
+        links.push(format!("({i},{target},{})", i % 5));
+    }
+    let setup = format!(
+        "CREATE TABLE person(id INTEGER PRIMARY KEY, code INTEGER, label TEXT, score INTEGER, region INTEGER);
+         CREATE TABLE link(id INTEGER PRIMARY KEY, target INTEGER, flag INTEGER);
+         INSERT INTO person VALUES {};
+         INSERT INTO link VALUES {};
+         CREATE UNIQUE INDEX uc ON person(code);
+         CREATE UNIQUE INDEX ut ON link(target)",
+        people.join(","),
+        links.join(",")
+    );
+    c.execute(&setup).unwrap();
+    sqlite.execute_batch(&setup).unwrap();
+    let mut seed = |table: &str| {
+        first.0.store(0, SeqCst);
+        assert_eq!(rows(&mut c, &format!("SELECT id FROM {table} WHERE id=0")), ints(&[0]));
+        first.0.load(SeqCst)
+    };
+    let person = seed("person");
+    let link = seed("link");
+    assert_ne!(person, link);
+    let mut compare = |sql: &str, n: i64| {
+        let expected: i64 = sqlite.query_row(sql, [n], |r| r.get(0)).unwrap();
+        first.0.store(0, SeqCst);
+        let got = c.query(sql, &[int(n)]).unwrap().rows;
+        assert_eq!(got, ints(&[expected]), "{sql} n={n}");
+        (expected, first.0.load(SeqCst))
+    };
+    // Move the same predicates between ON and WHERE. The last two
+    // spellings also have disconnected prefixes in textual order.
+    let mut baseline = None;
+    for from in [
+        "person a JOIN person b ON b.code=a.id AND b.label<>a.label JOIN link c ON c.target=b.id WHERE",
+        "person b JOIN person a ON a.id=b.code JOIN link c ON b.id=c.target AND a.label<>b.label WHERE",
+        "person b JOIN link c ON c.target=b.id JOIN person a ON a.id=b.code WHERE a.label<>b.label AND",
+        "link c JOIN person b ON b.id=c.target JOIN person a ON b.code=a.id WHERE a.label<>b.label AND",
+        "person a, link c, person b WHERE a.id=b.code AND b.id=c.target AND a.label<>b.label AND",
+        "link c CROSS JOIN person a JOIN person b ON b.id=c.target AND a.id=b.code WHERE b.label<>a.label AND",
+    ] {
+        let sql = format!(
+            "SELECT count(*) FROM {from} c.id<? AND (a.score>b.score OR b.score IS NULL)
+            AND c.flag<=a.score AND (a.region<>b.region OR c.flag=1)"
+        );
+        let mut counts = vec![];
+        for n in [8, 0, 256, 1, 77, 8] {
+            let (count, scan) = compare(&sql, n);
+            if n == 8 {
+                assert_eq!(scan, link, "{sql}");
+            }
+            counts.push(count);
+        }
+        assert!(counts[0] > 0 && counts[2] > counts[0]);
+        assert_eq!(baseline.get_or_insert_with(|| counts.clone()), &counts);
+    }
+    // Changing the consumer, join kind or predicate totality keeps the
+    // original first input. Arithmetic is safe for these particular rows.
+    for sql in [
+        "SELECT count(a.score) FROM person a JOIN person b ON b.code=a.id JOIN link c ON c.target=b.id WHERE c.id<?",
+        "SELECT count(*) FROM person a JOIN person b ON b.code=a.id LEFT JOIN link c ON c.target=b.id AND c.id<?",
+        "SELECT count(*) FROM person a JOIN person b ON b.code=a.id JOIN link c ON c.target=b.id WHERE c.id<? AND b.score+1>0",
+        "SELECT count(*) FROM person a JOIN person b ON b.code=a.id JOIN link c ON c.target=b.id WHERE c.id<? LIMIT 1",
+    ] {
+        assert_eq!(compare(sql,8).1,person,"{sql}");
+    }
+}

@@ -394,6 +394,72 @@ impl Txn {
         )
     }
 
+    /// Metadata only. Never fetch a page or force pending writes for
+    /// speculation. Boundary leaves contribute their full occupancy.
+    pub(crate) fn order_inputs(&self, table: u32, pred: Option<Expr>) -> Option<(JoinInputs, JoinInputs)> {
+        if self.pending(table).is_some() {
+            return None;
+        }
+        let tree = self.tree_ref(table);
+        let full =
+            JoinInputs { table, rows: tree.row_count(), leaves: tree.page_count(), frames: self.snap.pages.frames() };
+        let Some(p) = pred else {
+            return Some((full, full));
+        };
+        // A complete, non-NULL unique equality needs at most one
+        // base lookup. Use only catalog metadata, never open an index
+        // range just to explore an order.
+        let mut fixed = Vec::new();
+        fixed_cols(&p, &mut fixed);
+        let bound = |keys: &[usize]| !keys.is_empty() && keys.iter().all(|&c| fixed_value(&fixed, c).is_some());
+        if tree.key_def().is_some_and(|d| bound(&d.idx)) {
+            return Some((full, JoinInputs { rows: full.rows.min(1), leaves: full.leaves.min(1), ..full }));
+        }
+        if !fixed.is_empty()
+            && indexed_of(&self.snap, &self.tables, table).indexes().iter().any(|ix| {
+                bound(&ix.def.idx)
+                    && self.catalog.index(ix.id).is_some_and(|d| d.unique)
+                    && self.snap.scan_policy.as_ref().is_none_or(|p| p.use_index(table, ix.id, &ix.def.idx))
+            })
+        {
+            return Some((
+                full,
+                JoinInputs { rows: full.rows.min(1), leaves: full.leaves.min(1).saturating_add(1), ..full },
+            ));
+        }
+        let span = tree.key_def().and_then(|d| d.word_col()).map(|col| {
+            let (lo, hi) = clank_exec::extract_key_range(&p, col);
+            let min = tree.first_word().unwrap_or(i64::MIN);
+            let max = tree.max_key_handle().ok().flatten().and_then(|k| k.key().as_int()).unwrap_or(i64::MAX);
+            integer_span((lo.max(min), hi.min(max)))
+        });
+        let (lo, hi, _) = scan_bounds(tree, Some(p));
+        let (n, leaves) = tree.range_cost(&lo, hi.as_ref());
+        let rows = span.and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX).min(n);
+        Some((full, JoinInputs { rows, leaves, ..full }))
+    }
+
+    /// Does binding this column give at most one matching row by an
+    /// available equality lookup? NULL never matches ordinary equality.
+    pub(crate) fn unique_probe(&self, table: u32, col: usize) -> Option<bool> {
+        let t = indexed_of(&self.snap, &self.tables, table);
+        if t.rows().key_def().is_some_and(|d| d.idx == [col]) {
+            return Some(true);
+        }
+        t.indexes()
+            .iter()
+            .any(|ix| {
+                ix.def.idx == [col]
+                    && self.catalog.index(ix.id).is_some_and(|d| d.unique)
+                    && self.snap.scan_policy.as_ref().is_none_or(|p| p.use_index(table, ix.id, &ix.def.idx))
+            })
+            .then_some(false)
+    }
+
+    pub(crate) fn join_policy(&self) -> Option<&dyn ScanPolicy> {
+        self.snap.scan_policy.as_deref()
+    }
+
     /// The price of probing depends on the physical tree. The competing
     /// build scans the right input under its local predicate alone.
     pub(crate) fn join_inputs(

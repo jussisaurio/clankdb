@@ -55,6 +55,11 @@ pub trait Conn: Send {
     fn exec(&mut self, sql: &str, params: &[Value]) -> Res<()>;
     /// Run a query, read every value, and return the number of rows.
     fn scan(&mut self, sql: &str, params: &[Value]) -> Res<usize>;
+    /// A single-table projection in scan order can visit borrowed
+    /// results. SQLite and DuckDB already borrow through scan().
+    fn scan_ordered(&mut self, sql: &str, params: &[Value]) -> Res<usize> {
+        self.scan(sql, params)
+    }
     /// Run a query and return its rows.
     fn rows(&mut self, sql: &str, params: &[Value]) -> Res<Vec<Vec<V>>>;
     /// Bulk-load rows through the engine's own bulk API, if it has one
@@ -161,6 +166,19 @@ impl Conn for ClankConn {
         let r = self.0.query(sql, params).map_err(clank_err)?;
         let n = r.rows.len();
         std::hint::black_box(r);
+        Ok(n)
+    }
+    fn scan_ordered(&mut self, sql: &str, params: &[Value]) -> Res<usize> {
+        let mut n = 0;
+        self.0
+            .query_each_ref(sql, params, |row| {
+                for value in row {
+                    std::hint::black_box(value);
+                }
+                n += 1;
+                Ok(())
+            })
+            .map_err(clank_err)?;
         Ok(n)
     }
     fn rows(&mut self, sql: &str, params: &[Value]) -> Res<Vec<Vec<V>>> {

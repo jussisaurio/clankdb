@@ -308,6 +308,13 @@ fn ordered_limit_observes_suffix_faults() {
                     });
                     assert!(seen.len() <= limit as usize);
                     assert_eq!(stream.map(|()| seen), result, "{sql} {params:?}");
+                    let mut refs = Vec::new();
+                    let stream = c.query_each_ref(&sql, &params, |row| {
+                        refs.push(row.iter().map(clank_exec::ref_value).collect::<Vec<_>>());
+                        Ok(())
+                    });
+                    assert!(refs.len() <= limit as usize);
+                    assert_eq!(stream.map(|()| refs), result, "{sql} {params:?}");
                     if memory.query == usize::MAX {
                         let reference = c.query(&sorted, &params).map(|r| r.rows);
                         assert_eq!(result, reference, "{sql} {params:?}");
@@ -477,4 +484,98 @@ fn retry_does_not_repeat_a_hot_secondary_lookup() {
     assert_eq!(c.query(sql, &[]).unwrap().rows, want);
     assert_eq!(offers.0.load(Ordering::SeqCst), 385);
     assert_eq!(db.memory_used(), 0);
+}
+
+#[test]
+fn borrowed_stream_releases_pins_and_preserves_every_value() {
+    use clank::ValueRef as V;
+    for pool_pages in [0, 1, 128] {
+        let opts = Options {
+            pool_pages,
+            memory: MemLimits { query: LIMIT, database: HIGH, ..MemLimits::default() },
+            ..Options::default()
+        };
+        let db = Database::open_with(Arc::new(SimVfs::new()), opts).unwrap();
+        let mut c = db.connect();
+        fill(&mut c);
+        c.execute("CREATE INDEX ig ON t(g); UPDATE t SET v=NULL WHERE id=381").unwrap();
+        let mut n = 0;
+        c.query_each_ref("SELECT id,v,v FROM t WHERE id >= 10 ORDER BY id LIMIT 4500 OFFSET 127", &[], |row| {
+            let id = n + 137;
+            match row {
+                [V::Int(k), V::Bytes(x), V::Bytes(y)] => {
+                    assert_eq!(*k, id);
+                    assert_eq!(*x, format!("v{id}").as_bytes());
+                    assert!(std::ptr::eq(*x, *y));
+                },
+                [V::Int(381), V::Null, V::Null] => assert_eq!(id, 381),
+                _ => panic!("invalid projection"),
+            }
+            n += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(n, 4500);
+        assert_eq!(db.memory_used(), 0);
+        let mut calls = 0;
+        let err = c
+            .query_each_ref("SELECT v FROM t", &[], |_| {
+                calls += 1;
+                Err(Error::Txn("stop".into()))
+            })
+            .unwrap_err();
+        assert_eq!(err, Error::Txn("stop".into()));
+        assert_eq!(calls, 1);
+        assert_eq!(db.memory_used(), 0);
+        for sql in [
+            "SELECT v, v || v, id+1 FROM t WHERE g=3 LIMIT 19 OFFSET 10",
+            "SELECT v, id, v FROM t WHERE id>1234 AND g<>2 ORDER BY id LIMIT 20 OFFSET 519",
+        ] {
+            let expected = c.query(sql, &[]).unwrap().rows;
+            let mut rows = Vec::new();
+            c.query_each_ref(sql, &[], |row| {
+                rows.push(row.iter().map(clank_exec::ref_value).collect::<Vec<_>>());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(rows, expected);
+        }
+        assert_eq!(db.memory_used(), 0);
+    }
+}
+
+#[test]
+fn borrowed_scan_holds_snapshot_beyond_the_pinned_page() {
+    use clank::ValueRef as V;
+    for pool_pages in [0, 1] {
+        let db = Database::open_with(Arc::new(SimVfs::new()), Options { pool_pages, ..Options::default() }).unwrap();
+        let mut c = db.connect();
+        fill(&mut c);
+        c.execute("CREATE UNIQUE INDEX iv ON t(v)").unwrap();
+        let mut n = 0;
+        c.query_each_ref("SELECT id,v FROM t ORDER BY id", &[], |row| {
+            let [V::Int(id), V::Bytes(text)] = row else { panic!("expected a borrowed text column") };
+            if n == 0 {
+                db.connect().execute("UPDATE t SET v='new' WHERE id=4999")?;
+            }
+            assert_eq!(*id, n);
+            assert_eq!(*text, format!("v{n}").as_bytes());
+            n += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(n, ROWS);
+        let mut ids = Vec::new();
+        c.query_each_ref("SELECT id,v FROM t WHERE v='new'", &[], |row| {
+            let [V::Int(id), V::Bytes(b"new")] = row else { panic!("expected the new value") };
+            ids.push(*id);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(ids, [ROWS - 1]);
+        // A callback can cancel before a later row of the same leaf faults.
+        let error =
+            c.query_each_ref("SELECT 1/(id-1) FROM t", &[], |_| Err(Error::Txn("cancelled".into()))).unwrap_err();
+        assert_eq!(error, Error::Txn("cancelled".into()));
+    }
 }

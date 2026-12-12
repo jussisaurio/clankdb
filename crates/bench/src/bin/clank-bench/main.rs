@@ -317,7 +317,7 @@ fn ycsb(a: &Args, kind: Kind, vals: &mut Vals) {
             (0..a.threads).map(|t| Mutex::new(w::ycsb_ops(y, a.records, a.ycsb_ops, t as u64))).collect();
         let (s, n) = w::par(e.as_ref(), a.threads, a.seconds, |t, c, u| {
             let mut ops = ops[t].lock().expect("YCSB operations");
-            w::ycsb_run(c, &mut ops, ALL, next_key + ((t as i64) << 32), u)
+            w::ycsb_run::<true>(c, &mut ops, ALL, next_key + ((t as i64) << 32), u)
         });
         next_key += (a.threads as i64) << 32;
         vals.insert(name, n as f64 / s);

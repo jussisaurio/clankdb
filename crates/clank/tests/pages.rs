@@ -1246,3 +1246,64 @@ fn filtered_join_build_survives_leaf_boundaries() {
     }
     assert_eq!(seen, [true, true]);
 }
+
+#[test]
+fn selective_join_orders_fit_a_small_budget() {
+    let lies = Arc::new(Lies::default());
+    let db = Database::open_with(
+        Arc::new(LyingVfs { inner: SimVfs::new(), lies: lies.clone() }),
+        Options {
+            memory: clank::MemLimits { query: 65536, ..Default::default() },
+            pool_pages: 0,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    let mut c = db.connect();
+    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY,target INTEGER)").unwrap();
+    for start in (0..8192).step_by(512) {
+        let vs = (start..start + 512).map(|i| format!("({i},{})", i * 7919 % 8192)).collect::<Vec<_>>().join(",");
+        c.execute(&format!("INSERT INTO t VALUES {vs}")).unwrap();
+    }
+    c.execute("CREATE UNIQUE INDEX it ON t(target)").unwrap();
+    for n in [2, 8, 0, 1] {
+        for from in [
+            "t c JOIN t b ON b.target=c.id JOIN t a ON a.target=b.id",
+            "t a JOIN t b ON a.target=b.id JOIN t c ON b.target=c.id",
+        ] {
+            let sql = format!("SELECT count(*) FROM {from} WHERE a.id < ?");
+            lies.reads.store(0, Ordering::SeqCst);
+            let actual = c.query(&sql, &[Value::Int(n)]).unwrap();
+            assert_eq!(actual.rows, vec![vec![Value::Int(n)]]);
+            // One range page plus at most two primary lookups per row.
+            let reads = lies.reads.load(Ordering::SeqCst);
+            assert!(reads <= 2 * n as u64 + 1, "{sql} n={n}: {reads} page reads");
+        }
+    }
+
+    let chain = "t c JOIN t b ON b.target=c.id JOIN t a ON a.target=b.id";
+    for suffix in [" LIMIT 1", ""] {
+        lies.reads.store(0, Ordering::SeqCst);
+        let sql = format!("SELECT count(*) FROM {chain} WHERE c.target=?{suffix}");
+        assert_eq!(c.query(&sql, &[1.into()]).unwrap().rows, vec![vec![Value::Int(1)]]);
+        let reads = lies.reads.load(Ordering::SeqCst);
+        assert!(reads <= 6, "{sql}: {reads} page reads");
+    }
+
+    // Reading the seed by a unique secondary value must not record a
+    // speculative full scan. An unrelated change can commit, whereas
+    // changing a row actually reached by the probes must conflict.
+    let sql = format!("SELECT count(*) FROM {chain} WHERE c.target=?");
+    for (victim, conflict) in [(0, false), (1, true)] {
+        c.execute("BEGIN").unwrap();
+        assert_eq!(c.query(&sql, &[1.into()]).unwrap().rows, vec![vec![Value::Int(1)]]);
+        db.connect().execute(&format!("DELETE FROM t WHERE target={victim}")).unwrap();
+        c.execute(&format!("INSERT INTO t VALUES({},{})", 9000 + victim, 9000 + victim)).unwrap();
+        let result = c.execute("COMMIT");
+        if conflict {
+            assert_eq!(result.unwrap_err(), Error::Conflict);
+        } else {
+            result.unwrap();
+        }
+    }
+}

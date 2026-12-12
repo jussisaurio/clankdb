@@ -2658,6 +2658,21 @@ impl<P: Pages> Tree<P> {
         match &self.root { Some(n) => node_pages(n), None => 0 }
     }
 
+    /// Optional resident lower endpoint for pricing signed integer
+    /// spans. Byte keys need no conversion or allocation.
+    pub fn first_word(&self) -> (r: Option<i64>)
+        ensures r matches Some(x) ==> self.entries().len() > 0 && self.entries()[0].0 == enc_int(x),
+    {
+        proof { use_type_invariant(self); }
+        match &self.root {
+            Some(n) => match first_ref(n, Ghost(self.schema@), Ghost(node_height(*n))) {
+                KeyRef::W(w) => Key::W(w).as_int(),
+                KeyRef::B(_) => None,
+            },
+            None => None,
+        }
+    }
+
     /// Estimated candidate rows and leaf visits for a half-open range.
     pub fn range_cost(&self, lo: &Key, hi: Option<&Key>) -> (r: (usize, usize))
         ensures capped_rows(entries_in_range(self.entries(), lo@, hi_view(hi)).len()) <= r.0,

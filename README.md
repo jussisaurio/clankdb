@@ -92,6 +92,12 @@ WHERE, LIMIT and OFFSET. A callback can return an error to stop. If a
 later page fails, earlier callbacks have already run. Use `query` to
 collect results or to run joins, sorting, DISTINCT and aggregation.
 
+For direct text columns, `query_each_ref` lends the callback a
+`ValueRef::Bytes` slice from the pinned page. Computed text may use
+`ValueRef::Owned`. Copy any bytes you need after the callback returns.
+A callback error stops evaluation immediately, even before a later
+error on the same page.
+
 The page cache can be smaller than a table. SQL scans load bounded
 windows and aggregation retains group state between windows. Index
 builds sort one window at a time. Full checkpoints, recovery, large
