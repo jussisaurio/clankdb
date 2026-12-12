@@ -8,9 +8,12 @@ apply twice, privately and into the committed head. The 256 KiB payload target l
 wide tables. A page may still hold one oversized row or a run containing a key above 4 KiB. On sparse replacements of an already shared leaf the verified builder
 can reuse aligned unchanged columns. Fresh or reloaded leaves first need
 a conversion. Keys, changed columns, displaced rows and encoded page
-writes still incur copying. The bulk builder can hold
-a candidate of up to 1024 rows before splitting. Measure peak memory
-during construction separately from the page cache. Keep the tests for
+writes still incur copying. Fresh short-key puts split early when their packed text
+would exceed 256 KiB. For 1,024 new rows and 64 text columns of 256
+bytes each, zero-frame incremental peak heap fell from 18.0 MB to
+605 KB, excluding the input. Keys, integer columns, offsets, existing
+runs and a giant routing key can still cause large temporaries. Measure
+peak memory during construction separately from the page cache. Keep the tests for
 edits with one load and one store, byte keys, and retained snapshots.
 
 Separate the unit that writes change from the unit that scans read: each

@@ -1278,6 +1278,117 @@ fn split_wide<R, P: Pages<Page = R>>(
     Ok(())
 }
 
+fn publish<R, P: Pages<Page = R>>(
+    pages: &P, out: &mut Vec<Node<R>>, sch: &[ColType], leaf: Leaf,
+) -> (r: Result<(), StorageError>)
+    requires
+        kids_ok(old(out)@, sch@, 0),
+        leaf.schema() == sch@,
+        leaf.entries().len() > 0,
+        keys_sorted(nodes_cat(old(out)@) + leaf.entries()),
+    ensures
+        r is Ok ==> kids_ok(final(out)@, sch@, 0),
+        r is Ok ==> nodes_cat(final(out)@) == nodes_cat(old(out)@) + leaf.entries(),
+{
+    let n = leaf.len();
+    let bytes = leaf.payload(0, n);
+    if bytes > LEAF_PAYLOAD && n > 1 && !contains_giant(&leaf) {
+        split_wide(pages, out, sch, &leaf)
+    } else {
+        store_leaf(pages, out, Ghost(sch@), leaf, bytes)
+    }
+}
+
+fn put_payload(k: &Key, row: &[Value]) -> (r: usize)
+{
+    let key = match k { Key::W(_) => 8, Key::B(b) => b.len() };
+    let mut bytes = key.saturating_add(row.len().saturating_mul(9));
+    let mut c = 0;
+    while c < row.len()
+        invariant c <= row.len(),
+        decreases row.len() - c,
+    {
+        if let Value::Text(t) = &row[c] {
+            bytes = bytes.saturating_add(t.len());
+        }
+        c += 1;
+    }
+    bytes
+}
+
+#[inline(never)]
+fn split_puts<R, P: Pages<Page = R>>(
+    pages: &P, out: &mut Vec<Node<R>>, sch: &[ColType], ps: &[Piece],
+) -> (r: Result<(), StorageError>)
+    requires
+        kids_ok(old(out)@, sch@, 0),
+        forall|j: int| 0 <= j < ps@.len() ==> piece_ok(#[trigger] ps@[j], sch@)
+            && ps@[j] is Put && piece_ents(ps@[j])[0].0.len() <= ROUTING_KEY,
+        keys_sorted(nodes_cat(old(out)@) + plan_ents(ps@)),
+    ensures
+        r is Ok ==> kids_ok(final(out)@, sch@, 0),
+        r is Ok ==> nodes_cat(final(out)@) == nodes_cat(old(out)@) + plan_ents(ps@),
+{
+    let ghost dd = nodes_cat(out@);
+    let ghost f = piece_fn();
+    let mut i = 0;
+    assert(ps@.skip(0) =~= ps@);
+    while i < ps.len()
+        invariant
+            i <= ps.len(),
+            kids_ok(out@, sch@, 0),
+            forall|j: int| 0 <= j < ps@.len() ==> piece_ok(#[trigger] ps@[j], sch@) && ps@[j] is Put,
+            keys_sorted(dd + plan_ents(ps@)),
+            dd == nodes_cat(old(out)@),
+            nodes_cat(out@) + plan_ents(ps@.skip(i as int)) == dd + plan_ents(ps@),
+            f == piece_fn(),
+        decreases ps.len() - i,
+    {
+        let mut end = i + 1;
+        let mut bytes = match &ps[i] {
+            Piece::Put(k, row) => put_payload(k, row.as_slice()),
+            Piece::Run(..) => 0,
+        };
+        while end < ps.len()
+            invariant i < end <= ps.len(),
+            decreases ps.len() - end,
+        {
+            let add = match &ps[end] {
+                Piece::Put(k, row) => put_payload(k, row.as_slice()),
+                Piece::Run(..) => 0,
+            };
+            bytes = bytes.saturating_add(add);
+            if bytes > LEAF_PAYLOAD { break; }
+            end += 1;
+        }
+        let part = vstd::slice::slice_subrange(ps, i, end);
+        proof {
+            let rest = ps@.skip(end as int);
+            let d = nodes_cat(out@);
+            assert(ps@.skip(i as int) =~= part@ + rest);
+            lemma_cat_add(part@, rest, f);
+            assert(d + plan_ents(part@) + plan_ents(rest) =~= dd + plan_ents(ps@));
+            lemma_sorted_add_rev(d + plan_ents(part@), plan_ents(rest));
+            lemma_sorted_add_rev(d, plan_ents(part@));
+            assert forall|j:int| 0 <= j < part@.len() implies piece_ok(#[trigger] part@[j], sch@) by {
+                assert(part@[j] == ps@[i+j]);
+            }
+            assert(part@[0] == ps@[i as int]);
+            assert(part@[0] is Put);
+            assert(part@.subrange(0, part@.len() as int) =~= part@);
+            lemma_plan_unfold(part@, 0);
+        }
+        publish(pages, out, sch, Leaf::from_pieces(sch, part))?;
+        i = end;
+    }
+    proof {
+        assert(ps@.skip(i as int) =~= Seq::empty());
+        lemma_cat_empty(f);
+        assert(nodes_cat(out@) + plan_ents(ps@.skip(i as int)) =~= nodes_cat(out@));
+    }
+    Ok(())
+}
+
 /// Materialize a candidate and append its pages to `out`.
 fn flush<'a, R, P: Pages<Page = R>>(
     pages: &P,
@@ -1305,17 +1416,10 @@ fn flush<'a, R, P: Pages<Page = R>>(
         lemma_sorted_add_rev(dd, cc);
         lemma_plan_fit(cur@, sch@);
     }
-    let leaf = if source.is_some() {
-        Leaf::from_source(sch, cur.as_slice(), source)
-    } else {
-        Leaf::from_pieces(sch, cur.as_slice())
-    };
-    let n = leaf.len();
-    let bytes = leaf.payload(0, n);
-    if bytes > LEAF_PAYLOAD && n > 1 && !contains_giant(&leaf) {
-        split_wide(pages, out, sch, &leaf)
-    } else {
-        store_leaf(pages, out, Ghost(sch@), leaf, bytes)
+    let limit = if source.is_none() && cur.len() > 1 { LEAF_PAYLOAD } else { usize::MAX };
+    match Leaf::try_from_source(sch, cur.as_slice(), source, limit, ROUTING_KEY) {
+        Some(leaf) => publish(pages, out, sch, leaf),
+        None => split_puts(pages, out, sch, cur.as_slice()),
     }
 }
 
@@ -4027,6 +4131,58 @@ mod tests {
             assert_eq!(leaf_count(&next), 1);
             assert_eq!(tree.get(&ops[7].key).unwrap(), Some(vec![]));
             assert_eq!(next.get(&ops[7].key).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn wide_bulk_text_budget_is_shared_across_columns() {
+        let schema = [ColType::Text, ColType::Text];
+        let keys = [Key::int(0), Key::int(1)];
+        let row = vec![Value::Text(vec![0; 3]), Value::Text(vec![1; 2])];
+        let ps = [Piece::Put(&keys[0], &row), Piece::Put(&keys[1], &row)];
+        // Six bytes in one column, four in the other. Neither alone
+        // exceeds the smaller budget.
+        assert!(Leaf::try_from_source(&schema, &ps, None, 10, ROUTING_KEY).is_some());
+        assert!(Leaf::try_from_source(&schema, &ps, None, 9, ROUTING_KEY).is_none());
+    }
+
+    /// Compare the bulk path with the actual materialized payload, including
+    /// exact fits, NULLs, a single oversized value and a late giant key.
+    #[test]
+    fn wide_bulk_puts_match_materialized_ranges() {
+        let schema = [ColType::Int, ColType::Text, ColType::Text];
+        for giant in [None, Some(15)] {
+            let keys: Vec<_> =
+                (0..20u8).map(|i| Key::B(vec![i; if giant == Some(i) { ROUTING_KEY + 1 } else { 5 }])).collect();
+            let rows: Vec<_> = (0..20u8)
+                .map(|i| {
+                    let width = if i == 7 { LEAF_PAYLOAD + 1 } else { LEAF_PAYLOAD / 4 - 32 };
+                    let extra = if i < 4 { Value::Null } else { Value::Text(vec![i; 1]) };
+                    vec![Value::Int(i as i64), Value::Text(vec![i; width]), extra]
+                })
+                .collect();
+            let src = Leaf::from_rows(&schema, &keys, &rows);
+            let ps: Vec<_> = keys.iter().zip(&rows).map(|(k, r)| Piece::Put(k, r)).collect();
+            assert!(Leaf::try_from_source(&schema, &ps[..4], None, LEAF_PAYLOAD, ROUTING_KEY).is_some());
+            assert_eq!(Leaf::try_from_source(&schema, &ps, None, LEAF_PAYLOAD, ROUTING_KEY).is_none(), giant.is_none());
+            let mixed = [Piece::Put(&keys[0], &rows[0]), Piece::Run(&src, 1, 20)];
+            assert!(Leaf::try_from_source(&schema, &mixed, None, LEAF_PAYLOAD, ROUTING_KEY).is_some());
+            let pages = build_leaves(&MemPages, &schema, &ps, None).unwrap();
+            let mut seen = 0;
+            for p in &pages {
+                let Node::Leaf(page) = p else { panic!("expected leaf") };
+                let mut end = seen + 1;
+                while end < keys.len() && (giant.is_some() || src.payload(seen, end + 1) <= LEAF_PAYLOAD) {
+                    end += 1;
+                }
+                assert_eq!(page.len(), end - seen);
+                for i in 0..page.len() {
+                    assert_eq!(page.page().key(i), keys[seen]);
+                    assert_eq!(page.page().row(i).unwrap(), rows[seen]);
+                    seen += 1;
+                }
+            }
+            assert_eq!(seen, keys.len());
         }
     }
 

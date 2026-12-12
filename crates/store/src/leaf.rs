@@ -1373,6 +1373,7 @@ impl Leaf {
 
     /// A replacement candidate for a single source. The plan may
     /// contain insertions and deletions as well as updates.
+    #[inline]
     pub(crate) fn from_source(schema: &[ColType], ps: &[Piece], source: Option<&Leaf>) -> (l: Leaf)
         requires
             forall|i: int| 0 <= i < ps@.len() ==> piece_ok(#[trigger] ps@[i], schema@),
@@ -1382,6 +1383,25 @@ impl Leaf {
         ensures
             l.schema() == schema@,
             l.entries() == plan_ents(ps@),
+    {
+        Self::try_from_source(schema, ps, source, usize::MAX, usize::MAX).unwrap()
+    }
+
+    /// Stop when the packed text columns together exceed the budget.
+    /// Each capacity is already needed by the builder. Check eligibility
+    /// only on overflow, keeping earlier columns if splitting is forbidden.
+    pub(crate) fn try_from_source(schema: &[ColType], ps: &[Piece], source: Option<&Leaf>, limit: usize, max_key: usize) -> (r: Option<Leaf>)
+        requires
+            max_key >= 8,
+            forall|i: int| 0 <= i < ps@.len() ==> piece_ok(#[trigger] ps@[i], schema@),
+            keys_sorted(plan_ents(ps@)),
+            source matches Some(old) ==> old.schema() == schema@,
+            forall|i: int| 0 <= i < ps@.len() ==> piece_from(#[trigger] ps@[i], source),
+        ensures
+            limit == usize::MAX ==> r is Some,
+            r is None ==> forall|i: int| 0 <= i < ps@.len() ==>
+                (#[trigger] ps@[i]) is Put && piece_ents(ps@[i])[0].0.len() <= max_key,
+            r matches Some(l) ==> l.schema() == schema@ && l.entries() == plan_ents(ps@),
     {
         let ghost f = piece_fn();
         let ghost pe = plan_ents(ps@);
@@ -1406,9 +1426,12 @@ impl Leaf {
         } else {
             LeafColumns::Fresh(Vec::with_capacity(schema.len()))
         };
+        let mut remaining = limit;
         let mut c: usize = 0;
         while c < schema.len()
             invariant
+                limit == usize::MAX ==> remaining == limit,
+                max_key >= 8,
                 0 <= c <= schema@.len(),
                 f == piece_fn(),
                 pe == plan_ents(ps@),
@@ -1426,7 +1449,21 @@ impl Leaf {
             let ghost before = cols@;
             match &mut cols {
                 LeafColumns::Fresh(v) => {
-                    let col = build_column(schema, ps, c, n);
+                    let col = match schema[c] {
+                        ColType::Int => build_int(Ghost(schema@), ps, c, n),
+                        ColType::Text => {
+                            let bytes = text_bytes(Ghost(schema@), ps, c);
+                            if remaining != usize::MAX {
+                                if bytes > remaining {
+                                    if short_puts(ps, max_key) { return None; }
+                                    remaining = usize::MAX;
+                                } else {
+                                    remaining -= bytes;
+                                }
+                            }
+                            build_text(Ghost(schema@), ps, c, n, bytes)
+                        },
+                    };
                     v.push(col);
                     assert(v@ == before.push(col));
                 },
@@ -1455,8 +1492,31 @@ impl Leaf {
                 assert(bytes_lt(pe[i].0, pe[j].0));
             }
         }
-        l
+        Some(l)
     }
+}
+
+/// Check the whole candidate before any cut. Existing runs and giant
+/// routing keys retain the original materialize-then-split policy.
+fn short_puts(ps: &[Piece], max_key: usize) -> (r: bool)
+    requires max_key >= 8,
+    ensures r ==> forall|i: int| 0 <= i < ps@.len() ==>
+        (#[trigger] ps@[i]) is Put && piece_ents(ps@[i])[0].0.len() <= max_key,
+{
+    let mut i = 0;
+    while i < ps.len()
+        invariant i <= ps.len(), max_key >= 8,
+            forall|j: int| 0 <= j < i ==> (#[trigger] ps@[j]) is Put && piece_ents(ps@[j])[0].0.len() <= max_key,
+        decreases ps.len() - i,
+    {
+        match &ps[i] {
+            Piece::Run(..) => return false,
+            Piece::Put(Key::B(k), _) => if k.len() > max_key { return false; },
+            Piece::Put(Key::W(_w), _) => { proof { lemma_be_len(8, *_w as nat); } },
+        }
+        i += 1;
+    }
+    true
 }
 
 /// The keys of `k` are those of the entries `e`.
@@ -1883,7 +1943,7 @@ fn build_column(schema: &[ColType], ps: &[Piece], c: usize, n: usize) -> (col: C
 {
     match schema[c] {
         ColType::Int => build_int(Ghost(schema@), ps, c, n),
-        ColType::Text => build_text(Ghost(schema@), ps, c, n),
+        ColType::Text => build_text(Ghost(schema@), ps, c, n, text_bytes(Ghost(schema@), ps, c)),
     }
 }
 
@@ -2374,8 +2434,9 @@ fn text_bytes(Ghost(sch): Ghost<Seq<ColType>>, ps: &[Piece], c: usize) -> (bytes
 
 /// Column `c`, of text, of the leaf that the plan `ps` builds, with room
 /// for `n` rows.
-fn build_text(Ghost(sch): Ghost<Seq<ColType>>, ps: &[Piece], c: usize, n: usize) -> (col: Column)
+fn build_text(Ghost(sch): Ghost<Seq<ColType>>, ps: &[Piece], c: usize, n: usize, bytes: usize) -> (col: Column)
     requires
+        bytes == text_capacity(ps@, c),
         c < sch.len(),
         sch[c as int] == ColType::Text,
         forall|i: int| 0 <= i < ps@.len() ==> piece_ok(#[trigger] ps@[i], sch),
@@ -2393,7 +2454,7 @@ fn build_text(Ghost(sch): Ghost<Seq<ColType>>, ps: &[Piece], c: usize, n: usize)
         n
     });
     offsets.push(0);
-    let mut data: Vec<u8> = Vec::with_capacity(text_bytes(Ghost(sch), ps, c));
+    let mut data: Vec<u8> = Vec::with_capacity(bytes);
     let mut valid: Vec<bool> = Vec::with_capacity(n);
     let mut j: usize = 0;
     while j < ps.len()
