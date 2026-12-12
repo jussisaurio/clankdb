@@ -69,6 +69,7 @@
 )]
 pub mod affine;
 pub mod agg;
+pub mod delivery;
 pub mod expr;
 pub mod group;
 pub mod join;

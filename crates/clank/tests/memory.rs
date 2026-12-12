@@ -579,3 +579,67 @@ fn borrowed_scan_holds_snapshot_beyond_the_pinned_page() {
         assert_eq!(error, Error::Txn("cancelled".into()));
     }
 }
+
+/// Callback failure and a later projection failure in one leaf. The owned
+/// API evaluates the leaf first. The borrowed API acknowledges each row
+/// before evaluating another, including a fallible ordered suffix.
+#[test]
+fn streaming_acknowledgment_precedes_only_later_windows() {
+    let db = db(MemLimits { query: LIMIT, database: HIGH, ..Default::default() });
+    let mut c = db.connect();
+    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES (0),(1),(2),(3),(4)").unwrap();
+    let sql = "SELECT id, 1/(id-?) FROM t WHERE id<>1 ORDER BY id LIMIT ? OFFSET 1";
+    let cancel = Error::Txn("cancelled".into());
+    let fault = Error::Eval(clank_exec::EvalError::DivByZero);
+    let params = [Value::Int(3), Value::Int(1)];
+    assert_eq!(c.query_each(sql, &params, |_| Err(cancel.clone())), Err(fault.clone()));
+    let mut seen = Vec::new();
+    let cancelled = c.query_each_ref(sql, &params, |row| {
+        seen.push(clank_exec::ref_value(&row[0]));
+        Err(cancel.clone())
+    });
+    assert_eq!(cancelled, Err(cancel));
+    assert_eq!(seen, [Value::Int(2)]);
+
+    for (divisor, limit, calls, error) in [
+        (0, 1, 0, true),  // OFFSET still evaluates the skipped row.
+        (1, 1, 1, false), // Filtered rows are not projected.
+        (2, 1, 0, true),  // Failed projection gets no callback.
+        (3, 1, 1, true),  // The same fault after a successful callback.
+        (3, 0, 0, true),  // No output does not imply no evaluation.
+    ] {
+        seen.clear();
+        let result = c.query_each_ref(sql, &[Value::Int(divisor), Value::Int(limit)], |row| {
+            seen.push(clank_exec::ref_value(&row[0]));
+            Ok(())
+        });
+        assert_eq!(result, if error { Err(fault.clone()) } else { Ok(()) });
+        assert_eq!(seen, vec![Value::Int(2); calls]);
+        assert_eq!(db.memory_used(), 0);
+    }
+    // Without ORDER BY the evaluation limit also ends after the visible row.
+    let mut calls = 0;
+    c.query_each_ref(&sql.replace(" ORDER BY id", ""), &params, |_| {
+        calls += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(calls, 1);
+}
+
+#[test]
+fn borrowed_projection_reserves_only_after_a_match() {
+    // Refuse the output buffer, while leaving room for a one-page scan.
+    // The width is computed from the actual cell representation.
+    let db = db(MemLimits { query: LIMIT, database: HIGH, ..Default::default() });
+    let mut c = db.connect();
+    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1,'x')").unwrap();
+    let width = LIMIT / size_of::<clank::ValueRef<'_>>() + 1;
+    let sql = format!("SELECT {} FROM t WHERE v=?", vec!["v"; width].join(","));
+    for key in ["no", "x", "no"] {
+        let result = c.query_each_ref(&sql, &[key.into()], |_| panic!("unexpected callback"));
+        assert_eq!(result, if key == "x" { Err(Error::OutOfMemory) } else { Ok(()) });
+        assert_eq!(db.memory_used(), 0);
+    }
+    assert_eq!(int(&mut c, "SELECT id FROM t"), 1);
+}

@@ -1242,3 +1242,40 @@ fn cached_update_retry_observes_new_unique_index() {
         }
     }
 }
+
+/// Column liveness is computed over the complete join input. Every
+/// consumer can be the sole reader of a field in a late table. Exercise
+/// both inline and budgeted masks, hidden keys, and LEFT null padding.
+#[test]
+fn join_projection_retains_every_consumer() {
+    for width in [1, usize::BITS as usize + 1] {
+        let memory = MemLimits { query: 1 << 20, database: 1 << 22, ..MemLimits::default() };
+        let opts = Options { pool_pages: 1, memory, ..Options::default() };
+        let db = Database::open_with(Arc::new(SimVfs::new()), opts).unwrap();
+        let mut c = db.connect();
+        let lite = rusqlite::Connection::open_in_memory().unwrap();
+        let fields = (0..width).map(|i| format!("f{i} TEXT")).collect::<Vec<_>>().join(",");
+        let ddl = format!(
+            "CREATE TABLE w(id INTEGER PRIMARY KEY,{fields},d INTEGER,tag TEXT);
+            INSERT INTO w(id,f0,d,tag) VALUES (1,'r',2,'z'),(2,'s',0,'a'),(3,NULL,1,NULL)"
+        );
+        c.execute(&ddl).unwrap();
+        lite.execute_batch(&ddl).unwrap();
+        for sql in [
+            "SELECT a.id FROM w a JOIN w b ON a.id=b.id ORDER BY b.tag,a.id",
+            "SELECT b.tag,max(a.f0) FROM w a LEFT JOIN w b ON a.d=b.id GROUP BY b.tag HAVING count(a.tag)>0 ORDER BY 1",
+            "SELECT count(*) FROM w a JOIN w b ON a.id=b.id AND b.f0<>a.tag WHERE NOT (b.tag='a')",
+            "SELECT a.id FROM w a JOIN w b ON a.id=b.id LEFT JOIN w c ON b.d=c.id ORDER BY c.tag,a.id",
+            "SELECT DISTINCT a.f0 || b.tag FROM w a, w b ORDER BY 1",
+            "SELECT count(*) FROM w a CROSS JOIN w b",
+        ] {
+            let mine: Vec<Vec<Value>> =
+                c.query(sql, &[]).unwrap().rows.iter().map(|r| r.iter().map(norm_clank).collect()).collect();
+            assert_eq!(mine, sqlite_rows(&lite, sql).unwrap(), "{sql}");
+            assert_eq!(db.memory_used(), 0);
+        }
+        let err = c.query("SELECT count(*) FROM w a JOIN w b ON a.id=b.id WHERE 1/b.d>0", &[]).unwrap_err();
+        assert_eq!(err, clank::Error::Eval(clank_exec::EvalError::DivByZero));
+        assert_eq!(db.memory_used(), 0);
+    }
+}

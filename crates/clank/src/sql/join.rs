@@ -177,8 +177,14 @@ fn place_total(c: Expr, from: &[BoundTable], lay: &Layout, steps: &mut [Step]) {
     }
 }
 
-fn materialize<'q>(txn: &mut Txn, def: &TableDef, pred: Option<Expr>, alloc: Metered<'q>) -> Result<Rows<'q>> {
-    let all = (0..def.cols.len()).map(Expr::Col).collect();
+fn materialize<'q>(
+    txn: &mut Txn,
+    def: &TableDef,
+    pred: Option<Expr>,
+    live: &[bool],
+    alloc: Metered<'q>,
+) -> Result<Rows<'q>> {
+    let all = clank_exec::join_projection(live)?;
     project(scan_source(txn, def, pred, alloc)?, all, None, alloc)
 }
 
@@ -196,6 +202,7 @@ struct ProbeInput<'a> {
     types: &'a [ColType],
     local: Option<Expr>,
     path: ProbePaths,
+    live: &'a [bool],
 }
 
 fn restrict(local: Option<Expr>, binding: Option<Expr>) -> Option<Expr> {
@@ -219,10 +226,10 @@ fn probe_join<'q>(
     mut probes: usize,
     alloc: Metered<'q>,
 ) -> Result<Rows<'q>> {
-    let ProbeInput { def, types, local, path } = right;
+    let ProbeInput { def, types, local, path, live } = right;
     if left.len() == 1 {
         let pred = singleton_probe(left, plan, types); // trust-site:planner.probe
-        let right = materialize(txn, def, restrict(local, pred), alloc)?;
+        let right = materialize(txn, def, restrict(local, pred), live, alloc)?;
         return join(left, &right, plan, alloc);
     }
     let mut out = Vec::new_in(alloc);
@@ -231,12 +238,12 @@ fn probe_join<'q>(
     let tried_build = !prices.prefer_probes(probes, 1);
     if tried_build {
         if txn.query_budget().unlimited() {
-            let all = materialize(txn, def, local, alloc)?;
+            let all = materialize(txn, def, local, live, alloc)?;
             return join(left, &all, plan, alloc);
         }
         // A failed attempt exposes no rows. Drop all build state before
         // probing the same snapshot. Keep its conservative dependencies.
-        let build = materialize(txn, def, local.clone(), alloc).and_then(|all| join(left, &all, plan, alloc));
+        let build = materialize(txn, def, local.clone(), live, alloc).and_then(|all| join(left, &all, plan, alloc));
         if !matches!(build, Err(Error::OutOfMemory)) {
             return build;
         }
@@ -271,7 +278,7 @@ fn probe_join<'q>(
             // Only a completed narrowed scan can establish point fanout.
             break;
         }
-        let proj = (0..def.cols.len()).map(Expr::Col).collect();
+        let proj = clank_exec::join_projection(live)?;
         let found = project(src, proj, None, alloc)?;
         let batch = join(one, &found, plan, alloc)?; // trust-site:planner.split
         append(&mut out, batch)?;
@@ -283,7 +290,7 @@ fn probe_join<'q>(
             // Do not pay for another build or repeat a hot range.
             return Err(Error::OutOfMemory);
         }
-        let all = materialize(txn, def, local, alloc)?;
+        let all = materialize(txn, def, local, live, alloc)?;
         append(&mut out, join(remaining, &all, plan, alloc)?)?;
     }
     Ok(out)
@@ -321,12 +328,28 @@ pub fn run_joins<'q>(
     from: &[BoundTable],
     ons: Vec<Option<Expr>>,
     pred: Option<Expr>,
+    consumer: &[Expr],
     alloc: Metered<'q>,
     unordered_count: bool,
 ) -> Result<Rows<'q>> {
     let n = from.len();
     let lay = layout(from);
-    if unordered_count {
+    let width = lay.types.len();
+    // Mark every original dependency before splitting or remapping
+    // predicates. Keep ordinals stable for hash keys, LEFT padding and
+    // residuals. The consumer sees group keys and argument expressions
+    // for aggregates, or the complete projection (including ORDER BY).
+    let mut inline = [false; 64];
+    let mut spill = Vec::new_in(alloc);
+    let used = if let Some(bits) = inline.get_mut(..width) {
+        bits
+    } else {
+        crate::mem::reserve(&mut spill, width)?;
+        spill.resize(width, false);
+        spill.as_mut_slice()
+    };
+
+    if unordered_count && consumer.is_empty() {
         if let Some((tables, clauses)) = reorder::propose(txn, from, &ons, &pred, &lay, alloc) {
             // No rows have escaped. Keep conservative dependencies on
             // retry, and never suppress a storage or evaluation error.
@@ -335,19 +358,27 @@ pub fn run_joins<'q>(
             // The checker establishes totality of every conjunct on
             // this schema. Place by reference, independent of ON slots.
             for clause in clauses {
+                // These references are already in the target layout.
+                clank_exec::mark_live(&clause, used); // trust-site:planner.remask
                 let mut terms = Vec::new();
                 conjuncts(clause, &mut terms);
                 for term in terms {
                     place_total(term, &tables, &target, &mut steps);
                 }
             }
-            let result = execute_steps(txn, &tables, target, steps, Vec::new(), alloc); // trust-site:planner.reorder
+            let result = execute_steps(txn, &tables, target, steps, Vec::new(), used, alloc); // trust-site:planner.reorder
             if !matches!(result, Err(Error::OutOfMemory)) {
                 return result;
             }
+            // Discard slots from the failed physical order before retry.
+            used.fill(false);
         }
     }
     let mut steps: Vec<Step> = (0..n).map(|_| Step::default()).collect();
+
+    for e in ons.iter().flatten().chain(pred.iter()).chain(consumer) {
+        clank_exec::mark_live(e, used); // trust-site:planner.mask
+    }
 
     // ON clauses: the planner checked they hold no aggregate.
     for (i, (t, on)) in from.iter().zip(ons).enumerate() {
@@ -392,7 +423,7 @@ pub fn run_joins<'q>(
         }
     }
 
-    execute_steps(txn, from, lay, steps, final_filter, alloc)
+    execute_steps(txn, from, lay, steps, final_filter, used, alloc)
 }
 
 fn execute_steps<'q>(
@@ -401,11 +432,19 @@ fn execute_steps<'q>(
     lay: Layout,
     steps: Vec<Step>,
     final_filter: Vec<Expr>,
+    used: &[bool],
     alloc: Metered<'q>,
 ) -> Result<Rows<'q>> {
+    let columns = |i: usize| {
+        lay.offs
+            .get(i)
+            .zip(lay.offs.get(i.saturating_add(1)))
+            .and_then(|(&lo, &hi)| used.get(lo..hi))
+            .ok_or_else(|| Error::Bind("invalid join column layout".into()))
+    };
     let mut steps = steps.into_iter();
     let first = steps.next().expect("two or more tables");
-    let mut rows = materialize(txn, &from[0].def, and_all(first.scan), alloc)?;
+    let mut rows = materialize(txn, &from[0].def, and_all(first.scan), columns(0)?, alloc)?;
     for (i, st) in steps.enumerate().map(|(i, s)| (i + 1, s)) {
         if rows.is_empty() {
             // Nothing can come out of the remaining joins, whatever those
@@ -422,6 +461,7 @@ fn execute_steps<'q>(
             right_width: from[i].def.cols.len(),
         };
         let def = &from[i].def;
+        let live = columns(i)?;
         let schema =
             lay.offs.get(i).and_then(|off| lay.types.get(*off..)).and_then(|types| types.get(..def.cols.len()));
         let local = and_all(st.scan);
@@ -437,10 +477,10 @@ fn execute_steps<'q>(
         rows = if probes == 0 {
             join(&rows, &[], &plan, alloc)? // trust-site:planner.empty
         } else if let Some((types, path)) = searchable {
-            let right = ProbeInput { def, types, local, path };
+            let right = ProbeInput { def, types, local, path, live };
             probe_join(txn, right, &rows, &plan, probes, alloc)?
         } else {
-            let right = materialize(txn, def, local, alloc)?;
+            let right = materialize(txn, def, local, live, alloc)?;
             join(&rows, &right, &plan, alloc)?
         };
         rows = filter_rows(rows, &and_all(st.post), alloc)?;

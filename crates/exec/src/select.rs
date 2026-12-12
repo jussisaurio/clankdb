@@ -417,6 +417,7 @@ pub fn project_refs<'a, A: Allocator>(
     let r = LeafRow { leaf, i: row };
     proof { lemma_leaf_row_len(leaf, row as int); }
     out.clear();
+    if out.try_reserve_exact(es.len()).is_err() { return Err(EvalError::OutOfMemory); }
     let mut k: usize = 0;
     assert(es@.take(0) =~= Seq::<Expr>::empty());
     assert(out@.map_values(|v: ValRef<'a>| v@) =~= Seq::<Val>::empty());
@@ -448,7 +449,7 @@ pub fn project_refs<'a, A: Allocator>(
         match cell {
             Ok(v) => {
                 let ghost prev = out@.map_values(|x: ValRef<'a>| x@);
-                if try_push(out, v).is_err() { return Err(EvalError::OutOfMemory); }
+                out.push(v);
                 assert(out@.map_values(|x: ValRef<'a>| x@) =~= prev.push(v@));
             },
             Err(x) => {
@@ -460,6 +461,127 @@ pub fn project_refs<'a, A: Allocator>(
     }
     assert(es@.take(k as int) =~= es@);
     Ok(())
+}
+
+/// A column may affect a scalar, including whether the scalar raises an
+/// error. Conservatively include both operands even under short-circuiting.
+pub open spec fn mentions(e: Expr, col: int) -> bool
+    decreases e,
+{
+    match e {
+        Expr::Col(i) => i == col,
+        Expr::Lit(_) => false,
+        Expr::Unary(_, a) => mentions(*a, col),
+        Expr::Binary(_, a, b) => mentions(*a, col) || mentions(*b, col),
+    }
+}
+
+/// Accumulate dependencies without changing any column ordinals.
+pub fn mark_live(e: &Expr, live: &mut [bool])
+    ensures
+        final(live)@.len() == old(live)@.len(),
+        forall|i: int| 0 <= i < old(live)@.len() ==>
+            #[trigger] final(live)@[i] == (old(live)@[i] || mentions(*e, i)),
+    decreases e,
+{
+    match e {
+        Expr::Col(i) => if *i < live.len() { live[*i] = true; },
+        Expr::Lit(_) => {},
+        Expr::Unary(_, a) => mark_live(a, live),
+        Expr::Binary(_, a, b) => {
+            mark_live(a, live);
+            mark_live(b, live);
+        },
+    }
+}
+
+/// Keep positional references valid, including hidden projection slots.
+pub open spec fn masked(row: Seq<Val>, live: Seq<bool>) -> Seq<Val> {
+    Seq::new(row.len(), |i: int| if live[i] { row[i] } else { Val::Null })
+}
+
+/// The selected cells in separate join inputs have the same ordinals
+/// after concatenation. Null extension of an unmatched side is unchanged.
+pub proof fn lemma_mask_append(a: Seq<Val>, b: Seq<Val>, x: Seq<bool>, y: Seq<bool>)
+    requires a.len() == x.len(), b.len() == y.len(),
+    ensures
+        masked(a + b, x + y) == masked(a, x) + masked(b, y),
+        (forall|i: int| 0 <= i < b.len() ==> #[trigger] b[i] == Val::Null) ==> masked(b, y) == b,
+{
+    assert(masked(a + b, x + y) =~= masked(a, x) + masked(b, y));
+    if forall|i: int| 0 <= i < b.len() ==> #[trigger] b[i] == Val::Null {
+        assert(masked(b, y) =~= b);
+    }
+}
+
+/// Retaining an expression's dependencies preserves both its value and
+/// every failure, including the first error under SQL's boolean operators.
+pub proof fn lemma_mask_eval(e: Expr, row: Seq<Val>, live: Seq<bool>, t: bool)
+    requires
+        row.len() == live.len(),
+        forall|i: int| 0 <= i < live.len() && mentions(e, i) ==> #[trigger] live[i],
+    ensures
+        eval(e, row) == eval(e, masked(row, live)),
+        ptest(e, row, t) == ptest(e, masked(row, live), t),
+    decreases e,
+{
+    match e {
+        Expr::Col(i) => if i < live.len() { assert(live[i as int]); },
+        Expr::Lit(_) => {},
+        Expr::Unary(_, a) => lemma_mask_eval(*a, row, live, !t),
+        Expr::Binary(_, a, b) => {
+            lemma_mask_eval(*a, row, live, t);
+            lemma_mask_eval(*b, row, live, t);
+        },
+    }
+}
+
+/// Build a scan projection with no copies of unobserved values.
+pub fn join_projection(live: &[bool]) -> (r: Result<Vec<Expr>, EvalError>)
+    ensures
+        r matches Err(e) ==> e == EvalError::OutOfMemory,
+        r matches Ok(es) ==> forall|row: Seq<Val>| row.len() == live@.len() ==>
+            #[trigger] eval_list(es@, row) == Ok::<Seq<Val>,EvalError>(masked(row, live@)),
+{
+    let mut es: Vec<Expr> = Vec::new();
+    if es.try_reserve_exact(live.len()).is_err() { return Err(EvalError::OutOfMemory); }
+    let mut i = 0usize;
+    proof {
+        assert forall|row: Seq<Val>| row.len() == live@.len() implies
+            #[trigger] eval_list(es@, row) == Ok::<Seq<Val>, EvalError>(masked(row, live@).take(0)) by {
+            assert(masked(row, live@).take(0) =~= Seq::<Val>::empty());
+        }
+    }
+    while i < live.len()
+        invariant
+            i <= live@.len(),
+            es@.len() == i,
+            forall|row: Seq<Val>| row.len() == live@.len() ==>
+                #[trigger] eval_list(es@, row) == Ok::<Seq<Val>, EvalError>(masked(row, live@).take(i as int)),
+        decreases live.len() - i,
+    {
+        let ghost prev = es@;
+        let item = if live[i] { Expr::Col(i) } else { Expr::Lit(Value::Null) };
+        es.push(item);
+        proof {
+            assert(es@.drop_last() =~= prev);
+            assert forall|row: Seq<Val>| row.len() == live@.len() implies
+                #[trigger] eval_list(es@, row) == Ok::<Seq<Val>, EvalError>(masked(row, live@).take(i + 1)) by {
+                assert(eval_list(prev, row) == Ok::<Seq<Val>, EvalError>(masked(row, live@).take(i as int)));
+                let m = masked(row, live@);
+                assert(m.take(i + 1) =~= m.take(i as int).push(m[i as int]));
+                assert(es@.last() == item);
+            }
+        }
+        i += 1;
+    }
+    proof {
+        assert forall|row: Seq<Val>| row.len() == live@.len() implies
+            #[trigger] eval_list(es@, row) == Ok::<Seq<Val>,EvalError>(masked(row, live@)) by {
+            assert(masked(row, live@).take(i as int) =~= masked(row, live@));
+        }
+    }
+    Ok(es)
 }
 
 /// Evaluate the projection list, left to right, materializing the output row.

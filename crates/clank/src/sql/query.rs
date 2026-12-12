@@ -28,6 +28,7 @@ use super::join::{filter_rows, parse_from, run_joins, BoundTable, FromTable};
 use crate::error::{Error, Result};
 use crate::mem::{push, reserve};
 use crate::txn::{Scan, Txn};
+use clank_exec::delivery::Delivery;
 use clank_exec::{
     distinct_rows, eval_row, group_agg_leaves, group_agg_rows, keys_fit, project_morsels, row_order, select_morsels,
     sort_order, AggCall, Expr, GroupAgg, GroupFold, SelectPlan, SortKey,
@@ -102,12 +103,16 @@ fn project_windows<A: Allocator + Copy + Send + Sync>(
     mut scan: Scan<Metered<'_>>,
     plan: &mut SelectPlan,
     alloc: A,
-    mut emit: impl FnMut(Vec<Vec<Value>, A>) -> Result<()>,
+    (limit, offset): (Option<u64>, u64),
+    mut emit: impl FnMut(Vec<Vec<Value>, A>, usize, usize) -> Result<()>,
 ) -> Result<()> {
+    let mut delivery = Delivery::new(plan.limit, offset, limit);
     loop {
         let batch = select_window(&scan, plan, alloc)?;
-        plan.limit = plan.limit.map(|n| n.saturating_sub(u64::try_from(batch.len()).unwrap_or(u64::MAX)));
-        emit(batch)?;
+        let window = delivery.window(batch.len());
+        let (start, count) = window.slice();
+        delivery = window.finish(emit(batch, start, count))?;
+        plan.limit = delivery.stop();
         if plan.limit == Some(0) || !scan.advance()? {
             return Ok(());
         }
@@ -123,7 +128,7 @@ fn collect_windows<A: Allocator + Copy + Send + Sync>(
         return select_window(&scan, plan, alloc);
     }
     let mut out = Vec::new_in(alloc);
-    project_windows(scan, plan, alloc, |batch| {
+    project_windows(scan, plan, alloc, (None, 0), |batch, _, _| {
         if out.is_empty() {
             out = batch;
         } else {
@@ -526,18 +531,13 @@ fn deliver(
     alloc: Metered<'_>,
     mut visit: impl FnMut(Vec<Value>) -> Result<()>,
 ) -> Result<()> {
-    let mut skip = usize::try_from(bounds.1).unwrap_or(usize::MAX);
-    let mut remaining = bounds.0.and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX);
-    project_windows(scan, plan, alloc, |batch| {
-        let start = skip.min(batch.len());
-        skip = skip.saturating_sub(start);
-        for mut row in batch.into_iter().skip(start).take(remaining) {
+    project_windows(scan, plan, alloc, bounds, |batch, start, count| {
+        for mut row in batch.into_iter().skip(start).take(count) {
             if row.len() < width {
                 return Err(Error::Bind("short projection".into()));
             }
             row.truncate(width);
             visit(row)?;
-            remaining = remaining.saturating_sub(1);
         }
         Ok(())
     })
@@ -554,14 +554,13 @@ pub(crate) enum Visitor<'a> {
 fn deliver_refs(
     mut scan: Scan<Metered<'_>>,
     plan: &SelectPlan,
-    (limit, mut offset): (Option<u64>, u64),
+    (limit, offset): (Option<u64>, u64),
     width: usize,
     alloc: Metered<'_>,
     visit: &mut dyn FnMut(&[clank_exec::ValRef<'_>]) -> Result<()>,
 ) -> Result<()> {
-    let mut remaining = limit.unwrap_or(u64::MAX);
-    let mut stop = plan.limit;
-    if stop == Some(0) {
+    let mut delivery = Delivery::new(plan.limit, offset, limit);
+    if delivery.stop() == Some(0) {
         return Ok(());
     }
     loop {
@@ -574,21 +573,15 @@ fn deliver_refs(
                     {
                         continue;
                     }
-                    if row.capacity() < plan.proj.len() {
-                        reserve(&mut row, plan.proj.len())?;
-                    }
-                    clank_exec::project_refs(&sl.leaf, i, &plan.proj, &mut row)?;
-                    if offset > 0 {
-                        offset = offset.saturating_sub(1);
-                    } else if remaining > 0 {
-                        visit(row.get(..width).ok_or_else(|| Error::Bind("short projection".into()))?)?;
-                        remaining = remaining.saturating_sub(1);
-                    }
-                    if let Some(n) = &mut stop {
-                        *n = n.saturating_sub(1);
-                        if *n == 0 {
-                            return Ok(());
-                        }
+                    let window = delivery.projected(clank_exec::project_refs(&sl.leaf, i, &plan.proj, &mut row))?;
+                    let result = if window.slice().1 == 0 {
+                        Ok(())
+                    } else {
+                        visit(row.get(..width).ok_or_else(|| Error::Bind("short projection".into()))?)
+                    };
+                    delivery = window.finish(result)?;
+                    if delivery.stop() == Some(0) {
+                        return Ok(());
                     }
                 }
             }
@@ -1001,6 +994,7 @@ impl QueryPlan {
         pred: Option<Expr>,
         alloc: Metered<'q>,
         pushed: Option<u64>,
+        consumer: &[Expr],
     ) -> Result<Source<'q>> {
         Ok(match self.from.as_slice() {
             // One empty row, filtered by `pred`.
@@ -1028,7 +1022,7 @@ impl QueryPlan {
                     && !self.distinct
                     && self.limit.is_none()
                     && self.offset.is_none();
-                Source::Rows(run_joins(txn, from, ons, pred, alloc, unordered_count)?)
+                Source::Rows(run_joins(txn, from, ons, pred, consumer, alloc, unordered_count)?)
             },
         })
     }
@@ -1104,14 +1098,14 @@ impl QueryPlan {
                         return Ok(QueryResult { columns: self.columns.clone(), rows });
                     }
                 }
-                let src = self.source(txn, params, pred, alloc, pushed)?;
+                let src = self.source(txn, params, pred, alloc, pushed, &proj)?;
                 project(src, proj, pushed, alloc)?
             },
             Some(a) => {
                 let mut groups = match count {
                     Some(n) => vec![vec![Value::Int(n)]],
                     None => aggregate(
-                        self.source(txn, params, pred, alloc, pushed)?,
+                        self.source(txn, params, pred, alloc, pushed, &agg_args)?,
                         agg_args,
                         a.nkeys,
                         &a.calls,
