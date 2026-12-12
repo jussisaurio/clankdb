@@ -2,11 +2,11 @@
 //! The caller owns eligibility and materialization. The model sees only
 //! work estimates and cannot synthesize a plan, keys or predicate.
 //!
-//! Compare the primary range against complete secondary equality ranges.
+//! For access paths, compare the primary range against complete secondary equality ranges.
 //! Each delivers rows in primary-key order. Price remaining work only.
 //! Secondary ranges in hand need one base lookup per actual hit. A new
 //! range costs at least an index descent to inspect. The primary range
-//! still needs its initial seek and sequential scan. These local prices
+//! still needs its initial seek and sequential scan. These scan prices
 //! omit cache residency and projected widths. See backlog/plan-in-glue.md.
 
 /// Relative cost of a B+tree descent, in consistent units. Default to
@@ -100,12 +100,98 @@ impl Default for JoinCosts {
     }
 }
 
+/// Approximate incremental nanoseconds for a page file read and decode.
+/// Calibrated by comparing the zero-frame and warm cases of join_prices.
+pub const DEFAULT_PAGE_READ: u64 = 6500;
+
+/// Facts available before either alternative is run. The frame count is
+/// capacity, not a promise that this table owns the whole pool.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct JoinInputs {
+    pub table: u32,
+    pub rows: usize,
+    pub frames: usize,
+}
+
+/// Price the same remaining left input, including a possible restart
+/// with a hash build if a probe revealed high fanout.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JoinWork {
+    Build,
+    Probe { primary: bool, probes: usize, hits_per_probe: usize },
+}
+
+fn wide(n: usize) -> u128 {
+    u128::try_from(n).unwrap_or(u128::MAX)
+}
+
 impl JoinCosts {
-    pub(crate) fn prefer_probes(self, left: usize, right: usize, primary: bool, hits: usize) -> bool {
-        let seek = if primary { self.primary_probe } else { self.secondary_probe };
-        let widen = |n: usize| u128::try_from(n).unwrap_or(u128::MAX);
-        let extra = widen(hits.saturating_sub(1)).saturating_mul(u128::from(self.extra_hit));
-        let probes = widen(left).saturating_mul(u128::from(seek).saturating_add(extra));
-        probes < widen(right).saturating_mul(u128::from(self.build_row))
+    /// Estimate steady-state page misses under uniform independent accesses.
+    /// Approximate leaf occupancy by the tree's split target. Scans visit
+    /// each base leaf once. Secondary probes compete for frames across both
+    /// trees. This ignores key locality, sharding and other queries.
+    pub fn price(self, input: JoinInputs, work: JoinWork, page_read: u64) -> u128 {
+        let leaves = input.rows.div_ceil(clank_store::LEAF_TARGET);
+        let read = u128::from(page_read);
+        match work {
+            JoinWork::Build => {
+                let cpu = wide(input.rows).saturating_mul(u128::from(self.build_row));
+                cpu.saturating_add(wide(leaves.saturating_sub(input.frames)).saturating_mul(read))
+            },
+            JoinWork::Probe { primary, probes, hits_per_probe } => {
+                let descents = if primary { 1 } else { 2 };
+                let working = leaves.saturating_mul(descents);
+                let miss = read
+                    .saturating_mul(wide(working.saturating_sub(input.frames)))
+                    .checked_div(wide(working))
+                    .unwrap_or(0);
+                let cpu = if primary { self.primary_probe } else { self.secondary_probe };
+                let seek = u128::from(cpu).saturating_add(wide(descents).saturating_mul(miss));
+                let extra_hit = u128::from(self.extra_hit).saturating_add(miss);
+                let extra = wide(hits_per_probe.saturating_sub(1)).saturating_mul(extra_hit);
+                wide(probes).saturating_mul(seek.saturating_add(extra))
+            },
+        }
+    }
+}
+
+/// Keep eligibility outside the replaceable price function. The outer
+/// vector alone must fit for a build. The allocator checks actual use.
+pub(crate) struct JoinEstimate {
+    input: JoinInputs,
+    primary: bool,
+    build: Option<u128>,
+    policy: Option<std::sync::Arc<dyn crate::ScanPolicy>>,
+}
+
+impl JoinEstimate {
+    pub(crate) fn new(
+        input: JoinInputs,
+        primary: bool,
+        budget: usize,
+        policy: Option<std::sync::Arc<dyn crate::ScanPolicy>>,
+    ) -> Self {
+        let mut estimate = Self { input, primary, build: None, policy };
+        let bytes = input.rows.checked_mul(std::mem::size_of::<Vec<clank_spec::Value>>());
+        if bytes.is_some_and(|n| n <= budget) {
+            estimate.build = Some(estimate.price(JoinWork::Build));
+        }
+        estimate
+    }
+
+    fn price(&self, work: JoinWork) -> u128 {
+        match &self.policy {
+            Some(p) => p.join_cost(self.input, work),
+            None => JoinCosts::default().price(self.input, work, DEFAULT_PAGE_READ),
+        }
+    }
+
+    pub(crate) fn full_scan(&self, hits: usize) -> bool {
+        hits == self.input.rows
+    }
+
+    pub(crate) fn prefer_probes(&self, probes: usize, hits_per_probe: usize) -> bool {
+        self.build
+            .is_none_or(|build| self.price(JoinWork::Probe { primary: self.primary, probes, hits_per_probe }) < build)
     }
 }

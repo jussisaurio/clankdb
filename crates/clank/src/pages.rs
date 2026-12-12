@@ -102,6 +102,7 @@ struct Shared {
     space: Mutex<Space>,
     next: AtomicU64,
     window: usize,
+    frames: usize,
     /// In the simulator: count each page that fails validation.
     sim: bool,
 }
@@ -218,6 +219,11 @@ pub struct Page {
 }
 
 impl PageCache {
+    /// Total frame capacity, independent of the window used to pin a scan.
+    pub(crate) fn frames(&self) -> usize {
+        self.0.frames
+    }
+
     /// Cap scan pins even with a large cache. A zero-frame cache reads through.
     pub fn window(&self) -> usize {
         self.0.window
@@ -241,6 +247,7 @@ impl PageCache {
             file,
             shards,
             space,
+            frames,
             window: frames.clamp(1, 1024),
             next: AtomicU64::new(0),
             sim,

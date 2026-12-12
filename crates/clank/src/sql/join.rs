@@ -223,9 +223,9 @@ fn probe_join<'q>(
     let mut out = Vec::new_in(alloc);
     let primary =
         !def.pk.is_empty() && def.pk.iter().all(|c| usize::try_from(*c).is_ok_and(|i| plan.right_keys.contains(&i)));
-    let (right, prices) = txn.join_inputs(def.id);
+    let prices = txn.join_inputs(def.id, primary);
     let mut remaining = left;
-    if !prices.prefer_probes(probes, right, primary, 1) {
+    if !prices.prefer_probes(probes, 1) {
         let all = materialize(txn, def, None, alloc)?;
         return join(left, &all, plan, alloc);
     }
@@ -242,7 +242,7 @@ fn probe_join<'q>(
         let src = scan_source(txn, def, Some(pred), alloc)?;
         if let Source::Leaves { scan, .. } = &src {
             let hits = scan.slices.iter().map(|s| s.end.saturating_sub(s.start)).sum();
-            if scan.more() || hits == right || !prices.prefer_probes(probes, right, primary, hits) {
+            if scan.more() || prices.full_scan(hits) || !prices.prefer_probes(probes, hits) {
                 break;
             }
         }

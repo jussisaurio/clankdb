@@ -499,3 +499,47 @@ fn loader_rejects_bad_page_boundaries() {
     }
     assert!(loader().push(leaf(0, LEAF_MAX)).unwrap().push(leaf(1024, 1)).is_ok());
 }
+
+#[test]
+fn join_cost_avoids_repeated_page_decodes() {
+    use clank::optimizer::{JoinCosts, JoinInputs, JoinWork, DEFAULT_PAGE_READ};
+    #[derive(Debug, Default)]
+    struct Policy(std::sync::atomic::AtomicBool);
+    impl clank::ScanPolicy for Policy {
+        fn join_cost(&self, input: JoinInputs, work: JoinWork) -> u128 {
+            assert_eq!(input.frames, 0);
+            let read = if self.0.load(Ordering::SeqCst) { DEFAULT_PAGE_READ } else { 0 };
+            JoinCosts::default().price(input, work, read)
+        }
+    }
+    let lies = Arc::new(Lies::default());
+    let policy = Arc::new(Policy::default());
+    let vfs = LyingVfs { inner: SimVfs::new(), lies: lies.clone() };
+    let opts = Options { pool_pages: 0, scan_policy: Some(policy.clone()), ..Options::default() };
+    let db = Database::open_with(Arc::new(vfs), opts).unwrap();
+    let mut c = db.connect();
+    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, g INTEGER, v INTEGER)").unwrap();
+    let permute = |i: i64| i * 7919 % 10000;
+    for start in (0..10000).step_by(500) {
+        let values: Vec<_> = (start..start + 500).map(|i| format!("({i},{},{i})", permute(i))).collect();
+        c.execute(&format!("INSERT INTO t VALUES {}", values.join(","))).unwrap();
+    }
+    c.execute("CREATE INDEX iv ON t(v)").unwrap();
+    for (key, n) in [("id", 512), ("v", 256)] {
+        let sql = format!("SELECT b.g FROM t a JOIN t b ON a.g=b.{key} WHERE a.id<?");
+        let mut run = |read, count| {
+            policy.0.store(read, Ordering::SeqCst);
+            lies.reads.store(0, Ordering::SeqCst);
+            let rows = c.query(&sql, &[Value::Int(count)]).unwrap().rows;
+            let want: Vec<_> = (0..count).map(|i| vec![Value::Int(permute(permute(i)))]).collect();
+            assert_eq!(rows, want);
+            lies.reads.load(Ordering::SeqCst)
+        };
+        let cpu = run(false, n);
+        let priced = run(true, n);
+        let small = run(true, 2);
+        eprintln!("{key}: CPU only {cpu}, priced {priced}, rebound {small}");
+        assert!(priced * 8 < cpu);
+        assert!(small < priced);
+    }
+}

@@ -68,6 +68,12 @@ impl Budget {
         self.limit == usize::MAX && self.parent.is_none()
     }
 
+    /// A deterministic upper bound for planning, independent of concurrent
+    /// activity. The allocator still checks actual usage at every level.
+    pub(crate) fn ceiling(&self) -> usize {
+        self.parent.as_ref().map_or(self.limit, |p| self.limit.min(p.ceiling()))
+    }
+
     /// Bytes charged now.
     pub fn used(&self) -> usize {
         self.used.load(Ordering::Relaxed)

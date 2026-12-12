@@ -220,17 +220,25 @@ fn singleton_join_probes_a_large_right_table_within_budget() {
 
 #[test]
 fn split_join_fits_with_only_one_right_lookup_live() {
-    let db = db(MemLimits { query: LIMIT, database: HIGH, ..MemLimits::default() });
-    let mut c = db.connect();
-    fill(&mut c);
-    c.execute("CREATE INDEX iv ON t(v)").unwrap();
-    for key in ["b.id=a.g", "b.v=a.v"] {
-        let sql = format!("SELECT a.id,b.id FROM t a LEFT JOIN t b ON {key} WHERE a.id<?");
-        for n in [2, 64, 13] {
-            let want: Vec<_> =
-                (0..n).map(|i| vec![Value::Int(i), Value::Int(if key == "b.id=a.g" { i % 7 } else { i })]).collect();
-            assert_eq!(c.query(&sql, &[Value::Int(n)]).unwrap().rows, want);
-            assert_eq!(db.memory_used(), 0);
+    for pool_pages in [0, Options::default().pool_pages] {
+        let opts = Options {
+            pool_pages,
+            memory: MemLimits { query: LIMIT, database: HIGH, ..MemLimits::default() },
+            ..Options::default()
+        };
+        let db = Database::open_with(Arc::new(SimVfs::new()), opts).unwrap();
+        let mut c = db.connect();
+        fill(&mut c);
+        c.execute("CREATE INDEX iv ON t(v)").unwrap();
+        for key in ["b.id=a.g", "b.v=a.v"] {
+            let sql = format!("SELECT a.id,b.id FROM t a LEFT JOIN t b ON {key} WHERE a.id<?");
+            for n in [2, 64, 13] {
+                let want: Vec<_> = (0..n)
+                    .map(|i| vec![Value::Int(i), Value::Int(if key == "b.id=a.g" { i % 7 } else { i })])
+                    .collect();
+                assert_eq!(c.query(&sql, &[Value::Int(n)]).unwrap().rows, want);
+                assert_eq!(db.memory_used(), 0);
+            }
         }
     }
 }

@@ -1,6 +1,10 @@
-//! Compare complete cached-query times with both competing plans on warm pages.
-//! cargo run --release -p clank-bench --example join_prices
-use clank::{optimizer::JoinCosts, vfs::SimVfs, Database, Options, ScanPolicy, Value};
+//! Compare complete cached-query times with both competing plans at a chosen frame capacity.
+//! cargo run --release -p clank-bench --example join_prices -- 0
+use clank::{
+    optimizer::{JoinCosts, JoinInputs, JoinWork, DEFAULT_PAGE_READ},
+    vfs::SimVfs,
+    Database, Options, ScanPolicy, Value,
+};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -12,23 +16,24 @@ enum Mode {
 }
 
 impl ScanPolicy for Mode {
-    fn join_costs(&self) -> JoinCosts {
-        let costs = JoinCosts::default();
+    fn join_cost(&self, input: JoinInputs, work: JoinWork) -> u128 {
         match self {
-            Self::Hash => JoinCosts { build_row: 0, ..costs },
-            Self::Probe => JoinCosts { build_row: u64::MAX, ..costs },
-            Self::Model => costs,
+            Self::Model => JoinCosts::default().price(input, work, DEFAULT_PAGE_READ),
+            Self::Hash => u128::from(work != JoinWork::Build),
+            Self::Probe => u128::from(work == JoinWork::Build),
         }
     }
 }
 
 fn main() -> clank::Result<()> {
+    let pool_pages = std::env::args().nth(1).map_or(Options::default().pool_pages, |s| s.parse().expect("frame count"));
+    eprintln!("pool_pages={pool_pages}");
     println!("right,mode,key,left,median_ns");
     for size in [1000_i64, 10000, 50000] {
         for mode in [Mode::Hash, Mode::Probe, Mode::Model] {
             let db = Database::open_with(
                 Arc::new(SimVfs::new()),
-                Options { scan_policy: Some(Arc::new(mode)), ..Options::default() },
+                Options { pool_pages, scan_policy: Some(Arc::new(mode)), ..Options::default() },
             )?;
             let mut c = db.connect();
             c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, g INTEGER, v INTEGER)")?;
