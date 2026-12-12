@@ -1,21 +1,17 @@
 //! Database state values and THE apply functions.
 //!
 //! A `DbState` is an immutable snapshot: the catalog plus the tables
-//! (`clank_state::Tables`, one persistent table version per table). Only
-//! two verified functions change the tables during normal operation, and their `ensures` say what
-//! the new tables are in terms of the log's meaning (`clank_wal::tables`):
-//! the commit lane applies the parts of the record it logs through
-//! `Tables::apply_parts` (after the verified `parts_valid` check), and
-//! recovery hands the records it decodes, one by one, to `Tables::replay`,
-//! which groups each record into parts with the verified `into_parts`.
-//! Well-formed parts are the grouping of their operations
-//! (`lemma_into_parts_inv`), so both apply the same parts. Every batch goes
+//! (`clank_state::Tables`, one persistent table version per table).
+//! The commit lane applies verified parts through `Tables::apply_parts`.
+//! Recovery hands checkpoint and WAL batches to `ReplayTables::replay`.
+//! A batch boundary may split a run of writes. Applying both halves
+//! has the original effect (`lemma_apply_log_cat`). Writes go
 //! through the verified `Keyed::apply_checked`, which runs the certifying
 //! checks `ops_pk_ok` and `ops_valid` and then `Storage::apply`.
 //!
 //! Experimental snapshot restore also installs checked base tables with
 //! `TableLoader` before applying the index definitions through replay.
-//! The catalog (names and scopes) is glue: [`apply_parts`] and
+//! The catalog (names and scopes) is glue: [`apply_parts`], `ReplayState::apply` and
 //! [`replay_records`] apply the table definitions among the parts to it.
 use crate::catalog::Catalog;
 use crate::error::{Error, Result};
@@ -131,4 +127,31 @@ pub fn replay_records(state: &mut DbState, recs: impl IntoIterator<Item = EpochR
         state.epoch = epoch;
     }
     Ok(())
+}
+
+/// No query can observe a table before its indexes have been built.
+#[derive(Clone)]
+pub(crate) struct ReplayState {
+    tables: clank_state::ReplayTables<Backend>,
+    catalog: Arc<Catalog>,
+    pages: Arc<PageCache>,
+}
+
+impl ReplayState {
+    pub fn new(pages: Arc<PageCache>) -> Self {
+        Self { tables: clank_state::ReplayTables::empty(), catalog: Arc::default(), pages }
+    }
+
+    /// The caller discards the entire candidate on error.
+    pub fn apply(&mut self, ops: Vec<LogOp>) -> Result<()> {
+        let before = std::mem::replace(&mut self.tables, clank_state::ReplayTables::empty());
+        let (tables, parts) = before.replay(&self.pages, ops, Global).map_err(replay_error)?;
+        self.tables = tables;
+        catalog_parts(&mut self.catalog, &parts)
+    }
+
+    pub fn finish(self) -> Result<DbState> {
+        let tables = self.tables.finish(&self.pages, Global)?;
+        Ok(DbState { epoch: 0, tables, catalog: self.catalog, pages: self.pages, scan_policy: None })
+    }
 }

@@ -2087,7 +2087,7 @@ impl Recovery {
     pub closed spec fn log_target(&self) -> (u64, u64) { (self.gen, self.epoch) }
 
     pub fn log_stream(&self) -> (s: LogStream)
-        ensures s.target() == self.log_target(), s.records().len() == 0, s.bytes().len() == 0,
+        ensures s.target() == self.log_target(), s.pending().len() == 0, s.records().len() == 0, s.bytes().len() == 0,
     {
         LogStream::new(self.gen, self.epoch)
     }

@@ -21,9 +21,10 @@
 #![expect(clippy::disallowed_methods, reason = "driver: listed in checks/effects.txt")]
 use crate::error::{Error, Result};
 use crate::pages::PAGE_FILE;
-use crate::state::{replay_records, DbState};
+use crate::state::{DbState, ReplayState};
 use crate::vfs::{VFile, Vfs};
 use clank_durable::ckpt::Checkpointer;
+use clank_durable::log_stream::LogEvent;
 use clank_durable::model::Res;
 use clank_durable::recovery::{RCmd, RFail, Recovery};
 use clank_durable::stream::CheckpointStream;
@@ -302,7 +303,7 @@ fn read_blocks<S>(
 /// before publishing any rows or cleaning up the previous generation.
 fn stage_checkpoint(
     file: &dyn VFile,
-    state: &mut DbState,
+    state: &mut ReplayState,
     id: u64,
     epoch: u64,
     blocks: u64,
@@ -323,7 +324,7 @@ fn stage_checkpoint(
     let (stream, _) = read_blocks(file, len, CheckpointStream::new(id, epoch), |stream, block| {
         let (next, record) = stream.feed(block).ok_or_else(invalid)?;
         if let Some(rec) = record {
-            replay_records(state, [rec])?; // trust-site:recovery.stream
+            state.apply(rec.ops)?; // trust-site:recovery.stream
         }
         Ok(next)
     })?;
@@ -333,16 +334,78 @@ fn stage_checkpoint(
     Ok(stream)
 }
 
+/// Keep the last complete prefix intact while a WAL group is open. An
+/// invalid operation in a torn group must disappear along with the group.
+/// A complete group with a replay error invalidates the entire open, but
+/// the scanner keeps reading for higher-priority read, mark or epoch errors.
+#[derive(Default)]
+struct LogReplay {
+    pending: Option<Result<ReplayState>>,
+    failed: Option<Error>,
+}
+
+impl LogReplay {
+    fn accept(&mut self, state: &mut ReplayState, event: LogEvent) -> bool {
+        let (epoch, ops) = match event {
+            LogEvent::Stage(ops) => (None, ops),
+            LogEvent::Commit(epoch, ops) => (Some(epoch), ops),
+            LogEvent::Stop => {
+                self.pending = None;
+                return false;
+            },
+        };
+        if self.failed.is_some() {
+            return epoch.is_some();
+        }
+        // Single-batch records need no rollback snapshot. On failure
+        // recovery discards the entire state before it becomes visible.
+        if epoch.is_none() && !ops.is_empty() && self.pending.is_none() {
+            self.pending = Some(Ok(state.clone()));
+        }
+        if !ops.is_empty() {
+            let target = match self.pending.as_mut() {
+                Some(Ok(candidate)) => Some(candidate),
+                Some(Err(_)) => None,
+                None => Some(&mut *state),
+            };
+            if let Some(target) = target {
+                let result = target.apply(ops); // trust-site:recovery.replay
+                if let Err(err) = result {
+                    self.pending = Some(Err(err));
+                }
+            }
+        }
+        if epoch.is_none() {
+            return false;
+        }
+        match self.pending.take() {
+            Some(Ok(candidate)) => *state = candidate,
+            Some(Err(err)) => {
+                self.failed = Some(err);
+                return true;
+            },
+            None => {},
+        }
+        true
+    }
+}
+
 /// Run recovery (`clank_durable::recovery`) on `vfs` and replay what it
-/// hands out onto the empty database `state`. In the simulator (`sim`), a
+/// hands out into private staging tables. In the simulator (`sim`), a
 /// failure that bad file contents explain is counted under the file's kind.
-pub(crate) fn open_and_recover(vfs: &Arc<dyn Vfs>, mut state: DbState, sim: bool) -> Result<Recovered> {
+pub(crate) fn open_and_recover(
+    vfs: &Arc<dyn Vfs>,
+    pages: Arc<crate::pages::PageCache>,
+    sim: bool,
+) -> Result<Recovered> {
+    let mut building = Some(ReplayState::new(pages));
+    let mut ready = None;
     let mut files = Files::new(vfs.clone());
     let mut m = Recovery::start();
     let mut replayed = 0u64;
     let mut staged_file = None;
     let mut c = m.step();
-    let gen = loop {
+    let (gen, state) = loop {
         c = match c {
             RCmd::Io(Io::Read(f @ FileId::Ckpt(id))) => {
                 let Some((expected, epoch, blocks)) = m.checkpoint_target() else {
@@ -351,30 +414,27 @@ pub(crate) fn open_and_recover(vfs: &Arc<dyn Vfs>, mut state: DbState, sim: bool
                 if id != expected {
                     return Err(recovery_error(RFail::Protocol, &mut files));
                 }
-                let staged = stage_checkpoint(files.handle(f)?.as_ref(), &mut state, id, epoch, blocks);
+                let state = building.as_mut().ok_or_else(|| recovery_error(RFail::Protocol, &mut files))?;
+                let staged = stage_checkpoint(files.handle(f)?.as_ref(), state, id, epoch, blocks);
                 if sim && matches!(staged, Err(Error::Corrupt(_))) {
                     crate::sim::count(FileKind::Ckpt.corrupt_counter());
                 }
                 m.checkpoint_read(staged?)
             },
             RCmd::Io(Io::Read(f @ FileId::Log(_))) => {
+                let state = building.as_mut().ok_or_else(|| recovery_error(RFail::Protocol, &mut files))?;
                 let file = files.handle(f)?.as_ref();
-                let mut failed = None;
+                let mut replay = LogReplay::default();
                 let (stream, tail) = read_blocks(file, file.len()?, m.log_stream(), |stream, block| {
-                    let (next, record) = stream.feed(block).ok_or_else(|| Error::Io("invalid log block".into()))?;
-                    if let Some(rec) = record {
-                        // Keep reading after a replay error so a bad durable
-                        // prefix, epoch gap or short read still takes priority.
-                        if failed.is_none() {
-                            failed = replay_records(&mut state, [rec]).err(); // trust-site:recovery.replay
-                        }
+                    let (next, event) = stream.feed(block).ok_or_else(|| Error::Io("invalid log block".into()))?;
+                    if replay.accept(state, event) {
                         replayed = replayed.checked_add(1).ok_or_else(|| Error::Corrupt("too many records".into()))?;
                     }
                     Ok(next)
                 })?;
                 let cmd = m.log_read(stream, &tail);
                 if !matches!(cmd, RCmd::Fail(_)) {
-                    if let Some(err) = failed {
+                    if let Some(err) = replay.failed {
                         return Err(err);
                     }
                     staged_file = Some(f);
@@ -382,6 +442,12 @@ pub(crate) fn open_and_recover(vfs: &Arc<dyn Vfs>, mut state: DbState, sim: bool
                 cmd
             },
             RCmd::Io(io) => {
+                // The verified machine creates a fresh log only after
+                // syncing all input. Finish every index before that IO.
+                if matches!(io, Io::CreateNew(FileId::Log(_))) {
+                    let replay = building.take().ok_or_else(|| recovery_error(RFail::Protocol, &mut files))?;
+                    ready = Some(replay.finish()?); // trust-site:recovery.finish
+                }
                 let r = files.run(io);
                 if let Some(f) = staged_file.take() {
                     files.close(f);
@@ -390,8 +456,9 @@ pub(crate) fn open_and_recover(vfs: &Arc<dyn Vfs>, mut state: DbState, sim: bool
             },
             RCmd::Replay(..) => return Err(recovery_error(RFail::Protocol, &mut files)),
             RCmd::Done(_, gen, epoch) => {
+                let mut state = ready.ok_or_else(|| recovery_error(RFail::Protocol, &mut files))?;
                 state.epoch = epoch;
-                break gen;
+                break (gen, state);
             },
             RCmd::Fail(why) => {
                 if let Some(k) = FileKind::failed(&why).filter(|_| sim) {

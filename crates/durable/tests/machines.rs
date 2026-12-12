@@ -35,6 +35,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::hash::{Hash, Hasher};
 
 use clank_durable::ckpt::{is_named, CCmd, CFail, Checkpointer, CkptImage, ImageEvent, ImagePart};
+use clank_durable::log_stream::LogEvent;
 use clank_durable::model::{slot_image, Res};
 use clank_durable::pager::{PCmd, PFail, PageReq, PageRun, Pager};
 use clank_durable::recovery::{pick, RCmd, RFail, Recovery};
@@ -63,6 +64,19 @@ fn payload(e: u64) -> Vec<u8> {
     let mut out = Vec::new();
     encode_record(&EpochRecord { epoch: e, ops: ops(e) }, &mut out);
     out
+}
+
+// Independent buffered consumer of the incremental stream.
+fn assemble(pending: &mut Vec<LogOp>, event: LogEvent) -> Option<EpochRecord> {
+    match event {
+        LogEvent::Stage(ops) => pending.extend(ops),
+        LogEvent::Commit(epoch, ops) => {
+            pending.extend(ops);
+            return Some(EpochRecord { epoch, ops: std::mem::take(pending) });
+        },
+        LogEvent::Stop => pending.clear(),
+    }
+    None
 }
 
 type State = BTreeSet<(u32, u64)>;
@@ -682,11 +696,12 @@ impl Sess {
                         assert!(last_log.is_none_or(|h| *g > h), "P5: logs replayed out of order");
                         last_log = Some(*g);
                         let mut stream = m.log_stream();
+                        let mut pending = Vec::new();
                         let (input, rest) = bytes.as_chunks::<BLOCK_SIZE>();
                         for block in input {
                             let (next, record) = stream.feed(block).expect("log block");
                             stream = next;
-                            if let Some(record) = record {
+                            if let Some(record) = assemble(&mut pending, record) {
                                 epochs.push((true, record.epoch));
                                 apply(&mut state, record.ops);
                             }
@@ -1392,12 +1407,13 @@ fn log_stream_matches_buffered_recovery_and_damage_witness() {
     let check = |bytes: &[u8], start: u64| {
         let (want, n) = recover(7, bytes);
         let mut stream = LogStream::new(7, start);
+        let mut pending = Vec::new();
         let (blocks, tail) = bytes.as_chunks::<BLOCK_SIZE>();
         let mut seen = 0;
         for block in blocks {
             let (next, rec) = stream.feed(block).unwrap();
             stream = next;
-            if let Some(rec) = rec {
+            if let Some(rec) = assemble(&mut pending, rec) {
                 let mut a = vec![];
                 let mut b = vec![];
                 encode_record(&rec, &mut a);
@@ -1451,4 +1467,61 @@ fn log_stream_matches_buffered_recovery_and_damage_witness() {
     check(&bad, 0);
     frame_record(7, 1, 1, &payload(2), &mut bad);
     check(&bad, 0);
+}
+
+#[test]
+fn log_stream_waits_for_last_even_after_all_operations_arrive() {
+    use clank_durable::log_stream::LogStream;
+    use clank_wal::{crc32c, recover, FLAG_FIRST, FLAG_LAST, HEADER_SIZE, MAGIC, PAYLOAD_MAX};
+
+    // The scanner accepts short interior blocks, including empty chunks.
+    fn append(image: &mut Vec<u8>, flags: u8, chunk: &[u8]) {
+        let no = (image.len() / BLOCK_SIZE) as u64;
+        let mut b = [0; BLOCK_SIZE];
+        b[..4].copy_from_slice(&MAGIC.to_le_bytes());
+        b[4..12].copy_from_slice(&7u64.to_le_bytes());
+        b[12..20].copy_from_slice(&no.to_le_bytes());
+        b[20..24].copy_from_slice(&(chunk.len() as u32).to_le_bytes());
+        b[24] = flags;
+        b[HEADER_SIZE..HEADER_SIZE + chunk.len()].copy_from_slice(chunk);
+        let crc = crc32c(&b);
+        b[36..40].copy_from_slice(&crc.to_le_bytes());
+        image.extend_from_slice(&b);
+    }
+
+    let ops = (0..4924).map(|i| LogOp::Del { table: 1, key: clank_wal::Key::W(i) }).collect();
+    let mut bytes = vec![];
+    encode_record(&EpochRecord { epoch: 1, ops }, &mut bytes);
+    for split in 0..=16 {
+        let mut image = vec![];
+        append(&mut image, FLAG_FIRST, &bytes[..split]);
+        for chunk in bytes[split..].chunks(PAYLOAD_MAX) {
+            append(&mut image, 0, chunk);
+        }
+        for suffix in [&[][..], &[1][..]] {
+            let mut input = image.clone();
+            append(&mut input, FLAG_LAST, suffix);
+            let mut stream = LogStream::new(7, 0);
+            let mut staged = Vec::new();
+            for block in image.as_chunks::<BLOCK_SIZE>().0 {
+                let (next, event) = stream.feed(block).unwrap();
+                assert!(matches!(event, LogEvent::Stage(_)));
+                assert!(assemble(&mut staged, event).is_none());
+                stream = next;
+            }
+            assert_eq!(staged.len(), 4924);
+            assert_eq!(stream.finish(&[]).ok(), Some((0, 0)));
+            let (next, event) = stream.feed(&input[image.len()..]).unwrap();
+            let rec = assemble(&mut staged, event);
+            let (expected, blocks) = recover(7, &input);
+            assert_eq!(rec.is_some(), suffix.is_empty());
+            assert_eq!(expected.len(), usize::from(rec.is_some()));
+            assert_eq!(next.finish(&[]).ok(), Some((blocks, expected.len() as u64)));
+            if let Some(record) = rec {
+                let mut out = vec![];
+                encode_record(&record, &mut out);
+                assert_eq!(out, bytes);
+            }
+        }
+    }
 }

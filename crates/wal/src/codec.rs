@@ -8,6 +8,8 @@ use vstd::bytes::*;
 use vstd::prelude::*;
 use vstd::slice::*;
 
+pub mod cursor;
+
 /// Little-endian round-trip facts, as broadcast lemmas. They live in their own
 /// module because a module-level `broadcast use` must not cover the lemmas'
 /// own definitions.
@@ -3860,6 +3862,74 @@ pub fn decode_record(b: &[u8]) -> (r: Option<EpochRecord>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_matches_decoder_at_every_prefix() {
+        use super::cursor::{Advance, RecordCursor};
+
+        fn check(b: &[u8]) {
+            for end in 0..b.len().min(16) {
+                assert!(RecordCursor::start(&b[..end]).is_none());
+                assert!(decode_record(&b[..end]).is_none());
+            }
+            let Some(mut c) = RecordCursor::start(b) else { return };
+            let mut at = 16;
+            let mut r = EpochRecord { epoch: c.epoch(), ops: vec![] };
+            for end in 16..=b.len() {
+                let whole = decode_record(&b[..end]);
+                loop {
+                    match c.advance(&b[at..end]) {
+                        Advance::Op(op, n) => {
+                            assert!(n > 0 && n <= end - at);
+                            at += n;
+                            r.ops.push(op);
+                        },
+                        Advance::Exact => {
+                            assert_eq!(enc(&whole.unwrap()), enc(&r));
+                            assert_eq!(at, end);
+                            break;
+                        },
+                        Advance::Pending => {
+                            assert!(whole.is_none());
+                            break;
+                        },
+                        Advance::Invalid => {
+                            assert!((end..=b.len()).all(|i| decode_record(&b[..i]).is_none()));
+                            return;
+                        },
+                    }
+                }
+            }
+        }
+
+        let mut b = enc(&sample());
+        check(&b);
+        for i in 0..b.len() {
+            b[i] ^= 0xff;
+            check(&b);
+            b[i] ^= 0xff;
+        }
+        check(&[0; 20]);
+        check(&[255; 16]);
+        b[8..16].fill(255);
+        check(&b);
+    }
+
+    #[test]
+    fn cursor_distinguishes_terminal_from_uncertain_prefixes() {
+        use super::cursor::{Advance, RecordCursor};
+
+        let mut zero = RecordCursor::start(&[0; 16]).unwrap();
+        assert!(matches!(zero.advance(&[]), Advance::Exact));
+        assert!(matches!(zero.advance(&[0]), Advance::Invalid));
+
+        let mut c = RecordCursor::start(&[255; 16]).unwrap();
+        assert!(matches!(c.advance(&[]), Advance::Pending));
+        assert!(matches!(c.advance(&[255]), Advance::Invalid));
+        // A bad key tag cannot be repaired, but parse_op returns the
+        // same failure as for incomplete input. LAST must reject both.
+        assert!(matches!(c.advance(&[4, 0, 0, 0, 0, 255]), Advance::Pending | Advance::Invalid));
+    }
 
     fn sample() -> EpochRecord {
         EpochRecord {

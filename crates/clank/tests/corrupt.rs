@@ -107,9 +107,51 @@ enum Fault {
     Short,
     Overcount,
     RecoverySync,
+    AfterSync(PageFault),
     PartialCheckpoint,
     Length(u64),
     Omit(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageFault {
+    Read,
+    Write,
+}
+
+/// With no cache frames, rebuilding two populated tables' indexes must
+/// read and write pages. Fail after at least one such operation succeeded.
+struct LatePage {
+    file: Arc<dyn VFile>,
+    armed: Arc<AtomicBool>,
+    seen: AtomicBool,
+    fault: PageFault,
+}
+
+impl LatePage {
+    fn check(&self, op: PageFault) -> io::Result<()> {
+        if self.fault == op && self.armed.load(Ordering::SeqCst) && self.seen.swap(true, Ordering::SeqCst) {
+            return Err(io::Error::other("late index I/O failure"));
+        }
+        Ok(())
+    }
+}
+
+impl VFile for LatePage {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.check(PageFault::Read)?;
+        self.file.read_at(off, buf)
+    }
+    fn write_at(&self, off: u64, bytes: &[u8]) -> io::Result<()> {
+        self.check(PageFault::Write)?;
+        self.file.write_at(off, bytes)
+    }
+    fn sync(&self) -> io::Result<()> {
+        self.file.sync()
+    }
+    fn len(&self) -> io::Result<u64> {
+        self.file.len()
+    }
 }
 
 struct BadRead {
@@ -160,7 +202,12 @@ impl VFile for BadFile {
             Fault::Interrupted => Err(io::ErrorKind::Interrupted.into()),
             Fault::Short => self.f.read_at(off, &mut buf[..1]),
             Fault::Overcount => Ok(buf.len() + 1),
-            Fault::PartialCheckpoint | Fault::RecoverySync | Fault::Length(_) | Fault::Flip(_) | Fault::Omit(_) => {
+            Fault::AfterSync(_)
+            | Fault::PartialCheckpoint
+            | Fault::RecoverySync
+            | Fault::Length(_)
+            | Fault::Flip(_)
+            | Fault::Omit(_) => {
                 unreachable!()
             },
         }
@@ -179,7 +226,11 @@ impl VFile for BadFile {
         if matches!(self.fault, Fault::RecoverySync) && self.armed.swap(false, Ordering::SeqCst) {
             return Err(io::Error::other("late recovery sync failure"));
         }
-        self.f.sync()
+        self.f.sync()?;
+        if matches!(self.fault, Fault::AfterSync(_)) {
+            self.armed.store(true, Ordering::SeqCst);
+        }
+        Ok(())
     }
     fn len(&self) -> io::Result<u64> {
         if let Fault::Length(n) = self.fault {
@@ -204,6 +255,17 @@ impl Vfs for BadRead {
         Ok(Arc::new(BadFile { f, fault: self.fault, armed: self.armed.clone() }))
     }
     fn create(&self, name: &str) -> io::Result<Arc<dyn VFile>> {
+        if let Fault::AfterSync(fault) = self.fault {
+            assert!(!name.starts_with("log."), "new log created before final index build succeeded");
+            if name == clank::pages::PAGE_FILE {
+                return Ok(Arc::new(LatePage {
+                    file: self.vfs.create(name)?,
+                    armed: self.armed.clone(),
+                    seen: AtomicBool::new(false),
+                    fault,
+                }));
+            }
+        }
         let f = self.vfs.create(name)?;
         if matches!(self.fault, Fault::PartialCheckpoint) && name.starts_with("ckpt.") {
             return Ok(Arc::new(BadFile { f, fault: self.fault, armed: self.armed.clone() }));
@@ -623,4 +685,216 @@ fn log_stream_discards_staging_on_late_damage_eof_and_sync_failure() {
     let mut c = db.connect();
     assert_eq!(c.query("SELECT id FROM t WHERE a=999", &[]).unwrap().rows, vec![vec![Value::Int(2)]]);
     assert!(c.query("SELECT id FROM t WHERE a=2", &[]).unwrap().rows.is_empty());
+}
+
+/// A single epoch changes the catalog, an existing key and several windows
+/// of new rows. Return its start block and the full, committed log.
+fn indexed_epoch() -> (SimVfs, u64, Vec<u8>) {
+    let vfs = SimVfs::new();
+    let db = create(&vfs);
+    insert(&db, 1..=1);
+    let first = read(&vfs, &log_name(1)).len() / BLOCK;
+    let mut c = db.connect();
+    c.execute("BEGIN").unwrap();
+    c.execute("CREATE UNIQUE INDEX ix ON t(a)").unwrap();
+    c.execute("UPDATE t SET a=999 WHERE id=1").unwrap();
+    let text = Value::from("x".repeat(2048));
+    for id in 2..=72i64 {
+        c.execute_with("INSERT INTO t VALUES(?,?,?)", &[id.into(), id.into(), text.clone()]).unwrap();
+    }
+    c.execute("COMMIT").unwrap();
+    drop(c);
+    drop(db);
+    let image = read(&vfs, &log_name(1));
+    assert!(image.len() > (first + 32) * BLOCK);
+    assert_eq!(clank_wal::recover(1, &image).0.len(), 3);
+    (vfs, first as u64, image)
+}
+
+fn invalid_operation(image: &[u8]) -> Vec<u8> {
+    let mut rec = clank_wal::recover(1, image).0.pop().unwrap();
+    rec.ops.insert(rec.ops.len() / 2, clank_wal::LogOp::DropTable { table: u32::MAX });
+    let mut payload = Vec::new();
+    clank_wal::encode_record(&rec, &mut payload);
+    payload
+}
+
+fn append_frame(image: &mut Vec<u8>, payload: &[u8]) -> u64 {
+    let first = (image.len() / BLOCK) as u64;
+    clank_wal::frame_record_checked(1, first, first, payload, image).unwrap();
+    first
+}
+
+#[test]
+fn log_stream_indexed_epoch_is_atomic() {
+    let (vfs, first, image) = indexed_epoch();
+    let db = open(&vfs.crash_image(0)).unwrap();
+    assert_eq!(keys(&db), (1..=72).collect::<Vec<_>>());
+    let mut c = db.connect();
+    assert_eq!(c.query("SELECT id FROM t WHERE a=999", &[]).unwrap().rows, vec![vec![Value::Int(1)]]);
+    assert!(c.query("SELECT id FROM t WHERE a=1", &[]).unwrap().rows.is_empty());
+    assert!(matches!(c.execute("INSERT INTO t VALUES (500,72,'y')"), Err(Error::Constraint(_))));
+
+    let check_prefix = |bytes: &[u8]| {
+        let fs = vfs.crash_image(1);
+        write(&fs, &log_name(1), bytes);
+        let db = open(&fs).unwrap();
+        assert_eq!(db.epoch(), 2);
+        assert_eq!(keys(&db), [1]);
+        let mut c = db.connect();
+        assert_eq!(c.query("SELECT a FROM t", &[]).unwrap().rows, vec![vec![Value::Int(1)]]);
+        c.execute("CREATE UNIQUE INDEX ix ON t(a)").unwrap();
+        c.execute("INSERT INTO t VALUES (2,999,'ok')").unwrap();
+        drop(c);
+        drop(db);
+        assert_eq!(keys(&open(&fs).unwrap()), [1, 2]);
+    };
+    for block in first as usize + 1..=image.len() / BLOCK {
+        check_prefix(&image[..block * BLOCK - 1]);
+    }
+    // Even a replay error is tentative until the *whole* epoch decodes.
+    // Append junk after a bad operation, then recompute all block checksums.
+    let mut payload = invalid_operation(&image);
+    payload.push(0);
+    let mut damaged = image[..first as usize * BLOCK].to_vec();
+    append_frame(&mut damaged, &payload);
+    assert_eq!(clank_wal::recover(1, &damaged).1, first);
+    check_prefix(&damaged);
+}
+
+#[test]
+fn log_stream_prioritizes_late_damage_over_replay_errors() {
+    let (vfs, first, image) = indexed_epoch();
+    let name = log_name(1);
+    let mut payload = invalid_operation(&image);
+    let mut bad = image[..first as usize * BLOCK].to_vec();
+    append_frame(&mut bad, &payload);
+    let check_error = |bytes: &[u8], want: &str| {
+        write(&vfs, &name, bytes);
+        match open(&vfs) {
+            Err(Error::Corrupt(m)) => assert_eq!(m, want),
+            Err(e) => panic!("unexpected error {e:?}"),
+            Ok(_) => panic!("accepted corrupt log"),
+        }
+        assert_eq!(read(&vfs, &name), bytes);
+        assert_eq!(logs(&vfs), [log_name(1)]);
+    };
+
+    // The bad operation belongs to a complete epoch. A malformed tail
+    // cannot erase that error, but a gap in the decoded prefix outranks it.
+    let mut tail = bad.clone();
+    payload.push(0);
+    append_frame(&mut tail, &payload);
+    check_error(&tail, "a logged operation does not apply to the tables");
+    let mut gap = Vec::new();
+    clank_wal::encode_record(&clank_wal::EpochRecord { epoch: 5, ops: vec![] }, &mut gap);
+    append_frame(&mut bad, &gap);
+    let cut = append_frame(&mut bad, &payload);
+    check_error(&bad, "epoch 5 found where 4 expected");
+
+    // A later sync mark makes the malformed frame a durable cut. Reading
+    // that witness must itself succeed before we can report corruption.
+    let witness = append_frame(&mut bad, &gap);
+    assert_eq!(clank_wal::tail_witness(1, &bad, cut), Some((witness, witness)));
+    let want = format!(
+        "log generation 1 stops at block {cut}, but its block {witness} was written after {witness} blocks were synced"
+    );
+    check_error(&bad, &want);
+    let armed = Arc::new(AtomicBool::new(true));
+    let fs = BadRead { name: name.clone(), vfs: vfs.clone(), fault: Fault::Eof(bad.len() - 1), armed: armed.clone() };
+    assert!(matches!(Database::open_with(Arc::new(fs), Options::default()), Err(Error::Io(_))));
+    assert!(!armed.load(Ordering::SeqCst));
+    assert_eq!(read(&vfs, &name), bad);
+    assert_eq!(logs(&vfs), [name]);
+}
+
+/// Recovery must build just the indexes that survive, on the last row
+/// versions, even when a dropped table and its index are both recreated.
+fn index_history() -> (SimVfs, u64) {
+    let vfs = SimVfs::new();
+    let db = create(&vfs);
+    let mut c = db.connect();
+    c.execute("INSERT INTO t VALUES (1,10,'old'), (2,20,'stay'), (3,30,'gone')").unwrap();
+    c.execute("CREATE UNIQUE INDEX by_a ON t(a)").unwrap();
+    c.execute("CREATE TABLE u (id INTEGER PRIMARY KEY, score INTEGER)").unwrap();
+    c.execute("INSERT INTO u VALUES (7,42)").unwrap();
+    c.execute("CREATE UNIQUE INDEX reused ON u(score)").unwrap();
+    db.checkpoint().unwrap();
+    c.execute("UPDATE t SET id=11, a=110, b='new' WHERE id=1").unwrap();
+    c.execute("DELETE FROM t WHERE id=3").unwrap();
+    c.execute("CREATE UNIQUE INDEX by_b ON t(b)").unwrap();
+    c.execute("DROP TABLE u").unwrap();
+    drop(c);
+    drop(db);
+
+    // Reopening starts another log generation without a new checkpoint.
+    let db = open(&vfs).unwrap();
+    let mut c = db.connect();
+    c.execute("CREATE TABLE u (id INTEGER PRIMARY KEY, label TEXT)").unwrap();
+    c.execute("CREATE UNIQUE INDEX reused ON u(label)").unwrap();
+    c.execute("INSERT INTO u VALUES (8,'fresh')").unwrap();
+    c.execute("UPDATE t SET a=120, b='changed' WHERE id=2").unwrap();
+    c.execute("INSERT INTO t VALUES (4,40,'last')").unwrap();
+    assert!(logs(&vfs).len() >= 2);
+    (vfs, db.epoch())
+}
+
+fn check_final_indexes(fs: &SimVfs, epoch: u64) {
+    let db = Database::open_with(Arc::new(fs.clone()), Options { pool_pages: 0, ..Options::default() }).unwrap();
+    assert_eq!(db.epoch(), epoch);
+    let mut c = db.connect();
+    for (sql, id) in [
+        ("SELECT id FROM t WHERE a=110", 11),
+        ("SELECT id FROM t WHERE a=120", 2),
+        ("SELECT id FROM t WHERE b='changed'", 2),
+        ("SELECT id FROM t WHERE b='last'", 4),
+        ("SELECT id FROM u WHERE label='fresh'", 8),
+    ] {
+        assert_eq!(c.query(sql, &[]).unwrap().rows, vec![vec![Value::Int(id)]], "{sql}");
+    }
+    assert_eq!(keys(&db), [2, 4, 11]);
+    // Reject live values and reuse keys whose old versions disappeared.
+    for sql in [
+        "INSERT INTO t VALUES (5,120,'other')",
+        "INSERT INTO t VALUES (6,125,'changed')",
+        "INSERT INTO u VALUES (9,'fresh')",
+    ] {
+        assert!(matches!(c.execute(sql), Err(Error::Constraint(_))), "{sql}");
+    }
+    c.execute("INSERT INTO t VALUES (1,10,'old'), (3,30,'gone'), (5,20,'stay')").unwrap();
+    c.execute("INSERT INTO u VALUES (7,'42')").unwrap();
+}
+
+#[test]
+fn final_indexes_span_checkpoint_and_log_generations() {
+    let (fs, epoch) = index_history();
+    check_final_indexes(&fs.crash_image(7), epoch);
+    check_final_indexes(&fs, epoch);
+}
+
+#[test]
+fn final_index_io_failure_precedes_new_log_and_is_retryable() {
+    let (fs, epoch) = index_history();
+    let names = logs(&fs);
+    let last = names.last().unwrap();
+    let durable = || {
+        fs.list()
+            .unwrap()
+            .into_iter()
+            .filter(|n| n == MANIFEST || n.starts_with("log.") || n.starts_with("ckpt."))
+            .map(|n| (n.clone(), read(&fs, &n)))
+            .collect::<Vec<_>>()
+    };
+    let before = durable();
+    for page in [PageFault::Read, PageFault::Write] {
+        let armed = Arc::new(AtomicBool::new(false));
+        let bad = BadRead { name: last.clone(), vfs: fs.clone(), fault: Fault::AfterSync(page), armed: armed.clone() };
+        let res = Database::open_with(Arc::new(bad), Options { pool_pages: 0, ..Options::default() });
+        assert!(armed.load(Ordering::SeqCst), "final WAL sync never completed");
+        assert!(matches!(res, Err(Error::Io(_))), "expected late {page:?} failure");
+        assert_eq!(logs(&fs), names);
+        assert_eq!(durable(), before);
+        check_final_indexes(&fs.crash_image(8), epoch);
+    }
+    check_final_indexes(&fs, epoch);
 }

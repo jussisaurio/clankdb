@@ -154,9 +154,8 @@ impl Database {
         let guard = vfs.lock_database()?; // trust-site:open.lock
         let sim = opts.sim.is_some();
         let pages = pages::PageCache::open_locked(&vfs, opts.pool_pages, sim, guard.clone())?;
-        let mut state = DbState::new(Arc::new(pages));
-        state.scan_policy = opts.scan_policy.clone();
-        let rec = durability::open_and_recover(&vfs, state, sim)?;
+        let mut rec = durability::open_and_recover(&vfs, Arc::new(pages), sim)?;
+        rec.state.scan_policy = opts.scan_policy.clone();
         let info = OpenInfo { replayed_records: rec.replayed_records, epoch: rec.state.epoch };
         let tun = Tunables {
             max_batch: opts.max_batch,

@@ -28,6 +28,11 @@
 //! that a sorted batch has the effect of its writes one by one. A
 //! `CreateTable` of an index definition builds the index from the rows of
 //! its table (`Indexed::add_index`).
+mod assemble;
+#[cfg(verus_keep_ghost)]
+use assemble::assembled;
+mod rebuild;
+pub use rebuild::ReplayTables;
 mod index;
 mod restore;
 pub use restore::TableLoader;
