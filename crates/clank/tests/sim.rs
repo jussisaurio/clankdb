@@ -235,8 +235,18 @@ impl WriteEffect {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cleanup {
+    List,
+    Remove,
+    SyncDir,
+}
+
 #[derive(Default)]
 struct Faults {
+    /// Inject one cleanup failure only after the next successful manifest sync.
+    cleanup: Option<Cleanup>,
+    switched: bool,
     /// Operations so far.
     ops: u64,
     /// The fault to inject: at the first operation of its kind from
@@ -320,6 +330,18 @@ fn tick(f: &Mutex<Faults>, kind: Kind) -> io::Result<()> {
 }
 
 impl FaultVfs {
+    fn cleanup(&self, op: Cleanup) -> io::Result<()> {
+        let mut f = self.f.lock().unwrap();
+        if f.switched && f.cleanup == Some(op) {
+            if f.skip_matches == 0 {
+                f.cleanup = None;
+                return Err(io::Error::other("injected cleanup failure"));
+            }
+            f.skip_matches -= 1;
+        }
+        Ok(())
+    }
+
     fn new(inner: SimVfs, past: &Arc<Mutex<Past>>) -> FaultVfs {
         FaultVfs { inner, f: Arc::default(), past: past.clone() }
     }
@@ -366,15 +388,18 @@ impl Vfs for FaultVfs {
     }
     fn remove(&self, name: &str) -> io::Result<()> {
         tick(&self.f, Kind::Other)?;
+        self.cleanup(Cleanup::Remove)?;
         self.inner.remove(name)?;
         self.past.lock().unwrap().writes.remove(name);
         Ok(())
     }
     fn list(&self) -> io::Result<Vec<String>> {
+        self.cleanup(Cleanup::List)?;
         self.inner.list()
     }
     fn sync_dir(&self) -> io::Result<()> {
         tick(&self.f, Kind::Sync)?;
+        self.cleanup(Cleanup::SyncDir)?;
         self.inner.sync_dir()
     }
 }
@@ -548,7 +573,12 @@ impl VFile for FaultFile {
     }
     fn sync(&self) -> io::Result<()> {
         tick(&self.f, Kind::Sync)?;
-        self.inner.sync()
+        self.inner.sync()?;
+        if self.kind == FileKind::Manifest {
+            let mut f = self.f.lock().unwrap();
+            f.switched = f.cleanup.is_some();
+        }
+        Ok(())
     }
     fn len(&self) -> io::Result<u64> {
         let n = self.inner.len()?;
@@ -1339,6 +1369,69 @@ fn lane_panic_ends_every_wait() {
         assert!(!counts.keys().any(|k| k.starts_with("internal.")), "{lane}: {counts:?}");
         assert_eq!(counts.get(counter), Some(&1), "{lane}: {counts:?}");
         assert!(counts.contains_key("wait.shutdown"), "{lane}: {counts:?}");
+    }
+}
+
+/// A reported cleanup error leaves the new cut durable and the writer on its
+/// new log. Removed files may come back independently until the directory sync.
+#[test]
+fn checkpoint_cleanup_failure_keeps_the_new_cut_and_writer() {
+    use clank::durability::{ckpt_name, log_name, MANIFEST};
+    for (fault, skip, retained) in
+        [(Cleanup::List, 0, 2), (Cleanup::Remove, 0, 2), (Cleanup::Remove, 1, 1), (Cleanup::SyncDir, 0, 0)]
+    {
+        let disk = SimVfs::new();
+        let fv = FaultVfs::new(disk.clone(), &Arc::default());
+        let faults = fv.f.clone();
+        let opts = Options { sim: Some(7), pool_pages: 0, checkpoint_bytes: u64::MAX, ..Options::default() };
+        let db = Database::open_with(Arc::new(fv), opts.clone()).unwrap();
+        let mut c = db.connect();
+        c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b TEXT); INSERT INTO t VALUES (1,10,'old')")
+            .unwrap();
+        db.checkpoint().unwrap();
+        let root = || pick(&contents(&disk, MANIFEST)).unwrap();
+        let old = root();
+        c.execute("INSERT INTO t VALUES (2,20,'cut')").unwrap();
+        let files = [ckpt_name(old.ckpt_id), log_name(old.log_gen)];
+        let remaining = |fs: &SimVfs| files.iter().filter(|n| fs.exists(n)).count();
+        assert_eq!(remaining(&disk), 2);
+        {
+            let mut f = faults.lock().unwrap();
+            f.cleanup = Some(fault);
+            f.skip_matches = skip;
+        }
+        assert!(matches!(db.checkpoint(), Err(Error::Io(_))));
+        assert!(faults.lock().unwrap().cleanup.is_none());
+        let new = root();
+        assert!(new.seq > old.seq && new.log_gen > old.log_gen);
+        assert_eq!(new.ckpt_epoch, db.epoch());
+        assert_eq!(remaining(&disk), retained);
+        c.execute("INSERT INTO t VALUES (3,30,'suffix')").unwrap();
+        let expected = Model::from([
+            (1, (Some(10), Some("old".into()))),
+            (2, (Some(20), Some("cut".into()))),
+            (3, (Some(30), Some("suffix".into()))),
+        ]);
+        assert_eq!(read_all(&db), expected);
+        let mut seen = BTreeSet::new();
+        for seed in 0..16 {
+            let image = disk.crash_image(seed);
+            assert_eq!(pick(&contents(&image, MANIFEST)), Some(new));
+            seen.insert(files.each_ref().map(|name| image.exists(name)));
+            let (recovered, info) = Database::open_info(Arc::new(image), opts.clone()).unwrap();
+            assert_eq!(info.replayed_records, 1);
+            assert_eq!(read_all(&recovered), expected);
+        }
+        // Each unsynced removal both survives and rolls back, independently.
+        assert_eq!(seen.len(), 1 << (files.len() - retained));
+        db.checkpoint().unwrap();
+        assert!(root().seq > new.seq);
+        assert_eq!(remaining(&disk), 0);
+        assert!(!disk.exists(&log_name(new.log_gen)));
+        drop((c, db));
+        let (reopened, info) = Database::open_info(Arc::new(disk), opts).unwrap();
+        assert_eq!(info.replayed_records, 0);
+        assert_eq!(read_all(&reopened), expected);
     }
 }
 

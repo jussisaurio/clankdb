@@ -870,8 +870,8 @@ impl Pipeline {
             },
             None => {
                 if let Err(e) = r {
-                    // A failed checkpoint loses nothing: the manifest still
-                    // names the previous checkpoint and logs.
+                    // Cleanup can fail after publication. An error alone
+                    // does not tell us which manifest is durable.
                     self.count("ckpt.unwaited");
                     eprintln!("clank: checkpoint failed: {e}");
                 }

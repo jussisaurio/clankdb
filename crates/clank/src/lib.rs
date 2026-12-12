@@ -191,6 +191,9 @@ impl Database {
     }
 
     /// Write a checkpoint now and garbage-collect old log generations.
+    /// Cleanup can return an I/O error after the new checkpoint is
+    /// durable. Retrying requests a fresh checkpoint. Never assume that
+    /// older logs are still available after an error.
     pub fn checkpoint(&self) -> Result<()> {
         self.inner.pipe.checkpoint()
     }
