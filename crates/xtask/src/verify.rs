@@ -159,11 +159,31 @@ fn short(n: u64) -> String {
 /// Short feedback loop for editing a proof. Always separate from the
 /// full gate. Dependencies are compiled without reproving them here.
 pub fn focus(cx: &mut Cx, name: &str, modules: &[String]) {
-    if !cx.verified().iter().any(|v| v.name == name) {
+    let crates = cx.verified();
+    if !crates.iter().any(|v| v.name == name) {
         return cx.fail(format!("focus: unknown verified crate {name}"));
     }
     let Some(user) = gate::build(cx) else { return };
-    let env = [("CARGO_TARGET_DIR", "/work/target/focus"), ("PATH", "/opt/verus:/opt/cargo/bin:/usr/bin:/bin")];
+    // Verus sets VERUS_Z3_PATH in its child process and records the exact
+    // value in dep-info, even for vstd. Without it in Cargo's environment
+    // every focus run invalidates the entire graph. Leave the full gate alone.
+    let env = [
+        ("CARGO_TARGET_DIR", "/work/target/focus"),
+        ("PATH", "/opt/verus:/opt/cargo/bin:/usr/bin:/bin"),
+        ("VERUS_Z3_PATH", "/opt/verus/./z3"),
+    ];
+    // Keep only third-party dependencies warm. The pinned cargo-verus
+    // appends verus-partial and uses mtime fingerprints, which can accept
+    // stale local proofs or imports after restoring backdated source files.
+    let mut clean = gate::run(&cx.root, &user, true, "", &env);
+    clean.args(["cargo", "clean", "--locked", "--target-dir", "/work/target/focus/verus-partial"]);
+    for v in crates {
+        clean.args(["-p", &v.name]);
+    }
+    cx.run("refresh local focus inputs", clean);
+    if !cx.errors.is_empty() {
+        return;
+    }
     let mut c = gate::run(&cx.root, &user, true, "", &env);
     c.args(["cargo", "verus", "focus", "--locked", "-p", name, "--", "-V", "spinoff-all"]);
     for m in modules {
