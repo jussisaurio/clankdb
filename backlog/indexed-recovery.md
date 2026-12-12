@@ -1,10 +1,19 @@
 # Avoid rebuilding secondary trees at open
 
 The production checkpoint stores definitions and base rows. Open rebuilds
-each index. Even with one source leaf pinned and small pending batches,
-scattered secondary keys can rewrite most of the destination per batch.
-This grows quadratically with table size at fixed batch size. A larger
-batch only delays the problem.
+each index. The former single-tree builder could rewrite most of the
+destination per batch on scattered input. The builder now stacks private
+trees and merges in key order. All runs use the configured page store.
+Routing data for every live tree remains resident, and a merge can hold
+the newer tree until its last page is consumed. Measure peak temporary
+space as well as cumulative page writes.
+
+The normal test suite exercises interleaved batches of 1024 keys. At
+16, 32 and 64 batches it wrote 4.5, 5.5 and 6.5 times the final row count
+(`interleaved_batches_rewrite_by_level`). Sorted runs of decreasing length
+in descending ranges can leave a long chain if the scheduler collapses
+only equal sizes. `descending_runs_keep_geometric_spacing` tests that
+case. These are workload measurements, not general I/O bounds.
 
 Measure with `cargo test --release -p clank --test pages indexed_reopen_page_traffic -- --ignored --nocapture`.
 It reopens the same rows with and without an index, with zero cache frames.
@@ -28,10 +37,17 @@ are down. With an ordered index total writes fell from 1,868 to 863 MB. The enco
 keys exceed the splitter's routing threshold. A single such source leaf
 can overshoot the batch target by many MiB.
 
+With the private merge stack versus 0ec8b00, the same shuffled 4096-byte
+case reduced page writes from 1,789 to 1,342 MB. Ordered writes stayed
+at 863 MB. For 240,000 rows with three integer indexes and a 512-byte text
+component of the primary key, reads fell from 3,712 to 2,424 MB and
+writes from 3,578 to 2,290 MB. Peak live heap was 20.1 and 20.2 MB
+respectively. These totals include base replay.
+
 Persist base and secondary roots at the same cut. Verify their relationship
 through recovery, publication, crash and reclamation before relying on
-stored indexes. For CREATE INDEX and old checkpoints, merge spilled sorted
-runs into a bottom-up builder. Budget run buffers, input pins and destination
+stored indexes. For CREATE INDEX and old checkpoints, compare the current merge path with
+a bottom-up builder that emits each destination page once per pass. Budget run buffers, input pins and destination
 pages together. Preserve the current private publication boundary and
 `index_holds` contract. Exercise short reads, interrupted writes, retained
 snapshots, mixed-width keys and the high-water mark with a zero-frame pool.

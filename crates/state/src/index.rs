@@ -12,6 +12,7 @@
 //! delete of the old row's index key and the put of the new one
 //! (`index_ops_of`, from the old version's row). `lemma_index_ops` shows
 //! that the changed index is the index of the changed rows.
+mod merge;
 use clank_spec::*;
 use clank_store::*;
 #[cfg(verus_keep_ghost)]
@@ -655,46 +656,6 @@ proof fn lemma_extend(d: KeyDefV, a: Seq<Entry>, b: Seq<Entry>)
     lemma_apply_ops_map_compose(e, index_ops(e, d, puts(a)), index_ops(e, d, puts(b)));
 }
 
-fn extend_index<S: Storage>(
-    t: &Keyed<S>, runs: OpRuns, Ghost(d): Ghost<KeyDefV>, Ghost(done): Ghost<Seq<Entry>>, Ghost(rows): Ghost<Seq<Entry>>,
-) -> (r: Result<Keyed<S>, StorageError>)
-    requires
-        t.inv(),
-        t.schema() == Seq::<ColType>::empty(),
-        t.key_view() is None,
-        entries_map(t.entries()) == built(d, done),
-        runs.map() == index_ops(Map::empty(), d, puts(rows)),
-    ensures
-        r matches Ok(n) ==> {
-            &&& n.inv()
-            &&& n.schema() == Seq::<ColType>::empty()
-            &&& n.key_view() is None
-            &&& entries_map(n.entries()) == built(d, done + rows)
-        },
-{
-    let ops = runs.into_ops();
-    proof {
-        lemma_index_ops_empty(Map::empty(), d, puts(rows));
-        lemma_empty_puts_fit(ops_view(ops@));
-    }
-    let ghost iv = ops_view(ops@);
-    proof {
-        t.lemma_wf();
-        lemma_apply_ops_map(t.entries(), iv);
-        lemma_extend(d, done, rows);
-        assert(entries_map(apply_ops(t.entries(), iv)) == built(d, done + rows));
-    }
-    let next = match t.apply_checked(ops.as_slice()) {
-        Some(Ok(r)) => r,
-        Some(Err(err)) => return Err(err),
-        None => {
-            assert(false);
-            return Err(StorageError::Corrupt);
-        },
-    };
-    Ok(next)
-}
-
 proof fn lemma_suffix(done: Seq<Entry>, rows: Seq<Entry>, rest: Seq<Entry>)
     ensures (done + rows) + rest == done + (rows + rest),
 {
@@ -727,7 +688,7 @@ fn build_index<S: Storage, A: Allocator>(ctx: &S::Ctx, base: &Keyed<S>, d: &KeyD
         lemma_range_everything(all);
     }
     let mut lo = Key::empty();
-    let mut t = Keyed::<S>::new(ctx, Vec::new(), None)?;
+    let mut forest = merge::Forest::<S>::new(ctx)?;
     let ghost mut done = Seq::<Entry>::empty();
     proof {
         lemma_built(d@, done);
@@ -746,12 +707,10 @@ fn build_index<S: Storage, A: Allocator>(ctx: &S::Ctx, base: &Keyed<S>, d: &KeyD
         invariant
             all == base.entries(),
             keys_sorted(all),
-            t.inv(),
-            t.schema() == Seq::<ColType>::empty(),
-            t.key_view() is None,
+            forest.ok(),
             (done + pending) + entries_in_range(all, lo@, None) == all,
             runs.map() == index_ops(Map::empty(), d@, puts(pending)),
-            entries_map(t.entries()) == built(d@, done),
+            forest.map() == built(d@, done),
         decreases left,
     {
         if left == 0 {
@@ -782,7 +741,16 @@ fn build_index<S: Storage, A: Allocator>(ctx: &S::Ctx, base: &Keyed<S>, d: &KeyD
             assert(done + pending =~= prior + rows);
         }
         if room == 0 || slots == 0 || next.is_none() {
-            t = extend_index(&t, runs, Ghost(d@), Ghost(done), Ghost(pending))?;
+            let ops = runs.into_ops();
+            proof {
+                lemma_index_ops_empty(Map::empty(), d@, puts(pending));
+                lemma_empty_puts_fit(ops_view(ops@));
+                lemma_extend(d@, done, pending);
+                merge::only_puts(d@, puts(pending));
+            }
+            forest = forest.push(ctx, ops, next.is_none())?;
+            // Release the projected batch before gathering keys from another run.
+            forest = forest.collapse(false, &alloc)?;
             runs = OpRuns::empty();
             room = RUN_BYTES;
             slots = RUN_ROWS;
@@ -805,7 +773,7 @@ fn build_index<S: Storage, A: Allocator>(ctx: &S::Ctx, base: &Keyed<S>, d: &KeyD
                     assert(done == all);
                     lemma_built(d@, all);
                 }
-                return Ok(t);
+                return forest.finish(&alloc);
             },
         }
     }
