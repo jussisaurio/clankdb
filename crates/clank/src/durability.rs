@@ -168,7 +168,7 @@ impl Files {
         match r {
             Ok(()) => Res::Ok,
             Err(e) => {
-                self.err = Some(e.into());
+                self.err = Some(e.into()); // trust-site:io.error
                 Res::Err
             },
         }

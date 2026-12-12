@@ -1859,6 +1859,15 @@ not durable may vanish, and a removed file may come back; and a file is
 no longer than its durable contents or the end of one of its pending
 writes).
 
+**Errors after a write took effect.** A real write can return an error
+after changing a prefix or even the entire requested extent. The simulator
+tests beyond the no-effect assumption above. It injects both kinds of
+error and counts only writes that actually left bytes behind. A separate
+test targets log, checkpoint and manifest writes, crashes after the error,
+and checks two successive opens against the acknowledged rows. A failed
+log append may also survive as a complete transaction. These tests do
+not extend the theorem.
+
 Under `SyncMode::Barrier` (macOS F_BARRIERFSYNC), a sync only orders
 writes: what it covers reaches the device before anything written after
 it, but may still be in the device's cache when it returns. A power loss

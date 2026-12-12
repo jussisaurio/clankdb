@@ -15,7 +15,8 @@
 //! with; the test may fail that epoch. Commits sent with
 //! `Connection::commit_pending` wait in the commit lane's queue, so the
 //! lane decides batches of several transactions, some of which conflict
-//! with each other.
+//! with each other. A write returning an error may have applied nothing,
+//! a nonempty prefix or the entire buffer, even before a crash.
 //!
 //! Corrupt reads: in one of three recoveries, one read of a seeded kind of
 //! file returns wrong bytes, and in one of four cycles one page read does.
@@ -95,6 +96,8 @@ const MUST_REACH: &[&str] = &[
     "batch.conflict",
     // Each injected fault (counted by this test).
     "fault.write",
+    "write.prefix",
+    "write.complete",
     "fault.sync",
     "fault.create",
     "fault.read",
@@ -135,6 +138,7 @@ const LANES: [&str; 3] = ["clank-commit", "clank-log", "clank-ckpt"];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Write,
+    WriteTo(FileKind),
     /// A file sync or a directory sync.
     Sync,
     Create,
@@ -148,7 +152,7 @@ enum Kind {
 impl Kind {
     fn counter(self) -> &'static str {
         match self {
-            Kind::Write => "fault.write",
+            Kind::Write | Kind::WriteTo(_) => "fault.write",
             Kind::Sync => "fault.sync",
             Kind::Create => "fault.create",
             Kind::Read => "fault.read",
@@ -213,6 +217,25 @@ impl Corrupt {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+enum WriteEffect {
+    #[default]
+    None,
+    Prefix(u64),
+    Complete,
+}
+
+impl WriteEffect {
+    fn bytes(self, len: usize) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Prefix(n) if len > 1 => 1 + n as usize % (len - 1),
+            Self::Prefix(_) => 0,
+            Self::Complete => len,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Faults {
     /// Operations so far.
@@ -222,6 +245,9 @@ struct Faults {
     plan: Option<(u64, Kind)>,
     /// The fault injected.
     fired: Option<Kind>,
+    /// Bytes to leave behind when a planned write fails.
+    write_effect: WriteEffect,
+    applied: Option<&'static str>,
     /// Fail one nonempty recovery read without changing the file size.
     eof: Option<FileKind>,
     early_end: Option<FileKind>,
@@ -273,6 +299,7 @@ fn tick(f: &Mutex<Faults>, kind: Kind) -> io::Result<()> {
     let Some((at, want)) = g.plan else { return Ok(()) };
     let hit = match want {
         Kind::Panic(lane) => clank::sim::lane() == Some(lane),
+        Kind::Write => matches!(kind, Kind::WriteTo(_)),
         k => k == kind,
     };
     if g.ops < at || !hit {
@@ -494,12 +521,25 @@ impl VFile for FaultFile {
         Ok(n)
     }
     fn write_at(&self, off: u64, data: &[u8]) -> io::Result<()> {
-        tick(&self.f, Kind::Write)?;
+        let result = tick(&self.f, Kind::WriteTo(self.kind));
+        let len = data.len();
+        let data = if result.is_err() {
+            let n = self.f.lock().unwrap().write_effect.bytes(len);
+            if n == 0 {
+                return result;
+            }
+            &data[..n]
+        } else {
+            data
+        };
         let mut old = vec![0u8; data.len()];
         let _ = self.inner.read_at(off, &mut old);
         self.inner.write_at(off, data)?;
         self.past.lock().unwrap().writes.entry(self.name.clone()).or_default().push((off, old));
-        Ok(())
+        if result.is_err() {
+            self.f.lock().unwrap().applied = Some(if data.len() < len { "write.prefix" } else { "write.complete" });
+        }
+        result
     }
     fn sync(&self) -> io::Result<()> {
         tick(&self.f, Kind::Sync)?;
@@ -1001,6 +1041,12 @@ fn cycles(seed: u64, st: &mut Stats, past: &Arc<Mutex<Past>>) -> u64 {
         }
         faults.lock().unwrap().corrupt = (rng.below(4) == 0).then(|| Corrupt::draw(&mut rng, FileKind::Pages, 50));
 
+        // Preserve the existing seed's workload and scheduling draws.
+        faults.lock().unwrap().write_effect = match seed.wrapping_add(cycle) % 3 {
+            0 => WriteEffect::None,
+            1 => WriteEffect::Prefix(SimRng::new(seed.rotate_left(32) ^ cycle).next()),
+            _ => WriteEffect::Complete,
+        };
         if rng.below(3) != 0 {
             let at = faults.lock().unwrap().ops + rng.below(200);
             let kind = match rng.below(7) {
@@ -1155,6 +1201,9 @@ fn cycles(seed: u64, st: &mut Stats, past: &Arc<Mutex<Past>>) -> u64 {
         let failed = cy.errored;
         tr.note(db.epoch());
         tr.note(vfs.ops());
+        if let Some(counter) = faults.lock().unwrap().applied {
+            *st.counts.entry(counter).or_default() += 1;
+        }
         if let Some(k) = faults.lock().unwrap().fired {
             *st.counts.entry(k.counter()).or_default() += 1;
         }
@@ -1285,5 +1334,58 @@ fn lane_panic_ends_every_wait() {
         assert!(!counts.keys().any(|k| k.starts_with("internal.")), "{lane}: {counts:?}");
         assert_eq!(counts.get(counter), Some(&1), "{lane}: {counts:?}");
         assert!(counts.contains_key("wait.shutdown"), "{lane}: {counts:?}");
+    }
+}
+
+#[test]
+fn failed_writes_with_visible_bytes_preserve_acknowledged_rows() {
+    for kind in [FileKind::Log, FileKind::Ckpt, FileKind::Manifest] {
+        for effect in [WriteEffect::Prefix(0), WriteEffect::Prefix(511), WriteEffect::Complete] {
+            let disk = SimVfs::new();
+            let fv = FaultVfs::new(disk.clone(), &Arc::default());
+            let faults = fv.f.clone();
+            let opts = Options { sim: Some(7), checkpoint_bytes: u64::MAX, ..Options::default() };
+            let db = Database::open_with(Arc::new(fv), opts.clone()).unwrap();
+            let mut c = db.connect();
+            c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT)").unwrap();
+            c.execute("INSERT INTO t VALUES (1, 10, 'saved')").unwrap();
+            db.checkpoint().unwrap();
+            c.execute("INSERT INTO t VALUES (2, 20, 'saved')").unwrap();
+            let expected = read_all(&db);
+            let mut committed = expected.clone();
+            let payload = "x".repeat(8192);
+            committed.insert(3, (Some(30), Some(payload.clone())));
+            committed.insert(4, (Some(40), Some("pending".into())));
+            {
+                let mut g = faults.lock().unwrap();
+                g.plan = Some((0, Kind::WriteTo(kind)));
+                g.write_effect = effect;
+            }
+            let r = if kind == FileKind::Log {
+                c.execute_with("INSERT INTO t VALUES (3, 30, ?), (4, 40, 'pending')", &[payload.into()]).map(|_| ())
+            } else {
+                db.checkpoint()
+            };
+            assert!(matches!(r, Err(Error::Io(_))), "{kind:?}: {r:?}");
+            assert!(faults.lock().unwrap().applied.is_some());
+            // A failed log append may be recovered in full. No other change
+            // to the acknowledged rows is legal, even after another restart.
+            for seed in 0..8 {
+                let image = Arc::new(disk.crash_image(seed));
+                let recovered = Database::open_with(image.clone(), opts.clone()).unwrap();
+                let before = read_all(&recovered);
+                assert!(
+                    before == expected || (kind == FileKind::Log && before == committed),
+                    "lost acknowledged rows or partially replayed a transaction after {kind:?} error, seed {seed}"
+                );
+                drop(recovered);
+                assert_eq!(read_all(&Database::open_with(image, opts.clone()).unwrap()), before);
+            }
+            // Without a power cut the next opener sees every written byte.
+            drop((c, db));
+            let reopened = Database::open_with(Arc::new(disk), opts).unwrap();
+            let full = kind == FileKind::Log && matches!(effect, WriteEffect::Complete);
+            assert_eq!(read_all(&reopened), if full { committed } else { expected });
+        }
     }
 }
