@@ -50,7 +50,7 @@ pub(crate) fn read_exact_at<F: VFile + ?Sized>(file: &F, off: u64, buf: &mut [u8
     read_extent(file, off, buf, false)
 }
 
-fn read_extent<F: VFile + ?Sized>(file: &F, base: u64, buf: &mut [u8], check_end: bool) -> io::Result<()> {
+pub(crate) fn read_extent<F: VFile + ?Sized>(file: &F, base: u64, buf: &mut [u8], check_end: bool) -> io::Result<()> {
     use clank_durable::model::{read_progress, ReadProgress};
     let mut filled = 0;
     let mut probe = [0];

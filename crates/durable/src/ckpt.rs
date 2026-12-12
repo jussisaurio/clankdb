@@ -1141,7 +1141,7 @@ pub proof fn lemma_imgs_ok(sb0: Superblock, d0: DiskM, t: Seq<Fact>)
 
 /// The bytes of the blocks of a log holding `recs` split back into those
 /// blocks.
-proof fn lemma_log_disk(gen: u64, recs: Seq<RecordV>)
+pub(crate) proof fn lemma_log_disk(gen: u64, recs: Seq<RecordV>)
     ensures
         disk_blocks(flatten(log_blocks(gen, recs, Seq::empty()))) == log_blocks(gen, recs, Seq::empty()),
 {

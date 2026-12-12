@@ -650,7 +650,30 @@ impl Sess {
                     }
                     let r = self.io(&io);
                     err = matches!(r, Res::Err);
-                    m.io_done(r)
+                    // Runs that snapshot every IO use the production
+                    // streaming path. Also keep the whole-image oracle
+                    // exercised on the resulting crash images.
+                    if let (Some(_), Some((id, epoch, blocks)), Res::Data(bytes)) =
+                        (&self.snaps, m.checkpoint_target(), &r)
+                    {
+                        assert!(ckpt.is_none() && last_log.is_none());
+                        ckpt = Some(id);
+                        let mut stream = clank_durable::stream::CheckpointStream::new(id, epoch);
+                        let (input, rest) = bytes.as_chunks::<BLOCK_SIZE>();
+                        assert!(rest.is_empty());
+                        for block in input {
+                            let (next, record) = stream.feed(block).expect("checkpoint block");
+                            stream = next;
+                            if let Some(record) = record {
+                                epochs.push((false, record.epoch));
+                                apply(&mut state, record.ops);
+                            }
+                        }
+                        assert!(stream.complete(id, epoch, blocks));
+                        m.checkpoint_read(stream)
+                    } else {
+                        m.io_done(r)
+                    }
                 },
                 RCmd::Replay(f, recs) => {
                     let log = match f {
@@ -1260,4 +1283,42 @@ fn pager_writes_changed_pages() {
     let (c, w) = pager_run(&mut p, &mut d, page_req(7, &[(10, 1, 7)], &[]));
     assert!(matches!(c, PCmd::Fail(PFail::Stuck)));
     assert!(w.is_empty());
+}
+
+#[test]
+fn checkpoint_stream_requires_canonical_complete_records() {
+    use clank_durable::stream::CheckpointStream;
+    let new = || CheckpointStream::new(7, 42);
+    let framed = |id, start, mark, epoch, count| {
+        let ops = (0..count).map(|table| LogOp::DropTable { table }).collect();
+        let mut payload = Vec::new();
+        encode_record(&EpochRecord { epoch, ops }, &mut payload);
+        let mut bytes = Vec::new();
+        frame_record(id, start, mark, &payload, &mut bytes);
+        bytes
+    };
+    // These have valid checksums and payloads, but belong to another
+    // generation, block position, log or epoch.
+    for block in [framed(8, 0, 0, 42, 0), framed(7, 1, 0, 42, 0), framed(7, 0, 1, 42, 0), framed(7, 0, 0, 43, 0)] {
+        assert!(new().feed(&block).is_none());
+    }
+    let bytes = framed(7, 0, 0, 42, 2000);
+    let (blocks, tail) = bytes.as_chunks::<BLOCK_SIZE>();
+    assert!(tail.is_empty() && blocks.len() >= 3);
+    assert!(new().feed(&blocks[1]).is_none());
+    let (partial, rec) = new().feed(&blocks[0]).unwrap();
+    assert!(rec.is_none());
+    assert!(!partial.complete(7, 42, 0));
+    assert!(partial.feed(&blocks[2]).is_none());
+    let mut stream = new();
+    for (i, b) in blocks.iter().enumerate() {
+        let (next, rec) = stream.feed(b).unwrap();
+        assert_eq!(rec.map(|r| r.ops.len()), (i + 1 == blocks.len()).then_some(2000));
+        stream = next;
+    }
+    let n = blocks.len() as u64;
+    assert!(stream.complete(7, 42, n));
+    assert!(!stream.complete(7, 42, n + 1));
+    assert!(!stream.complete(8, 42, n));
+    assert!(!stream.complete(7, 41, n));
 }

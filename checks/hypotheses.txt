@@ -62,6 +62,7 @@ requires | clank_durable::engine::Engine::ck_done | old(self).inv()
 requires | clank_durable::engine::Engine::log_idle | self.inv()
 requires | clank_durable::recovery::Recovery::step | old(self).inv()
 requires | clank_durable::recovery::Recovery::io_done | old(self).inv()
+requires | clank_durable::recovery::Recovery::checkpoint_read | old(self).inv()
 requires | clank_durable::recovery::Recovery::finish | self.inv()
 requires | clank_exec::group::GroupFold::feed | forall|i: int| 0 <= i < slices@.len() ==> (#[trigger] slices@[i]).wf()
 requires | clank_exec::group::group_agg_leaves | forall|i: int| 0 <= i < slices@.len() ==> (#[trigger] slices@[i]).wf()
@@ -111,6 +112,7 @@ call | crates/clank/src/durability.rs | checkpoint_image | clank_store::leaf::Le
 call | crates/clank/src/durability.rs | checkpoint_image | clank_store::leaf::Leaf::row | ensures Leaf::len (the loop runs over 0..leaf.len() on that same immutable page)
 call | crates/clank/src/durability.rs | open_and_recover | clank_durable::recovery::Recovery::finish | invariant Recovery::inv
 call | crates/clank/src/durability.rs | open_and_recover | clank_durable::recovery::Recovery::io_done | invariant Recovery::inv
+call | crates/clank/src/durability.rs | open_and_recover | clank_durable::recovery::Recovery::checkpoint_read | invariant Recovery::inv
 call | crates/clank/src/durability.rs | open_and_recover | clank_durable::recovery::Recovery::step | invariant Recovery::inv
 call | crates/clank/src/durability.rs | open_and_recover | clank_durable::recovery::Recovery::step | invariant Recovery::inv
 call | crates/clank/src/epoch.rs | build | clank_txn::validate::History::push | invariant History::wf
@@ -187,7 +189,7 @@ theorem | Durability | the drivers execute each `Io` command as issued, once, an
 theorem | Durability | the glue keeps the invariants of the engine and recovery machines between calls | invariant Engine::inv; invariant Recovery::inv
 theorem | Durability | the engine starts from what recovery leaves | ensures Recovery::finish
 theorem | Durability | each acknowledged epoch's replies are the ones submitted with it | design Trust ledger (the commit drivers bullet); test crash_recovery_matches_model
-theorem | Durability | recovery hands the records of every `Replay` command to `Tables::replay`, in order, from `Tables::empty()`; the commit lane applies each epoch's parts to its tables with `Tables::apply_parts`, the parts it encodes with `Payload::encode`, in epoch order, from the tables recovery left; and the records of each checkpoint image give the tables at its epoch (`images_hold`) | design Trust ledger (the loops that call the verified replay, and `checkpoint_image`); exercise crash_recovery_matches_model at recovery.replay; exercise kill_writer_after_commit_and_recover_indexed_rows at recovery.replay
+theorem | Durability | recovery stages each checkpoint record from the ordered file blocks exactly once in private state, drops it on failure, and hands the records of every `Replay` command to `Tables::replay`, in order, from `Tables::empty()`; the commit lane applies each epoch's parts to its tables with `Tables::apply_parts`, the parts it encodes with `Payload::encode`, in epoch order, from the tables recovery left; and the records of each checkpoint image give the tables at its epoch (`images_hold`) | design Trust ledger (the loops that call the verified replay, and `checkpoint_image`); exercise checkpoint_recovery_streams_and_discards_failed_staging at recovery.stream; exercise crash_recovery_matches_model at recovery.replay; exercise kill_writer_after_commit_and_recover_indexed_rows at recovery.replay
 theorem | Durability | under `SyncMode::Barrier`: one device, and a barrier orders every earlier write and directory operation before it | design Trust ledger (the `SyncMode::Barrier` paragraph); test bank_transfers_preserve_total_barrier
 theorem | Serializability | every key a transaction's writes depend on lies in a range it recorded as read (the well-formedness hypothesis of `theorem_serializable`), including the catalog key, with each key that an INSERT allocates taken as an input of the transaction, and, for a table with indexes, the old row at each key it writes (the commit lane derives the index changes from it) | design Trust ledger (read-set recording in `Txn`); test writes_depend_only_on_recorded_reads; test no_write_skew; test bank_transfers_preserve_total; exercise count_tracks_phantoms_and_local_changes_after_recovery at count.range
 theorem | Serializability | the committer validates the transactions in arrival order and applies exactly the committed ones' writes, in that order | design Trust ledger (the commit drivers bullet); test bank_transfers_preserve_total; test concurrent_inserts

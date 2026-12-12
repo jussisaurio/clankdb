@@ -121,7 +121,7 @@ pub fn apply_parts(state: &mut DbState, parts: &[RecordPart]) -> Result<()> {
 /// the parts that `Tables::replay` returns) to the catalog. The state's
 /// epoch becomes each record's in turn. On an error, `state` is partly
 /// changed; the caller drops it.
-pub fn replay_records(state: &mut DbState, recs: Vec<EpochRecord>) -> Result<()> {
+pub fn replay_records(state: &mut DbState, recs: impl IntoIterator<Item = EpochRecord>) -> Result<()> {
     for rec in recs {
         let epoch = rec.epoch;
         let parts = state.tables.replay(&state.pages, rec, Global).map_err(replay_error)?;

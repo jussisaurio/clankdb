@@ -42,6 +42,7 @@ pub mod pager;
 pub mod rebuild;
 pub mod recovery;
 pub mod restart;
+pub mod stream;
 pub mod witness;
 pub mod writer;
 

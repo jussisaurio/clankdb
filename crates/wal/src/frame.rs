@@ -1072,7 +1072,7 @@ pub(crate) fn bytes_eq(a: &[u8], b: &[u8]) -> (r: bool)
 
 /// Checks block `no`. Returns its flags, payload length and mark iff it is
 /// valid. `scratch` is reused working memory.
-fn check_block(gen: u64, no: u64, b: &[u8], scratch: &mut Vec<u8>) -> (r: Option<(u8, usize, u64)>)
+pub fn check_block(gen: u64, no: u64, b: &[u8], scratch: &mut Vec<u8>) -> (r: Option<(u8, usize, u64)>)
     requires
         b@.len() == BLOCK_SIZE,
     ensures

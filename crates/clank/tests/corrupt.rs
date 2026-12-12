@@ -106,6 +106,7 @@ enum Fault {
     Interrupted,
     Short,
     Overcount,
+    CheckpointSync,
     Length(u64),
     Omit(usize),
 }
@@ -134,6 +135,10 @@ impl VFile for BadFile {
         }
         let start = off as usize;
         match self.fault {
+            Fault::CheckpointSync => {
+                assert!(buf.len() <= 16 * BLOCK, "read the entire checkpoint");
+                return self.f.read_at(off, buf);
+            },
             Fault::Eof(at) if start < at => {
                 let n = buf.len().min(at - start);
                 return self.f.read_at(off, &mut buf[..n]);
@@ -153,13 +158,16 @@ impl VFile for BadFile {
             Fault::Interrupted => Err(io::ErrorKind::Interrupted.into()),
             Fault::Short => self.f.read_at(off, &mut buf[..1]),
             Fault::Overcount => Ok(buf.len() + 1),
-            Fault::Length(_) | Fault::Flip(_) | Fault::Omit(_) => unreachable!(),
+            Fault::CheckpointSync | Fault::Length(_) | Fault::Flip(_) | Fault::Omit(_) => unreachable!(),
         }
     }
     fn write_at(&self, off: u64, data: &[u8]) -> io::Result<()> {
         self.f.write_at(off, data)
     }
     fn sync(&self) -> io::Result<()> {
+        if matches!(self.fault, Fault::CheckpointSync) && self.armed.swap(false, Ordering::SeqCst) {
+            return Err(io::Error::other("late checkpoint sync failure"));
+        }
         self.f.sync()
     }
     fn len(&self) -> io::Result<u64> {
@@ -463,4 +471,47 @@ fn recovery_checks_length_against_observed_eof() {
         }
     }
     assert_eq!(keys(&open(&vfs).unwrap()), (1..=8).collect::<Vec<_>>());
+}
+
+#[test]
+fn checkpoint_recovery_streams_and_discards_failed_staging() {
+    let vfs = SimVfs::new();
+    let db = create(&vfs);
+    let mut c = db.connect();
+    c.execute("BEGIN").unwrap();
+    let text = Value::from("x".repeat(1024));
+    for id in 1..=160i64 {
+        c.execute_with("INSERT INTO t VALUES (?, ?, ?)", &[id.into(), id.into(), text.clone()]).unwrap();
+    }
+    c.execute("COMMIT").unwrap();
+    c.execute("CREATE INDEX ix ON t(a)").unwrap();
+    db.checkpoint().unwrap();
+    c.execute("UPDATE t SET a=999 WHERE id=2").unwrap();
+    drop(c);
+    drop(db);
+    let manifest = read(&vfs, MANIFEST);
+    let name = ckpt_name(pick(&manifest).unwrap().ckpt_id);
+    let image = read(&vfs, &name);
+    assert!(image.len() > 2 * 16 * BLOCK);
+    let log_names = logs(&vfs);
+    // The final block holds the index definition. All table rows have
+    // already been staged when validation of that block or sync fails.
+    for fault in [Fault::Flip(image.len() - 1), Fault::Eof(image.len() - 1), Fault::CheckpointSync] {
+        let armed = Arc::new(AtomicBool::new(true));
+        let bad = BadRead { name: name.clone(), vfs: vfs.clone(), fault, armed: armed.clone() };
+        let result = Database::open_with(Arc::new(bad), Options { pool_pages: 2, ..Options::default() });
+        assert!(!armed.load(Ordering::SeqCst));
+        match fault {
+            Fault::Flip(_) => assert!(matches!(result, Err(Error::Corrupt(_)))),
+            _ => assert!(matches!(result, Err(Error::Io(_)))),
+        }
+        assert_eq!(read(&vfs, MANIFEST), manifest);
+        assert_eq!(read(&vfs, &name), image);
+        assert_eq!(logs(&vfs), log_names);
+    }
+    let db = open(&vfs).unwrap();
+    assert_eq!(keys(&db), (1..=160).collect::<Vec<_>>());
+    let mut c = db.connect();
+    assert_eq!(c.query("SELECT id FROM t WHERE a=999", &[]).unwrap().rows, vec![vec![Value::Int(2)]]);
+    assert!(c.query("SELECT id FROM t WHERE a=2", &[]).unwrap().rows.is_empty());
 }

@@ -3,7 +3,9 @@
 SQL scans and secondary index builds now use `Keyed::scan_window`.
 Checkpoint input uses `Keyed::fold_pages` and resolves one handle at a time. The eager `Storage::scan` still loads an entire
 range when used directly. Inner nodes and extent metadata remain
-resident. Checkpoint output and recovery materialize full images.
+resident. Checkpoint output still materializes a full image. Recovery
+streams checkpoint records, buffers each log generation and rebuilds
+every tree. A record can still be large, especially for wide rows.
 Once checkpoints write
 pages (`backlog/pages-checkpoint.md`), the pages on disk hold the data,
 but open still loads every page it reaches.

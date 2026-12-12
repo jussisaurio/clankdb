@@ -36,6 +36,7 @@
 //! The driver applies `Replay(file, records)` in order and calls `next`.
 use crate::ckpt::*;
 use crate::model::*;
+use crate::stream::CheckpointStream;
 use crate::writer::*;
 use clank_wal::*;
 use vstd::prelude::*;
@@ -1021,6 +1022,8 @@ pub struct Recovery {
     epoch: u64,
     /// Records read, until handed out.
     recs: Vec<EpochRecord>,
+    /// Some when the driver has staged the checkpoint in a private state.
+    staged: Option<Ghost<Seq<RecordV>>>,
     /// Files to remove, and the next one.
     dead: Vec<FileId>,
     idx: usize,
@@ -1119,6 +1122,13 @@ impl Recovery {
         &&& self.sb.ckpt_id != 0 ==> d.dnames.contains(FileId::Ckpt(self.sb.ckpt_id))
     }
 
+    closed spec fn checkpoint_records(&self) -> Seq<RecordV> {
+        match self.staged {
+            Some(rs) => rs@,
+            None => records_view(self.recs@),
+        }
+    }
+
     closed spec fn live_inv(&self) -> bool {
         let t = self.trace@;
         let d = disk_of(self.d0@, t);
@@ -1169,6 +1179,7 @@ impl Recovery {
                 &&& d.files[mf].pending.len() == 0
             },
             RPhase::CkSync => {
+                let rv = self.checkpoint_records();
                 &&& d.files.contains_key(ck)
                 &&& d.files[ck].data == self.bytes@
                 &&& recovered_from(sb.ckpt_id, self.bytes@, rv, sb.ckpt_blocks)
@@ -1290,6 +1301,7 @@ impl Recovery {
             gen: 0,
             epoch: 0,
             recs: Vec::new(),
+            staged: None,
             dead: Vec::new(),
             idx: 0,
             trace: Ghost(Seq::empty()),
@@ -1315,6 +1327,7 @@ impl Recovery {
             final(self).gen == old(self).gen,
             final(self).epoch == old(self).epoch,
             final(self).recs == old(self).recs,
+            final(self).staged == old(self).staged,
             final(self).dead == old(self).dead,
             final(self).idx == old(self).idx,
             final(self).d0 == old(self).d0,
@@ -1352,6 +1365,7 @@ impl Recovery {
             final(self).gen == old(self).gen,
             final(self).epoch == old(self).epoch,
             final(self).recs == old(self).recs,
+            final(self).staged == old(self).staged,
             final(self).dead == old(self).dead,
             final(self).idx == old(self).idx,
             final(self).d0 == old(self).d0,
@@ -1381,6 +1395,7 @@ impl Recovery {
             every(old(self).trace@, rq(old(self).d0@)),
             why_ok(old(self).d0@, old(self).trace@, why),
         ensures
+            c is Fail,
             final(self).inv(),
             grows(old(self).trace@, final(self).trace@),
             final(self).d0 == old(self).d0,
@@ -1405,6 +1420,7 @@ impl Recovery {
             old(self).trace@.last() == Fact::Issue(old(self).pio()),
             why is Io || why is CkptMissing || why is Protocol,
         ensures
+            c is Fail,
             final(self).inv(),
             grows(old(self).trace@, final(self).trace@),
             final(self).d0 == old(self).d0,
@@ -1808,6 +1824,66 @@ impl Recovery {
         }
     }
 
+    pub closed spec fn target(&self) -> Option<(u64, u64, u64)> {
+        if self.phase is CkRead {
+            Some((self.sb.ckpt_id, self.sb.ckpt_epoch, self.sb.ckpt_blocks))
+        } else { None }
+    }
+
+    pub fn checkpoint_target(&self) -> (r: Option<(u64, u64, u64)>)
+        ensures r == self.target(),
+    {
+        match self.phase {
+            RPhase::CkRead => Some((self.sb.ckpt_id, self.sb.ckpt_epoch, self.sb.ckpt_blocks)),
+            _ => None,
+        }
+    }
+
+    /// The driver has privately staged the records returned by feed, in
+    /// order. Commit the same read to the trace as a whole-file read.
+    /// Only successful sync may account for the staged replay.
+    pub fn checkpoint_read(&mut self, stream: CheckpointStream) -> (c: RCmd)
+        requires old(self).inv(),
+        ensures
+            final(self).inv(),
+            old(self).trace().is_prefix_of(final(self).trace()),
+            final(self).d0() == old(self).d0(),
+            r_cmd_ok(final(self).d0(), final(self).trace(), c),
+            grows(old(self).trace(), final(self).trace()),
+            c is Io ==> final(self).owed() == Some(c->Io_0@),
+            c is Io ==> dones(final(self).trace()) == dones(old(self).trace()).push(
+                Fact::Done(IoV::Read(FileId::Ckpt(stream.target().0)), ResV::Data(stream.bytes()))),
+    {
+        let ghost t = self.trace@;
+        let ghost d = disk_of(self.d0@, t);
+        let ghost io = self.pio();
+        let c = match self.phase {
+            RPhase::CkRead => {
+                let id = self.sb.ckpt_id;
+                if stream.complete(id, self.sb.ckpt_epoch, self.sb.ckpt_blocks) {
+                    let ck = FileId::Ckpt(id);
+                    let ghost rv = ResV::Data(stream.bytes());
+                    self.record(Ghost(rv));
+                    proof {
+                        lemma_keep(d, IoV::Read(ck), rv, FileId::Manifest);
+                        lemma_kept_newer(self.d0@, d, io, rv, self.sb, self.gen);
+                    }
+                    self.staged = Some(Ghost(stream.records()));
+                    self.bytes = Ghost(stream.bytes());
+                    self.issue(Io::Sync(ck), RPhase::CkSync)
+                } else {
+                    self.fail_done(Ghost(ResV::Err), RFail::Protocol)
+                }
+            },
+            _ => self.fail(RFail::Protocol),
+        };
+        proof {
+            lemma_grows_prefix(t, self.trace@);
+            self.lemma_owed_cmd(c);
+        }
+        c
+    }
+
     fn on_ckpt(&mut self, r: Res) -> (c: RCmd)
         requires
             old(self).inv(),
@@ -1861,6 +1937,7 @@ impl Recovery {
                         }
                         return self.fail(RFail::CkptEpoch);
                     }
+                    self.staged = None;
                     self.recs = recs;
                     self.bytes = Ghost(v@);
                     self.issue(Io::Sync(ck), RPhase::CkSync)
@@ -1876,12 +1953,15 @@ impl Recovery {
                         lemma_kept_newer(self.d0@, d0, io, rv, self.sb, self.gen);
                     }
                     let ghost t1 = self.trace@;
-                    let ghost x = Fact::Replay(ck, records_view(self.recs@));
+                    let ghost x = Fact::Replay(ck, self.checkpoint_records());
                     proof {
                         lemma_rpush(self.d0@, t1, x);
                     }
                     self.trace = Ghost(t1.push(x));
                     self.phase = RPhase::Apply;
+                    if self.staged.is_some() {
+                        return self.logs();
+                    }
                     let mut recs: Vec<EpochRecord> = Vec::new();
                     core::mem::swap(&mut recs, &mut self.recs);
                     RCmd::Replay(ck, recs)

@@ -21,11 +21,12 @@ use crate::vfs::{VFile, Vfs};
 use clank_durable::ckpt::{Checkpointer, CkptImage};
 use clank_durable::model::Res;
 use clank_durable::recovery::{RCmd, RFail, Recovery};
+use clank_durable::stream::CheckpointStream;
 use clank_durable::writer::LogWriter;
 use clank_durable::{FileId, Io};
 use clank_spec::{TableDef, Value};
 use clank_store::Pages;
-use clank_wal::LogOp;
+use clank_wal::{LogOp, BLOCK_SIZE};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -261,6 +262,57 @@ fn recovery_error(why: RFail, files: &mut Files) -> Error {
     }
 }
 
+/// Stage one record at a time in the private, disposable state. The file
+/// is immutable. A stale size, a bad suffix or a failed sync aborts open
+/// before publishing any rows or cleaning up the previous generation.
+fn stage_checkpoint(
+    file: &dyn VFile,
+    state: &mut DbState,
+    id: u64,
+    epoch: u64,
+    blocks: u64,
+) -> Result<CheckpointStream> {
+    use crate::vfs::read_extent;
+    const WINDOW: usize = 16 * BLOCK_SIZE;
+    let invalid =
+        || Error::Corrupt(format!("checkpoint {id} must contain exactly {blocks} valid blocks at epoch {epoch}"));
+    let len = file.len()?;
+    if blocks.checked_mul(u64::try_from(BLOCK_SIZE).map_err(|_| invalid())?) != Some(len) {
+        // Distinguish an inconsistent VFS length from a corrupt file.
+        if let Some(last) = len.checked_sub(1) {
+            read_extent(file, last, &mut [0], true)?;
+        } else {
+            read_extent(file, 0, &mut [], true)?;
+        }
+        return Err(invalid());
+    }
+    let mut stream = CheckpointStream::new(id, epoch);
+    let mut buf = vec![0; usize::try_from(len).unwrap_or(usize::MAX).min(WINDOW)];
+    let mut offset = 0u64;
+    loop {
+        let remaining = len.checked_sub(offset).ok_or_else(invalid)?;
+        let n = usize::try_from(remaining).unwrap_or(usize::MAX).min(buf.len());
+        let window = buf.get_mut(..n).ok_or_else(invalid)?;
+        let end = offset.checked_add(u64::try_from(n).map_err(|_| invalid())?).ok_or_else(invalid)?;
+        read_extent(file, offset, window, end == len)?;
+        for block in window.as_chunks::<BLOCK_SIZE>().0 {
+            let (next, record) = stream.feed(block).ok_or_else(invalid)?;
+            stream = next;
+            if let Some(rec) = record {
+                replay_records(state, [rec])?; // trust-site:recovery.stream
+            }
+        }
+        if end == len {
+            break;
+        }
+        offset = end;
+    }
+    if !stream.complete(id, epoch, blocks) {
+        return Err(invalid());
+    }
+    Ok(stream)
+}
+
 /// Run recovery (`clank_durable::recovery`) on `vfs` and replay what it
 /// hands out onto the empty database `state`. In the simulator (`sim`), a
 /// failure that bad file contents explain is counted under the file's kind.
@@ -271,6 +323,19 @@ pub fn open_and_recover(vfs: &Arc<dyn Vfs>, mut state: DbState, sim: bool) -> Re
     let mut c = m.step();
     let gen = loop {
         c = match c {
+            RCmd::Io(Io::Read(f @ FileId::Ckpt(id))) => {
+                let Some((expected, epoch, blocks)) = m.checkpoint_target() else {
+                    return Err(recovery_error(RFail::Protocol, &mut files));
+                };
+                if id != expected {
+                    return Err(recovery_error(RFail::Protocol, &mut files));
+                }
+                let staged = stage_checkpoint(files.handle(f)?.as_ref(), &mut state, id, epoch, blocks);
+                if sim && matches!(staged, Err(Error::Corrupt(_))) {
+                    crate::sim::count(FileKind::Ckpt.corrupt_counter());
+                }
+                m.checkpoint_read(staged?)
+            },
             RCmd::Io(io) => {
                 let r = files.run(io);
                 m.io_done(r)
