@@ -23,11 +23,15 @@ const MISDIRECT: u8 = 2;
 const FLIP_AFTER_WRITE: u8 = 3;
 const SHORT_LENGTH: u8 = 4;
 const LONG_LENGTH: u8 = 5;
+const WRONG_LENGTH: u8 = 6;
+const FALSE_EOF: u8 = 7;
+const OVERSIZED_READ: u8 = 8;
 
 /// How the page file lies, and what it saw.
 #[derive(Default)]
 struct Lies {
     mode: AtomicU8,
+    claimed: AtomicU64,
     reads: AtomicU64,
     /// The length of the last write at each offset of the page file.
     writes: Mutex<BTreeMap<u64, usize>>,
@@ -85,6 +89,8 @@ impl VFile for LyingFile {
     fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
         self.lies.reads.fetch_add(1, Ordering::SeqCst);
         match self.lies.mode.load(Ordering::SeqCst) {
+            FALSE_EOF if off >= self.lies.claimed.load(Ordering::SeqCst) => Ok(0),
+            OVERSIZED_READ => Ok(buf.len() + 1),
             FLIP => {
                 let n = self.inner.read_at(off, buf)?;
                 if let Some(b) = buf[..n].last_mut() {
@@ -126,6 +132,7 @@ impl VFile for LyingFile {
         Ok(match self.lies.mode.load(Ordering::SeqCst) {
             SHORT_LENGTH => n.saturating_sub(4096),
             LONG_LENGTH => n + 4096,
+            WRONG_LENGTH | FALSE_EOF => self.lies.claimed.load(Ordering::SeqCst),
             _ => n,
         })
     }
@@ -784,4 +791,55 @@ fn snapshot_stale_length_cannot_overwrite_a_root() {
     let cache = Arc::new(PageCache::open(&vfs, 0, false).unwrap());
     let cut = TreeFile::new(file).restore_snapshot(&token, cache, Default::default()).unwrap();
     assert_eq!(cut.query("SELECT * FROM t", &[]).unwrap().rows, vec![vec![Value::Int(1)]]);
+}
+
+#[test]
+fn snapshot_append_preserves_every_known_prefix() {
+    use clank::pages::{image::TreeFile, PageCache};
+    use clank::vfs::SimRng;
+    let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new());
+    let cache = Arc::new(PageCache::open(&vfs, 0, false).unwrap());
+    let db = Database::open_with(Arc::new(SimVfs::new()), Options::default()).unwrap();
+    let mut c = db.connect();
+    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)").unwrap();
+    let inner = vfs.create("data").unwrap();
+    let lies = Arc::new(Lies::default());
+    let file = Arc::new(LyingFile { inner: inner.clone(), lies: lies.clone() });
+    let mut writer = TreeFile::new(file.clone());
+    let first = db.write_snapshot(&mut writer).unwrap();
+    let mut rng = SimRng::new(0x415050454e44);
+    for id in 0..12 {
+        c.execute_with("INSERT INTO t VALUES(?,?)", &[Value::Int(id), Value::Text(vec![42; rng.below(8192) as usize])])
+            .unwrap();
+        let latest = db.write_snapshot(&mut writer).unwrap();
+        let original = inner.read_all().unwrap();
+        let n = inner.len().unwrap();
+        let mut reopened = TreeFile::new(file.clone());
+        // Restoring an older snapshot cannot reduce the protected prefix.
+        for token in [&latest, &first] {
+            reopened.restore_snapshot(token, cache.clone(), Default::default()).unwrap();
+        }
+        let mut fresh = TreeFile::new(file.clone());
+        let claims = [0, 1, 4095, 4096, n - 1, n - 4096, rng.below(n), rng.below(n), n + 1, n + 4096, u64::MAX];
+        lies.writes.lock().unwrap().clear();
+        for claimed in claims {
+            lies.claimed.store(claimed, Ordering::SeqCst);
+            for mode in [WRONG_LENGTH, FALSE_EOF, OVERSIZED_READ] {
+                lies.mode.store(mode, Ordering::SeqCst);
+                for f in [&mut writer, &mut reopened] {
+                    assert!(db.write_snapshot(f).is_err(), "len {n}, claim {claimed}, mode {mode}");
+                }
+                // A fresh writer has no floor, so here the end probe
+                // must report whether the claimed boundary is real.
+                if mode != FALSE_EOF {
+                    assert!(db.write_snapshot(&mut fresh).is_err());
+                }
+            }
+        }
+        assert!(lies.writes.lock().unwrap().is_empty());
+        assert_eq!(inner.read_all().unwrap(), original);
+        lies.mode.store(HONEST, Ordering::SeqCst);
+        let snap = writer.restore_snapshot(&latest, cache.clone(), Default::default()).unwrap();
+        assert_eq!(snap.query("SELECT count(*) FROM t", &[]).unwrap().rows, vec![vec![Value::Int(id + 1)]]);
+    }
 }

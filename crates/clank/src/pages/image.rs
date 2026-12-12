@@ -8,9 +8,10 @@ use super::{Page, PageCache};
 use crate::mem::{Budget, MemLimits};
 use crate::state::{apply_parts, DbState};
 use crate::txn::{RowIds, Txn};
-use crate::vfs::{read_exact_at, read_extent, VFile};
+use crate::vfs::{read_exact_at, VFile};
 use crate::{sql, Output, QueryResult, Value};
 use crate::{Error, Result};
+use clank_durable::append::AppendCursor;
 use clank_spec::{ColType, KeyDef};
 use clank_state::TableLoader;
 use clank_store::{Keyed, Leaf, Pages, StorageError, Tree, TreeLoader};
@@ -135,11 +136,14 @@ impl Snapshot {
 pub struct TreeFile {
     file: Arc<dyn VFile>,
     previous: Reuse,
+    /// Never regress below a root we have synced or validated, even
+    /// if length and EOF observations subsequently agree on a lie.
+    floor: u64,
 }
 
 struct Writer<'a> {
     file: &'a dyn VFile,
-    block: u64,
+    cursor: AppendCursor,
     epoch: u64,
     frame: Vec<u8>,
 }
@@ -151,22 +155,30 @@ fn check_frame_size(len: usize) -> Result<()> {
 
 impl Writer<'_> {
     fn write(&mut self, data: &[u8]) -> Result<Address> {
-        let block = self.block;
+        let block = self.cursor.block();
         check_frame_size(data.len())?;
         self.frame.clear();
         encode_page(block, self.epoch, data, &mut self.frame);
         let size = number(self.frame.len())?;
         let crc = decode_page(&self.frame, block).ok_or_else(corrupt)?.crc;
-        let start = offset(block)?;
-        self.block = start.checked_add(size).ok_or_else(corrupt)?.div_ceil(number(BLOCK_SIZE)?);
+        let start = self.cursor.reserve(&self.frame).ok_or_else(corrupt)?;
         self.file.write_at(start, &self.frame)?;
         Ok(Address { block, epoch: self.epoch, size, crc })
     }
 }
 
+fn probe(file: &dyn VFile, off: u64) -> Result<usize> {
+    loop {
+        match file.read_at(off, &mut [0]) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => return Ok(result?),
+        }
+    }
+}
+
 impl TreeFile {
     pub fn new(file: Arc<dyn VFile>) -> Self {
-        Self { file, previous: HashMap::new() }
+        Self { file, previous: HashMap::new(), floor: 0 }
     }
 
     fn writer(&self, epoch: u64) -> Result<Writer<'_>> {
@@ -175,13 +187,13 @@ impl TreeFile {
         // of a previously published root. Check the last byte and EOF
         // before any writes, including on the first append after reopen.
         let len = file.len()?;
-        if let Some(last) = len.checked_sub(1) {
-            read_extent(file, last, &mut [0], true)?;
-        } else {
-            read_extent(file, 0, &mut [], true)?;
-        }
-        let block = len.div_ceil(number(BLOCK_SIZE)?);
-        Ok(Writer { file, block, epoch, frame: Vec::new() })
+        let last = match len.checked_sub(1) {
+            Some(off) => probe(file, off)?,
+            None => 0,
+        };
+        let eof = probe(file, len)?;
+        let cursor = AppendCursor::start(len, self.floor, last, eof).ok_or_else(corrupt)?;
+        Ok(Writer { file, cursor, epoch, frame: Vec::new() })
     }
 
     /// Sync changed leaves and their ordered directory. A failed write
@@ -191,6 +203,7 @@ impl TreeFile {
         let mut next = Reuse::new();
         let root = self.append_tree(&mut writer, cache, tree, &mut next)?;
         writer.file.sync()?;
+        self.floor = writer.cursor.end();
         self.previous = next;
         Ok(TreeRoot(root))
     }
@@ -250,6 +263,7 @@ impl TreeFile {
         root.emit(&mut token);
         token.extend(crc32c(&token).to_le_bytes());
         writer.file.sync()?;
+        self.floor = writer.cursor.end();
         self.previous = next;
         Ok(token)
     }
@@ -269,6 +283,7 @@ impl TreeFile {
         let tree = Keyed::from_pages(image.load(file, loader, TreeLoader::push)?);
         let mut next = Reuse::new();
         image.remember(&tree, &mut next)?;
+        self.floor = self.floor.max(offset(root.0.block)?.checked_add(root.0.size).ok_or_else(corrupt)?);
         self.previous = next;
         Ok(tree)
     }
@@ -342,6 +357,7 @@ impl TreeFile {
         }
         Arc::make_mut(&mut state.catalog).next_id = next_id;
         state.epoch = root.epoch;
+        self.floor = self.floor.max(offset(root.block)?.checked_add(root.size).ok_or_else(corrupt)?);
         self.previous = next;
         Ok(Snapshot { state: Arc::new(state), memory: Budget::nest(None, limits.database), limits })
     }

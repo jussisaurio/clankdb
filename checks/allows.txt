@@ -11,6 +11,7 @@ crates/exec/src/lib.rs  | clippy::assign_op_pattern, clippy::collapsible_match, 
 crates/store/src/tree.rs  | dead_code | ghost fields are erased in rustc builds, so they are never read
 crates/store/src/pages.rs | dead_code | ghost fields are erased in rustc builds, so they are never read
 crates/store/src/pool.rs  | dead_code | ghost fields are erased in rustc builds, so they are never read
+crates/durable/src/append.rs | clippy::manual_is_multiple_of | Keep the remainder operation used directly in the Verus alignment contracts
 crates/durable/src/ckpt.rs | dead_code | ghost fields are erased in rustc builds, so they are never read
 crates/durable/src/committer.rs | dead_code | ghost fields are erased in rustc builds, so they are never read
 crates/durable/src/pager.rs | dead_code | ghost fields are erased in rustc builds, so they are never read

@@ -33,6 +33,7 @@
 //! over the abstract disk the trace produces (`model::disk_of`), and each
 //! machine proves them as an invariant of every step.
 
+pub mod append;
 pub mod ckpt;
 pub mod committer;
 pub mod compose;
