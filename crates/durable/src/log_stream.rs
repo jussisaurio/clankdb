@@ -23,7 +23,7 @@ pub struct LogStream {
     gap: Option<(u64, u64)>,
     no: u64,
     first: u64,
-    stopped: bool,
+    rejected: Option<(u64, Vec<u8>)>,
     witness: Option<(u64, u64)>,
     payload: RecordBuffer,
     scratch: Vec<u8>,
@@ -119,7 +119,8 @@ impl LogStream {
         let rs = self.recs@;
         &&& crate::model::all_blocks(d)
         &&& self.first <= self.no == d.len()
-        &&& frontier(self.gen, d, self.no, self.first, rs, self.payload.bytes(), self.stopped)
+        &&& frontier(self.gen, d, self.no, self.first, rs, self.payload.bytes(), self.rejected is Some)
+        &&& self.rejected matches Some((j, b)) ==> j < d.len() && b@ == d[j as int]
         &&& marks(self.gen, d, self.first, self.witness)
         &&& epochs(self.start, self.last, rs, self.gap)
     }
@@ -131,6 +132,40 @@ impl LogStream {
 
     pub closed spec fn pending(&self) -> Seq<LogOpV> { self.payload.ops() }
 
+    pub closed spec fn cut(&self) -> Option<(u64, Seq<u8>)> {
+        match self.rejected { None => None, Some((j, bytes)) => Some((j, bytes@)) }
+    }
+
+    /// The first rejected block, with its byte offset in the scanned file.
+    pub fn confirmation(&self) -> (r: Result<Option<(u64, &[u8])>, RFail>)
+        ensures
+            match r {
+                Ok(None) => self.cut() is None,
+                Ok(Some((at, b))) => exists|i: u64| self.cut() == Some((i, b@))
+                    && at == i * BLOCK_SIZE && b@ == #[trigger] crate::model::pg(self.bytes(), i as int),
+                Err(e) => e == RFail::Overflow && self.bytes().len() > u64::MAX,
+            },
+    {
+        proof { use_type_invariant(self); }
+        match &self.rejected {
+            None => Ok(None),
+            Some((i, b)) => {
+                proof {
+                    crate::model::lemma_flatten_page(self.blocks@, *i as int);
+                    crate::model::lemma_flatten_len(self.blocks@);
+                }
+                match i.checked_mul(BLOCK_SIZE as u64) {
+                    None => Err(RFail::Overflow),
+                    Some(at) => {
+                        let bytes = b.as_slice();
+                        assert(self.cut() == Some((*i, bytes@)));
+                        Ok(Some((at, bytes)))
+                    },
+                }
+            },
+        }
+    }
+
     pub fn matches(&self, gen: u64, start: u64) -> (ok: bool)
         ensures ok == (self.target() == (gen, start)),
     {
@@ -138,11 +173,12 @@ impl LogStream {
     }
 
     pub fn new(gen: u64, start: u64) -> (s: Self)
-        ensures s.target() == (gen, start), s.bytes().len() == 0, s.records().len() == 0, s.pending().len() == 0,
+        ensures s.target() == (gen, start), s.position() == 0, s.cut() is None,
+            s.bytes().len() == 0, s.records().len() == 0, s.pending().len() == 0,
     {
         let payload = RecordBuffer::new();
         assert(payload.bytes() =~= Seq::<u8>::empty());
-        Self { gen, start, last: start, gap: None, no: 0, first: 0, stopped: false, witness: None,
+        Self { gen, start, last: start, gap: None, no: 0, first: 0, rejected: None, witness: None,
             payload, scratch: Vec::new(), blocks: Ghost(Seq::empty()), recs: Ghost(Seq::empty()) }
     }
 
@@ -151,6 +187,9 @@ impl LogStream {
             r is Some <==> b.len() == BLOCK_SIZE && self.position() < u64::MAX,
             r matches Some((s, rec)) ==> {
                 &&& s.target() == self.target()
+                &&& s.cut() == (if self.cut() is None && rec is Stop {
+                    Some((self.position(), b@))
+                } else { self.cut() })
                 &&& s.position() == self.position() + 1
                 &&& !block_valid(self.target().0, self.position(), b@) ==> rec is Stop
                 &&& s.bytes() == self.bytes() + b@
@@ -181,7 +220,7 @@ impl LogStream {
         let mut last = self.last;
         let mut gap = self.gap;
         let mut witness = self.witness;
-        let mut stopped = self.stopped;
+        let mut stopped = self.rejected.is_some();
         let no = self.no;
         let mut first = self.first;
         let mut payload = self.payload;
@@ -287,14 +326,24 @@ impl LogStream {
                 progress(gen, a, next as int, first as int, more, payload.bytes(), stopped) by {
                 assert(d.is_prefix_of(a));
                 assert(a[no as int] == b@);
-                if !self.stopped { step(gen, a, no as int, self.first as int, rs, p); }
+                if self.rejected is None { step(gen, a, no as int, self.first as int, rs, p); }
             }
         }
         assert(first <= next == ds.len());
         assert(frontier(gen, ds, next, first, more, payload.bytes(), stopped));
         assert(marks(gen, ds, first, witness));
         assert(epochs(start, last, more, gap));
-        Some((Self { gen, start, last, gap, no: next, first, stopped, witness, payload, scratch,
+        let rejected = if stopped && self.rejected.is_none() {
+            Some((no, slice_to_vec(b)))
+        } else {
+            proof {
+                if let Some((j, _)) = self.rejected {
+                    assert(ds[j as int] == d[j as int]);
+                }
+            }
+            self.rejected
+        };
+        Some((Self { gen, start, last, gap, no: next, first, rejected, witness, payload, scratch,
             blocks: Ghost(ds), recs: Ghost(more) }, event))
     }
 
@@ -344,7 +393,7 @@ impl LogStream {
             }
             assert(disk_blocks(b) =~= d);
             assert(d.is_prefix_of(d));
-            if !self.stopped {
+            if self.rejected is None {
                 assert forall|k: int| !grp(g, d, i, k) by {
                     if grp(g, d, i, k) { assert(blk_ok_at(g, d, i, k - 1)); }
                 }

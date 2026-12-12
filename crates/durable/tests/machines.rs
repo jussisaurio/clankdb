@@ -706,7 +706,7 @@ impl Sess {
                                 apply(&mut state, record.ops);
                             }
                         }
-                        m.log_read(stream, rest)
+                        m.log_read(&stream, rest)
                     } else {
                         m.io_done(r)
                     }
@@ -1497,9 +1497,15 @@ fn log_stream_matches_buffered_recovery_and_damage_witness() {
         let mut pending = Vec::new();
         let (blocks, tail) = bytes.as_chunks::<BLOCK_SIZE>();
         let mut seen = 0;
-        for block in blocks {
+        let mut rejected = None;
+        assert!(matches!(stream.confirmation(), Ok(None)));
+        for (i, block) in blocks.iter().enumerate() {
             let (next, rec) = stream.feed(block).unwrap();
             stream = next;
+            if matches!(rec, clank_durable::log_stream::LogEvent::Stop) {
+                rejected.get_or_insert(((i * BLOCK_SIZE) as u64, block.as_slice()));
+            }
+            assert_eq!(stream.confirmation().ok(), Some(rejected));
             if let Some(rec) = assemble(&mut pending, rec) {
                 let mut a = vec![];
                 let mut b = vec![];

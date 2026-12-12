@@ -1018,7 +1018,7 @@ fn write_block(gen: u64, no: u64, mark: u64, flags: u8, chunk: &[u8], out: &mut 
 }
 
 /// Byte-wise equality of two slices.
-pub(crate) fn bytes_eq(a: &[u8], b: &[u8]) -> (r: bool)
+pub fn bytes_eq(a: &[u8], b: &[u8]) -> (r: bool)
     ensures
         r <==> a@ == b@,
 {

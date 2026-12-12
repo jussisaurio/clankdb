@@ -2087,14 +2087,15 @@ impl Recovery {
     pub closed spec fn log_target(&self) -> (u64, u64) { (self.gen, self.epoch) }
 
     pub fn log_stream(&self) -> (s: LogStream)
-        ensures s.target() == self.log_target(), s.pending().len() == 0, s.records().len() == 0, s.bytes().len() == 0,
+        ensures s.target() == self.log_target(), s.position() == 0, s.cut() is None,
+            s.pending().len() == 0, s.records().len() == 0, s.bytes().len() == 0,
     {
         LogStream::new(self.gen, self.epoch)
     }
 
     /// The records have been privately staged. Record exactly one logical
     /// read (including the partial final block) before syncing the file.
-    pub fn log_read(&mut self, stream: LogStream, tail: &[u8]) -> (c: RCmd)
+    pub fn log_read(&mut self, stream: &LogStream, tail: &[u8]) -> (c: RCmd)
         requires old(self).inv(),
         ensures
             final(self).inv(),
