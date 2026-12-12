@@ -72,6 +72,15 @@ pub trait Vfs: Send + Sync {
     fn open(&self, name: &str) -> io::Result<Arc<dyn VFile>>;
     /// Create (or truncate) a file.
     fn create(&self, name: &str) -> io::Result<Arc<dyn VFile>>;
+    /// Create a file without replacing an existing one. The caller holds
+    /// the database lock across both operations in this fallback.
+    fn create_new(&self, name: &str) -> io::Result<Arc<dyn VFile>> {
+        match self.open(name) {
+            Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => self.create(name),
+            Err(e) => Err(e),
+        }
+    }
     fn exists(&self, name: &str) -> bool;
     fn remove(&self, name: &str) -> io::Result<()>;
     fn list(&self) -> io::Result<Vec<String>>;
@@ -203,6 +212,11 @@ impl Vfs for StdVfs {
     fn create(&self, name: &str) -> io::Result<Arc<dyn VFile>> {
         let f =
             std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(self.dir.join(name))?;
+        Ok(Arc::new(StdFile(f, self.mode)))
+    }
+
+    fn create_new(&self, name: &str) -> io::Result<Arc<dyn VFile>> {
+        let f = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(self.dir.join(name))?;
         Ok(Arc::new(StdFile(f, self.mode)))
     }
 

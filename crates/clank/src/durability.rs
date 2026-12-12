@@ -174,6 +174,26 @@ impl Files {
         }
     }
 
+    fn install(&mut self, f: FileId, result: std::io::Result<Arc<dyn VFile>>) -> Res {
+        match result {
+            Ok(h) => {
+                self.open.insert(f, h);
+                Res::Ok
+            },
+            Err(e) => self.done(Err(e)),
+        }
+    }
+
+    fn run_recovery(&mut self, io: Io) -> Res {
+        // Only a manifest we already inspected can be reinitialized after
+        // interrupted bootstrap. Never truncate a name missing from List.
+        match io {
+            Io::Create(FileId::Manifest) if self.open.contains_key(&FileId::Manifest) => self.run(io),
+            Io::Create(f) => self.install(f, self.vfs.create_new(&file_name(f))), // trust-site:recovery.create
+            _ => self.run(io),
+        }
+    }
+
     pub fn run(&mut self, io: Io) -> Res {
         match io {
             Io::List => match self.vfs.list() {
@@ -190,20 +210,8 @@ impl Files {
                 },
                 Err(e) => self.done(Err(e)),
             },
-            Io::Open(f) => match self.vfs.open(&file_name(f)) {
-                Ok(h) => {
-                    self.open.insert(f, h);
-                    Res::Ok
-                },
-                Err(e) => self.done(Err(e)),
-            },
-            Io::Create(f) => match self.vfs.create(&file_name(f)) {
-                Ok(h) => {
-                    self.open.insert(f, h);
-                    Res::Ok
-                },
-                Err(e) => self.done(Err(e)),
-            },
+            Io::Open(f) => self.install(f, self.vfs.open(&file_name(f))),
+            Io::Create(f) => self.install(f, self.vfs.create(&file_name(f))),
             Io::Read(f) => match self.handle(f).and_then(|h| h.read_all()) {
                 Ok(v) => Res::Data(v),
                 Err(e) => self.done(Err(e)),
@@ -272,7 +280,7 @@ pub fn open_and_recover(vfs: &Arc<dyn Vfs>, mut state: DbState, sim: bool) -> Re
     let gen = loop {
         c = match c {
             RCmd::Io(io) => {
-                let r = files.run(io);
+                let r = files.run_recovery(io);
                 m.io_done(r)
             },
             RCmd::Replay(f, recs) => {

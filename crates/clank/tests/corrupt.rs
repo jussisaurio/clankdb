@@ -106,6 +106,7 @@ enum Fault {
     Interrupted,
     Short,
     Overcount,
+    Omit,
 }
 
 struct BadRead {
@@ -147,7 +148,7 @@ impl VFile for BadFile {
             Fault::Interrupted => Err(io::ErrorKind::Interrupted.into()),
             Fault::Short => self.f.read_at(off, &mut buf[..1]),
             Fault::Overcount => Ok(buf.len() + 1),
-            Fault::Flip(_) => unreachable!(),
+            Fault::Flip(_) | Fault::Omit => unreachable!(),
         }
     }
     fn write_at(&self, off: u64, data: &[u8]) -> io::Result<()> {
@@ -183,7 +184,11 @@ impl Vfs for BadRead {
         self.vfs.remove(name)
     }
     fn list(&self) -> io::Result<Vec<String>> {
-        self.vfs.list()
+        let mut names = self.vfs.list()?;
+        if matches!(self.fault, Fault::Omit) && self.armed.swap(false, Ordering::SeqCst) {
+            names.retain(|n| !self.name.is_empty() && *n != self.name);
+        }
+        Ok(names)
     }
     fn sync_dir(&self) -> io::Result<()> {
         self.vfs.sync_dir()
@@ -353,4 +358,49 @@ fn recovery_never_treats_an_incomplete_read_as_a_torn_log() {
         }
     }
     assert_eq!(keys(&open(&vfs).unwrap()), vec![1, 2, 3, 4]);
+}
+
+#[test]
+fn an_incomplete_listing_cannot_truncate_durable_files() {
+    for checkpoint in [false, true] {
+        let vfs = SimVfs::new();
+        let db = create(&vfs);
+        insert(&db, 1..=4);
+        if checkpoint {
+            db.checkpoint().unwrap();
+        }
+        insert(&db, 5..=8);
+        drop(db);
+        let last = logs(&vfs).pop().unwrap();
+        for name in [last.clone(), String::new()] {
+            let before: Vec<_> = vfs
+                .list()
+                .unwrap()
+                .into_iter()
+                .filter(|n| clank::durability::file_id(n).is_some())
+                .map(|n| (n.clone(), read(&vfs, &n)))
+                .collect();
+            let armed = Arc::new(AtomicBool::new(true));
+            let bad = BadRead { name, vfs: vfs.clone(), fault: Fault::Omit, armed: armed.clone() };
+            let result = Database::open_with(Arc::new(bad), Options::default());
+            assert!(!armed.load(Ordering::SeqCst));
+            for (file, bytes) in before {
+                let after = read(&vfs, &file);
+                assert_eq!(after.len(), bytes.len(), "{file} changed length");
+                assert_eq!(after, bytes, "{file} changed contents");
+            }
+            assert!(matches!(result, Err(Error::Io(_))));
+            assert_eq!(keys(&open(&vfs).unwrap()), (1..=8).collect::<Vec<_>>());
+        }
+    }
+}
+
+#[test]
+fn exclusive_creation_preserves_existing_disk_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = clank::vfs::StdVfs::new(dir.path()).unwrap();
+    let _guard = vfs.lock_database().unwrap();
+    vfs.create_new(MANIFEST).unwrap().write_at(0, b"saved").unwrap();
+    assert!(matches!(vfs.create_new(MANIFEST), Err(e) if e.kind() == io::ErrorKind::AlreadyExists));
+    assert_eq!(vfs.open(MANIFEST).unwrap().read_all().unwrap(), b"saved");
 }
