@@ -18,8 +18,13 @@ key, the 6 MiB batch target reduced peak live heap from 20.7 to 16.9 MB
 and page writes from 1,126 to 815 MB. A 4 MiB target increased cumulative
 allocation. At 8 MiB peak live heap exceeded the baseline. With one
 permuted secondary index and 30,000 common-prefix 4096-byte text keys,
-peak live heap fell from 273 to 31 MB but page writes rose from 1,931 to
-3,065 MB. These measurements include base recovery. The encoded primary
+batching alone reduced peak live heap from 273 to 31 MB but increased
+page writes from 1,931 to 3,065 MB. Reusing full leaves on disjoint
+appends brought the peak to 23 MB and writes to 1,789 MB. These
+measurements include base recovery. On the same data without an index
+the append change reduced writes from 1,740 to 740 MB. That isolates
+the remaining increase in scattered index work even though total writes
+are down. With an ordered index total writes fell from 1,868 to 863 MB. The encoded primary
 keys exceed the splitter's routing threshold. A single such source leaf
 can overshoot the batch target by many MiB.
 

@@ -727,7 +727,16 @@ can still temporarily allocate an entire 1024-row candidate. This policy
 bounds the usual copy-on-write unit, while a hard memory budget also
 needs incremental construction and a policy for oversized rows.
 
-When no tree version refers to a page, the store deletes it. A checkpoint still rewrites every table. The engine
+A sorted batch whose first key is strictly above a leaf's last key
+can reuse the handle and build the suffix separately. This path requires
+both at least 512 rows and at least 256 KiB of estimated payload. Narrow
+pages retain space for small appends. A few giant keys alone cannot force
+a split. `lemma_apply_split` shows that applying the suffix to an empty
+leaf and keeping the old rows gives the same result, including deletes
+of absent keys. Equality at the boundary still loads the old leaf.
+
+When no tree version refers to a page, the store deletes it.
+A checkpoint still rewrites every table. The engine
 traverses leaf handles in order, loading one page at a time. It groups
 up to 4096 rows per record with a 1 MiB target for owned row and key
 data. A single wider row stays intact. The target excludes vector spare

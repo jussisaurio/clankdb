@@ -2063,6 +2063,50 @@ fn apply_node<R, P: Pages<Page = R>>(
     let ghost o = ops_view(ops@);
     match n {
         Node::Leaf(lr) => {
+            // Leave a full page sealed on a strictly later batch. Require
+            // both targets: narrow pages can absorb a small suffix and
+            // a few giant rows must not force a new routing key per row.
+            if lr.payload() >= LEAF_PAYLOAD && lr.len() >= LEAF_TARGET && lr.last_below(Some(&ops[a].key)) {
+                let empty = Leaf::from_rows(sch, &[], &[]);
+                let ghost batch = o.subrange(a as int, b as int);
+                let ghost none = Seq::<Entry>::empty();
+                proof {
+                    assert(empty.entries() =~= none);
+                    lemma_ops_sorted_sub(o, a as int, b as int);
+                    lemma_apply_sorted(none, batch);
+                }
+                let ps = merge_plan(&empty, ops, a, b);
+                let mut extra = build_leaves(pages, sch, ps.as_slice())?;
+                let mut out = Vec::new();
+                out.push(Node::Leaf(lr.share()));
+                proof {
+                    let t = o[a as int].0;
+                    let old_rows = node_ents(*n);
+                    let no_ops = Seq::<OpV>::empty();
+                    lemma_node(*n, sch@, h);
+                    assert(h == 0);
+                    assert(t == ops@[a as int].key@);
+                    assert(bytes_lt(node_last(*n), t));
+                    lemma_keys_in_weaken(old_rows, node_first(*n), Some(node_last(*n).push(0)), kmin(), Some(t));
+                    assert forall|i: int| 0 <= i < batch.len() implies key_in((#[trigger] batch[i]).0, t, kmax()) by {
+                        assert(batch[i] == o[a + i]);
+                        if i > 0 { assert(bytes_lt(o[a as int].0, o[a + i].0)); }
+                    }
+                    lemma_apply_split(old_rows, none, no_ops, batch, t);
+                    assert(no_ops + batch =~= batch);
+                    assert(old_rows + none =~= old_rows);
+                    lemma_apply_keys_in(none, batch, t, kmax());
+                    lemma_kids(extra@, sch@, 0);
+                    if extra.len() > 0 {
+                        assert(key_in(nodes_cat(extra@)[0].0, t, kmax()));
+                    }
+                    lemma_kids_one(*n, sch@, 0);
+                    assert(out@ =~= seq![*n]);
+                    lemma_kids_append(out@, extra@, sch@, 0);
+                }
+                out.append(&mut extra);
+                return Ok(out);
+            }
             let l = pages.load(lr)?;
             let ps = merge_plan(&*l, ops, a, b);
             proof {
@@ -3348,6 +3392,52 @@ mod tests {
             } else {
                 Err(StorageError::Corrupt)
             }
+        }
+    }
+
+    #[test]
+    fn short_narrow_suffix_does_not_create_a_tiny_leaf() {
+        for n in [LEAF_TARGET, LEAF_MAX + 1] {
+            let pages = Arc::new(FlakyPages { stores: AtomicUsize::new(usize::MAX), loads: AtomicUsize::new(0) });
+            let empty = Tree::new(&pages, vec![]).unwrap();
+            let put = |i: usize| KeyOp { key: Key::int(i as i64), row: Some(vec![]) };
+            let base = empty.apply(&(0..n).map(put).collect::<Vec<_>>()).unwrap();
+            pages.loads.store(1, Ordering::SeqCst);
+            pages.stores.store(1, Ordering::SeqCst);
+            let next = base.apply(&[put(n)]).unwrap();
+            assert_eq!(next.page_count(), base.page_count());
+            assert_eq!(next.row_count(), n + 1);
+        }
+    }
+
+    #[test]
+    fn disjoint_suffix_preserves_the_full_leaf_without_io() {
+        for width in [LEAF_PAYLOAD / LEAF_TARGET - 8, 4097] {
+            let pages = Arc::new(FlakyPages { stores: AtomicUsize::new(1), loads: AtomicUsize::new(0) });
+            let empty = Tree::new(&pages, vec![]).unwrap();
+            let key = |i: usize| {
+                let mut bytes = vec![3; width];
+                bytes.extend_from_slice(&i.to_be_bytes());
+                Key::B(bytes)
+            };
+            let put = |i| KeyOp { key: key(i), row: Some(vec![]) };
+            let delete = |i| KeyOp { key: key(i), row: None };
+            let base = empty.apply(&(0..LEAF_TARGET).map(put).collect::<Vec<_>>()).unwrap();
+            // The first missing key is strictly beyond the stored range.
+            let n = LEAF_TARGET;
+            let same = base.apply(&[delete(n)]).unwrap();
+            assert_eq!(same.page_count(), 1);
+            // Equality at the boundary still needs the old page.
+            assert!(matches!(base.apply(&[delete(n - 1)]), Err(StorageError::Corrupt)));
+            pages.stores.store(1, Ordering::SeqCst);
+            let next = same.apply(&[delete(n), put(n + 1), put(n + 2)]).unwrap();
+            assert_eq!(next.page_count(), 2);
+            assert_eq!(next.row_count(), n + 2);
+            pages.loads.store(usize::MAX, Ordering::SeqCst);
+            assert_eq!(base.get(&key(n + 1)).unwrap(), None);
+            assert_eq!(next.get(&key(n - 1)).unwrap(), Some(vec![]));
+            assert_eq!(next.get(&key(n)).unwrap(), None);
+            assert_eq!(next.get(&key(n + 1)).unwrap(), Some(vec![]));
         }
     }
 
