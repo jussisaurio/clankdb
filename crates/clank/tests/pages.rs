@@ -26,6 +26,8 @@ const LONG_LENGTH: u8 = 5;
 const WRONG_LENGTH: u8 = 6;
 const FALSE_EOF: u8 = 7;
 const OVERSIZED_READ: u8 = 8;
+/// Validate the root, then lose access to a directory or leaf below it.
+const FAIL_BELOW_ROOT: u8 = 9;
 
 /// How the page file lies, and what it saw.
 #[derive(Default)]
@@ -92,6 +94,9 @@ impl VFile for LyingFile {
         self.lies.reads.fetch_add(1, Ordering::SeqCst);
         self.lies.requested.fetch_add(buf.len() as u64, Ordering::Relaxed);
         match self.lies.mode.load(Ordering::SeqCst) {
+            FAIL_BELOW_ROOT if off < self.lies.claimed.load(Ordering::SeqCst) => {
+                Err(io::Error::other("unreadable child"))
+            },
             FALSE_EOF if off >= self.lies.claimed.load(Ordering::SeqCst) => Ok(0),
             OVERSIZED_READ => Ok(buf.len() + 1),
             FLIP => {
@@ -889,6 +894,13 @@ fn snapshot_append_preserves_every_known_prefix() {
         for token in [&latest, &first] {
             reopened.restore_snapshot(token, cache.clone(), Default::default()).unwrap();
         }
+        // The root alone establishes a lower bound. Subsequent child
+        // read failure must not make an older offset safe to write.
+        let mut interrupted = TreeFile::new(file.clone());
+        let root = u64::from_le_bytes(latest[..8].try_into().unwrap());
+        lies.claimed.store(root * clank_wal::BLOCK_SIZE as u64, Ordering::SeqCst);
+        lies.mode.store(FAIL_BELOW_ROOT, Ordering::SeqCst);
+        assert!(matches!(interrupted.restore_snapshot(&latest, cache.clone(), Default::default()), Err(Error::Io(_))));
         let mut fresh = TreeFile::new(file.clone());
         let claims = [0, 1, 4095, 4096, n - 1, n - 4096, rng.below(n), rng.below(n), n + 1, n + 4096, u64::MAX];
         lies.writes.lock().unwrap().clear();
@@ -896,7 +908,7 @@ fn snapshot_append_preserves_every_known_prefix() {
             lies.claimed.store(claimed, Ordering::SeqCst);
             for mode in [WRONG_LENGTH, FALSE_EOF, OVERSIZED_READ] {
                 lies.mode.store(mode, Ordering::SeqCst);
-                for f in [&mut writer, &mut reopened] {
+                for f in [&mut writer, &mut reopened, &mut interrupted] {
                     assert!(db.write_snapshot(f).is_err(), "len {n}, claim {claimed}, mode {mode}");
                 }
                 // A fresh writer has no floor, so here the end probe

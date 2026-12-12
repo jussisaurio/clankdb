@@ -2467,12 +2467,14 @@ system call, `vfs::barrier_fsync`, the only
   `snapshot_power_cuts_keep_catalog_and_data_together` tests interrupted
   writes with the earlier token available.
   The verified `AppendCursor` reserves disjoint frames beyond the reported
-  length and the highest root end this handle has synced or restored.
+  length and the highest root end this handle has synced or validated.
+  A validated root raises the floor before loading any child. A failed
+  restore keeps the higher floor and the previous reuse map.
   A truthful EOF probe protects the entire file. With inconsistent reads,
   only the known prefix is guaranteed. The driver must retain that floor,
   have exclusive write access and issue writes at the reserved offsets.
   `snapshot_append_preserves_every_known_prefix` combines length and read
-  faults across successive writes, reopens and restores of older roots.
+  faults across successive writes, reopens, interrupted restores and restores of older roots.
   `snapshot_replay_maintains_secondary_keys` exercises
   a later epoch. These tests do not establish atomic token publication.
 * the page cache (`pages.rs`): that `load` returns a leaf with the rows

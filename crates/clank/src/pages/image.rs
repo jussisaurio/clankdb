@@ -279,11 +279,12 @@ impl TreeFile {
         let file = self.file.as_ref();
         let mut dir = Vec::new();
         let image = Directory::read(file, root.0, file.len()?, &mut dir)?;
+        // A validated root protects the prefix even if a later read fails.
+        self.floor = self.floor.max(offset(root.0.block)?.checked_add(root.0.size).ok_or_else(corrupt)?);
         let loader = TreeLoader::new(cache, schema, key);
         let tree = Keyed::from_pages(image.load(file, loader, TreeLoader::push)?);
         let mut next = Reuse::new();
         image.remember(&tree, &mut next)?;
-        self.floor = self.floor.max(offset(root.0.block)?.checked_add(root.0.size).ok_or_else(corrupt)?);
         self.previous = next;
         Ok(tree)
     }
@@ -304,6 +305,8 @@ impl TreeFile {
         let file = self.file.as_ref();
         let mut dir = Vec::new();
         let mut input = root.read(file, file.len()?, &mut dir)?;
+        // A validated root protects the prefix even if a later read fails.
+        self.floor = self.floor.max(offset(root.block)?.checked_add(root.size).ok_or_else(corrupt)?);
         if &take(&mut input)? != SNAPSHOT {
             return Err(corrupt());
         }
@@ -357,7 +360,6 @@ impl TreeFile {
         }
         Arc::make_mut(&mut state.catalog).next_id = next_id;
         state.epoch = root.epoch;
-        self.floor = self.floor.max(offset(root.block)?.checked_add(root.size).ok_or_else(corrupt)?);
         self.previous = next;
         Ok(Snapshot { state: Arc::new(state), memory: Budget::nest(None, limits.database), limits })
     }
