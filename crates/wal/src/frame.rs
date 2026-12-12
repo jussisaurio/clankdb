@@ -1025,20 +1025,48 @@ pub(crate) fn bytes_eq(a: &[u8], b: &[u8]) -> (r: bool)
     if a.len() != b.len() {
         return false;
     }
-    let mut i = 0;
+    // Recovery compares a complete 4096-byte block in the common case.
+    // The slice loads also work for unaligned frame and page headers.
+    let mut i: usize = 0;
+    while a.len() - i >= 8
+        invariant
+            i <= a.len(),
+            a.len() == b.len(),
+            a@.take(i as int) == b@.take(i as int),
+        decreases a.len() - i,
+    {
+        let x = u64_from_le_bytes(slice_subrange(a, i, i + 8));
+        let y = u64_from_le_bytes(slice_subrange(b, i, i + 8));
+        if x != y {
+            return false;
+        }
+        proof {
+            let ca = a@.subrange(i as int, i + 8);
+            let cb = b@.subrange(i as int, i + 8);
+            lemma_auto_spec_u64_to_from_le_bytes();
+            assert(spec_u64_to_le_bytes(spec_u64_from_le_bytes(ca)) == ca);
+            assert(spec_u64_to_le_bytes(spec_u64_from_le_bytes(cb)) == cb);
+            assert(a@.take(i + 8) =~= a@.take(i as int) + ca);
+            assert(b@.take(i + 8) =~= b@.take(i as int) + cb);
+        }
+        i += 8;
+    }
     while i < a.len()
         invariant
-            a@.len() == b@.len(),
-            i <= a@.len(),
-            forall|j: int| 0 <= j < i ==> a@[j] == b@[j],
-        decreases a@.len() - i,
+            i <= a.len(),
+            a.len() == b.len(),
+            a@.take(i as int) == b@.take(i as int),
+        decreases a.len() - i,
     {
         if a[i] != b[i] {
             return false;
         }
+        assert(a@.take(i + 1) =~= a@.take(i as int).push(a@[i as int]));
+        assert(b@.take(i + 1) =~= b@.take(i as int).push(b@[i as int]));
         i += 1;
     }
-    assert(a@ =~= b@);
+    assert(a@ =~= a@.take(i as int));
+    assert(b@ =~= b@.take(i as int));
     true
 }
 
@@ -1458,6 +1486,22 @@ pub fn recover(gen: u64, disk: &[u8]) -> (r: (Vec<EpochRecord>, u64))
 mod tests {
     use super::*;
     use clank_spec::Value;
+
+    #[test]
+    fn equality_handles_unaligned_words_and_tails() {
+        let data: Vec<u8> = (0..BLOCK_SIZE + 1).map(|i| i as u8).collect();
+        for n in (0..=32).chain([BLOCK_SIZE - 1, BLOCK_SIZE]) {
+            let a = &data[1..=n];
+            let mut other = a.to_vec();
+            assert!(bytes_eq(a, &other));
+            assert!(!bytes_eq(a, &data[..=n]));
+            for i in 0..n {
+                other[i] ^= 1;
+                assert!(!bytes_eq(a, &other));
+                other[i] ^= 1;
+            }
+        }
+    }
 
     /// A record whose encoding is `47 + n` bytes.
     fn rec(epoch: u64, n: usize) -> EpochRecord {

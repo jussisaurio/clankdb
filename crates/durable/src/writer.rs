@@ -1099,6 +1099,7 @@ impl LogWriter {
             ;
         }
         let off = self.flushed * (BLOCK_SIZE as u64);
+        let ghost append = bytes@;
         let io = Io::WriteAt(FileId::Log(self.gen), off, bytes);
         let ghost x = Fact::Issue(io@);
         proof {
@@ -1106,6 +1107,11 @@ impl LogWriter {
             assert(0 <= k <= p.len() && d.files[FileId::Log(g)].data == flatten(pl_blocks(g, p.take(k), ms)) && off
                 == BLOCK_SIZE * pl_blocks(g, p.take(k), ms).len());
             assert(writer_ok(self.d0@, self.g0@, self.e0@, t, x));
+            // Check every prefix of the actual buffer handed to the driver.
+            assert forall|v: int| 0 <= v <= append.len() implies
+                #[trigger] append_prefix_ok(d, t, g, append, v) by {
+                lemma_failed_append_prefix(self.d0@, self.g0@, self.e0@, t, g, off, append, v);
+            }
         }
         self.push(Ghost(x), false);
         self.phase = WPhase::Write;
@@ -2144,6 +2150,57 @@ pub proof fn lemma_log_crash(d: DiskM, c: DiskM, h: u64, p: Seq<Seq<u8>>, ms: Se
     let m = d.files[f];
     lemma_crash_log(h, p, ms, s as nat, m, c.files[f].data);
     assert(pl_crash_ok(h, p, ms, s as nat, disk_blocks(c.files[f].data)));
+}
+
+pub open spec fn append_prefix_ok(d: DiskM, t: Seq<Fact>, h: u64, b: Seq<u8>, visible: int) -> bool {
+    exists|s: nat| acked_n(t, h) <= s && #[trigger] pl_crash_ok(
+        h, pays(t, h), marks(t, h), s,
+        disk_blocks(d.files[FileId::Log(h)].data + b.take(visible)),
+    )
+}
+
+/// A failed append can leave any byte prefix visible to a same-boot
+/// reopen. Without another write or a power cut, this generation still
+/// meets the WAL recovery precondition for every acknowledged payload.
+/// This does not assume the failed append was atomic.
+pub proof fn lemma_failed_append_prefix(
+    d0: DiskM, g0: u64, e0: u64, t: Seq<Fact>, h: u64,
+    off: u64, b: Seq<u8>, visible: int,
+)
+    requires
+        writer_start(d0, g0),
+        every(t, wq(d0, g0, e0)),
+        h == cur_gen(g0, t),
+        writer_ok(d0, g0, e0, t, Fact::Issue(IoV::WriteAt(FileId::Log(h), off, b))),
+        0 <= visible <= b.len(),
+    ensures
+        append_prefix_ok(disk_of(d0, t), t, h, b, visible),
+{
+    lemma_w_crash(d0, g0, e0, t);
+    let d = disk_of(d0, t);
+    let p = pays(t, h);
+    let ms = marks(t, h);
+    let n = acked_n(t, h);
+    assert(log_ok(d, h, p, ms, n));
+    let (s, k) = choose|s: int, k: int| #[trigger] log_at(d, h, p, ms, n, s, k);
+    let data = d.files[FileId::Log(h)].data;
+    let bytes = data + b.take(visible);
+    let disk = disk_blocks(bytes);
+    let intended = pl_blocks(h, p, ms);
+    let synced = pl_blocks(h, p.take(s), ms);
+    lemma_pl_prefix(h, p.take(k), ms, s);
+    lemma_take_take(p, k, s);
+    lemma_pl_blocks(h, p.take(k), ms);
+    lemma_pl_blocks(h, p, ms);
+    assert(data + b == flatten(intended));
+    assert(bytes =~= flatten(intended).take(bytes.len() as int));
+    assert(synced.len() * BLOCK_SIZE <= bytes.len());
+    assert(synced.len() <= disk.len() <= intended.len());
+    assert forall|i: int| 0 <= i < disk.len() implies #[trigger] disk[i] == intended[i] by {
+        lemma_flatten_page(intended, i);
+        assert(disk[i] =~= pg(flatten(intended), i));
+    }
+    assert(pl_crash_ok(h, p, ms, s as nat, disk));
 }
 
 } // verus!
