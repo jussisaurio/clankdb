@@ -24,12 +24,13 @@ const RECORDS: i64 = 5_000;
 const OPS: usize = 1_000;
 
 /// The workloads.
-pub const WORKLOADS: [&str; 22] = [
+pub const WORKLOADS: [&str; 23] = [
     "load",
     "lookup",
     "join_probe",
     "scan",
     "group",
+    "group_serial",
     "group_limit",
     "distinct_text",
     "shifted_sums",
@@ -109,6 +110,20 @@ pub fn run(name: &str) -> bool {
                 writer.query("SELECT sum(id) FROM edits", &[]).unwrap().rows,
                 vec![vec![(2 * jobs * (4 * jobs - 1)).into()]]
             );
+        },
+        "group_serial" => {
+            // Cross the parallel scan threshold on one worker. Splitting
+            // either representation duplicates group tables and merge work.
+            w::create(c, k, w::T_DDL);
+            w::t_load(c, 32_768);
+            measured(|| {
+                for sql in [
+                    "SELECT grp, count(*) FROM t GROUP BY grp",
+                    "SELECT a.grp, count(*) FROM t a JOIN t b ON a.id = b.id GROUP BY a.grp",
+                ] {
+                    assert_eq!(c.scan(sql, &[]).expect("serial group"), 1000);
+                }
+            });
         },
         "distinct_text" => {
             // Fixed cardinality, many repeated nonempty byte strings. A

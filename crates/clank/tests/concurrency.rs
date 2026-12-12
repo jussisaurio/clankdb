@@ -596,3 +596,29 @@ fn epoch_merge_matches_serial_commits_after_crash() {
         assert_eq!(run(size), serial);
     }
 }
+
+#[test]
+fn startup_rejects_shared_files_before_truncation() {
+    let source = tempfile::tempdir().unwrap();
+    drop(Database::open(source.path()).unwrap());
+    std::fs::write(source.path().join("pages"), b"cache contents").unwrap();
+    for name in ["pages", "MANIFEST", "LOCK"] {
+        let copy = tempfile::tempdir().unwrap();
+        let original = source.path().join(name);
+        let before = std::fs::read(&original).unwrap();
+        std::fs::hard_link(&original, copy.path().join(name)).unwrap();
+        let result = Database::open(copy.path());
+        assert_eq!(std::fs::read(&original).unwrap(), before, "{name}");
+        assert!(matches!(result, Err(Error::Io(_))), "{name}");
+    }
+    Database::open(source.path()).unwrap();
+}
+
+#[test]
+fn startup_rejects_nonregular_files() {
+    for name in ["pages", "MANIFEST", "LOCK"] {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(dir.path().join(name)).status().unwrap().success());
+        assert!(matches!(Database::open(dir.path()), Err(Error::Io(_))), "{name}");
+    }
+}

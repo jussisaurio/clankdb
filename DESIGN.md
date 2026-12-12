@@ -831,8 +831,12 @@ database locked even after the last connection closes.
 StdVfs opens the directory once. It uses that same handle for LOCK, file
 operations, listing and directory sync, including after a working directory
 change or a rename. The Unix driver uses rustix for descriptor-relative
-operations and refuses to follow file symlinks. The advisory lock assumes
-cooperating processes that leave LOCK and the database files in place.
+operations and refuses to follow file symlinks. For existing files, it checks
+the descriptor for a regular file with a single link before any write
+or truncation. Exclusive creation guarantees a fresh file. Independent directories can have different locks and
+still share data through hard links. Use independent files for a copy.
+The advisory lock assumes cooperating processes that leave LOCK and
+the database files in place and do not add links during use.
 SimVfs shares ownership across clones. A simulated crash image has an
 independent lock. The VFS and filesystem must enforce this exclusion.
 
@@ -1393,12 +1397,13 @@ Not under a budget yet (`backlog/query-state-budget.md`):
   precondition: `pk_consistent` comes from the table's type invariant
   (`Keyed::key_def`, Storage). `select`
   (verified: equal to a left-to-right fold over the scanned rows) does
-  filter, projection and limit directly over leaf slices. Scans and
-  single-window aggregations run as morsels (8 leaves, or 4096 materialized rows) on all
-  cores when the input has ≥ 32K rows; results are concatenated or merged
-  in scan order. An aggregation over leaves uses larger morsels, a few per
-  thread (`AGG_MORSELS_PER_THREAD`), because the morsel tables merge one
-  after another. A scan with a LIMIT runs sequentially and stops at the
+  filter, projection and limit directly over leaf slices. From 32K
+  input rows, scans can use parallel morsels
+  (8 leaves or 4096 materialized rows). Aggregations use at least
+  that much work per morsel, with at most one partial per worker
+  because the final merge is serial. Finite budgets disable partials
+  for GROUP BY and DISTINCT aggregates. Results are concatenated or
+  merged in scan order. A scan with a LIMIT runs sequentially and stops at the
   limit.
 * **Vector path** (`clank_exec::vector`): a scan of at least `VEC_MIN`
   rows evaluates WHERE (in `select` and in aggregation) and the aggregate
@@ -1965,7 +1970,10 @@ wait through the last reply. It checks that all jobs share one epoch
 and that the table has the expected key sum.
 
 The `shifted_sums` workload checks all 90 results over one integer column.
-Two more workloads guard the SQL paths for grouped LIMIT and DISTINCT. `group_limit` ranks high-cardinality text groups by frequency,
+`group_serial` groups 32,768 rows directly and after a self-join.
+Both inputs reach the parallel scan threshold. The allocation count
+guards against building redundant partial tables on a single worker.
+`group_limit` ranks high-cardinality text groups by frequency,
 skips seven and returns ten. `distinct_text` counts 64 distinct phrases
 among 20,000 rows. Its allocation count catches a copy on every input.
 

@@ -22,6 +22,7 @@ lookup           |     8_995_000 |    14_104
 join_probe       |     2_007_983 |     4_542
 scan             |       946_980 |       203
 group            |    10_346_165 |     7_800
+group_serial     |   165_590_895 |   235_151
 group_limit      |    43_117_053 |    54_880
 distinct_text    |     8_433_336 |       270
 shifted_sums     |     3_837_102 |     4_252

@@ -132,7 +132,8 @@ pub enum SyncMode {
     Barrier,
 }
 
-/// Real files in one directory.
+/// Real files in one directory. Each must be a regular file with one
+/// name. A hard-linked copy could share data under a different LOCK.
 pub struct StdVfs {
     dir: std::fs::File,
     mode: SyncMode,
@@ -152,8 +153,24 @@ impl StdVfs {
     }
 
     fn file(&self, name: &str, flags: OFlags) -> io::Result<std::fs::File> {
-        let flags = flags | OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-        Ok(openat(&self.dir, name, flags, Mode::from_raw_mode(0o666))?.into()) // trust-site:open.relative
+        use std::os::unix::fs::MetadataExt;
+
+        // Open without truncating and without waiting for a FIFO peer. Check
+        // the descriptor itself so the check and subsequent writes agree.
+        let flags = flags | OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY;
+        let file: std::fs::File = openat(&self.dir, name, flags, Mode::from_raw_mode(0o666))?.into(); // trust-site:open.relative
+
+        // Exclusive creation already establishes both properties. No
+        // fallible operations after creating a fresh durable file.
+        if flags.contains(OFlags::CREATE | OFlags::EXCL) {
+            return Ok(file);
+        }
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            let msg = format!("{name} must be a regular file with a single link");
+            return Err(io::Error::other(msg)); // trust-site:open.unique
+        }
+        Ok(file)
     }
 }
 
@@ -238,7 +255,13 @@ impl Vfs for StdVfs {
     }
 
     fn create(&self, name: &str) -> io::Result<Arc<dyn VFile>> {
-        Ok(Arc::new(StdFile(self.file(name, OFlags::CREATE | OFlags::TRUNC)?, self.mode)))
+        match self.create_new(name) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {},
+            result => return result,
+        }
+        let file = self.file(name, OFlags::empty())?;
+        file.set_len(0)?;
+        Ok(Arc::new(StdFile(file, self.mode)))
     }
 
     fn create_new(&self, name: &str) -> io::Result<Arc<dyn VFile>> {

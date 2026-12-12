@@ -14,12 +14,15 @@ in DESIGN.md).
 
 Parallel aggregation can hold a prefix table plus one partial table per
 worker during a multi-window scan. Each can hold the same wide keys.
-Charge them together before choosing concurrency. Until then multi-window
-DISTINCT uses one continuing table. A stress case for the budget is
+SQL uses one table under finite budgets and for multi-window DISTINCT.
+Meter the outer group array, then key and hash arrays including both
+generations during rehash. Inject refusal at each allocation and check
+full refunds on errors. Track payloads and nested DISTINCT sets separately.
+Before enabling partials under finite limits, charge them together. A stress case for the budget is
 614,400 rows grouped by 2,048 repeating 128-byte keys with
 `count(DISTINCT id % 127)`. Measure peak resident bytes and elapsed time
 with 16 and 512 pages per window and one and eight workers. Also cover
-the single-window path, which can create four partials per worker.
+single-window and materialized inputs, each capped at one partial per worker.
 
 Area: memory
 After: column-batches
