@@ -567,8 +567,53 @@ spec fn hi_view(hi: Option<&Key>) -> Option<Seq<u8>> {
     }
 }
 
-/// Append to `out` the slices of `n` that hold keys in `[lo, hi)` (`hi`
-/// `None`: no upper bound).
+/// Find the exclusive end of a span, given its first candidate. Probe the
+/// next key first. For a point lookup at most one candidate then remains,
+/// including when the searched key is absent. Longer spans skip both
+/// candidates and continue with the usual binary search.
+#[inline]
+fn span_end(keys: &Keys, start: usize, end: usize, hi: &Key) -> (r: usize)
+    requires
+        start <= end <= keys@.len(),
+        keys_strict_in(keys@, start as int, end as int),
+    ensures
+        start <= r <= end,
+        forall|i: int| start <= i < r ==> bytes_lt(#[trigger] keys@[i], hi@),
+        forall|i: int| r <= i < end ==> !bytes_lt(#[trigger] keys@[i], hi@),
+{
+    if end - start < 2 {
+        return keys.lower_bound(start, end, hi);
+    }
+    let m = start + 1;
+    let before = match (keys.at_ref(m), hi) {
+        (KeyRef::W(w), Key::W(h)) => {
+            proof {
+                lemma_word_order(w, *h);
+            }
+            w < *h
+        },
+        (KeyRef::B(b), Key::B(h)) => bytes_less(b, h.as_slice()),
+        // Avoid allocating a converted key for a speculative comparison.
+        _ => return keys.lower_bound(start, end, hi),
+    };
+    assert(before == bytes_lt(keys@[m as int], hi@));
+    if before {
+        assert forall|i: int| start <= i < m + 1 implies bytes_lt(#[trigger] keys@[i], hi@) by {
+            if i < m {
+                assert(bytes_lt(keys@[i], keys@[m as int]));
+            }
+        }
+        keys.lower_bound(m + 1, end, hi)
+    } else {
+        assert forall|i: int| m <= i < end implies !bytes_lt(#[trigger] keys@[i], hi@) by {
+            if i > m {
+                assert(bytes_lt(keys@[m as int], keys@[i]));
+            }
+        }
+        keys.lower_bound(start, m, hi)
+    }
+}
+
 /// The rows of leaf `l` in `[lo, hi)`: `l.entries()[s..t]`. A side of the
 /// leaf already in range (by the first and last keys `lr` holds) needs no
 /// search, so a scan reads the keys of at most the two leaves at the ends of
@@ -600,7 +645,7 @@ fn leaf_span<R>(lr: &LeafRef<R>, l: &Leaf, lo: &Key, hi: Option<&Key>) -> (r: (u
         nk
     } else {
         match hi {
-            Some(hk) => ks.lower_bound(s, nk, hk),
+            Some(hk) => span_end(ks, s, nk, hk),
             None => nk,
         }
     };
@@ -658,7 +703,7 @@ fn kid_span<R>(x: &Inner<R>, lo: &Key, hi: Option<&Key>) -> (r: (usize, usize))
         u - 1
     };
     let c1 = match hi {
-        Some(hb) => mins.lower_bound(c0, m, hb),
+        Some(hb) => span_end(mins, c0, m, hb),
         None => m,
     };
     proof {
@@ -2347,6 +2392,25 @@ mod tests {
 
     type Model = BTreeMap<i64, Vec<Value>>;
     type Batch = BTreeMap<i64, Option<Vec<Value>>>;
+
+    #[test]
+    fn span_end_matches_binary_search() {
+        let words = [Key::W(0), Key::W(1), Key::W(3), Key::W(u64::MAX)];
+        let bytes = [Key::empty(), Key::B(vec![0]), Key::B(vec![0, 0]), Key::B(vec![255])];
+        for source in [&words, &bytes] {
+            let mut keys = Keys::with_capacity(source.len());
+            for k in source {
+                keys = keys.pushed(k);
+            }
+            for hi in words.iter().chain(&bytes).chain([&Key::W(2), &Key::B(vec![0, 1])]) {
+                for end in 0..=source.len() {
+                    for start in 0..=end {
+                        assert_eq!(span_end(&keys, start, end, hi), keys.lower_bound(start, end, hi));
+                    }
+                }
+            }
+        }
+    }
 
     /// Keeps each leaf in memory: the page is the leaf itself.
     struct MemPages;

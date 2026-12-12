@@ -476,3 +476,60 @@ fn checkpoint_follows_locked_directory_across_rename() {
         assert_eq!(one(&mut db.connect(), "SELECT id FROM t", &[]), id);
     }
 }
+
+/// Process death leaves the OS page cache intact. Complement the simulated
+/// power cuts with a real lock holder that never runs shutdown or Drop.
+#[test]
+fn kill_writer_after_commit_and_recover_indexed_rows() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    within(|| {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let db = Database::open(dir.path()).unwrap();
+            let mut c = db.connect();
+            c.execute("CREATE TABLE t (tenant TEXT, id INTEGER, v TEXT, PRIMARY KEY (tenant,id))").unwrap();
+            c.execute("CREATE UNIQUE INDEX by_v ON t(v)").unwrap();
+        }
+        // Exercise all combinations of a recent checkpoint and a live transaction.
+        for i in 1..=8i64 {
+            let mut writer = Command::new(env!("CARGO_BIN_EXE_clank"))
+                .arg(dir.path())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let input = writer.stdin.as_mut().unwrap();
+            writeln!(input, "BEGIN;\nINSERT INTO t VALUES ('A',{i},'a{i}'),('B',{i},'b{i}');\nCOMMIT;").unwrap();
+            if i & 2 != 0 {
+                writeln!(input, ".checkpoint").unwrap();
+            }
+            if i & 1 != 0 {
+                writeln!(input, "BEGIN;\nDELETE FROM t WHERE id={i};\nINSERT INTO t VALUES ('C',0,'pending');")
+                    .unwrap();
+            }
+            // The shell processes commands serially. Wait for a response after
+            // COMMIT while keeping stdin open so the child cannot shut down.
+            writeln!(input, ".timer").unwrap();
+            let mut lines = BufReader::new(writer.stdout.take().unwrap()).lines();
+            let ready = lines.any(|line| line.unwrap() == "timer on");
+            if ready {
+                writer.kill().unwrap();
+            }
+            let out = writer.wait_with_output().unwrap();
+            assert!(ready && !out.status.success() && out.stderr.is_empty(), "{out:?}");
+
+            let db = Database::open(dir.path()).unwrap();
+            let mut c = db.connect();
+            assert_eq!(one(&mut c, "SELECT COUNT(*) FROM t", &[]), 2 * i);
+            assert_eq!(one(&mut c, "SELECT SUM(id) FROM t", &[]), i * (i + 1));
+            for j in 1..=i {
+                for tenant in ["a", "b"] {
+                    assert_eq!(one(&mut c, "SELECT id FROM t WHERE v=?", &[format!("{tenant}{j}").into()]), j);
+                }
+            }
+        }
+    });
+}
