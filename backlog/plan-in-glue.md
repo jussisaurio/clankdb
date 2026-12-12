@@ -40,6 +40,12 @@ refine its candidate estimate. It prices the remaining range using
 cached subtree counts. A partial final page can still dominate a small
 tenant. Measure skew, variable-width payloads and available memory,
 including output growth and live allocations, before choosing a build.
+A finite-budget initial build can still run out of memory. Before any
+output escapes, discard the failed build and retry with narrowed probes
+on the same snapshot. Keep any recorded read dependencies, which can
+cause extra conflicts. Stop if a probe misses the chosen path, needs
+another window or delivers multiple candidates. Even single matches
+can accumulate unmetered read ranges or require extra index exploration.
 The fixed-width and hash estimate still misses some overlapping joins.
 For example, with 5,000 one-column integer keys starting at zero and a
 24 KiB query budget, join the first 160 keys to the first 150 on equality.

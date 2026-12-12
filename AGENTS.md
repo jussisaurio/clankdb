@@ -46,3 +46,28 @@ reproducer, a measured comparison, a verified patch or a review decision.
 Keep experiments separate from the checkout being validated. Avoid
 duplicate builds, overlapping edits and competing wall-clock benchmarks.
 Drop work that measurements show has little value.
+
+### Performance work and delivery
+
+During active development dedicate one agent to CPU and memory work.
+The agent works from a recorded revision in isolated scratch space,
+measures a baseline, changes one thing, checks identical results and
+remeasures with the same inputs and build settings. Prefer the pinned
+Callgrind workloads and allocation counters. Distinguish cumulative
+allocation bytes from peak live memory. For scaling problems vary the
+input size or skew. Check a neighboring workload for regressions.
+
+Report each result to the lead with the revision, reproduction command,
+workload, before/after counts, correctness oracle, proof and test status,
+tradeoffs, and a patch path or reason to drop it. Continue to the next
+independent target. The lead reviews, reproduces against the integration
+candidate, requests Astra review where needed, and owns commits and
+pushes. Keep meaningful wins measurable in the performance gate. Never
+relax an existing limit to make an experiment pass.
+
+Batch ready, independently reviewed commits for one full push gate.
+Keep the candidate unchanged during validation. Use
+`cargo xtask focus clank-exec group` (substitute crate and modules)
+for local proof feedback. On a report failure use
+`cargo xtask verify-replay target/verify/last-failure/stdout.json`
+to diagnose the saved output. Neither command replaces full verification.

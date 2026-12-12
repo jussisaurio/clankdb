@@ -66,28 +66,39 @@ fn reports(stdout: &str) -> Vec<Value> {
     out
 }
 
-/// The report of crate `krate` (its functions' paths start with the crate
-/// name in snake case) among Verus's standard output.
+/// Identify a crate by its own functions. Verus names implementations of
+/// local traits on standard library types under the receiver's crate
+/// (for example `alloc::vec::Vec::as_values`). These are neutral evidence.
+/// Require a positive local match and reject any unrelated crate.
 fn parse(reports: &[Value], krate: &str) -> Result<Report, String> {
     let prefix = format!("{}::", krate.replace('-', "_"));
-    for r in reports.iter().rev() {
-        let mut functions: Vec<(u64, String)> = r
+    let mut matched = None;
+    for r in reports {
+        let functions: Option<Vec<(u64, String)>> = r
             .pointer("/times-ms/smt/smt-run-module-times")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
             .filter_map(|m| m.get("function-breakdown")?.as_array())
             .flatten()
-            .filter_map(|f| Some((f.get("rlimit")?.as_u64()?, f.get("function")?.as_str()?.to_string())))
+            .map(|f| Some((f.get("rlimit")?.as_u64()?, f.get("function")?.as_str()?.to_string())))
             .collect();
-        if functions.is_empty() || !functions.iter().all(|(_, f)| f.starts_with(&prefix)) {
+        let Some(mut functions) = functions else { continue };
+        if !functions.iter().any(|(_, f)| f.starts_with(&prefix))
+            || functions.iter().any(|(_, f)| {
+                !f.starts_with(&prefix) && !matches!(f.split_once("::"), Some(("alloc" | "core" | "std", _)))
+            })
+        {
             continue;
         }
         functions.sort_by(|a, b| b.cmp(a));
         let res = r.get("verification-results").ok_or("no verification-results")?;
         let num = |k: &str| res.get(k).and_then(Value::as_u64).ok_or(format!("no `{k}` in verification-results"));
         let whole = res.get("is-verifying-entire-crate").and_then(Value::as_bool) == Some(true);
-        return Ok(Report {
+        if matched.is_some() {
+            return Err(format!("multiple reports for {krate}"));
+        }
+        matched = Some(Report {
             success: whole && res.get("success").and_then(Value::as_bool) == Some(true),
             verified: num("verified")?,
             errors: num("errors")?,
@@ -95,7 +106,21 @@ fn parse(reports: &[Value], krate: &str) -> Result<Report, String> {
             functions,
         });
     }
-    Err(format!("no report for {krate} in Verus's output"))
+    if let Some(report) = matched {
+        return Ok(report);
+    }
+    let namespaces: std::collections::BTreeSet<_> = reports
+        .iter()
+        .filter_map(|r| r.pointer("/times-ms/smt/smt-run-module-times")?.as_array())
+        .flatten()
+        .filter_map(|m| m.get("function-breakdown")?.as_array())
+        .flatten()
+        .filter_map(|f| f.get("function")?.as_str()?.split("::").next())
+        .collect();
+    Err(format!(
+        "no unambiguous report for {krate} among {} reports, observed namespaces {namespaces:?}",
+        reports.len()
+    ))
 }
 
 /// Verus rust_verify/src/main.rs emits elapsed time for the crate and
@@ -131,6 +156,22 @@ fn short(n: u64) -> String {
     format!("{:.1}M", n as f64 / 1e6)
 }
 
+/// Short feedback loop for editing a proof. Always separate from the
+/// full gate. Dependencies are compiled without reproving them here.
+pub fn focus(cx: &mut Cx, name: &str, modules: &[String]) {
+    if !cx.verified().iter().any(|v| v.name == name) {
+        return cx.fail(format!("focus: unknown verified crate {name}"));
+    }
+    let Some(user) = gate::build(cx) else { return };
+    let env = [("CARGO_TARGET_DIR", "/work/target/focus"), ("PATH", "/opt/verus:/opt/cargo/bin:/usr/bin:/bin")];
+    let mut c = gate::run(&cx.root, &user, true, "", &env);
+    c.args(["cargo", "verus", "focus", "--locked", "-p", name, "--", "-V", "spinoff-all"]);
+    for m in modules {
+        c.args(["--verify-module", m]);
+    }
+    cx.run("partial proof feedback only", c);
+}
+
 pub fn run(cx: &mut Cx) {
     let Some(user) = gate::build(cx) else { return };
     in_image(cx, &user);
@@ -138,8 +179,7 @@ pub fn run(cx: &mut Cx) {
 
 pub fn in_image(cx: &mut Cx, user: &str) {
     let root = cx.root.clone();
-    let mut table =
-        String::from("# Z3 resource count of each verified function (default limit 30M), heaviest first.\n");
+
     // One Cargo graph verifies shared dependencies once. Still require an
     // independent, complete report for every listed crate.
     let crates = cx.verified();
@@ -154,15 +194,62 @@ pub fn in_image(cx: &mut Cx, user: &str) {
     }
     c.args(["--", "-V", "spinoff-all", "--output-json", "--time-expanded"]);
     eprintln!("xtask: verify {} crates in the gate image", crates.len());
+    let revision = gate::output(std::process::Command::new("git").current_dir(&root).args(["rev-parse", "HEAD"]))
+        .unwrap_or_else(|_| "unknown".into());
     let out = match c.output() {
         Ok(o) => o,
         Err(e) => return cx.fail(format!("verify: could not run docker: {e}")),
     };
-    if !out.status.success() {
+    let table = if out.status.success() {
+        check_reports(cx, &out.stdout, crates)
+    } else {
         eprintln!("{}", String::from_utf8_lossy(&out.stderr));
-        return cx.fail(format!("verify: cargo verus failed ({})", out.status));
+        cx.fail(format!("verify: cargo verus failed ({})", out.status));
+        String::new()
+    };
+    let dir = root.join("target/verify");
+    if !cx.errors.is_empty() {
+        let save = || -> std::io::Result<()> {
+            let path = dir.join("last-failure");
+            std::fs::create_dir_all(&path)?;
+            std::fs::write(path.join("stderr.txt"), &out.stderr)?;
+            std::fs::write(path.join("run.txt"), format!("HEAD {}\n{c:?}\n{}\n", revision.trim(), out.status))?;
+            std::fs::write(path.join("stdout.json"), &out.stdout)
+        };
+        match save() {
+            Ok(()) => {
+                eprintln!("xtask: diagnose with cargo xtask verify-replay target/verify/last-failure/stdout.json")
+            },
+            Err(e) => eprintln!("xtask: could not save verifier diagnostics: {e}"),
+        }
+        return;
     }
-    let reports = reports(&String::from_utf8_lossy(&out.stdout));
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join("rlimit.txt"), table);
+}
+
+/// Diagnostic only. No gate reads saved reports or accepts a replay as verification.
+pub fn replay(cx: &mut Cx, path: &str, name: Option<&String>) {
+    let mut crates = cx.verified();
+    if let Some(name) = name {
+        crates.retain(|v| v.name == *name);
+    }
+    if crates.is_empty() {
+        return cx.fail("verify-replay: no matching verified crate".into());
+    }
+    eprintln!("xtask: diagnostic replay of {path}, no proofs run");
+    match std::fs::read(path) {
+        Ok(stdout) => {
+            check_reports(cx, &stdout, crates);
+        },
+        Err(e) => cx.fail(format!("verify-replay: {path}: {e}")),
+    }
+}
+
+fn check_reports(cx: &mut Cx, stdout: &[u8], crates: Vec<crate::Verified>) -> String {
+    let mut table =
+        String::from("# Z3 resource count of each verified function (default limit 30M), heaviest first.\n");
+    let reports = reports(&String::from_utf8_lossy(stdout));
     for v in crates {
         match parse(&reports, &v.name) {
             Ok(r) if r.success && r.errors == 0 => {
@@ -192,8 +279,7 @@ pub fn in_image(cx: &mut Cx, user: &str) {
             Err(e) => cx.fail(format!("verify: {e}")),
         }
     }
-    let _ = std::fs::create_dir_all(root.join("target/verify"));
-    let _ = std::fs::write(root.join("target/verify/rlimit.txt"), table);
+    table
 }
 
 #[cfg(test)]
@@ -212,12 +298,28 @@ mod tests {
     fn picks_the_crates_own_report() {
         let out = format!("{DEP}\nnoise {{ not json\n{OWN}\n{DEP}\n");
         let all = reports(&out);
-        assert_eq!(parse(&all, "dep").unwrap().verified, 9);
+        assert!(parse(&all, "dep").is_err()); // Two reports for this crate.
+        assert_eq!(parse(&reports(DEP), "dep").unwrap().verified, 9);
         let r = parse(&all, "my-crate").unwrap();
         assert_eq!((r.success, r.verified, r.errors), (true, 2, 0));
         assert_eq!(r.functions, [(30, "my_crate::m::g".to_string()), (7, "my_crate::m::f".to_string())]);
         assert!(parse(&reports(DEP), "my-crate").is_err());
         assert!(parse(&[], "my-crate").is_err());
+    }
+
+    #[test]
+    fn report_identity_requires_local_evidence_even_with_standard_receivers() {
+        assert!(parse(&reports(&format!("{OWN}\n{OWN}")), "my-crate").is_err());
+        let malformed = OWN.replace("my_crate::m::f", "dep::m::f").replace(", \"rlimit\": 7", "");
+        assert!(parse(&reports(&malformed), "my-crate").is_err());
+        let mixed = OWN.replace("my_crate::m::f", "alloc::vec::Vec::as_values");
+        let r = parse(&reports(&mixed), "my-crate").unwrap();
+        assert!(r.functions.contains(&(7, "alloc::vec::Vec::as_values".to_string())));
+        assert!(parse(&reports(&mixed), "dep").is_err());
+        let foreign = mixed.replace("my_crate::m::g", "core::option::Option::g");
+        assert!(parse(&reports(&foreign), "my-crate").is_err());
+        let unrelated = OWN.replace("my_crate::m::f", "my_crate_other::m::f");
+        assert!(parse(&reports(&unrelated), "my-crate").is_err());
     }
 
     #[test]

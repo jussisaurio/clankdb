@@ -396,3 +396,85 @@ fn narrow_build_must_fit_alongside_hash_and_left_rows() {
         assert_eq!(db.memory_used(), 0);
     }
 }
+
+#[test]
+fn retry_narrow_probes_when_the_initial_build_runs_out_of_memory() {
+    let db = db(MemLimits { query: LIMIT, database: HIGH, ..MemLimits::default() });
+    let mut c = db.connect();
+    c.execute("CREATE TABLE l(id INTEGER PRIMARY KEY); CREATE TABLE r(id INTEGER PRIMARY KEY)").unwrap();
+    let left: Vec<_> = (0..384).map(|id| format!("({id})")).collect();
+    c.execute(&format!("INSERT INTO l VALUES {}", left.join(","))).unwrap();
+    let sql = "SELECT l.id,r.id FROM l LEFT JOIN r ON l.id=r.id AND r.id<>13";
+    let want: Vec<_> =
+        (0..384).map(|id| vec![Value::Int(id), if id == 13 { Value::Null } else { Value::Int(id) }]).collect();
+    // The estimated hash state can fit while the output grows past
+    // the remaining budget. A discarded attempt must expose no rows.
+    for start in (0..800).step_by(100) {
+        let rows: Vec<_> = (start..start + 100).map(|id| format!("({id})")).collect();
+        c.execute(&format!("INSERT INTO r VALUES {}", rows.join(","))).unwrap();
+        if start >= 400 {
+            assert_eq!(c.query(sql, &[]).unwrap().rows, want);
+            let fault = "SELECT l.id FROM l JOIN r ON l.id=r.id AND 1/(r.id-383)<=0";
+            assert_eq!(c.query(fault, &[]).unwrap_err(), Error::Eval(clank_exec::EvalError::DivByZero));
+            assert_eq!(db.memory_used(), 0);
+        }
+    }
+    // The failed build observed id=799 even though no probe needs it.
+    for id in [20, 799] {
+        c.execute("BEGIN").unwrap();
+        assert_eq!(c.query(sql, &[]).unwrap().rows, want);
+        db.connect().execute(&format!("DELETE FROM r WHERE id={id}")).unwrap();
+        c.execute("INSERT INTO l VALUES (10000)").unwrap();
+        assert_eq!(c.execute("COMMIT").unwrap_err(), Error::Conflict);
+        db.connect().execute(&format!("INSERT INTO r VALUES ({id})")).unwrap();
+    }
+}
+
+#[test]
+fn retry_does_not_repeat_a_hot_secondary_lookup() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Debug, Default)]
+    struct Offers(AtomicUsize);
+    impl clank::ScanPolicy for Offers {
+        fn use_index(&self, _: u32, _: u32, _: &[usize]) -> bool {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+    }
+    let offers = Arc::new(Offers::default());
+    let opts = Options {
+        memory: MemLimits { query: LIMIT, database: HIGH, ..MemLimits::default() },
+        scan_policy: Some(offers.clone()),
+        ..Options::default()
+    };
+    let db = Database::open_with(Arc::new(SimVfs::new()), opts).unwrap();
+    let mut c = db.connect();
+    c.execute("CREATE TABLE l(id INTEGER PRIMARY KEY,g INTEGER); CREATE TABLE r(id INTEGER PRIMARY KEY,g INTEGER)")
+        .unwrap();
+    let left: Vec<_> = (0..384).map(|id| format!("({id},0)")).collect();
+    c.execute(&format!("INSERT INTO l VALUES {}", left.join(","))).unwrap();
+    for start in (0..450).step_by(50) {
+        let rows: Vec<_> = (start..start + 50).map(|id| format!("({id},{})", id / 2)).collect();
+        c.execute(&format!("INSERT INTO r VALUES {}", rows.join(","))).unwrap();
+    }
+    c.execute("CREATE INDEX by_g ON r(g); BEGIN").unwrap();
+    let sql = "SELECT l.id,r.id FROM l JOIN r ON l.g=r.g";
+    let result = c.query(sql, &[]);
+    let count = offers.0.load(Ordering::SeqCst);
+    assert_eq!(result.unwrap_err(), Error::OutOfMemory);
+    // Enumeration and one multi-hit probe, with no probe for the next left row.
+    assert_eq!(count, 2);
+    c.execute("ROLLBACK").unwrap();
+    // A non-unique secondary index can still return a single candidate
+    // for every binding. Repeating that lookup is safe for the retry.
+    c.execute("UPDATE r SET g=id").unwrap();
+    for start in (450..580).step_by(65) {
+        let rows: Vec<_> = (start..start + 65).map(|id| format!("({id},{id})")).collect();
+        c.execute(&format!("INSERT INTO r VALUES {}", rows.join(","))).unwrap();
+    }
+    offers.0.store(0, Ordering::SeqCst);
+    let want: Vec<_> = (0..384).map(|id| vec![Value::Int(id), Value::Int(0)]).collect();
+    assert_eq!(c.query(sql, &[]).unwrap().rows, want);
+    assert_eq!(offers.0.load(Ordering::SeqCst), 385);
+    assert_eq!(db.memory_used(), 0);
+}

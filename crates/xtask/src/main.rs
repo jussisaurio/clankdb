@@ -90,6 +90,8 @@ fn main() -> ExitCode {
             cx.lint(bless);
         },
         Some("verify") => verify::run(&mut cx),
+        Some("focus") if args.len() >= 3 => verify::focus(&mut cx, &args[1], &args[2..]),
+        Some("verify-replay") if (2..=3).contains(&args.len()) => verify::replay(&mut cx, &args[1], args.get(2)),
         Some("test") => cx.test(),
         Some("covers") => cx.covers(),
         Some("perf") => perf::run(&mut cx, bless),
@@ -147,7 +149,7 @@ fn main() -> ExitCode {
         },
         _ => {
             eprintln!(
-                "usage: cargo xtask <lint [--bless] | verify | test | covers | check | all | gate | scan | perf [--bless] | bench [options]>"
+                "usage: cargo xtask <lint [--bless] | verify | focus CRATE MODULE... | verify-replay FILE [CRATE] | test | covers | check | all | gate | scan | perf [--bless] | bench [options]>"
             );
             return ExitCode::from(2);
         },

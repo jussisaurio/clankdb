@@ -24,8 +24,8 @@ scan             |       946_980 |       203
 group            |    10_346_165 |     7_799
 group_serial     |   162_166_307 |   233_149
 group_limit      |    33_023_151 |    36_678
-distinct_text    |     8_433_336 |       270
-distinct_int     |     5_562_698 |       202
+distinct_text    |     6_457_343 |       206
+distinct_int     |     4_542_643 |       202
 shifted_sums     |     3_837_102 |     4_252
 range            |     8_794_953 |     9_144
 commit           |    20_915_440 |    27_134

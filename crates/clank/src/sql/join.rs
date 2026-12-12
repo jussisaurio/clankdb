@@ -228,9 +228,18 @@ fn probe_join<'q>(
     let mut out = Vec::new_in(alloc);
     let mut prices = txn.join_inputs(def.id, path.primary, local.as_ref(), size_of_val(left))?;
     let mut remaining = left;
-    if !prices.prefer_probes(probes, 1) {
-        let all = materialize(txn, def, local, alloc)?;
-        return join(left, &all, plan, alloc);
+    let tried_build = !prices.prefer_probes(probes, 1);
+    if tried_build {
+        if txn.query_budget().unlimited() {
+            let all = materialize(txn, def, local, alloc)?;
+            return join(left, &all, plan, alloc);
+        }
+        // A failed attempt exposes no rows. Drop all build state before
+        // probing the same snapshot. Keep its conservative dependencies.
+        let build = materialize(txn, def, local.clone(), alloc).and_then(|all| join(left, &all, plan, alloc));
+        if !matches!(build, Err(Error::OutOfMemory)) {
+            return build;
+        }
     }
     while let Some((row, tail)) = remaining.split_first() {
         let one = std::slice::from_ref(row);
@@ -249,13 +258,18 @@ fn probe_join<'q>(
             let hits = scan.slices.iter().map(|s| s.end.saturating_sub(s.start)).sum();
             // A wide or declined lookup may have delivered the same
             // local range for every binding. Build that range only once.
-            if !path.contains(scan.index)
-                || scan.more()
-                || prices.full_scan(hits)
-                || !prices.prefer_probes(probes, hits)
-            {
+            if !path.contains(scan.index) || scan.more() || prices.full_scan(hits) {
                 break;
             }
+            // On retry the build is no longer available. Only continue
+            // with point fanout, even for a non-unique secondary index.
+            let keep = if tried_build { hits <= 1 } else { prices.prefer_probes(probes, hits) };
+            if !keep {
+                break;
+            }
+        } else if tried_build {
+            // Only a completed narrowed scan can establish point fanout.
+            break;
         }
         let proj = (0..def.cols.len()).map(Expr::Col).collect();
         let found = project(src, proj, None, alloc)?;
@@ -265,6 +279,10 @@ fn probe_join<'q>(
         remaining = tail;
     }
     if !remaining.is_empty() {
+        if tried_build {
+            // Do not pay for another build or repeat a hot range.
+            return Err(Error::OutOfMemory);
+        }
         let all = materialize(txn, def, local, alloc)?;
         append(&mut out, join(remaining, &all, plan, alloc)?)?;
     }

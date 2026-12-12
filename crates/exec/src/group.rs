@@ -2530,25 +2530,26 @@ fn view_vals<R: RowView>(r: &R, extra: usize) -> (o: Vec<Value>)
 }
 
 /// One argument of a DISTINCT call, borrowed until a probe misses.
-struct LaneArg<'a, 'b> {
-    v: &'b Vect<'a>,
-    i: usize,
-    n: Ghost<usize>,
+struct LaneArg<'a> {
+    v: ValRef<'a>,
 }
 
-impl<'a, 'b> RowView for LaneArg<'a, 'b> {
-    closed spec fn wf(&self) -> bool {
-        self.i < self.n@ <= BATCH && vect_wf(*self.v, self.n@ as int)
-    }
+impl<'a> RowView for LaneArg<'a> {
+    closed spec fn wf(&self) -> bool { true }
 
-    closed spec fn row(&self) -> Seq<Val> {
-        seq![lane(*self.v, self.i as int)]
-    }
+    closed spec fn row(&self) -> Seq<Val> { seq![self.v@] }
 
     fn ncols(&self) -> (n: usize) { 1 }
 
+    #[inline(always)]
     fn col(&self, _c: usize) -> (v: ValRef<'_>) {
-        lane_ref(self.v, self.i, self.n)
+        match &self.v {
+            ValRef::Null => ValRef::Null,
+            ValRef::Int(x) => ValRef::Int(*x),
+            ValRef::Bool(x) => ValRef::Bool(*x),
+            ValRef::Bytes(x) => ValRef::Bytes(x),
+            ValRef::Owned(x) => ValRef::Bytes(x.as_slice()),
+        }
     }
 }
 
@@ -2607,7 +2608,7 @@ fn general_step_lanes<'a, const DISTINCT: bool>(
             match call.arg {
                 None => Ok(()),
                 Some(k) => {
-                    let one = LaneArg { v: &vs[k], i, n: Ghost(n) };
+                    let one = LaneArg { v: lane_ref(&vs[k], i, Ghost(n)) };
                     assert(one.row()[0] == arg);
                     let h = view_hash(&one);
                     distinct_step(Ghost(call), &mut g.accs[c], &mut g.sets[c], &one, h, Ghost(ci))
