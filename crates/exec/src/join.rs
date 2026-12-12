@@ -2100,6 +2100,49 @@ pub fn pred_total(e: &Expr, types: &[ColType]) -> (r: bool)
     }
 }
 
+/// A scan already in ORDER BY order may stop at LIMIT only if skipping
+/// the suffix cannot hide a predicate or projection fault. Check the
+/// lowered expressions, including any hidden ORDER BY columns.
+pub fn scan_total(pred: &Option<Expr>, proj: &[Expr], types: &[ColType]) -> (r: bool)
+    ensures
+        r ==> forall|row: Seq<Val>| #[trigger] row_fits(row, types@) ==>
+            pred_holds(*pred, row) is Ok && eval_list(proj@, row) is Ok,
+{
+    if let Some(p) = pred {
+        if !pred_total(p, types) { return false; }
+    }
+    let mut i = 0;
+    while i < proj.len()
+        invariant
+            i <= proj.len(),
+            forall|row: Seq<Val>| #[trigger] row_fits(row, types@) ==>
+                eval_list(proj@.take(i as int), row) is Ok,
+        decreases proj.len() - i,
+    {
+        if sty(&proj[i], types).is_none() { return false; }
+        proof {
+            let es = proj@.take(i + 1);
+            assert(es.drop_last() =~= proj@.take(i as int));
+            assert(es.last() == proj@[i as int]);
+            assert forall|row: Seq<Val>| #[trigger] row_fits(row, types@) implies
+                eval_list(es, row) is Ok by {
+                lemma_sty_sound(proj@[i as int], types@, row);
+            }
+        }
+        i += 1;
+    }
+    proof {
+        assert(proj@.take(i as int) =~= proj@);
+        assert forall|row: Seq<Val>| #[trigger] row_fits(row, types@) implies
+            pred_holds(*pred, row) is Ok && eval_list(proj@, row) is Ok by {
+            if let Some(p) = *pred {
+                theorem_pred_total_sound(p, types@, row);
+            }
+        }
+    }
+    true
+}
+
 /// Rows with all their left keys present and non-NULL. Used for pricing
 /// separate probes. A zero count also permits omitting the right input.
 pub open spec fn probe_count(ls: Seq<Seq<Val>>, lk: Seq<usize>) -> nat

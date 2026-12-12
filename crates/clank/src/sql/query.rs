@@ -402,6 +402,41 @@ fn lower_projection(es: &[PExpr], scratch: &mut Vec<Expr>, params: &[Value]) -> 
     Ok(out)
 }
 
+/// ORDER BY permits skipping the sort on a primary-key scan, but the
+/// ordered query contract still observes faults beyond the output range.
+/// Check after parameter substitution, before access-path selection.
+fn scan_stop(ordered: bool, def: &TableDef, pred: &Option<Expr>, proj: &[Expr], requested: Option<u64>) -> Option<u64> {
+    requested.filter(|_| !ordered || clank_exec::join::scan_total(pred, proj, &def.schema()))
+}
+
+/// The evaluation limit in `plan` and the output range are independent.
+/// A fallible ordered scan evaluates every window and retains only the
+/// requested rows. This also handles a zero LIMIT and hidden sort keys.
+fn deliver(
+    scan: Scan<Metered<'_>>,
+    plan: &mut SelectPlan,
+    bounds: (Option<u64>, u64),
+    width: usize,
+    alloc: Metered<'_>,
+    mut visit: impl FnMut(Vec<Value>) -> Result<()>,
+) -> Result<()> {
+    let mut skip = usize::try_from(bounds.1).unwrap_or(usize::MAX);
+    let mut remaining = bounds.0.and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX);
+    project_windows(scan, plan, alloc, |batch| {
+        let start = skip.min(batch.len());
+        skip = skip.saturating_sub(start);
+        for mut row in batch.into_iter().skip(start).take(remaining) {
+            if row.len() < width {
+                return Err(Error::Bind("short projection".into()));
+            }
+            row.truncate(width);
+            visit(row)?;
+            remaining = remaining.saturating_sub(1);
+        }
+        Ok(())
+    })
+}
+
 /// Stream a single ordered scan. Reject blocking operators before emitting
 /// any rows. No retries after delivery, even if a later page fails.
 pub(crate) fn stream(
@@ -428,17 +463,11 @@ pub(crate) fn stream(
     let pred = lower_opt(&p.pred, params)?;
     let proj = lower_projection(&p.proj, &mut p.scratch, params)?;
     let (limit, offset) = p.bounds(params)?;
-    let limit = limit.map(|n| n.saturating_add(offset));
-    let mut skip = usize::try_from(offset).unwrap_or(usize::MAX);
+    let requested = limit.map(|n| n.saturating_add(offset));
+    let stop = scan_stop(p.elide_sort, &t.def, &pred, &proj, requested); // trust-site:limit.stream
     let (scan, pred) = txn.scan_where(t.def.id, pred, 1, alloc)?;
-    let mut plan = SelectPlan { pred, proj, limit };
-    let result = project_windows(scan, &mut plan, alloc, |batch| {
-        for row in batch.iter().skip(skip) {
-            visit(row.get(..p.columns.len()).ok_or_else(|| Error::Bind("short projection".into()))?)?;
-        }
-        skip = skip.saturating_sub(batch.len());
-        Ok(())
-    });
+    let mut plan = SelectPlan { pred, proj, limit: stop };
+    let result = deliver(scan, &mut plan, (limit, offset), p.columns.len(), alloc, |row| visit(&row));
     plan.proj.clear();
     p.scratch = plan.proj;
     result
@@ -839,6 +868,28 @@ impl QueryPlan {
         let sorted = self.keys.is_empty() || self.elide_sort;
         let pushed =
             if sorted && !self.distinct && self.agg.is_none() { limit.map(|l| l.saturating_add(offset)) } else { None };
+        if pushed.is_some() {
+            if let [t] = self.from.as_slice() {
+                let stop = scan_stop(self.elide_sort, &t.def, &pred, &proj, pushed); // trust-site:limit.collect
+                                                                                     // Discard OFFSET rows per window instead of accumulating
+                                                                                     // the entire prefix against the statement budget.
+                if stop.is_none() || offset != 0 {
+                    let (scan, pred) = txn.scan_where(t.def.id, pred, 1, alloc)?;
+                    let mut plan = SelectPlan { pred, proj, limit: stop };
+                    let mut kept = Vec::new_in(alloc);
+                    let result = deliver(scan, &mut plan, (limit, offset), self.columns.len(), alloc, |row| {
+                        push(&mut kept, row)
+                    });
+                    plan.proj.clear();
+                    self.scratch = plan.proj;
+                    result?;
+                    let mut rows = Vec::new();
+                    reserve(&mut rows, kept.len())?;
+                    rows.extend(kept);
+                    return Ok(QueryResult { columns: self.columns.clone(), rows });
+                }
+            }
+        }
         // The metadata result replaces only the aggregate. HAVING,
         // projection, ordering and limits still run exactly as before.
         let count = match (self.from.as_slice(), &self.agg) {

@@ -267,3 +267,43 @@ fn nullable_join_keys_never_force_a_large_build() {
         assert_eq!(db.memory_used(), 0);
     }
 }
+
+/// A second, redundant key forces a sort. Both plans must observe
+/// evaluation faults anywhere in the ordered input, even with LIMIT 0.
+/// Reuse each plan with different parameter types and error positions.
+#[test]
+fn ordered_limit_observes_suffix_faults() {
+    for memory in [MemLimits::default(), MemLimits { query: LIMIT, ..MemLimits::default() }] {
+        let db = db(memory);
+        let mut c = db.connect();
+        fill(&mut c);
+        for (columns, filter) in [("id, 1 / (id - ?)", ""), ("v", "WHERE 1 / (id - ?) <= 0"), ("v", "WHERE id < ?")] {
+            let sql = format!("SELECT {columns} FROM t {filter} ORDER BY id LIMIT ? OFFSET ?");
+            let sorted = sql.replace("ORDER BY id", "ORDER BY id, g");
+            for arg in [Value::Int(ROWS - 1), Value::Int(0), Value::Null, Value::Text(vec![42]), Value::Int(ROWS)] {
+                for (limit, offset) in [(0, 0), (1, 0), (3, 1031), (2, ROWS - 1)] {
+                    let params = [arg.clone(), Value::Int(limit), Value::Int(offset)];
+                    let result = c.query(&sql, &params).map(|r| r.rows);
+                    let mut seen = Vec::new();
+                    let stream = c.query_each(&sql, &params, |row| {
+                        seen.push(row.to_vec());
+                        Ok(())
+                    });
+                    assert!(seen.len() <= limit as usize);
+                    assert_eq!(stream.map(|()| seen), result, "{sql} {params:?}");
+                    if memory.query == usize::MAX {
+                        let reference = c.query(&sorted, &params).map(|r| r.rows);
+                        assert_eq!(result, reference, "{sql} {params:?}");
+                    }
+                    if matches!(arg, Value::Int(i) if i == ROWS - 1) && sql.contains("1 /") {
+                        assert_eq!(result, Err(Error::Eval(clank_exec::EvalError::DivByZero)));
+                    }
+                    if arg == Value::Int(ROWS) {
+                        assert_eq!(result.unwrap().len(), limit.min(ROWS - offset) as usize);
+                    }
+                }
+            }
+        }
+        assert_eq!(db.memory_used(), 0);
+    }
+}
