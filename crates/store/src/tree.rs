@@ -2110,6 +2110,117 @@ impl<P: Pages> Tree<P> {
     }
 }
 
+/// A consumer can interpret its state as the entries it has accepted.
+/// The interpretation need not be materialized (e.g. references to pages).
+#[verifier::prophetic]
+pub open spec fn appends_pages<R, A, E, F: Fn(A, &LeafRef<R>) -> Result<A, E>>(
+    f: F, view: spec_fn(A) -> Seq<Entry>, sch: Seq<ColType>,
+) -> bool {
+    forall|a: A, l: &LeafRef<R>, b: A|
+        l.schema() == sch && #[trigger] f.ensures((a, l), Ok(b)) ==>
+            view(b) == view(a) + l.entries()
+}
+
+/// A successful walk appends the exact table in order for every such
+/// interpretation. Errors must satisfy the consumer contract for the schema.
+#[verifier::prophetic]
+pub open spec fn page_fold<R, A, E, F: Fn(A, &LeafRef<R>) -> Result<A, E>>(
+    f: F, start: A, result: Result<A, E>, sch: Seq<ColType>, rows: Seq<Entry>,
+) -> bool {
+    match result {
+        Ok(b) => forall|v: spec_fn(A) -> Seq<Entry>| #[trigger] appends_pages(f, v, sch) ==>
+            v(b) == v(start) + rows,
+        Err(e) => exists|a: A, l: &LeafRef<R>| l.schema() == sch && #[trigger] f.ensures((a, l), Err(e)),
+    }
+}
+
+fn fold_node<R, A, E, F: Fn(A, &LeafRef<R>) -> Result<A, E>>(
+    n: &Node<R>, start: A, f: &F, Ghost(sch): Ghost<Seq<ColType>>, Ghost(h): Ghost<nat>,
+) -> (r: Result<A, E>)
+    requires
+        node_good(*n, sch, h),
+        forall|a: A, l: &LeafRef<R>| l.schema() == sch ==> #[trigger] f.requires((a, l)),
+    ensures
+        page_fold(*f, start, r, sch, node_ents(*n)),
+    decreases h,
+{
+    match n {
+        Node::Leaf(l) => {
+            let r = f(start, l);
+            proof {
+                let ghost res = r;
+                match res {
+                    Ok(b) => {
+                        assert forall|v: spec_fn(A) -> Seq<Entry>| #[trigger] appends_pages(*f, v, sch)
+                            implies v(b) == v(start) + l.entries() by {
+                            assert(f.ensures((start, l), Ok(b)));
+                        }
+                    },
+                    Err(e) => {
+                        assert(f.ensures((start, l), Err(e)));
+                    },
+                }
+            }
+            r
+        },
+        Node::Inner(x) => {
+            let ghost kids = x.kids@;
+            let ghost hk = (h - 1) as nat;
+            proof {
+                use_type_invariant(&**x);
+                lemma_cat_empty(node_fn::<R>());
+                assert(kids.subrange(0, 0) =~= Seq::<Node<R>>::empty());
+            }
+            let mut a = start;
+            let mut i = 0;
+            while i < x.kids.len()
+                invariant
+                    i <= kids.len(),
+                    kids == x.kids@,
+                    kids_ok(kids, sch, hk),
+                    hk + 1 == h,
+                    forall|acc: A, l: &LeafRef<R>| l.schema() == sch ==> #[trigger] f.requires((acc, l)),
+                    forall|v: spec_fn(A) -> Seq<Entry>| #[trigger] appends_pages(*f, v, sch) ==>
+                        v(a) == v(start) + nodes_cat(kids.subrange(0, i as int)),
+                decreases kids.len() - i,
+            {
+                let ghost prev = a;
+                a = fold_node(&x.kids[i], a, f, Ghost(sch), Ghost(hk))?;
+                proof {
+                    lemma_cat_range_step(kids, 0, i as int, node_fn::<R>());
+                    assert forall|v: spec_fn(A) -> Seq<Entry>| #[trigger] appends_pages(*f, v, sch)
+                        implies v(a) == v(start) + nodes_cat(kids.subrange(0, i + 1)) by {
+                        assert(v(a) == v(prev) + node_ents(kids[i as int]));
+                        assert(v(a) =~= v(start) + nodes_cat(kids.subrange(0, i + 1)));
+                    }
+                }
+                i += 1;
+            }
+            assert(kids.subrange(0, i as int) =~= kids);
+            Ok(a)
+        },
+    }
+}
+
+impl<P: Pages> Tree<P> {
+    /// Walk immutable handles in key order. The consumer alone decides
+    /// which pages to fetch. Traversal keeps only the root-to-leaf stack.
+    pub fn fold_pages<A, E, F: Fn(A, &LeafRef<P::Page>) -> Result<A, E>>(
+        &self, start: A, f: &F,
+    ) -> (r: Result<A, E>)
+        requires
+            forall|a: A, l: &LeafRef<P::Page>| l.schema() == self.schema() ==> #[trigger] f.requires((a, l)),
+        ensures
+            page_fold(*f, start, r, self.schema(), self.entries()),
+    {
+        proof { use_type_invariant(self); }
+        match &self.root {
+            Some(n) => fold_node(n, start, f, Ghost(self.schema()), Ghost(node_height(*n))),
+            None => Ok(start),
+        }
+    }
+}
+
 impl<P: Pages> Storage for Tree<P> {
     /// The page store that holds the leaves.
     type Ctx = Arc<P>;
@@ -2952,6 +3063,41 @@ mod tests {
                 Err(StorageError::Corrupt)
             }
         }
+    }
+
+    #[test]
+    fn page_fold_reuses_unchanged_handles_without_reading_them() {
+        let pages = Arc::new(FlakyPages { stores: AtomicUsize::new(usize::MAX), loads: AtomicUsize::new(1) });
+        let empty = Tree::new(&pages, schema()).unwrap();
+        let handles = |mut out: Vec<Arc<Leaf>>, r: &LeafRef<Leaf>| {
+            out.push(r.page().clone());
+            Ok::<_, StorageError>(out)
+        };
+        assert!(empty.fold_pages(vec![], &handles).unwrap().is_empty());
+        let batch: Batch = (0..100_000).map(|k| (k, Some(row_for(k, 1)))).collect();
+        let old = empty.apply(&to_ops(&batch)).unwrap();
+        let base = old.fold_pages(vec![], &handles).unwrap();
+        assert!(base.len() > NODE_MAX);
+        let change = Batch::from([(50_000, Some(row_for(50_000, 2)))]);
+        let new = old.apply(&to_ops(&change)).unwrap();
+        let delta = |(i, rows, changed): (usize, i64, usize), r: &LeafRef<Leaf>| {
+            let same = Arc::ptr_eq(&base[i], r.page());
+            let leaf = if same { base[i].clone() } else { pages.load(r)? };
+            assert_eq!(leaf.key(0), Key::int(rows));
+            for j in 0..leaf.len() {
+                let k = rows + j as i64;
+                assert_eq!(leaf.row(j).unwrap(), row_for(k, if k == 50_000 { 2 } else { 1 }));
+            }
+            Ok::<_, StorageError>((i + 1, rows + leaf.len() as i64, changed + usize::from(!same)))
+        };
+        pages.loads.store(0, Ordering::SeqCst);
+        assert_eq!(new.fold_pages((0, 0, 0), &delta), Err(StorageError::Corrupt));
+        pages.loads.store(1, Ordering::SeqCst);
+        assert_eq!(new.fold_pages((0, 0, 0), &delta), Ok((base.len(), 100_000, 1)));
+        assert_eq!(pages.loads.load(Ordering::SeqCst), 0);
+        let again = old.fold_pages(vec![], &handles).unwrap();
+        assert_eq!(again.len(), base.len());
+        assert!(again.iter().zip(&base).all(|(a, b)| Arc::ptr_eq(a, b)));
     }
 
     #[test]

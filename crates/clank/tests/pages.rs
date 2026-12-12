@@ -228,3 +228,31 @@ fn failed_later_index_window_is_never_published() {
         assert_eq!(r.rows, vec![vec![Value::Int(i)]]);
     }
 }
+
+#[test]
+fn page_handles_do_not_alias_across_caches() {
+    use clank::pages::PageCache;
+    use clank_spec::{ColType, Key, KeyOp};
+    use clank_store::{Pages, Storage, StorageError, Tree};
+
+    for frames in [1, 0] {
+        let make = |value| {
+            let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new());
+            let cache = Arc::new(PageCache::open(&vfs, frames, false).unwrap());
+            let tree = Tree::new(&cache, vec![ColType::Int]).unwrap();
+            let op = KeyOp { key: Key::int(42), row: Some(vec![Value::Int(value)]) };
+            (cache, tree.apply(&[op]).unwrap())
+        };
+        // Same page number, shape, schema and key bounds, different data.
+        let (a, first) = make(11);
+        let (b, second) = make(22);
+        first
+            .fold_pages((), &|(), r| {
+                assert_eq!(a.load(r)?.row(0).unwrap(), [Value::Int(11)]);
+                assert_eq!(b.load(r).map(|l| l.row(0).unwrap()), Err(StorageError::Corrupt));
+                Ok::<_, StorageError>(())
+            })
+            .unwrap();
+        assert_eq!(second.get(&Key::int(42)).unwrap(), Some(vec![Value::Int(22)]));
+    }
+}

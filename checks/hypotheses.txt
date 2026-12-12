@@ -69,6 +69,7 @@ requires | clank_exec::morsel::select_morsels | forall|i: int| 0 <= i < slices@.
 requires | clank_exec::order::sort_order | forall|i: int| 0 <= i < keys@.len() ==> #[trigger] keys@[i].col < a@.len() && keys@[i].col < b@.len()
 requires | clank_exec::select::pred_exec | r.wf()
 requires | clank_exec::select::eval_list_exec | r.wf()
+requires | clank_store::keyed::Keyed::fold_pages | forall|a: A, l: &LeafRef<P::Page>| l.schema() == self.schema() ==> #[trigger] f.requires((a, l))
 requires | clank_store::leaf::Leaf::key | i < self.entries().len()
 requires | clank_store::leaf::Leaf::row | i < self.entries().len()
 requires | clank_store::pool::Pool::is_full | self.wf()
@@ -105,8 +106,9 @@ call | crates/clank/src/commit.rs | submit | clank_durable::engine::Engine::pois
 call | crates/clank/src/commit.rs | submit | clank_durable::engine::Engine::poison | invariant Engine::inv
 call | crates/clank/src/commit.rs | submit | clank_durable::engine::Engine::submit | invariant Engine::inv
 call | crates/clank/src/commit.rs | wait_published | clank_durable::engine::Engine::poison | invariant Engine::inv
-call | crates/clank/src/durability.rs | checkpoint_image | clank_store::leaf::Leaf::key | ensures Keyed::scan_window (each slice is wf, so its rows start..end lie in its leaf)
-call | crates/clank/src/durability.rs | checkpoint_image | clank_store::leaf::Leaf::row | ensures Keyed::scan_window (each slice is wf, so its rows start..end lie in its leaf)
+call | crates/clank/src/durability.rs | checkpoint_image | clank_store::keyed::Keyed::fold_pages | test checkpoint_from_a_wrong_page_fails; test indexes_survive_checkpoint_and_replay
+call | crates/clank/src/durability.rs | checkpoint_image | clank_store::leaf::Leaf::key | ensures Leaf::len (the loop runs over 0..leaf.len() on that same immutable page)
+call | crates/clank/src/durability.rs | checkpoint_image | clank_store::leaf::Leaf::row | ensures Leaf::len (the loop runs over 0..leaf.len() on that same immutable page)
 call | crates/clank/src/durability.rs | open_and_recover | clank_durable::recovery::Recovery::finish | invariant Recovery::inv
 call | crates/clank/src/durability.rs | open_and_recover | clank_durable::recovery::Recovery::io_done | invariant Recovery::inv
 call | crates/clank/src/durability.rs | open_and_recover | clank_durable::recovery::Recovery::step | invariant Recovery::inv
@@ -138,7 +140,7 @@ call | crates/clank/src/txn.rs | check_unique_all | clank_store::leaf::Leaf::row
 call | crates/clank/src/txn.rs | index_lookup | clank_store::leaf::Leaf::key | ensures Keyed::scan_window (each slice is wf, so its rows start..end lie in its leaf)
 
 # The trait methods the glue implements for verified code.
-impl | crates/clank/src/pages.rs | PageCache | Pages::load | test flipped_page_bit_is_detected; test misdirected_page_read_is_detected; test checkpoint_from_a_wrong_page_fails; design Trust ledger (the page cache bullet: each read checks the checksum and page number of the bytes and the row count and first and last keys of the `LeafRef`, and a cache hit returns the leaf that filled the frame)
+impl | crates/clank/src/pages.rs | PageCache | Pages::load | test page_handles_do_not_alias_across_caches; test flipped_page_bit_is_detected; test misdirected_page_read_is_detected; test checkpoint_from_a_wrong_page_fails; design Trust ledger (the page cache bullet: each read checks the checksum and page number of the bytes and the row count and first and last keys of the `LeafRef`, and a cache hit returns the leaf that filled the frame)
 
 # Proof functions with a `requires` that no verified code reaches. Verus
 # proves a `requires` only where the function is called, so a claim that

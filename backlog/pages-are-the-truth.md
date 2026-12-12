@@ -1,7 +1,7 @@
 # Pages are the source of truth
 
-SQL scans, secondary index builds and checkpoint input now use
-`Keyed::scan_window`. The eager `Storage::scan` still loads an entire
+SQL scans and secondary index builds now use `Keyed::scan_window`.
+Checkpoint input uses `Keyed::fold_pages` and resolves one handle at a time. The eager `Storage::scan` still loads an entire
 range when used directly. Inner nodes and extent metadata remain
 resident. Checkpoint output and recovery materialize full images.
 Once checkpoints write

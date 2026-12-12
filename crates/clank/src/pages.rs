@@ -1,8 +1,8 @@
 //! The page cache: the driver that keeps the paged tree's leaves.
 //!
 //! [`PageCache`] implements `clank_store::Pages`. Each stored leaf gets a
-//! new page number and is never changed. A page lives in a frame of the
-//! verified buffer pool (`clank_store::Pool`), in the page file, or in both.
+//! new page number scoped to its cache and is never changed. A page lives
+//! in a frame of the verified buffer pool (`clank_store::Pool`), in the page file, or in both.
 //! A dirty frame is written to the file when the pool evicts it. When every
 //! frame is pinned, a new page is written through and a loaded page is
 //! returned without a frame.
@@ -252,7 +252,10 @@ impl Pages for PageCache {
 
     fn store(&self, leaf: Arc<Leaf>) -> Result<Arc<Page>, StorageError> {
         let c = &self.0;
-        let pno = c.next.fetch_add(1, Ordering::Relaxed);
+        let pno = c
+            .next
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| StorageError::Io)?;
         let mut s = c.shard(pno)?;
         c.make_room(&mut s)?;
         if let Err(leaf) = s.pool.put(pno, leaf) {
@@ -265,6 +268,11 @@ impl Pages for PageCache {
 
     fn load(&self, r: &LeafRef<Page>) -> Result<Arc<Leaf>, StorageError> {
         let c = &self.0;
+        // Numbers and checksums are local to one cache. Check the owner
+        // before both the resident hit and the on-disk extent lookup.
+        if !Arc::ptr_eq(c, &r.page().cache) {
+            return Err(StorageError::Corrupt);
+        }
         let pno = r.page().pno;
         let mut s = c.shard(pno)?;
         if let Some(l) = s.pool.get(pno) {

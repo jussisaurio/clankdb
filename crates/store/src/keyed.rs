@@ -12,7 +12,9 @@
 //! op's key (`ops_pk_ok`, one compare per written row for a word key), so
 //! the new rows keep it (`lemma_apply_pk`). Reads cost nothing extra.
 use crate::leaf::*;
+use crate::pages::*;
 use crate::storage::*;
+use crate::tree::*;
 use clank_spec::*;
 use std::alloc::Allocator;
 use std::sync::Arc;
@@ -26,6 +28,20 @@ pub struct Keyed<S: Storage> {
     /// How a row's key is made, if the table has a key. Shared by the
     /// table's versions.
     key: Option<Arc<KeyDef>>,
+}
+
+impl<P: Pages> Keyed<Tree<P>> {
+    /// Keep the key invariant private while streaming immutable leaf handles.
+    pub fn fold_pages<A, E, F: Fn(A, &LeafRef<P::Page>) -> Result<A, E>>(
+        &self, start: A, f: &F,
+    ) -> (r: Result<A, E>)
+        requires
+            forall|a: A, l: &LeafRef<P::Page>| l.schema() == self.schema() ==> #[trigger] f.requires((a, l)),
+        ensures
+            page_fold(*f, start, r, self.schema(), self.entries()),
+    {
+        self.tree.fold_pages(start, f)
+    }
 }
 
 impl<S: Storage> Keyed<S> {

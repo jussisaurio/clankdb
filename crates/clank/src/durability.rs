@@ -23,7 +23,8 @@ use clank_durable::model::Res;
 use clank_durable::recovery::{RCmd, RFail, Recovery};
 use clank_durable::writer::LogWriter;
 use clank_durable::{FileId, Io};
-use clank_spec::{Key, TableDef, Value};
+use clank_spec::{TableDef, Value};
+use clank_store::Pages;
 use clank_wal::LogOp;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -314,22 +315,21 @@ pub fn checkpoint_image(state: &DbState, id: u64) -> Result<CkptImage> {
     let mut img = emit(CkptImage::new(id, state.epoch), defs.iter().cloned().map(LogOp::CreateTable).collect())?;
     for def in &defs {
         let tree = state.tables.get(def.id).ok_or_else(|| Error::Corrupt(format!("no table {}", def.id)))?;
-        let mut ops = Vec::with_capacity(CKPT_CHUNK);
-        let mut scan = crate::txn::Scan::start(tree, &Key::empty(), &None, state.pages.window(), std::alloc::Global)?;
-        loop {
-            for s in &scan.slices {
-                for i in s.start..s.end {
-                    let row: Vec<Value> = s.leaf.row(i)?;
-                    ops.push(LogOp::Put { table: def.id, key: s.leaf.key(i), row });
+        // A whole-table checkpoint needs no range search or pinned
+        // window. Release each leaf before resolving the next handle.
+        let (next, ops) =
+            tree.fold_pages((img, Vec::with_capacity(CKPT_CHUNK)), &|(mut image, mut ops), page| -> Result<_> {
+                let leaf = state.pages.load(page)?;
+                for i in 0..leaf.len() {
+                    let row: Vec<Value> = leaf.row(i)?;
+                    ops.push(LogOp::Put { table: def.id, key: leaf.key(i), row });
                     if ops.len() == CKPT_CHUNK {
-                        img = emit(img, std::mem::take(&mut ops))?;
+                        image = emit(image, std::mem::take(&mut ops))?;
                     }
                 }
-            }
-            if !scan.advance()? {
-                break;
-            }
-        }
+                Ok((image, ops))
+            })?;
+        img = next;
         if !ops.is_empty() {
             img = emit(img, ops)?;
         }
