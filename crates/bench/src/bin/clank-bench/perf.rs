@@ -24,9 +24,23 @@ const RECORDS: i64 = 5_000;
 const OPS: usize = 1_000;
 
 /// The workloads.
-pub const WORKLOADS: [&str; 15] = [
-    "load", "lookup", "scan", "group", "range", "commit", "reopen", "tpch_q1", "tpch_q6", "tpch_q3", "ycsb_a",
-    "ycsb_b", "ycsb_c", "ycsb_e", "tpcc",
+pub const WORKLOADS: [&str; 16] = [
+    "load",
+    "lookup",
+    "join_probe",
+    "scan",
+    "group",
+    "range",
+    "commit",
+    "reopen",
+    "tpch_q1",
+    "tpch_q6",
+    "tpch_q3",
+    "ycsb_a",
+    "ycsb_b",
+    "ycsb_c",
+    "ycsb_e",
+    "tpcc",
 ];
 
 /// Run `region` with Callgrind collecting, and print its allocations,
@@ -85,6 +99,14 @@ pub fn run(name: &str) -> bool {
             w::t_load(c, ROWS);
             match name {
                 "lookup" => measured(|| w::t_lookups(c, ROWS, 2_000, 42, None)),
+                "join_probe" => measured(|| {
+                    // One left row supplies a different primary-key lookup on
+                    // each execution. Rebuilding the full right input is costly.
+                    let sql = "SELECT b.val FROM t a JOIN t b ON b.id = a.grp WHERE a.id = ?";
+                    for i in 0..100 {
+                        assert_eq!(c.scan(sql, &[clank::Value::Int(i * 193)]).expect("join probe"), 1);
+                    }
+                }),
                 "scan" => measured(|| w::t_scan(c)),
                 "group" => measured(|| w::t_group(c)),
                 "range" => measured(|| w::t_ranges(c, ROWS, 500, None)),

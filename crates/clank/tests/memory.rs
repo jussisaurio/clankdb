@@ -193,5 +193,27 @@ fn disk_scan_streams_ten_times_the_statement_budget_after_recovery() {
     assert_eq!(seen, n + 1);
     assert!(seen as usize * size_of::<Vec<Value>>() > 10 * LIMIT);
     assert_eq!(int(&mut c, "SELECT sum(id) FROM t"), n * (n + 1) / 2);
+    // Both sides use a composite byte key. Probe a checkpoint row and
+    // the replayed row with one cache page and a fresh snapshot per run.
+    let join = "SELECT b.id FROM t a JOIN t b ON a.id = b.id AND a.tenant = b.tenant
+                WHERE a.tenant = 'west' AND a.id = ?";
+    for k in [n / 2, n] {
+        assert_eq!(c.query(join, &[k.into()]).unwrap().rows, vec![vec![Value::Int(k)]]);
+    }
     assert_eq!(db.memory_used(), 0);
+}
+
+#[test]
+fn singleton_join_probes_a_large_right_table_within_budget() {
+    let db = db(MemLimits { query: LIMIT, database: HIGH, ..MemLimits::default() });
+    let mut c = db.connect();
+    fill(&mut c);
+    // Materializing the right side exceeds this query budget. The single
+    // left row selects one of its keys, including on repeated executions.
+    assert_eq!(c.query("SELECT * FROM t", &[]).unwrap_err(), Error::OutOfMemory);
+    let sql = "SELECT b.v FROM t a JOIN t b ON b.id = a.g WHERE a.id = ?";
+    for k in [42, 19, 4999] {
+        assert_eq!(c.query(sql, &[Value::Int(k)]).unwrap().rows, vec![vec![Value::from(format!("v{}", k % 7))]]);
+        assert_eq!(db.memory_used(), 0);
+    }
 }

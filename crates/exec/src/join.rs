@@ -37,6 +37,11 @@
 //!   `types`. The planner uses it to decide which conjuncts may run on more
 //!   rows than the reference runs them on.
 use crate::expr::*;
+#[cfg(verus_keep_ghost)]
+use crate::morsel::{
+    filter_spec, keep_rows, keep_spec, lemma_keep_len, lemma_keep_none, lemma_keep_one, lemma_keep_rows_all,
+    lemma_keep_rows_cat, lemma_keep_split,
+};
 use crate::select::*;
 use clank_spec::*;
 use std::alloc::Allocator;
@@ -2093,6 +2098,224 @@ pub fn pred_total(e: &Expr, types: &[ColType]) -> (r: bool)
         Some(STy::Bool) | Some(STy::Null) => true,
         _ => false,
     }
+}
+
+/// A necessary condition for a right row to match the one left row.
+pub open spec fn retains_matches(
+    l: Seq<Val>,
+    lk: Seq<usize>,
+    rk: Seq<usize>,
+    pred: Option<Expr>,
+) -> bool {
+    forall|r: Seq<Val>| #[trigger] keys_match(l, r, lk, rk) ==> pred_holds(pred, r) == Ok(true)
+}
+
+/// Derive a right-side scan predicate from the actual singleton input.
+/// The join still runs the original keys and residual. No bounds, types
+/// or predicate shape are trusted here. A declined rewrite is a full scan.
+pub fn singleton_probe(left: &[Vec<Value>], plan: &JoinPlan, types: &[ColType]) -> (p: Option<Expr>)
+    ensures
+        forall|rs: Seq<Seq<Val>>| #![trigger filter_spec(rs, p)]
+            (forall|i: int| 0 <= i < rs.len() ==> #[trigger] row_fits(rs[i], types@)) ==> {
+                &&& filter_spec(rs, p) is Ok
+                &&& join_spec(rows_of(left@), filter_spec(rs, p)->Ok_0, plan.left_keys@, plan.right_keys@,
+                    plan.residual, plan.left_outer, plan.right_width as nat)
+                    == join_spec(rows_of(left@), rs, plan.left_keys@, plan.right_keys@,
+                        plan.residual, plan.left_outer, plan.right_width as nat)
+            },
+{
+    let p = derive_probe(left, plan, types);
+    proof {
+        assert forall|rs: Seq<Seq<Val>>| #![trigger filter_spec(rs, p)]
+            (forall|i: int| 0 <= i < rs.len() ==> #[trigger] row_fits(rs[i], types@)) implies {
+                &&& filter_spec(rs, p) is Ok
+                &&& join_spec(rows_of(left@), filter_spec(rs, p)->Ok_0, plan.left_keys@, plan.right_keys@,
+                    plan.residual, plan.left_outer, plan.right_width as nat)
+                    == join_spec(rows_of(left@), rs, plan.left_keys@, plan.right_keys@,
+                        plan.residual, plan.left_outer, plan.right_width as nat)
+            } by {
+            match p {
+                Some(e) => {
+                    let l = left@[0].deep_view();
+                    assert(rows_of(left@) =~= seq![l]);
+                    theorem_singleton_probe(l, rs, *plan, types@, e);
+                },
+                None => {
+                    lemma_keep_none(rs);
+                    lemma_keep_rows_all(rs, keep_spec(rs, None)->Ok_0);
+                    assert(filter_spec(rs, None) == Ok::<Seq<Seq<Val>>, EvalError>(rs));
+                },
+            }
+        }
+    }
+    p
+}
+
+fn derive_probe(left: &[Vec<Value>], plan: &JoinPlan, types: &[ColType]) -> (p: Option<Expr>)
+    ensures
+        p matches Some(e) ==> {
+            &&& left@.len() == 1
+            &&& pred_total_spec(e, types@)
+            &&& retains_matches(left@[0].deep_view(), plan.left_keys@, plan.right_keys@, p)
+        },
+{
+    let lk = &plan.left_keys;
+    let rk = &plan.right_keys;
+    // Keep the temporary expression bounded even for a very wide join or
+    // repeated equalities on a large text field.
+    if left.len() != 1 || lk.is_empty() || lk.len() > 16 || lk.len() != rk.len() {
+        return None;
+    }
+    let row = &left[0];
+    let ghost l = row.deep_view();
+    let mut pred: Option<Expr> = None;
+    let mut i: usize = 0;
+    while i < lk.len()
+        invariant
+            i <= lk.len(),
+            0 < lk.len() == rk.len(),
+            l == row.deep_view(),
+            l.len() == row@.len(),
+            retains_matches(l, lk@, rk@, pred),
+        decreases lk.len() - i,
+    {
+        let a = lk[i];
+        let b = rk[i];
+        if a >= row.len() {
+            return None;
+        }
+        let v = &row[a];
+        if let Value::Text(t) = v {
+            if t.len() > 4096 / lk.len() {
+                return None;
+            }
+        }
+        let eq = Expr::Binary(BinOp::Eq, Box::new(Expr::Col(b)), Box::new(Expr::Lit(v.clone_value())));
+        proof {
+            lemma_vv_deep(*row);
+            assert(values_view(row@)[a as int] == v@);
+            assert(l[a as int] == v@);
+            assert forall|r: Seq<Val>| #[trigger] keys_match(l, r, lk@, rk@) implies
+                ptest(eq, r, true) == Ok::<bool, EvalError>(true) by {
+                assert(key_ok(l, r, lk@[i as int], rk@[i as int]));
+                assert(r[b as int] == v@);
+                lemma_val_cmp_eq(v@, v@);
+                assert(eval(Expr::Col(b), r) == Ok::<Val, EvalError>(v@));
+                reveal_with_fuel(eval, 2);
+                assert(eval(eq, r) == eval_binary(BinOp::Eq, v@, v@));
+            }
+        }
+        let ghost prior = pred;
+        pred = Some(match pred {
+            None => eq,
+            Some(p) => Expr::Binary(BinOp::And, Box::new(p), Box::new(eq)),
+        });
+        proof {
+            assert forall|r: Seq<Val>| #[trigger] keys_match(l, r, lk@, rk@) implies
+                pred_holds(pred, r) == Ok::<bool, EvalError>(true) by {
+                assert(pred_holds(prior, r) == Ok::<bool, EvalError>(true));
+                assert(ptest(eq, r, true) == Ok::<bool, EvalError>(true));
+                reveal_with_fuel(ptest, 2);
+            }
+        }
+        i += 1;
+    }
+    if let Some(e) = &pred {
+        if !pred_total(e, types) {
+            return None;
+        }
+    }
+    pred
+}
+
+/// Filtering preserves the order of every matching right row, so the
+/// first error from the residual is unchanged too.
+proof fn lemma_probe_matches(
+    l: Seq<Val>,
+    rs: Seq<Seq<Val>>,
+    lk: Seq<usize>,
+    rk: Seq<usize>,
+    residual: Option<Expr>,
+    types: Seq<ColType>,
+    p: Expr,
+)
+    requires
+        retains_matches(l, lk, rk, Some(p)),
+        pred_total_spec(p, types),
+        forall|i: int| 0 <= i < rs.len() ==> #[trigger] row_fits(rs[i], types),
+    ensures
+        filter_spec(rs, Some(p)) is Ok,
+        row_matches(l, filter_spec(rs, Some(p))->Ok_0, lk, rk, residual)
+            == row_matches(l, rs, lk, rk, residual),
+    decreases rs.len(),
+{
+    let pred = Some(p);
+    if rs.len() == 0 {
+        assert(keep_rows(rs, Seq::<bool>::empty()) =~= rs);
+    } else {
+        let pre = rs.drop_last();
+        let r = rs.last();
+        assert forall|i: int| 0 <= i < pre.len() implies #[trigger] row_fits(pre[i], types) by {
+            assert(pre[i] == rs[i]);
+        }
+        lemma_probe_matches(l, pre, lk, rk, residual, types, p);
+        assert(row_fits(rs[rs.len() - 1], types));
+        theorem_pred_total_sound(p, types, r);
+        let b = pred_holds(pred, r)->Ok_0;
+        let ks = keep_spec(pre, pred)->Ok_0;
+        assert(keep_spec(pre, pred) is Ok);
+        lemma_keep_len(pre, pred);
+        lemma_keep_one(r, pred);
+        lemma_keep_split(pre, seq![r], pred);
+        assert(pre + seq![r] =~= rs);
+        assert(keep_spec(rs, pred) == Ok::<Seq<bool>, EvalError>(ks + seq![b]));
+        lemma_keep_rows_cat(pre, seq![r], ks, seq![b]);
+        let kept = keep_rows(pre, ks);
+        let one = seq![r];
+        assert(one.last() == r);
+        assert(one.drop_last() =~= Seq::<Seq<Val>>::empty());
+        assert(seq![b][0] == b);
+        assert(keep_rows(one.drop_last(), seq![b]) == Seq::<Seq<Val>>::empty());
+        if b {
+            assert(keep_rows(one, seq![b]) =~= one);
+            assert(kept + one =~= kept.push(r));
+            assert(filter_spec(rs, pred)->Ok_0 == kept.push(r));
+            assert(kept.push(r).drop_last() =~= kept);
+            assert(kept.push(r).last() == r);
+        } else {
+            assert(!keys_match(l, r, lk, rk));
+            assert(pair_holds(l, r, lk, rk, residual) == Ok::<bool, EvalError>(false));
+            assert(keep_rows(one, seq![b]) == Seq::<Seq<Val>>::empty());
+            assert(kept + Seq::<Seq<Val>>::empty() =~= kept);
+            assert(filter_spec(rs, pred)->Ok_0 == kept);
+        }
+    }
+}
+
+/// The predicate generated by `singleton_probe` preserves the join result
+/// including duplicates, LEFT padding and errors for any conforming input.
+pub proof fn theorem_singleton_probe(
+    l: Seq<Val>,
+    rs: Seq<Seq<Val>>,
+    plan: JoinPlan,
+    types: Seq<ColType>,
+    p: Expr,
+)
+    requires
+        retains_matches(l, plan.left_keys@, plan.right_keys@, Some(p)),
+        pred_total_spec(p, types),
+        forall|i: int| 0 <= i < rs.len() ==> #[trigger] row_fits(rs[i], types),
+    ensures
+        filter_spec(rs, Some(p)) is Ok,
+        join_spec(seq![l], filter_spec(rs, Some(p))->Ok_0, plan.left_keys@, plan.right_keys@,
+            plan.residual, plan.left_outer, plan.right_width as nat)
+            == join_spec(seq![l], rs, plan.left_keys@, plan.right_keys@,
+                plan.residual, plan.left_outer, plan.right_width as nat),
+{
+    lemma_probe_matches(l, rs, plan.left_keys@, plan.right_keys@, plan.residual, types, p);
+    assert(seq![l].last() == l);
+    assert(seq![l].drop_last() =~= Seq::<Seq<Val>>::empty());
+    reveal_with_fuel(join_spec, 2);
 }
 
 // ===================================================================

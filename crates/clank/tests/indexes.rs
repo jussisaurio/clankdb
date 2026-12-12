@@ -477,3 +477,67 @@ fn scan_policy_can_decline_indexes_without_changing_results() {
     }
     assert!(policy.0.load(Ordering::Relaxed) > 0);
 }
+
+fn join_fixture(db: &Database) {
+    let mut c = db.connect();
+    c.execute("CREATE TABLE probe (id INTEGER PRIMARY KEY, region TEXT, code INTEGER)").unwrap();
+    c.execute("CREATE TABLE item (id INTEGER PRIMARY KEY, region TEXT, code INTEGER, divisor INTEGER)").unwrap();
+    c.execute("CREATE INDEX item_key ON item (region, code)").unwrap();
+    c.execute("INSERT INTO probe VALUES (1,'a',1), (2,'ab',1), (3,NULL,1), (4,'a',2), (5,'absent',4)").unwrap();
+    c.execute("INSERT INTO item VALUES (4,'a',1,1), (1,'a',1,2), (2,'ab',1,2), (3,NULL,1,1), (5,'a',2,0)").unwrap();
+}
+
+const PROBE_JOIN: &str =
+    "SELECT i.id FROM probe p LEFT JOIN item i ON i.region = p.region AND p.code = i.code WHERE p.id = ?";
+
+#[test]
+fn singleton_join_rebinds_composite_keys_and_preserves_left_padding() {
+    let db = open(&SimVfs::new());
+    join_fixture(&db);
+    let mut c = db.connect();
+    let padded = vec![vec![Value::Null]];
+    for (id, want) in [
+        (1, ints(&[1, 4])),
+        (2, ints(&[2])),
+        (3, padded.clone()),
+        (4, ints(&[5])),
+        (5, padded),
+        (6, vec![]),
+        (1, ints(&[1, 4])),
+    ] {
+        assert_eq!(c.query(PROBE_JOIN, &[int(id)]).unwrap().rows, want);
+    }
+    assert_eq!(c.plans_built(), 1);
+    // A cached plan must bind keys from the row as it now exists.
+    c.execute("UPDATE probe SET region = 'ab' WHERE id = 1").unwrap();
+    assert_eq!(c.query(PROBE_JOIN, &[int(1)]).unwrap().rows, ints(&[2]));
+
+    let residual = "SELECT i.id FROM probe p JOIN item i ON i.region = p.region AND p.code = i.code
+                    AND 10 / i.divisor > 0 WHERE p.id = ?";
+    assert_eq!(c.query(residual, &[int(2)]).unwrap().rows, ints(&[2]));
+    assert_eq!(c.query(residual, &[int(4)]).unwrap_err(), Error::Eval(clank_exec::EvalError::DivByZero));
+    let mismatched = "SELECT i.id FROM probe p JOIN item i ON i.region = p.code WHERE p.id = 1";
+    assert_eq!(c.query(mismatched, &[]).unwrap_err(), Error::Eval(clank_exec::EvalError::TypeMismatch));
+}
+
+#[test]
+fn singleton_join_tracks_only_the_probed_index_range_and_rows() {
+    for (id, write, conflict) in [
+        (1, "INSERT INTO item VALUES (6, 'ab', 1, 1)", false),
+        (1, "INSERT INTO item VALUES (6, 'a', 2, 1)", false),
+        (1, "INSERT INTO item VALUES (6, 'a', 1, 1)", true),
+        (1, "UPDATE item SET divisor = 7 WHERE id = 4", true),
+        (5, "INSERT INTO item VALUES (6, 'absent', 4, 1)", true),
+    ] {
+        let db = open(&SimVfs::new());
+        join_fixture(&db);
+        let mut a = db.connect();
+        a.execute("BEGIN").unwrap();
+        let before = a.query(PROBE_JOIN, &[int(id)]).unwrap();
+        db.connect().execute(write).unwrap();
+        assert_eq!(a.query(PROBE_JOIN, &[int(id)]).unwrap(), before);
+        a.execute("UPDATE probe SET code = 8 WHERE id = 2").unwrap();
+        let expected = if conflict { Err(Error::Conflict) } else { Ok(()) };
+        assert_eq!(a.execute("COMMIT").map(|_| ()), expected, "{write}");
+    }
+}

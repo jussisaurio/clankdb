@@ -31,7 +31,7 @@ use super::bind::*;
 use super::query::{morsel_size, object_name, project, scan_source, Rows, MORSEL_ROWS};
 use crate::error::{Error, Result};
 use crate::txn::Txn;
-use clank_exec::{filter_morsels, join_morsels, pred_total, BinOp, Expr, JoinPlan};
+use clank_exec::{filter_morsels, join_morsels, pred_total, singleton_probe, BinOp, Expr, JoinPlan};
 use clank_spec::{ColType, Metered, TableDef, Value};
 use sqlparser::ast;
 use std::collections::HashSet;
@@ -186,6 +186,16 @@ fn materialize<'q>(txn: &mut Txn, def: &TableDef, pred: Option<Expr>, alloc: Met
     project(scan_source(txn, def, pred, alloc)?, all, None, alloc)
 }
 
+/// A runtime filter is useful when it can narrow the primary scan or
+/// specify a secondary index. The access path and conflict range are still
+/// chosen by Txn::scan_where against the current transaction's indexes.
+fn can_probe(txn: &Txn, def: &TableDef, keys: &[usize]) -> bool {
+    let fixed = |col: &u32| usize::try_from(*col).is_ok_and(|c| keys.contains(&c));
+    !keys.is_empty()
+        && (def.pk.first().is_some_and(fixed)
+            || txn.catalog().indexes().any(|ix| ix.on == def.id && ix.pk.iter().all(fixed)))
+}
+
 /// One hash join step: the verified `join_morsels` builds the table on
 /// `right` and probes it with morsels of `left` on all cores.
 fn join<'q>(left: Rows<'q>, right: &[Vec<Value>], plan: &JoinPlan, alloc: Metered<'q>) -> Result<Rows<'q>> {
@@ -266,7 +276,6 @@ pub fn run_joins<'q>(
             // tables hold: the result does not depend on them.
             return Ok(rows);
         }
-        let right = materialize(txn, &from[i].def, and_all(st.scan), alloc)?;
         let mut residual = st.residual_total;
         residual.extend(st.residual_rest);
         let plan = JoinPlan {
@@ -276,6 +285,19 @@ pub fn run_joins<'q>(
             left_outer: from[i].kind == JoinKind::Left,
             right_width: from[i].def.cols.len(),
         };
+        let def = &from[i].def;
+        // A single row can bind the other input's join keys. Keep an
+        // existing pushed filter intact and never cache a row's values.
+        let scan = if rows.len() == 1 && st.scan.is_empty() && can_probe(txn, def, &plan.right_keys) {
+            lay.offs
+                .get(i)
+                .and_then(|off| lay.types.get(*off..))
+                .and_then(|types| types.get(..def.cols.len()))
+                .and_then(|types| singleton_probe(&rows, &plan, types)) // trust-site:planner.probe
+        } else {
+            and_all(st.scan)
+        };
+        let right = materialize(txn, def, scan, alloc)?;
         rows = join(rows, &right, &plan, alloc)?;
         rows = filter_rows(rows, &and_all(st.post), alloc)?;
     }

@@ -996,3 +996,53 @@ fn large_joins_agree_with_sqlite() {
     }
     eprintln!("large joins: {} queries returning {rows_seen} rows", queries.len());
 }
+
+/// Resolve a singleton's join keys anew on every execution. Run the same
+/// statements before and after creating the secondary index. With a tiny
+/// pool, singleton index hits and wide fallback scans must agree with SQLite.
+#[test]
+fn singleton_join_probes_agree_with_sqlite() {
+    let opts = Options { pool_pages: 2, ..Options::default() };
+    let db = Database::open_with(Arc::new(SimVfs::new()), opts).unwrap();
+    let mut c = db.connect();
+    let lite = rusqlite::Connection::open_in_memory().unwrap();
+    let mut rng = SimRng::new(0xface);
+    let mut rows = vec!["(0, 'only', 8)".to_owned()];
+    for id in 1..129 {
+        let tag = ["''", "'a'", "'aa'", "'a'", "NULL"][rng.below(5) as usize];
+        let k = rng.below(3) as i64 - 1;
+        rows.push(format!("({id},{tag},{k})"));
+    }
+    let insert = format!("INSERT INTO r VALUES {}", rows.join(","));
+    for sql in [
+        "CREATE TABLE l (id INTEGER PRIMARY KEY, tag TEXT, k INTEGER)",
+        "CREATE TABLE r (id INTEGER PRIMARY KEY, tag TEXT, k INTEGER)",
+        "INSERT INTO l VALUES (1,'only',8),(2,'a',1),(3,'aa',-1),(4,'',0),(5,NULL,0),(6,'a',NULL),(7,'x',9)",
+        &insert,
+    ] {
+        c.execute(sql).unwrap();
+        lite.execute_batch(sql).unwrap();
+    }
+    for indexed in [false, true] {
+        if indexed {
+            let ddl = "CREATE INDEX tag_k ON r (tag,k)";
+            c.execute(ddl).unwrap();
+            lite.execute_batch(ddl).unwrap();
+        }
+        for sql in [
+            "SELECT r.id FROM l JOIN r ON l.k=r.k AND r.tag=l.tag WHERE l.id=? ORDER BY r.id",
+            "SELECT r.id FROM l LEFT JOIN r ON l.tag=r.tag AND l.k=r.k AND r.id>l.id WHERE l.id=? ORDER BY r.id",
+            "SELECT r.id FROM l LEFT JOIN r ON l.tag=r.tag AND l.k=r.k WHERE l.id=? AND r.id IS NULL",
+            "SELECT min(r.id),count(r.id) FROM l,r WHERE l.id=? AND r.k=l.k AND l.tag=r.tag",
+            "SELECT r.id,s.id FROM l LEFT JOIN r ON l.tag=r.tag AND l.k=r.k
+             LEFT JOIN r s ON r.id=s.id WHERE l.id=? ORDER BY r.id,s.id LIMIT 3 OFFSET 1",
+        ] {
+            for id in [1, 2, 3, 4, 5, 6, 7, 8, 1] {
+                let params = [Value::Int(id)];
+                let expected = sqlite_rows_with(&lite, sql, &params).unwrap();
+                let actual = c.query(sql, &params).unwrap().rows;
+                assert_eq!(actual, expected, "index={indexed}, id={id}: {sql}");
+            }
+        }
+    }
+}

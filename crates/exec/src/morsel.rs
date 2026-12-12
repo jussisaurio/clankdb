@@ -921,7 +921,7 @@ pub proof fn lemma_keep_split(a: Seq<Seq<Val>>, b: Seq<Seq<Val>>, pred: Option<E
     }
 }
 
-proof fn lemma_keep_one(row: Seq<Val>, pred: Option<Expr>)
+pub(crate) proof fn lemma_keep_one(row: Seq<Val>, pred: Option<Expr>)
     ensures
         keep_spec(seq![row], pred) == match pred_holds(pred, row) {
             Err(e) => Err(e),
@@ -938,7 +938,7 @@ proof fn lemma_keep_one(row: Seq<Val>, pred: Option<Expr>)
 }
 
 /// Without WHERE every flag is set.
-proof fn lemma_keep_none(rows: Seq<Seq<Val>>)
+pub(crate) proof fn lemma_keep_none(rows: Seq<Seq<Val>>)
     ensures
         keep_spec(rows, None) matches Ok(ks) && forall|i: int| 0 <= i < rows.len() ==> #[trigger] ks[i],
     decreases rows.len(),
@@ -971,7 +971,7 @@ proof fn lemma_keep_rows_ext<T>(rows: Seq<T>, k1: Seq<bool>, k2: Seq<bool>)
 }
 
 /// With every flag set, every row is kept.
-proof fn lemma_keep_rows_all<T>(rows: Seq<T>, ks: Seq<bool>)
+pub(crate) proof fn lemma_keep_rows_all<T>(rows: Seq<T>, ks: Seq<bool>)
     requires
         forall|i: int| 0 <= i < rows.len() ==> #[trigger] ks[i],
     ensures
