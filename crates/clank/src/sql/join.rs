@@ -30,6 +30,7 @@
 use super::bind::*;
 use super::query::{morsel_size, object_name, project, scan_source, Rows, Source, MORSEL_ROWS};
 use crate::error::{Error, Result};
+use crate::optimizer::ProbePaths;
 use crate::txn::Txn;
 use clank_exec::{filter_morsels, join_morsels, join_probes, pred_total, singleton_probe, BinOp, Expr, JoinPlan};
 use clank_spec::{ColType, Metered, TableDef, Value};
@@ -186,16 +187,6 @@ fn materialize<'q>(txn: &mut Txn, def: &TableDef, pred: Option<Expr>, alloc: Met
     project(scan_source(txn, def, pred, alloc)?, all, None, alloc)
 }
 
-/// A runtime filter is useful when it can narrow the primary scan or
-/// specify a secondary index. The access path and conflict range are still
-/// chosen by Txn::scan_where against the current transaction's indexes.
-fn can_probe(txn: &Txn, def: &TableDef, keys: &[usize]) -> bool {
-    let fixed = |col: &u32| usize::try_from(*col).is_ok_and(|c| keys.contains(&c));
-    !keys.is_empty()
-        && (def.pk.first().is_some_and(fixed)
-            || txn.catalog().indexes().any(|ix| ix.on == def.id && ix.pk.iter().all(fixed)))
-}
-
 /// The same plan is applied to consecutive left slices. lemma_join_split
 /// preserves order, duplicates, padding and the first residual error.
 fn join<'q>(left: &[Vec<Value>], right: &[Vec<Value>], plan: &JoinPlan, alloc: Metered<'q>) -> Result<Rows<'q>> {
@@ -203,30 +194,47 @@ fn join<'q>(left: &[Vec<Value>], right: &[Vec<Value>], plan: &JoinPlan, alloc: M
     Ok(join_morsels(left, right, plan, morsel, alloc)?)
 }
 
+/// The local predicate belongs to the right relation. Only the binding
+/// from the current left row is disposable when switching to a hash join.
+struct ProbeInput<'a> {
+    def: &'a TableDef,
+    types: &'a [ColType],
+    local: Option<Expr>,
+    path: ProbePaths,
+}
+
+fn restrict(local: Option<Expr>, binding: Option<Expr>) -> Option<Expr> {
+    match (local, binding) {
+        (Some(p), Some(key)) => {
+            let e = Expr::Binary(BinOp::And, Box::new(key), Box::new(p)); // trust-site:planner.local
+            Some(e)
+        },
+        (p, None) | (None, p) => p,
+    }
+}
+
 /// A single scan can always take a runtime filter without splitting the
 /// input. Charge the extra seeks and per-row execution for a split join.
 /// If a filter is declined or a range is wide, hash the untouched suffix.
 fn probe_join<'q>(
     txn: &mut Txn,
-    def: &TableDef,
+    right: ProbeInput,
     left: &[Vec<Value>],
     plan: &JoinPlan,
-    types: &[ColType],
     mut probes: usize,
     alloc: Metered<'q>,
 ) -> Result<Rows<'q>> {
+    let ProbeInput { def, types, local, path } = right;
     if left.len() == 1 {
         let pred = singleton_probe(left, plan, types); // trust-site:planner.probe
-        let right = materialize(txn, def, pred, alloc)?;
+        let right = materialize(txn, def, restrict(local, pred), alloc)?;
         return join(left, &right, plan, alloc);
     }
     let mut out = Vec::new_in(alloc);
-    let primary =
-        !def.pk.is_empty() && def.pk.iter().all(|c| usize::try_from(*c).is_ok_and(|i| plan.right_keys.contains(&i)));
-    let mut prices = txn.join_inputs(def.id, primary);
+    let mut prices = txn.join_inputs(def.id, path.primary, local.as_ref())?;
     let mut remaining = left;
     if !prices.prefer_probes(probes, 1) {
-        let all = materialize(txn, def, None, alloc)?;
+        let all = materialize(txn, def, local, alloc)?;
         return join(left, &all, plan, alloc);
     }
     while let Some((row, tail)) = remaining.split_first() {
@@ -240,11 +248,17 @@ fn probe_join<'q>(
         }
         let Some(pred) = singleton_probe(one, plan, types) else { break };
         let before = crate::pages::page_reads();
-        let src = scan_source(txn, def, Some(pred), alloc)?;
+        let src = scan_source(txn, def, restrict(local.clone(), Some(pred)), alloc)?;
         prices.observe(crate::pages::page_reads().saturating_sub(before));
         if let Source::Leaves { scan, .. } = &src {
             let hits = scan.slices.iter().map(|s| s.end.saturating_sub(s.start)).sum();
-            if scan.more() || prices.full_scan(hits) || !prices.prefer_probes(probes, hits) {
+            // A wide or declined lookup may have delivered the same
+            // local range for every binding. Build that range only once.
+            if !path.contains(scan.index)
+                || scan.more()
+                || prices.full_scan(hits)
+                || !prices.prefer_probes(probes, hits)
+            {
                 break;
             }
         }
@@ -256,7 +270,7 @@ fn probe_join<'q>(
         remaining = tail;
     }
     if !remaining.is_empty() {
-        let all = materialize(txn, def, None, alloc)?;
+        let all = materialize(txn, def, local, alloc)?;
         append(&mut out, join(remaining, &all, plan, alloc)?)?;
     }
     Ok(out)
@@ -357,7 +371,8 @@ pub fn run_joins<'q>(
         let def = &from[i].def;
         let schema =
             lay.offs.get(i).and_then(|off| lay.types.get(*off..)).and_then(|types| types.get(..def.cols.len()));
-        let searchable = schema.filter(|_| st.scan.is_empty() && can_probe(txn, def, &plan.right_keys));
+        let local = and_all(st.scan);
+        let searchable = schema.zip(txn.probe_path(def.id, local.as_ref(), &plan.right_keys));
         // Only a searchable join needs the exact count. For a build, one
         // usable key is enough to rule out skipping the entire right input.
         let probes =
@@ -368,10 +383,11 @@ pub fn run_joins<'q>(
             };
         rows = if probes == 0 {
             join(&rows, &[], &plan, alloc)? // trust-site:planner.empty
-        } else if let Some(types) = searchable {
-            probe_join(txn, def, &rows, &plan, types, probes, alloc)?
+        } else if let Some((types, path)) = searchable {
+            let right = ProbeInput { def, types, local, path };
+            probe_join(txn, right, &rows, &plan, probes, alloc)?
         } else {
-            let right = materialize(txn, def, and_all(st.scan), alloc)?;
+            let right = materialize(txn, def, local, alloc)?;
             join(&rows, &right, &plan, alloc)?
         };
         rows = filter_rows(rows, &and_all(st.post), alloc)?;

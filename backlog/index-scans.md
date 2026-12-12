@@ -1,6 +1,6 @@
 # Index scans, and DROP INDEX
 
-A predicate is looked up through an index (`pick_index` in
+A predicate is looked up through an index (`pick_access` in
 `crates/clank/src/txn.rs`) only when it fixes every column of the index
 to a value that is not NULL. A predicate that fixes only the leading
 columns of an index, or that fixes them and bounds the next column with

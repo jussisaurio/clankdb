@@ -232,12 +232,29 @@ fn split_join_fits_with_only_one_right_lookup_live() {
         c.execute("CREATE INDEX iv ON t(v)").unwrap();
         for key in ["b.id=a.g", "b.v=a.v"] {
             let sql = format!("SELECT a.id,b.id FROM t a LEFT JOIN t b ON {key} WHERE a.id<?");
-            for n in [2, 64, 13] {
+            // The pushed right filter alone keeps six sevenths of t, too
+            // many to materialize. A rejected match pads only a LEFT JOIN.
+            let outer = format!("SELECT a.id,b.id FROM t a LEFT JOIN t b ON {key} AND b.g<>? WHERE a.id<?");
+            let inner = format!("SELECT a.id,b.id FROM t a JOIN t b ON {key} WHERE b.g<>? AND a.id<?");
+            for n in [1, 2, 64, 13] {
                 let want: Vec<_> = (0..n)
                     .map(|i| vec![Value::Int(i), Value::Int(if key == "b.id=a.g" { i % 7 } else { i })])
                     .collect();
                 assert_eq!(c.query(&sql, &[Value::Int(n)]).unwrap().rows, want);
                 assert_eq!(db.memory_used(), 0);
+                for reject in [0, 1] {
+                    let params = [Value::Int(reject), Value::Int(n)];
+                    let mut padded = want.clone();
+                    for row in &mut padded {
+                        if matches!(row[1], Value::Int(id) if id % 7 == reject) {
+                            row[1] = Value::Null;
+                        }
+                    }
+                    assert_eq!(c.query(&outer, &params).unwrap().rows, padded);
+                    padded.retain(|row| row[1] != Value::Null);
+                    assert_eq!(c.query(&inner, &params).unwrap().rows, padded);
+                    assert_eq!(db.memory_used(), 0);
+                }
             }
         }
     }
@@ -305,5 +322,46 @@ fn ordered_limit_observes_suffix_faults() {
             }
         }
         assert_eq!(db.memory_used(), 0);
+    }
+}
+
+#[test]
+fn local_tenant_completes_composite_join_probes() {
+    let db = db(MemLimits { query: LIMIT, database: HIGH, ..MemLimits::default() });
+    let mut c = db.connect();
+    c.execute("CREATE TABLE l(id INTEGER PRIMARY KEY)").unwrap();
+    c.execute("INSERT INTO l VALUES (1),(2),(3),(4)").unwrap();
+    c.execute("CREATE TABLE r(tenant TEXT,id INTEGER,alt INTEGER,PRIMARY KEY(tenant,id))").unwrap();
+    c.execute("BEGIN").unwrap();
+    for tenant in ["a", "ab"] {
+        for start in (0..3000).step_by(100) {
+            let rows: Vec<_> = (start..start + 100).map(|i| format!("('{tenant}',{i},{})", i + 1)).collect();
+            c.execute(&format!("INSERT INTO r VALUES {}", rows.join(","))).unwrap();
+        }
+    }
+    c.execute("COMMIT").unwrap();
+    c.execute("CREATE INDEX by_alt ON r(tenant,alt)").unwrap();
+    // Materializing even one tenant exceeds the budget. Only the local
+    // ON clause fixes the leading column of either access path.
+    assert_eq!(c.query("SELECT * FROM r WHERE tenant='a' AND id<>1", &[]).unwrap_err(), Error::OutOfMemory);
+    for (key, offset) in [("id", 0), ("alt", 1)] {
+        let sql = format!(
+            "SELECT l.id,r.tenant,r.id FROM l LEFT JOIN r ON r.{key}=l.id AND r.tenant=? AND r.id<>? WHERE l.id<=?"
+        );
+        for (tenant, n, reject) in [("a", 1, 1), ("ab", 4, 2), ("a", 4, 0), ("ab", 1, 0)] {
+            let params = [Value::from(tenant), Value::Int(reject), Value::Int(n)];
+            let want: Vec<_> = (1..=n)
+                .map(|i| {
+                    let id = i - offset;
+                    if id == reject {
+                        vec![Value::Int(i), Value::Null, Value::Null]
+                    } else {
+                        vec![Value::Int(i), Value::from(tenant), Value::Int(id)]
+                    }
+                })
+                .collect();
+            assert_eq!(c.query(&sql, &params).unwrap().rows, want, "{key} {params:?}");
+            assert_eq!(db.memory_used(), 0);
+        }
     }
 }

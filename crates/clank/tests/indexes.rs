@@ -542,6 +542,56 @@ fn singleton_join_tracks_only_the_probed_index_range_and_rows() {
     }
 }
 
+#[test]
+fn filtered_join_tracks_excluded_rows_and_missing_keys() {
+    for kind in ["JOIN", "LEFT JOIN"] {
+        let sql = format!(
+            "SELECT i.id FROM probe p {kind} item i ON i.region = p.region AND p.code = i.code
+             AND i.divisor = 7 WHERE p.id = ?"
+        );
+        let before = if kind == "JOIN" { vec![] } else { vec![vec![Value::Null]] };
+        for (id, write, hit) in [
+            (4, "UPDATE item SET divisor = 7 WHERE id = 5", Some(5)),
+            (5, "INSERT INTO item VALUES (6, 'absent', 4, 7)", Some(6)),
+            (4, "UPDATE item SET divisor = 7 WHERE id = 1", None),
+        ] {
+            let db = open(&SimVfs::new());
+            join_fixture(&db);
+            let (mut a, mut b) = (db.connect(), db.connect());
+            a.execute("BEGIN").unwrap();
+            assert_eq!(a.query(&sql, &[int(id)]).unwrap().rows, before);
+            b.execute(write).unwrap();
+            let after = hit.map_or_else(|| before.clone(), |i| ints(&[i]));
+            assert_eq!(b.query(&sql, &[int(id)]).unwrap().rows, after);
+            assert_eq!(a.query(&sql, &[int(id)]).unwrap().rows, before);
+            a.execute("UPDATE probe SET code = 8 WHERE id = 2").unwrap();
+            let expected = if hit.is_some() { Err(Error::Conflict) } else { Ok(()) };
+            assert_eq!(a.execute("COMMIT").map(|_| ()), expected, "{kind}: {write}");
+        }
+    }
+}
+
+#[test]
+fn filtered_join_build_tracks_an_empty_range() {
+    for (write, conflict) in
+        [("INSERT INTO item VALUES(6,'a',1,7)", true), ("UPDATE item SET divisor=7 WHERE id=4", false)]
+    {
+        let db = open(&SimVfs::new());
+        join_fixture(&db);
+        let mut a = db.connect();
+        let sql = "SELECT i.id FROM probe p LEFT JOIN item i ON i.region=p.region
+                   AND i.code=p.code AND i.id>=6 WHERE p.id<=2";
+        a.execute("BEGIN").unwrap();
+        let before = a.query(sql, &[]).unwrap();
+        assert_eq!(before.rows, vec![vec![Value::Null]; 2]);
+        db.connect().execute(write).unwrap();
+        assert_eq!(a.query(sql, &[]).unwrap(), before);
+        a.execute("UPDATE probe SET code=8 WHERE id=2").unwrap();
+        let expected = if conflict { Err(Error::Conflict) } else { Ok(()) };
+        assert_eq!(a.execute("COMMIT").map(|_| ()), expected, "{write}");
+    }
+}
+
 /// Changing only the bound values switches the cheapest path. In both
 /// directions the write changes the broad index range, and is disjoint
 /// from the narrow one. A first-match planner spuriously aborts a writer.

@@ -595,6 +595,37 @@ fn join_cost_avoids_repeated_page_decodes() {
         assert!(priced * 8 < cpu);
         assert!(small < priced);
     }
+    // A right-only equality selects one row. Price that range as the
+    // build alternative even when a different key supplies the probe.
+    policy.0.store(true, Ordering::SeqCst);
+    let mut max_reads = 0;
+    for (fixed, binding) in [("id", "v"), ("v", "id")] {
+        let sql = format!("SELECT a.id FROM t a JOIN t b ON a.g=b.{binding} WHERE a.id<? AND b.{fixed}=?");
+        for n in [8, 32] {
+            lies.reads.store(0, Ordering::SeqCst);
+            let rows = c.query(&sql, &[Value::Int(n), Value::Int(permute(2))]).unwrap().rows;
+            assert_eq!(rows, vec![vec![Value::Int(2)]]);
+            let reads = lies.reads.load(Ordering::SeqCst);
+            eprintln!("fixed {fixed}, {n} bindings: {reads} page reads");
+            max_reads = max_reads.max(reads);
+        }
+    }
+    // A one-sided bound can also describe an empty range even though
+    // its integer span is greater than the table cardinality.
+    for n in [8, 32] {
+        lies.reads.store(0, Ordering::SeqCst);
+        let sql = "SELECT a.id FROM t a JOIN t b ON a.g=b.v WHERE a.id<? AND b.id>10000";
+        assert!(c.query(sql, &[Value::Int(n)]).unwrap().rows.is_empty());
+        max_reads = max_reads.max(lies.reads.load(Ordering::SeqCst));
+    }
+    // Many consecutive candidates in one leaf cost one leaf to build.
+    lies.reads.store(0, Ordering::SeqCst);
+    let sql = "SELECT a.id FROM t a JOIN t b ON a.g=b.v WHERE a.id<8 AND b.id BETWEEN 0 AND 99";
+    assert_eq!(c.query(sql, &[]).unwrap().rows, vec![vec![Value::Int(0)]]);
+    max_reads = max_reads.max(lies.reads.load(Ordering::SeqCst));
+    // One left leaf, one index leaf and one base leaf, with room
+    // for a separate range estimate before the build.
+    assert!(max_reads <= 5, "filtered joins took up to {max_reads} reads");
 }
 
 #[test]
@@ -1057,4 +1088,51 @@ fn cache_and_database_exclude_each_other() {
     drop(page);
     let reopened = open().unwrap();
     assert_eq!(reopened.connect().query("SELECT s FROM t", &[]).unwrap().rows, rows);
+}
+
+#[test]
+fn wide_secondary_probe_does_not_repeat_the_local_primary_range() {
+    #[derive(Debug, Default)]
+    struct Offers(AtomicU64);
+    impl clank::ScanPolicy for Offers {
+        fn use_index(&self, _: u32, _: u32, _: &[usize]) -> bool {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+    }
+    let lies = Arc::new(Lies::default());
+    let offers = Arc::new(Offers::default());
+    let vfs = LyingVfs { inner: SimVfs::new(), lies: lies.clone() };
+    let opts = Options {
+        // A's primary range must fit in one window or scan.more()
+        // already forces a build. Together the two trees exceed the pool.
+        pool_pages: 4,
+        memory: clank::MemLimits { query: 64 << 10, ..Default::default() },
+        scan_policy: Some(offers.clone()),
+        ..Options::default()
+    };
+    let db = Database::open_with(Arc::new(vfs), opts).unwrap();
+    let mut c = db.connect();
+    c.execute("CREATE TABLE l(id INTEGER PRIMARY KEY, alt INTEGER)").unwrap();
+    let left: Vec<_> = (0..32).map(|i| format!("({i},7)")).collect();
+    c.execute(&format!("INSERT INTO l VALUES {}", left.join(","))).unwrap();
+    c.execute("CREATE TABLE r(tenant TEXT,id INTEGER,alt INTEGER,flag INTEGER,PRIMARY KEY(tenant,id))").unwrap();
+    c.execute("BEGIN").unwrap();
+    for (tenant, flag) in [("A", 0), ("B", 1)] {
+        for start in (0..1500).step_by(100) {
+            let rows: Vec<_> = (start..start + 100).map(|i| format!("('{tenant}',{i},7,{flag})")).collect();
+            c.execute(&format!("INSERT INTO r VALUES {}", rows.join(","))).unwrap();
+        }
+    }
+    c.execute("COMMIT").unwrap();
+    c.execute("CREATE INDEX by_alt ON r(tenant,alt)").unwrap();
+    // 1,500 hits exceed even the maximum index lookup window. Once
+    // execution falls back to tenant A, the binding narrows nothing.
+    let sql = "SELECT l.id FROM l JOIN r ON r.tenant='A' AND r.alt=l.alt AND r.flag=1";
+    lies.reads.store(0, Ordering::SeqCst);
+    offers.0.store(0, Ordering::SeqCst);
+    assert!(c.query(sql, &[]).unwrap().rows.is_empty());
+    let reads = lies.reads.load(Ordering::SeqCst);
+    let attempts = offers.0.load(Ordering::SeqCst);
+    assert!(reads <= 16 && attempts <= 4, "{reads} page reads, {attempts} index offers");
 }

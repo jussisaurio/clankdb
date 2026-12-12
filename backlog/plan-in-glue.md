@@ -33,10 +33,18 @@ explainable plan. Keep physical limits such as buffer capacity and
 statement budgets explicit. A bound on pinned pages is a limit on
 execution, not a reason to prefer one join algorithm at every scale.
 
-The live search in `txn::pick_index` compares the primary scan against
+The live search in `txn::pick_access` compares the primary scan against
 secondary equality ranges by estimated primary span and observed fanout.
-Replace the pessimistic scan estimate with leaf density, prefix counts
-and measured sequential costs. Migrate fixed FROM order, hash build side and the
+Filtered build pricing inspects at most one extra primary leaf to
+refine its candidate estimate. A two-leaf tenant can still inherit the
+whole table estimate. Compare reads on one- and two-leaf tenants with
+hundreds of missing probes under a finite budget. Replace the fallback
+estimate with subtree counts, prefix statistics and measured sequential
+costs. Allow a narrowed probe spanning windows to stream without forcing
+a whole hash build. Before memoizing correlated alternatives, make
+outer bindings, order and observable errors explicit in equivalence
+checks. Test nullable and duplicate bindings with projected NOT IN
+and correlated COUNT(*) over empty groups. Migrate fixed FROM order, hash build side and the
 parallelism cutoff in
 `sql/query.rs`. Compare whole plans, including interesting orders,
 startup cost for LIMIT, required sorts, materialization, hash build,

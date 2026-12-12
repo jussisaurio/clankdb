@@ -28,7 +28,7 @@ use crate::commit::{CommitJob, Ddl};
 use crate::error::{Error, Result};
 use crate::mem::{Budget, MemLimits};
 use crate::optimizer::{
-    integer_span, CostModel, JoinCosts, JoinEstimate, JoinInputs, JoinWork, Search, DEFAULT_PAGE_READ,
+    integer_span, CostModel, JoinCosts, JoinEstimate, JoinInputs, JoinWork, ProbePaths, Search, DEFAULT_PAGE_READ,
 };
 use crate::state::{Backend, DbState, Table};
 use clank_exec::{scan_bounds, BinOp, Expr};
@@ -111,6 +111,7 @@ pub trait ScanPolicy: std::fmt::Debug + Send + Sync {
 /// continuation, and it always reads the same immutable table version.
 pub struct Scan<A: Allocator, S: Storage = Backend> {
     pub slices: Vec<LeafSlice, A>,
+    pub(crate) index: Option<u32>,
     next: Option<Box<Continuation<S>>>,
 }
 
@@ -126,7 +127,7 @@ impl<A: Allocator + Copy, S: Storage> Scan<A, S> {
     pub fn start(table: &Arc<Keyed<S>>, lo: &Key, hi: &Option<Key>, pages: usize, alloc: A) -> Result<Self> {
         let (slices, split) = table.scan_window(lo, hi, pages, alloc)?;
         let next = split.map(|lo| Box::new(Continuation { table: table.clone(), lo, hi: hi.clone(), pages }));
-        Ok(Self { slices, next })
+        Ok(Self { slices, next, index: None })
     }
 
     pub fn more(&self) -> bool {
@@ -306,13 +307,46 @@ impl Txn {
         self.tree_ref(table).schema_exec()
     }
 
-    /// Planning estimates never supply query results or read dependencies.
-    pub(crate) fn join_inputs(&self, table: u32, primary: bool) -> JoinEstimate {
-        let tree = self.tree_ref(table);
-        let input =
+    pub(crate) fn probe_path(&self, table: u32, local: Option<&Expr>, bindings: &[usize]) -> Option<ProbePaths> {
+        let t = indexed_of(&self.snap, &self.tables, table);
+        let mut fixed = Vec::new();
+        if let Some(pred) = local {
+            fixed_cols(pred, &mut fixed);
+        }
+        let primary = t.rows().key_def().map_or(&[][..], |d| d.idx.as_slice());
+        let secondary = t.indexes().iter().map(|ix| (ix.id, ix.def.idx.as_slice()));
+        ProbePaths::enumerate(
+            primary,
+            secondary,
+            |c| fixed_value(&fixed, c).is_some(),
+            bindings,
+            |id, cols| self.snap.scan_policy.as_ref().is_none_or(|p| p.use_index(table, id, cols)),
+        )
+    }
+
+    /// The price of probing depends on the physical tree. The competing
+    /// build scans the right input under its local predicate alone.
+    pub(crate) fn join_inputs(&self, table: u32, primary: bool, local: Option<&Expr>) -> Result<JoinEstimate> {
+        let t = indexed_of(&self.snap, &self.tables, table);
+        let tree = t.rows();
+        let base =
             JoinInputs { table, rows: tree.row_count(), leaves: tree.page_count(), frames: self.snap.pages.frames() };
+        let build = if let Some(pred) = local {
+            // Inspect the same snapshot and access alternatives as scan_where.
+            // No read dependencies or pinned ranges escape inspection. Even
+            // an empty range must still be executed to observe its gaps.
+            let pages = self.window_pages(table, usize::MAX);
+            pick_access(table, t, pred, self.snap.scan_policy.as_deref(), pages)?.estimate(base, tree, pred)?
+        } else {
+            base
+        };
         let budget = self.mem.as_ref().map_or(self.query_mem, |b| self.query_mem.min(b.ceiling()));
-        JoinEstimate::new(input, primary, budget, self.snap.scan_policy.clone())
+        Ok(JoinEstimate::new(base, build, primary, budget, self.snap.scan_policy.clone()))
+    }
+
+    fn window_pages(&self, table: u32, requested: usize) -> usize {
+        let cap = requested.clamp(1, self.snap.pages.window());
+        self.snap.scan_policy.as_deref().map_or(cap, |p| p.window_pages(table, cap).clamp(1, cap))
     }
 
     /// An exact count observes every key and every gap, even for an
@@ -334,14 +368,14 @@ impl Txn {
         alloc: A,
     ) -> Result<(Scan<A>, Option<Expr>)> {
         let t = indexed_of(&self.snap, &self.tables, table);
-        let cap = pages.clamp(1, self.snap.pages.window());
+        let pages = self.window_pages(table, pages);
         let policy = self.snap.scan_policy.as_deref();
-        let pages = policy.map_or(cap, |p| p.window_pages(table, cap).clamp(1, cap));
         if let (false, Some(e)) = (t.indexes().is_empty(), pred.as_ref()) {
-            if let Some(range) = pick_index(table, t, e, policy, pages)? {
+            if let Access::Secondary(range) = pick_access(table, t, e, policy, pages)? {
                 let reads = if self.track { Some(&mut self.reads) } else { None };
+                let index = Some(range.id);
                 let slices = index_lookup(reads, table, t, range, alloc)?;
-                return Ok((Scan { slices, next: None }, pred));
+                return Ok((Scan { slices, next: None, index }, pred));
             }
         }
         let (lo, hi, rest) = scan_bounds(&**t.rows(), pred);
@@ -582,6 +616,10 @@ fn fixed_cols<'e>(e: &'e Expr, out: &mut Vec<(usize, &'e Value)>) {
     }
 }
 
+fn fixed_value<'a>(fixed: &[(usize, &'a Value)], col: usize) -> Option<&'a Value> {
+    fixed.iter().find(|(c, v)| *c == col && !matches!(v, Value::Null)).map(|(_, v)| *v)
+}
+
 /// A complete range, retained so the winner never repeats its index IO.
 struct IndexRange {
     id: u32,
@@ -592,23 +630,53 @@ struct IndexRange {
     hits: usize,
 }
 
+enum Access {
+    Primary { rows: usize },
+    Secondary(IndexRange),
+}
+
+impl Access {
+    fn estimate(self, base: JoinInputs, tree: &Arc<Table>, pred: &Expr) -> Result<JoinInputs> {
+        let (rows, index_pages) = match self {
+            Self::Primary { rows } => {
+                // A key span bounds the candidates, but can include gaps.
+                // Inspect one leaf for a bounded range. A complete window
+                // gives the exact candidate count before residual filters.
+                if rows > 1 {
+                    let (lo, hi, _) = scan_bounds(&**tree, Some(pred.clone()));
+                    if hi.is_some() || (lo != Key::empty() && lo != Key::int(i64::MIN)) {
+                        let scan = Scan::start(tree, &lo, &hi, 1, Global)?;
+                        if !scan.more() {
+                            let rows = scan.slices.iter().map(|s| s.end.saturating_sub(s.start)).sum();
+                            return Ok(JoinInputs { rows, leaves: base.leaves.min(1), ..base });
+                        }
+                    }
+                }
+                (rows, 0)
+            },
+            Self::Secondary(range) => (range.hits, range.found.len()),
+        };
+        // At most one base leaf per candidate, plus the index leaves
+        // visited again at execution. A miss can still require a seek.
+        let leaves = base.leaves.min(rows.max(1)).saturating_add(index_pages);
+        Ok(JoinInputs { rows, leaves, ..base })
+    }
+}
+
 /// Compare eligible paths delivering the same order and filtered rows.
 /// Inspection uses the current transaction's immutable trees. Only the
 /// winner supplies rows and read dependencies. A wide range cannot pin
 /// arbitrarily many base pages, so keep looking for another index.
-fn pick_index(
+fn pick_access(
     table: u32,
     t: &Indexed<Backend>,
     pred: &Expr,
     policy: Option<&dyn ScanPolicy>,
     pages: usize,
-) -> Result<Option<IndexRange>> {
+) -> Result<Access> {
     let mut fixed = Vec::new();
     fixed_cols(pred, &mut fixed);
-    if fixed.is_empty() {
-        return Ok(None);
-    }
-    let value = |c: usize| fixed.iter().find(|(x, v)| *x == c && !matches!(v, Value::Null)).map(|(_, v)| *v);
+    let value = |c| fixed_value(&fixed, c);
     // A longer list of equality columns says nothing about relative
     // fanout. An exact primary key spans at most one row, for every
     // encoding. Integer ranges also give a bound for inequalities.
@@ -623,6 +691,10 @@ fn pick_index(
         },
         None => (None, &[]),
     };
+    let mut rows = span.and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX).min(t.rows().row_count());
+    if fixed.is_empty() || t.indexes().is_empty() {
+        return Ok(Access::Primary { rows });
+    }
     let width = t.rows().schema_exec().len();
     let costs = policy.map_or_else(CostModel::default, ScanPolicy::cost_model);
     // None selects the ordinary verified scan_bounds path.
@@ -680,12 +752,13 @@ fn pick_index(
                 break;
             }
             if !scan.advance()? {
+                rows = seen;
                 search.offer(bound, None); // trust-site:planner.prefix
                 break;
             }
         }
     }
-    Ok(search.finish().map(|(_, path)| path))
+    Ok(search.finish().map_or(Access::Primary { rows }, |(_, path)| Access::Secondary(path)))
 }
 
 /// The range of the index `ix` that holds the keys of rows with the index

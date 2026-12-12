@@ -453,7 +453,7 @@ index is the index of the changed rows. The index changes join the
 transaction's write set.
 
 A read set is a set of ranges over any tree. For a secondary lookup the
-predicate must fix all index columns to non-NULL values. `pick_index`
+predicate must fix all index columns to non-NULL values. `pick_access`
 compares eligible ranges in the current snapshot before fetching base
 rows. The measured number of hits prices the remaining base-tree seeks.
 `optimizer::Search` stops if inspecting another index would cost at
@@ -1534,14 +1534,29 @@ driver recognizes the query shape, records a full-table read even for
 an empty table, and applies HAVING, projection and limits normally.
 The trust ledger exercises both the shape check and read registration.
 
-**Runtime join filtering.** With no pushed right filter, a left row
-can bind a primary prefix or all columns of a secondary index. For a
-single left row this takes one scan either way. For multiple rows,
-`JoinCosts` compares the cost of separate probes with building a hash
-table for the whole right input. It uses the number of left rows with
-usable keys and the right snapshot count, including local writes.
-`ScanPolicy::join_cost` can replace the formula. Its inputs describe
-the right table, frame capacity and candidate work. The default charges scans for estimated
+**Runtime join filtering.** `ProbePaths` enumerates access paths that
+a left row can narrow. Local equalities and a left binding can together
+extend the primary prefix or complete a secondary key. Each probe combines
+the local predicate with the current binding. Switching to a hash build
+drops only the binding. For a LEFT JOIN, local ON filters run before
+padding and WHERE filters on the padded side stay after the join.
+Predicate placement and conjunction remain trusted Rust code.
+
+For a single left row either plan takes one scan. For multiple rows,
+`JoinCosts` prices separate probes against building the filtered right
+input once. Both alternatives use the transaction snapshot, including
+local writes. Probe locality uses the full table statistics. Build
+pricing uses `pick_access` on the local predicate alone. It estimates
+candidates before residual filtering from an integer span, a complete
+primary key, an observed secondary range or the table size. For a
+bounded primary range a one-leaf inspection can establish the exact
+candidate count and footprint when the range fits. Secondary estimates
+include index leaves and up to one base page per hit. Estimation can
+perform extra I/O and surface storage errors. It discards its handles
+and never justifies skipping execution or recording fewer dependencies.
+An empty estimate still requires a real scan to observe the gap.
+
+`ScanPolicy::join_cost` can replace the formula. The default charges scans for estimated
 base leaves beyond capacity. With no frames each probe pays for its
 tree descents. With a cache, the first binding can warm the path.
 After that, observed page reads per probe price the unopened suffix.
@@ -1552,8 +1567,8 @@ no rows, key bounds or validation decisions. The default page price
 comes from local measurements of read and decode time in `join_prices`
 with zero frames versus a warm pool. See
 [the comparison procedure](backlog/plan-in-glue.md#join-pricing-experiment).
-A cost comparison cannot choose a
-build whose outer row vector alone exceeds a configured memory limit.
+The model declines a build if the estimated candidate handles alone
+exceed a configured limit. This can overestimate filtered output.
 Actual allocation checks still apply, including on mandatory fallbacks.
 
 `join_probes` proves that count and, for zero, equivalence to the same
@@ -1563,8 +1578,9 @@ equality key needs no right scan or right read dependency. LEFT padding
 still uses the join kernel. The driver must use the same plan and left
 slice for the check and the join. The initial estimate
 assumes one hit per probe. Reprice the remaining probes using the
-current range size. On an incomplete window, a full scan, an expensive
-range or a declined predicate, hash the entire right input once for
+current range size. If the actual scan uses a local-only path,
+an incomplete window, a full scan, an expensive range or a declined
+predicate, hash the locally filtered input once for
 the unprocessed left suffix. A discarded scan can add conservative
 read dependencies.
 
@@ -2236,11 +2252,11 @@ system call, `vfs::barrier_fsync`, the only
   composition of kernels (Query results). A glue bug that writes a row
   whose key columns disagree with its key now fails the statement with
   `Error::Constraint` instead of corrupting later scans;
-* the lookup through an index (`pick_index`, `index_lookup`). That each
+* the lookup through an index (`pick_access`, `index_lookup`). That each
   index holds exactly the index keys of its table's rows is not trusted:
   it is the type invariant `Indexed::ok` (`ix_ok`), kept by
   `Indexed::apply` and `Indexed::add_index`. What remains is glue:
-  `pick_index` builds the looked-up prefix with `KeyDef::key_of` from the
+  `pick_access` builds the looked-up prefix with `KeyDef::key_of` from the
   conjuncts `column = literal` of the predicate, and `index_lookup` takes
   the rest of each index key after the prefix as the row's key. That rest
   is the row's key because the encodings of two different tuples

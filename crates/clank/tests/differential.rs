@@ -1068,7 +1068,15 @@ fn split_join_and_hash_suffix_agree_with_sqlite() {
         c.execute(sql).unwrap();
         lite.execute_batch(sql).unwrap();
     }
-    for on in ["l.tag=r.tag AND l.k=r.k", "l.k=r.id", "l.tag=r.tag AND l.k=r.k AND r.id>l.id"] {
+    for on in [
+        "l.tag=r.tag AND l.k=r.k",
+        "l.k=r.id",
+        "l.tag=r.tag AND l.k=r.k AND r.id>l.id",
+        "l.tag=r.tag AND l.k=r.k AND r.id>0 AND r.id<1000",
+        "l.tag=r.tag AND l.k=r.k AND r.tag='rare'",
+        "l.k=r.id AND r.id=1",
+        "l.k=r.id AND r.id>1",
+    ] {
         for kind in ["JOIN", "LEFT JOIN"] {
             let sql = format!("SELECT l.id,r.id FROM l {kind} r ON {on} WHERE l.id<? ORDER BY l.id,r.id");
             for n in [2, 3, 4, 6, 1, 0, 3] {

@@ -2,8 +2,8 @@
 
 The content of an index is proven: each index holds exactly the index
 keys of its table's rows (`Indexed::ok`). The lookup that uses it is
-glue (`pick_index` and `index_lookup` in `crates/clank/src/txn.rs`, a
-line of the trust ledger). `pick_index` builds the looked-up prefix from
+glue (`pick_access` and `index_lookup` in `crates/clank/src/txn.rs`, a
+line of the trust ledger). `pick_access` builds the looked-up prefix from
 the conjuncts `column = literal` of the predicate. `index_lookup` scans
 the range of the prefix in the index and takes the rest of each index
 key as the key of a row. That the rest is the row's key follows from

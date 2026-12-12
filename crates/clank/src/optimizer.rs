@@ -104,7 +104,8 @@ impl Default for JoinCosts {
 /// Calibrated by comparing the zero-frame and warm cases of join_prices.
 pub const DEFAULT_PAGE_READ: u64 = 6500;
 
-/// Facts available before either alternative is run. The frame count is
+/// Build pricing sees estimated rows and leaf visits for the local
+/// predicate. Probe pricing sees the full relation for locality. The frame count is
 /// capacity, not a promise that this table owns the whole pool.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct JoinInputs {
@@ -188,22 +189,23 @@ pub(crate) struct JoinEstimate {
 impl JoinEstimate {
     pub(crate) fn new(
         input: JoinInputs,
+        build: JoinInputs,
         primary: bool,
         budget: usize,
         policy: Option<std::sync::Arc<dyn crate::ScanPolicy>>,
     ) -> Self {
         let mut estimate = Self { input, primary, build: None, scanned: 0, rereads: 0, policy };
-        let bytes = input.rows.checked_mul(std::mem::size_of::<Vec<clank_spec::Value>>());
+        let bytes = build.rows.checked_mul(std::mem::size_of::<Vec<clank_spec::Value>>());
         if bytes.is_some_and(|n| n <= budget) {
-            estimate.build = Some(estimate.price(JoinWork::Build));
+            estimate.build = Some(estimate.price(build, JoinWork::Build));
         }
         estimate
     }
 
-    fn price(&self, work: JoinWork) -> u128 {
+    fn price(&self, input: JoinInputs, work: JoinWork) -> u128 {
         match &self.policy {
-            Some(p) => p.join_cost(self.input, work),
-            None => JoinCosts::default().price(self.input, work, DEFAULT_PAGE_READ),
+            Some(p) => p.join_cost(input, work),
+            None => JoinCosts::default().price(input, work, DEFAULT_PAGE_READ),
         }
     }
 
@@ -220,13 +222,79 @@ impl JoinEstimate {
 
     pub(crate) fn prefer_probes(&self, probes: usize, hits_per_probe: usize) -> bool {
         self.build.is_none_or(|build| {
-            self.price(JoinWork::Probe {
-                primary: self.primary,
-                probes,
-                hits_per_probe,
-                scanned: self.scanned,
-                rereads: self.rereads,
-            }) < build
+            self.price(
+                self.input,
+                JoinWork::Probe {
+                    primary: self.primary,
+                    probes,
+                    hits_per_probe,
+                    scanned: self.scanned,
+                    rereads: self.rereads,
+                },
+            ) < build
         })
+    }
+}
+
+/// Access paths narrowed by a left binding. The scan can choose
+/// among these and local-only alternatives for each actual binding.
+pub(crate) struct ProbePaths {
+    pub primary: bool,
+    secondary: Vec<u32>,
+}
+
+impl ProbePaths {
+    pub fn contains(&self, index: Option<u32>) -> bool {
+        index.map_or(self.primary, |id| self.secondary.contains(&id))
+    }
+
+    pub fn enumerate<'a>(
+        primary: &[usize],
+        secondary: impl Iterator<Item = (u32, &'a [usize])>,
+        local: impl Fn(usize) -> bool,
+        bindings: &[usize],
+        allowed: impl Fn(u32, &[usize]) -> bool,
+    ) -> Option<Self> {
+        // A primary prefix must grow. A secondary equality must become
+        // complete and require at least one column from the left.
+        let primary = primary.iter().find(|&&c| !local(c)).is_some_and(|c| bindings.contains(c));
+        let mut paths = Self { primary, secondary: Vec::new() };
+        for (id, key) in secondary {
+            let mut missing = key.iter().filter(|&&c| !local(c)).peekable();
+            if missing.peek().is_some() && missing.all(|c| bindings.contains(c)) && allowed(id, key) {
+                paths.secondary.push(id);
+            }
+        }
+        (primary || !paths.secondary.is_empty()).then_some(paths)
+    }
+}
+
+#[test]
+fn probe_paths_require_strictly_more_key_information() {
+    // Enumerate overlapping, disjoint and redundant bindings. The
+    // reference compares prefix lengths before and after each binding.
+    let pk = [0, 1, 2];
+    let indexes = [(5, &[2, 1][..]), (7, &[3][..])];
+    for fixed in 0u32..16 {
+        for bound in 0u32..16 {
+            let has = |mask: u32, col: usize| mask & (1 << col) != 0;
+            let keys: Vec<_> = (0..4).filter(|&i| has(bound, i)).collect();
+            for disabled in [None, Some(5), Some(7)] {
+                let paths = ProbePaths::enumerate(
+                    &pk,
+                    indexes.into_iter(),
+                    |i| has(fixed, i),
+                    &keys,
+                    |id, _| Some(id) != disabled,
+                );
+                let chosen = |id| paths.as_ref().is_some_and(|p| p.contains(id));
+                let prefix = |mask| pk.iter().take_while(|&&i| has(mask, i)).count();
+                assert_eq!(chosen(None), prefix(fixed | bound) > prefix(fixed));
+                for (id, cols) in indexes {
+                    let complete = |mask| cols.iter().all(|&i| has(mask, i));
+                    assert_eq!(chosen(Some(id)), Some(id) != disabled && complete(fixed | bound) && !complete(fixed));
+                }
+            }
+        }
     }
 }
